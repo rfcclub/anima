@@ -13,6 +13,7 @@ import { checkBroadScan } from "../tools/policy-enforcer";
 import { sandboxCommand, sanitizedEnv, SANDBOX_BINARY } from "./sandbox";
 import { spawnSession, sweepRoot, type SessionHandle, type StopResult } from "./supervisor";
 import { CODE_MAP_DEFINITION, runFovea, type FoveaAction, type FoveaConfig } from "./fovea";
+import { executePluginTool, prepareWorkPlugins, type WorkPluginsConfig } from "../plugins/runner";
 import { formatInvalidPathForm, WORK_KEY_ERRORS } from "./tool-errors";
 import { PROGRAM_DEFINITION, programRuntimeProblem, runProgram, type ProgramCall, type ProgramConfig } from "../codemode/program";
 
@@ -37,6 +38,8 @@ export interface WorkToolsInput {
   logViolation?: (record: PolicyViolationRecord) => void;
   /** Optional opt-in read-only code_map tool via configured fovea binary. Off by default. */
   codeMap?: FoveaConfig;
+  /** Optional opt-in sandboxed plugins loaded once for this work session. Off by default. */
+  plugins?: WorkPluginsConfig;
   /** Optional opt-in program tool (anima #901): one model-written script, each inner call through the tools above. */
   program?: ProgramConfig;
   /** Receives one log line when the program tool is configured but this runtime cannot host it. */
@@ -103,8 +106,12 @@ const EDIT_SCRIPT = [
  * The offered tools. `program` is appended only when the operator enabled it and this runtime can host it; when it is
  * enabled but the Bun release is too old, one log line says why and the list is unchanged.
  */
-function definitionsFor(input: WorkToolsInput): ProviderToolDefinition[] {
-  const base = input.codeMap?.enabled ? [...DEFINITIONS, CODE_MAP_DEFINITION] : DEFINITIONS;
+function definitionsFor(input: WorkToolsInput, plugins: ProviderToolDefinition[]): ProviderToolDefinition[] {
+  const base = [
+    ...DEFINITIONS,
+    ...(input.codeMap?.enabled ? [CODE_MAP_DEFINITION] : []),
+    ...plugins,
+  ];
   if (!input.program?.enabled) return base;
   const problem = programRuntimeProblem();
   if (problem !== null) {
@@ -118,6 +125,7 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
   const binary = input.binary ?? SANDBOX_BINARY;
   const maxOutput = input.maxOutput ?? 60_000;
   const active = new Set<SessionHandle>();
+  const plugins = prepareWorkPlugins(input.plugins);
 
   const run = async (argv: string[], opts: { stdin?: string; signal?: AbortSignal } = {}) => {
     // A prior tool may have removed tmp or replaced it with a file. Let a later tool repair it
@@ -270,8 +278,19 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
           });
           return { text, ok: !text.startsWith("Error:") };
         }
-        default:
+        default: {
+          const pluginEntry = plugins.tools.get(call.name);
+          if (pluginEntry && input.plugins) {
+            return await executePluginTool(pluginEntry, args, {
+              config: input.plugins, root: input.root, tree: input.tree, tmp: input.tmp, home: input.home,
+              denyReadRoots: input.denyReadRoots, parentEnv: input.parentEnv, perCallMs: input.perCallMs,
+              maxOutput, agent: input.agent, sandboxBinary: binary, signal,
+              onHandle: (h) => active.add(h),
+              onHandleDone: (h) => active.delete(h),
+            });
+          }
           return { text: `Error: unknown tool ${call.name}`, ok: false };
+        }
       }
     } catch (error) {
       return { text: `Error: ${call.name} could not run: ${error instanceof Error ? error.message : String(error)}`, ok: false };
@@ -282,7 +301,7 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
     (await executeWithOutcome(call, signal)).text;
 
   return {
-    definitions: definitionsFor(input),
+    definitions: definitionsFor(input, plugins.definitions),
     execute,
     executeWithOutcome,
     async stopAll(): Promise<StopResult> {

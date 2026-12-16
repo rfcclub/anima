@@ -104,6 +104,23 @@ export function programConfigFromEnv(env: Record<string, string | undefined>): P
   return raw === "1" || raw === "true" ? { enabled: true } : undefined;
 }
 
+/**
+ * The signal one inner call runs under: it aborts with the program, and also when the child exits. `AbortSignal.any`
+ * takes signals only, so the exit promise cannot be passed to it; it is bridged through a controller the caller
+ * releases once the call settles.
+ */
+export function innerCallSignal(programSignal: AbortSignal, exited: Promise<unknown>): { signal: AbortSignal; release(): void } {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (programSignal.aborted) abort();
+  else programSignal.addEventListener("abort", abort, { once: true });
+  void exited.then(abort, abort);
+  return {
+    signal: controller.signal,
+    release() { programSignal.removeEventListener("abort", abort); },
+  };
+}
+
 const bounded = (text: string, cap: number) => (text.length > cap ? `${text.slice(0, cap)}\n…[output truncated]` : text);
 
 const clamp = (value: number, min: number, max: number) =>
@@ -269,16 +286,21 @@ export async function runProgram(options: RunProgramOptions): Promise<string> {
         } catch { /* the direct path reports invalid arguments itself */ }
         // The deadline already bounds the child's wall time; here we bound an in-flight inner call so a tool that
         // ignores its own signal cannot keep writing after the program is reported stopped.
-        const innerSignal = programSignal.aborted ? new AbortSignal() : AbortSignal.any([programSignal, handle.exited.then(() => { throw new Error("program-exited"); })]);
-        const result = await Promise.race([
-          options.callTool({ name: request.name, args, signal: innerSignal }),
-          handle.exited.then(() => ({ text: "Error: program exited before this inner call completed", ok: false })),
-        ]);
+        const inner = innerCallSignal(programSignal, handle.exited);
+        let result: ProgramInnerResult;
+        try {
+          result = await Promise.race([
+            options.callTool({ name: request.name, args, signal: inner.signal }),
+            handle.exited.then(() => ({ text: "Error: program exited before this inner call completed", ok: false })),
+          ]);
+        } finally {
+          inner.release();
+        }
         if (programSignal.aborted) {
           channel.reply(JSON.stringify({ t: "result", id: request.id, text: "Error: program stopped", ok: false }));
           break;
         }
-        channel.reply(JSON.stringify({ t: "result", id: request.id, text: bounded((result as ProgramInnerResult).text, maxOutput), ok: (result as ProgramInnerResult).ok }));
+        channel.reply(JSON.stringify({ t: "result", id: request.id, text: bounded(result.text, maxOutput), ok: result.ok }));
       }
     }
 

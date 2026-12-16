@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PROGRAM_DEFINITION, atLeast, programConfigFromEnv, programRuntimeProblem } from "../../src/codemode/program";
+import { PROGRAM_DEFINITION, atLeast, innerCallSignal, programConfigFromEnv, programRuntimeProblem } from "../../src/codemode/program";
 import { createWorkTools, type WorkTools } from "../../src/work/tools";
 import { SANDBOX_BINARY } from "../../src/work/sandbox";
 
@@ -79,6 +79,45 @@ describe("the switch", () => {
     expect((PROGRAM_DEFINITION.parameters as { required: string[] }).required).toEqual(["script"]);
     expect(PROGRAM_DEFINITION.description).toContain("sort() is numeric");
     expect(PROGRAM_DEFINITION.description).toMatch(/regular expressions may answer false/);
+  });
+});
+
+// Runs without psychoscript or the sandbox: the signal an inner call runs under is plain host code.
+describe("the inner-call signal", () => {
+  test("a promise is never passed to AbortSignal.any, so building a signal cannot throw", () => {
+    const program = new AbortController();
+    let settle!: () => void;
+    const exited = new Promise<void>((resolve) => { settle = resolve; });
+    // Before the fix this line threw `TypeError: signals[1] is not of type AbortSignal`.
+    const inner = innerCallSignal(program.signal, exited);
+    expect(inner.signal).toBeInstanceOf(AbortSignal);
+    expect(inner.signal.aborted).toBe(false);
+    inner.release();
+    settle();
+  });
+
+  test("it aborts with the program and stops listening once released", () => {
+    const program = new AbortController();
+    const inner = innerCallSignal(program.signal, new Promise<void>(() => {}));
+    program.abort();
+    expect(inner.signal.aborted).toBe(true);
+    inner.release();
+  });
+
+  test("an already-aborted program makes the inner signal aborted at once", () => {
+    const program = new AbortController();
+    program.abort();
+    const inner = innerCallSignal(program.signal, new Promise<void>(() => {}));
+    expect(inner.signal.aborted).toBe(true);
+    inner.release();
+  });
+
+  test("it aborts when the child exits, so a tool cannot keep writing after the program is reported stopped", async () => {
+    const inner = innerCallSignal(new AbortController().signal, Promise.resolve(7));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(inner.signal.aborted).toBe(true);
+    inner.release();
   });
 });
 
