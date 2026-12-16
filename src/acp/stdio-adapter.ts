@@ -123,6 +123,41 @@ function redactPaths(text: string): string {
  */
 const PERMISSION_OPTION_KINDS = new Set(["allow_once", "allow_always", "reject_once", "reject_always"]);
 
+/**
+ * ACP's closed unions for the remaining host-supplied enumerations. They are
+ * allowlists for the same reason as the option kinds: a host string outside the
+ * union is host text, not a protocol value, and would otherwise reach the client
+ * verbatim (a `kind` naming a path is exactly such a string). A non-member is
+ * dropped for `tool_call`, and a non-member stop reason settles the turn as
+ * `end_turn` rather than being forwarded.
+ */
+const TOOL_KINDS = new Set([
+  "read",
+  "edit",
+  "delete",
+  "move",
+  "search",
+  "execute",
+  "think",
+  "fetch",
+  "switch_mode",
+  "other",
+]);
+
+const TOOL_CALL_STATUSES = new Set(["pending", "in_progress", "completed", "failed"]);
+
+const STOP_REASONS = new Set(["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"]);
+
+/** A member of one of the ACP unions above, or `undefined` for host text. */
+function unionMember(allowed: Set<string>, value: unknown): string | undefined {
+  return typeof value === "string" && allowed.has(value) ? value : undefined;
+}
+
+/** A host stop reason projected to ACP's own union; anything else is `end_turn`. */
+function stopReason(value: unknown): string {
+  return unionMember(STOP_REASONS, value) ?? "end_turn";
+}
+
 /** Prompt content blocks to plain text. Only `text` blocks are used; others are ignored. */
 function promptText(blocks: unknown): string | undefined {
   if (!Array.isArray(blocks)) return undefined;
@@ -157,8 +192,10 @@ function projectUpdate(
         toolCallId: toolCallId(typeof update.toolCallId === "string" ? update.toolCallId : ""),
         title: typeof update.title === "string" ? redactPaths(update.title) : "",
       };
-      if (typeof update.kind === "string") projected.kind = update.kind;
-      if (typeof update.status === "string") projected.status = update.status;
+      const kind = unionMember(TOOL_KINDS, update.kind);
+      if (kind !== undefined) projected.kind = kind;
+      const status = unionMember(TOOL_CALL_STATUSES, update.status);
+      if (status !== undefined) projected.status = status;
       return projected;
     }
     default:
@@ -181,7 +218,8 @@ function projectPermission(
     toolCallId,
     title: redactPaths(request.toolCall.title),
   };
-  if (typeof request.toolCall.kind === "string") toolCall.kind = request.toolCall.kind;
+  const kind = unionMember(TOOL_KINDS, request.toolCall.kind);
+  if (kind !== undefined) toolCall.kind = kind;
   const options = new Map<string, string>();
   const projected: AcpPermissionOption[] = [];
   for (const option of request.options) {
@@ -404,7 +442,7 @@ export class AcpStdioAdapter {
     const controller = new AbortController();
     session.controller = controller;
     try {
-      const { stopReason } = await this.host.prompt({
+      const { stopReason: hostStopReason } = await this.host.prompt({
         sessionId: session.hostId,
         prompt,
         signal: controller.signal,
@@ -418,7 +456,7 @@ export class AcpStdioAdapter {
       // A cancel wins over the host's own answer: a turn runner may observe an
       // aborted signal and still return normally. ACP expects a cancelled turn
       // to settle as `cancelled`, so the abort decides the stop reason here too.
-      this.writeResult(id, { stopReason: controller.signal.aborted ? "cancelled" : stopReason });
+      this.writeResult(id, { stopReason: controller.signal.aborted ? "cancelled" : stopReason(hostStopReason) });
     } catch {
       // A cancelled turn may settle by rejecting: a turn runner that observes
       // an already-aborted signal rejects rather than returning. ACP expects an

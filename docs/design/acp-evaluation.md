@@ -135,7 +135,12 @@ session for one agent, with the agent's `policy` applied by `executeTool`.
   `agent_message_chunk` text and `tool_call` id/title/kind/status, and
   `session/request_permission` forwards only the tool-call identity and the option list, so
   a tool's input, a token or a substrate value attached to a host update has no field to
-  travel in. Text that does reach the client has absolute paths replaced with `<path>`.
+  travel in. The enumerated fields that do travel are allowlisted against ACP's own closed
+  unions rather than forwarded: `kind` must be a `ToolKind`, `status` a `ToolCallStatus`, a
+  permission tool-call's `kind` a `ToolKind`, and the turn's `stopReason` a `StopReason`; a host
+  string outside its union is dropped, or — for `stopReason`, which must be present — settles as
+  `end_turn`. Tested: a host that puts a path in `kind`, `status` or `stopReason` produces no
+  frame containing it. Text that does reach the client has absolute paths replaced with `<path>`.
 - **What that projection is not.** It is a bounded, best-effort filter, not a proof: it is a
   regular expression over free text plus an allowlist of fields. Text that names a path in a form
   the expression does not match, or a private value that a host puts into a `title` or a message

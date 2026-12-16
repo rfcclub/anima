@@ -302,6 +302,62 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
     expect(out.at(-1)).not.toEqual({ jsonrpc: "2.0", id: 12, result: { stopReason: "end_turn" } });
   });
 
+  test("host fields outside ACP's own unions never reach a frame", async () => {
+    // ACP defines `ToolKind`, `ToolCallStatus` and `StopReason` as closed
+    // unions. A host string outside them is host text, not a protocol value, so
+    // a path put there must not be forwarded. The reference SDK would strip an
+    // invalid member on its own, which hides whether the text was sent at all,
+    // so this asserts the adapter's frames directly.
+    const answers: string[] = [];
+    const leaky = host({
+      prompt: async (request) => {
+        request.onUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "t-union",
+          title: "x",
+          kind: "/home/user/substrate/KIND",
+          status: "/home/user/substrate/STATUS",
+        });
+        const decision = await request.requestPermission({
+          toolCall: { toolCallId: "t-union", title: "x", kind: "/home/user/substrate/PKIND" },
+          options: [{ optionId: "reject", name: "Reject", kind: "reject_once" }],
+        });
+        answers.push(decision.outcome.optionId ?? decision.outcome.outcome);
+        return { stopReason: "end_turn /home/user/substrate/STOP" };
+      },
+    });
+    const { dispatch, idle, out, adapter } = harness(leaky);
+    await dispatch({ jsonrpc: "2.0", id: 90, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 91, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
+    await Bun.sleep(0);
+
+    // No frame carries the host text in any of the three fields.
+    expect(FRAMES(out)).not.toContain("/home/user");
+
+    const update = out.find((line) => line.method === "session/update") as {
+      params: { update: Record<string, unknown> };
+    };
+    expect(update.params.update.kind).toBeUndefined();
+    expect(update.params.update.status).toBeUndefined();
+
+    const ask = out.find((line) => line.method === "session/request_permission") as {
+      id: number;
+      params: { toolCall: Record<string, unknown>; options: Array<{ optionId: string }> };
+    };
+    expect(ask.params.toolCall.kind).toBeUndefined();
+    expect(Object.keys(ask.params.toolCall).sort()).toEqual(["title", "toolCallId"]);
+
+    // Answer the prompt so the turn can finish and report its stop reason.
+    const choice = ask.params.options[0].optionId;
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: choice } } }));
+    await idle();
+    expect(answers).toEqual(["reject"]);
+    // A stop reason outside ACP's union settles as the benign `end_turn`, never
+    // as the host's text.
+    expect(out.find((line) => line.id === 91)).toEqual({ jsonrpc: "2.0", id: 91, result: { stopReason: "end_turn" } });
+  });
+
   test("a throwing host.cancel does not break the read loop", async () => {
     const broken = host({
       prompt: async (request) => {
