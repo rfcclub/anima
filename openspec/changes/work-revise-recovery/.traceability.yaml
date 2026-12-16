@@ -1,0 +1,13 @@
+scenarios:
+  - scenario: AC-1
+    test: __tests__/work/revise-stall.test.ts
+    assertion: '[AC-1] parks stalled revising work with revise-stalled event, guards open sessions, and unblocks dispatcher'
+    status: passing
+  - scenario: AC-2
+    test: __tests__/work/revise-stall.test.ts
+    assertion: '[AC-2] records late reports idempotently across ticks and restarts without reviving a parked work'
+    status: passing
+  - scenario: AC-3
+    test: __tests__/work/revise-stall.test.ts
+    assertion: '[AC-3] retry-revise accepts configured extra authors and stalled-blocked works with expired jobs while refusing invalid retries'
+    status: passing

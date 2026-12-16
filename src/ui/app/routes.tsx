@@ -13,6 +13,8 @@ const MainScreen = lazy(() => import("../features/castle/pages/MainScreen").then
 const WestWingScreen = lazy(() => import("../features/castle/pages/WestWingScreen").then((m) => ({ default: m.WestWingScreen })));
 const EastWingScreen = lazy(() => import("../features/castle/pages/EastWingScreen").then((m) => ({ default: m.EastWingScreen })));
 const RoomScreen = lazy(() => import("../features/castle/pages/RoomScreen").then((m) => ({ default: m.RoomScreen })));
+const AgentsListPage = lazy(() => import("../features/agents/pages/AgentsListPage").then((m) => ({ default: m.AgentsListPage })));
+const AgentDetailPage = lazy(() => import("../features/agents/pages/AgentDetailPage").then((m) => ({ default: m.AgentDetailPage })));
 
 function Loading() {
   return createElement("div", { className: "p-4 text-neutral-400" }, "Loading…");
@@ -26,6 +28,11 @@ function Loading() {
 function RoomRoute() {
   const { agent } = useParams<{ agent: string }>();
   return <RoomScreen key={agent} />;
+}
+
+function AgentRoute() {
+  const { id } = useParams<{ id: string }>();
+  return <AgentDetailPage key={id} agentId={id} />;
 }
 
 export function App() {
@@ -49,6 +56,8 @@ export function App() {
         <Route path="/narrative" element={<NarrativePage />} />
         <Route path="/logs" element={<LogsPage />} />
         <Route path="/projects" element={<StatusDashboardPage />} />
+        <Route path="/agents" element={<AgentsListPage />} />
+        <Route path="/agents/:id" element={<AgentRoute />} />
         <Route path="*" element={<div className="p-4">Not found</div>} />
       </Routes>
     </Suspense>

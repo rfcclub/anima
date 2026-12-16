@@ -1,0 +1,13 @@
+scenarios:
+  - scenario: route-revise-session-limits-to-host-publish-sc-1-dirty-revise-deadline
+    test: __tests__/work/consumer.test.ts
+    assertion: 'SC-1 a dirty revise at its deadline reaches the host publish with checkpointing configured'
+    status: passing
+  - scenario: route-revise-session-limits-to-host-publish-sc-2-dirty-revise-iteration-limit
+    test: __tests__/work/consumer.test.ts
+    assertion: 'SC-2 a dirty revise at its iteration limit reaches the host publish with checkpointing configured'
+    status: passing
+  - scenario: route-revise-session-limits-to-host-publish-sc-3-dirty-start-work-limit
+    test: __tests__/work/consumer.test.ts
+    assertion: 'a dirty trusted limit stop is committed on the work branch and continued'
+    status: passing

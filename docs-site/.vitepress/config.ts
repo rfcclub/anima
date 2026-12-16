@@ -30,6 +30,7 @@ export default defineConfig({
           { text: 'Proxy System', link: '/misc/proxy-system' },
           { text: 'Prompt Caching', link: '/misc/prompt-caching' },
           { text: 'Garden System', link: '/misc/garden-system' },
+          { text: 'Shared Knowledge', link: '/misc/shared-knowledge' },
           { text: 'Agent Substrate', link: '/misc/agent-substrate' },
           { text: 'Colony Mesh', link: '/misc/colony-mesh' },
         ]
@@ -67,6 +68,7 @@ export default defineConfig({
             { text: 'Kinds', link: '/cartridge/kinds' },
             { text: 'Activation', link: '/cartridge/activation' },
             { text: 'Creating', link: '/cartridge/creating' },
+            { text: 'Skill activation eval', link: '/cartridge/skills' },
           ]
         }
       ],
@@ -165,6 +167,7 @@ export default defineConfig({
           items: [
             { text: '0001: Cartridge Architecture', link: '/adr/0001-cartridge-architecture' },
             { text: '0002: Substrate View Layer', link: '/adr/0002-substrate-view-layer' },
+            { text: '0003: Harness Runtime', link: '/adr/0003-harness-runtime' },
           ]
         }
       ],
@@ -177,6 +180,7 @@ export default defineConfig({
             { text: 'Proxy System', link: '/misc/proxy-system' },
             { text: 'Prompt Caching', link: '/misc/prompt-caching' },
             { text: 'Garden System', link: '/misc/garden-system' },
+            { text: 'Shared Knowledge', link: '/misc/shared-knowledge' },
             { text: 'Agent Substrate', link: '/misc/agent-substrate' },
             { text: 'Colony Mesh', link: '/misc/colony-mesh' },
           ]
