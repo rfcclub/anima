@@ -24,7 +24,7 @@ const HEAD1 = "a".repeat(40);
 const HEAD2 = "b".repeat(40);
 
 const config: ReconcilerConfig = {
-  base: "master", authorActor: "finn-gotako[bot]", authorMeshIds: ["finn@anima"],
+  base: "master", authorActorByAgent: { finn: "finn-gotako[bot]" }, authorMeshIds: ["finn@anima"],
   reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }], retryBackoffMs: 60_000,
 };
 
