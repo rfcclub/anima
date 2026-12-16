@@ -61,7 +61,12 @@ export interface OutboxEntry {
   workId: string;
   purpose: "review" | "revise" | "confirm" | "contact" | "owner-notice";
   payload: unknown;
-  status: "pending" | "done";
+  /**
+   * `superseded` is an operation that was never sent and never will be: the head it named moved on, so the pull
+   * request's new head owns the work instead (rfcclub/anima#646). It is not `done`, so a later slide cannot read it
+   * as an enqueue that happened.
+   */
+  status: "pending" | "done" | "superseded";
   attempts: number;
   retryAt: number;
   lastError: string | null;
@@ -328,6 +333,14 @@ function toStop(r: Row): StopRecord {
   };
 }
 
+/** One lane-level event (rfcclub/anima#801): `idle` while no work holds a slot and no approved issue waits. */
+export interface LaneEvent {
+  seq: number;
+  at: string;
+  kind: string;
+  detail: unknown;
+}
+
 export type RereviewNoticeKind = "review" | "offer" | "owner";
 
 export interface PrReviewerRecord {
@@ -402,6 +415,32 @@ export const LEGACY_ALLOWANCE_BLOCK_REASON =
 
 /** A block written when consecutive revise rounds ended without a new pull request head (rfcclub/anima#712). */
 export const NO_PROGRESS_BLOCK_REASON = /^no progress in \d+ revise rounds$/;
+
+/** The block a stored retry event answers, or null when it carries none (rfcclub/anima#801). */
+export function retryBlockOf(detail: unknown): number | null {
+  const block = (detail as { block?: unknown } | null)?.block;
+  return typeof block === "number" && Number.isSafeInteger(block) ? block : null;
+}
+
+/**
+ * Whether a stored work is approved for the digest being dispatched. The dispatch digest is the 12 hex `issueDigest`;
+ * a stored digest may be longer or differ in case, so its 12-char prefix, compared without regard to case, is the one
+ * comparison every reader shares: the store, the lane read and the dispatcher (rfcclub/anima#801 review).
+ */
+export function sameApprovalDigest(stored: string, digest: string): boolean {
+  return stored.toLowerCase().slice(0, 12) === digest.toLowerCase().slice(0, 12);
+}
+
+function sameApproval(work: WorkRecord, digest: string): boolean {
+  return sameApprovalDigest(work.approvedDigest, digest);
+}
+
+/**
+ * The block the reconciler writes when the revision it queued for a head can no longer run (rfcclub/anima#646).
+ * A new head on the pull request is exactly what answers it: the revision it named is history, and the new head
+ * deserves its own review instead of the work waiting for a person.
+ */
+export const REVISION_UNRUNNABLE_BLOCK_REASON = "revision job cannot run; recovery required";
 
 /** Block reason written when a revising work has no job progress within reviseStallMs (rfcclub/anima#781). */
 export const REVISE_STALLED_REASON = "revise job stalled";
@@ -628,6 +667,15 @@ export class WorkStore {
       // Rows written before this column existed were recorded at the moment they were sent.
       this.db.run("UPDATE rereview_notices SET delivered_at = sent_at");
     }
+    // Lane-level events (rfcclub/anima#801): the lane records that it was idle so the next poll stays quiet.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS lane_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        at TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        detail_json TEXT NOT NULL
+      )
+    `);
     // One row per review job that was handed to the mesh, so a later tick can tell whether a reviewer claimed it.
     // `offered_at` is the moment one other reviewer was offered it (null until then); `no_alternate` says the pool
     // had nobody left to offer it to, which keeps the owner deadline running.
@@ -820,6 +868,57 @@ export class WorkStore {
     const reason = state === "blocked" ? (blockedReason ?? "blocked") : null;
     this.db.run("UPDATE works SET state = ?, blocked_reason = ?, updated_at = ? WHERE work_id = ?", [state, reason, this.stamp(), workId]);
     this.writeEvent(workId, "state", { state, reason });
+  }
+
+  /**
+   * Record, durably and before anything moves, that the current block of this work is to be retried with another
+   * configured author (rfcclub/anima#801). The work itself is unchanged: a retry whose send fails leaves the work
+   * blocked and the request on record, so the next poll resumes the same transfer instead of stranding the work as
+   * `queued` with a spent session. The request is keyed by the block it answers, so one block is one transfer.
+   *
+   * The work's approval digest must be the one being dispatched: a block of an older approval text (the issue was
+   * edited and approved again) is not transferred, and the fresh approval starts on its own (rfcclub/anima#801 review).
+   */
+  requestNoProgressRetry(input: { workId: string; reason: string; author: string; block: number; digest: string }): WorkRecord | null {
+    return this.db.transaction((): WorkRecord | null => {
+      const work = this.getWork(input.workId);
+      if (!work || work.state !== "blocked" || work.blockedReason !== input.reason) return null;
+      if (!sameApproval(work, input.digest)) return null;
+      if (work.prNumber !== null || work.author === input.author) return null;
+      const events = this.listEvents(work.workId);
+      if (events.some((event) => event.kind === "no-progress-retry-requested" && retryBlockOf(event.detail) === input.block)) return work;
+      this.writeEvent(work.workId, "no-progress-retry-requested", {
+        block: input.block, author: input.author, previousAuthor: work.author, reason: input.reason, head: work.prHead,
+      });
+      return this.mustGet(work.workId);
+    }).immediate();
+  }
+
+  /**
+   * Commit the transfer recorded by `requestNoProgressRetry`, once the replacement start job was accepted: the work
+   * moves to the other author and is queued again, and the transfer is recorded as dispatched. The replacement job is
+   * stored as the work's start job in the same write, so start-job recovery observes the accepted retry rather than
+   * the approval's original job (rfcclub/anima#801 review). A work that moved on (another state, another block,
+   * another author) is left alone.
+   */
+  completeNoProgressRetry(input: { workId: string; block: number; author: string; reason: string; digest: string; jobId: string }): WorkRecord | null {
+    return this.db.transaction((): WorkRecord | null => {
+      const work = this.getWork(input.workId);
+      const events = this.listEvents(input.workId);
+      const requested = events.filter((event) => event.kind === "no-progress-retry-requested" &&
+        retryBlockOf(event.detail) === input.block).at(-1);
+      if (!requested || (requested.detail as { author?: unknown }).author !== input.author) return null;
+      if (!work || work.state !== "blocked" || work.blockedReason !== input.reason || work.author === input.author) return null;
+      if (!sameApproval(work, input.digest)) return null;
+      // The retry job replaces the approval's original job: recovery must observe the job that was just accepted.
+      if (input.jobId.trim() === "") return null;
+      this.db.run("UPDATE works SET author = ?, state = 'queued', blocked_reason = NULL, start_job_id = ?, updated_at = ? WHERE work_id = ?",
+        [input.author, input.jobId, this.stamp(), work.workId]);
+      this.writeEvent(work.workId, "no-progress-retry", {
+        block: input.block, author: input.author, previousAuthor: work.author, reason: input.reason, head: work.prHead, jobId: input.jobId,
+      });
+      return this.mustGet(work.workId);
+    }).immediate();
   }
 
   /** Blocks a work that is not already finished or blocked; keeps an earlier blocked reason. */
@@ -1869,7 +1968,12 @@ export class WorkStore {
       this.latestEventSequence(expected.workId) === eventSeq);
   }
 
-  /** Record a moved head and its review intent only if the observed work is still current. */
+  /**
+   * Record a moved head and its review intent only if the observed work is still current, and retire the review and
+   * revise operations still waiting for an older head of the same pull request in the same transaction
+   * (rfcclub/anima#646). A revision queued for a head nobody has any more can only be refused by its author, and a
+   * review queued for it reviews code that is gone, so neither is left pending behind the new head.
+   */
   recordObservedHead(input: {
     expected: WorkRecord; eventSeq: number; pr: { number: number; head: string; url: string };
     review: { key: string; payload: unknown };
@@ -1879,9 +1983,29 @@ export class WorkStore {
       if (!this.matchesObservation(expected, eventSeq, pr.number)) return false;
       this.recordPullRequest(expected.workId, pr);
       this.setState(expected.workId, "in-review");
+      const retired = this.supersedeOlderHeads(expected.workId, { number: pr.number, head: pr.head });
       this.enqueueOutbox({ ...review, workId: expected.workId, purpose: "review" });
+      if (retired.length > 0) this.writeEvent(expected.workId, "head-jobs-retired", { number: pr.number, head: pr.head, keys: retired });
       return true;
     }).immediate();
+  }
+
+  /**
+   * Close every review and revise operation still pending for another head of the same pull request, and return the
+   * keys that were closed. Only operations that were never handed to Mesh are touched: a dispatched job's own
+   * lifecycle is what settles it.
+   */
+  supersedeOlderHeads(workId: string, pr: { number: number; head: string }): string[] {
+    const head = pr.head.toLowerCase();
+    const retired: string[] = [];
+    for (const entry of this.listOutbox(workId)) {
+      if (entry.status !== "pending" || (entry.purpose !== "review" && entry.purpose !== "revise")) continue;
+      const target = entry.payload as { number?: unknown; head?: unknown } | null;
+      if (target?.number !== pr.number || typeof target.head !== "string" || target.head.toLowerCase() === head) continue;
+      this.supersedeOutbox(entry.key);
+      retired.push(entry.key);
+    }
+    return retired;
   }
 
   /** Settle terminal PR evidence without replacing a newer work decision. */
@@ -1918,10 +2042,18 @@ export class WorkStore {
     this.db.run("UPDATE works SET start_job_id = COALESCE(start_job_id, ?), updated_at = ? WHERE work_id = ?", [jobId, this.stamp(), workId]);
   }
 
-  /** Returns false when an operation with this key already exists (done or pending). */
+  /**
+   * Returns false when an operation with this key already exists and is done or pending. A `superseded` row is the one
+   * exception: it was retired because the head it named moved on, and when that same head comes back the operation is
+   * due again, so the row is re-armed for exactly the operation being enqueued (rfcclub/anima#646). Only that key is
+   * revived, in the same statement, so a concurrent reader never sees a retired row as both closed and pending.
+   */
   enqueueOutbox(entry: { key: string; workId: string; purpose: OutboxEntry["purpose"]; payload: unknown }): boolean {
     const r = this.db.run(
-      "INSERT OR IGNORE INTO work_outbox (key, work_id, purpose, payload_json, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
+      `INSERT INTO work_outbox (key, work_id, purpose, payload_json, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)
+       ON CONFLICT(key) DO UPDATE SET status = 'pending', payload_json = excluded.payload_json,
+         attempts = 0, retry_at = 0, last_error = NULL, done_at = NULL
+       WHERE work_outbox.status = 'superseded'`,
       [entry.key, entry.workId, entry.purpose, JSON.stringify(redact(entry.payload)), this.stamp()],
     );
     return r.changes > 0;
@@ -1985,7 +2117,7 @@ export class WorkStore {
         if (session.endedUnknown || !stop?.trusted || stop.interrupted || stop.cessation !== "proven") return false;
       }
       this.setState(input.workId, input.next,
-        input.next === "blocked" ? "revision job cannot run; recovery required" : undefined);
+        input.next === "blocked" ? REVISION_UNRUNNABLE_BLOCK_REASON : undefined);
       return true;
     }).immediate();
   }
@@ -2120,6 +2252,25 @@ export class WorkStore {
 
   completeOutbox(key: string): void {
     this.db.run("UPDATE work_outbox SET status = 'done', done_at = ?, last_error = NULL WHERE key = ?", [this.stamp(), key]);
+  }
+
+  /** Close an operation that was never sent and never will be, because the head it named moved on (rfcclub/anima#646). */
+  supersedeOutbox(key: string): void {
+    this.db.run("UPDATE work_outbox SET status = 'superseded', done_at = ?, last_error = NULL WHERE key = ? AND status = 'pending'", [this.stamp(), key]);
+  }
+
+  /**
+   * Re-queues a completed outbox row whose operation ended without reaching Mesh (rfcclub/anima#762 review): a row
+   * completed on an earlier silent early return, or one whose enqueue returned before its event was written, is not a
+   * queued operation the work can wait for. Re-queued once, so a row that keeps ending there is left to a person.
+   */
+  reopenOutbox(key: string): boolean {
+    const r = this.db.run(
+      "UPDATE work_outbox SET status = 'pending', done_at = NULL, retry_at = 0, attempts = attempts + 1, last_error = ? " +
+      "WHERE key = ? AND status = 'done' AND attempts = 0",
+      ["re-queued: completed without a dispatch", key],
+    );
+    return r.changes > 0;
   }
 
   retryOutbox(key: string, retryAtMs: number, error: string): void {
@@ -2381,6 +2532,26 @@ export class WorkStore {
   /** The escalation for this job is over: claimed, told to the owner, or unreadable. */
   finishRereviewJob(jobId: string): void {
     this.db.run("UPDATE rereview_jobs SET finished = 1 WHERE job_id = ?", [jobId]);
+  }
+
+  // ---- lane events (rfcclub/anima#801) -----------------------------------------
+
+  /**
+   * A lane-level record that belongs to no single work: the lane was idle with no work holding a slot and no approved
+   * issue waiting. Recorded so a second poll in the same idle period writes nothing.
+   */
+  appendLaneEvent(kind: string, detail: unknown = {}): void {
+    this.db.run("INSERT INTO lane_events (at, kind, detail_json) VALUES (?, ?, ?)", [this.stamp(), kind, JSON.stringify(redact(detail))]);
+  }
+
+  listLaneEvents(): LaneEvent[] {
+    return (this.db.query("SELECT * FROM lane_events ORDER BY seq").all() as Row[]).map((r) => ({
+      seq: r.seq as number, at: r.at as string, kind: r.kind as string, detail: JSON.parse(r.detail_json as string),
+    }));
+  }
+
+  latestLaneEvent(): LaneEvent | null {
+    return this.listLaneEvents().at(-1) ?? null;
   }
 
   listEvents(workId: string): WorkEvent[] {

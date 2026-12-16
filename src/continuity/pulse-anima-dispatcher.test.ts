@@ -277,7 +277,7 @@ function makeDispatcherDeps(nowMs: number, sharedClaims?: Set<string>) {
 }
 
 test("SC-1: entering a configured slot runs all 4 stages in order, then disruption-check", async () => {
-  const { runStageCalls, getDisruptionCalls, deps } = makeDispatcherDeps(Date.parse("2026-09-05T04:00:00-04:00"));
+  const { runStageCalls, getDisruptionCalls, deps } = makeDispatcherDeps(Date.parse("2026-09-05T07:00:00-04:00"));
   const dispatcher = new PulseAnimaDispatcher(deps);
   await dispatcher.tick();
   expect(runStageCalls.map((c) => c.stage)).toEqual([...PULSE_ANIMA_STAGES]);
@@ -286,7 +286,7 @@ test("SC-1: entering a configured slot runs all 4 stages in order, then disrupti
 });
 
 test("SC-P72: tick() restores presence home for all 4 stage-agents exactly once, after every stage and the disruption-check have finished — not per-stage (requirement: agents wait until all agents have finished their work before going back to their rooms)", async () => {
-  const { restoreHomeCalls, deps } = makeDispatcherDeps(Date.parse("2026-09-05T04:00:00-04:00"));
+  const { restoreHomeCalls, deps } = makeDispatcherDeps(Date.parse("2026-09-05T07:00:00-04:00"));
   const dispatcher = new PulseAnimaDispatcher(deps);
   await dispatcher.tick();
   expect(restoreHomeCalls).toHaveLength(1);
@@ -393,12 +393,22 @@ test("SC-P95: PulseAnimaDispatcher.tick() calls checkOverdueRestores uncondition
 });
 
 test("SC-1: ticking again within the same slot does not re-fire", async () => {
-  const { runStageCalls, deps } = makeDispatcherDeps(Date.parse("2026-09-05T04:00:00-04:00"));
+  const { runStageCalls, deps } = makeDispatcherDeps(Date.parse("2026-09-05T07:00:00-04:00"));
   const dispatcher = new PulseAnimaDispatcher(deps);
   await dispatcher.tick();
   await dispatcher.tick();
   await dispatcher.tick();
   expect(runStageCalls).toHaveLength(4);
+});
+
+test("the pulse has two slots a day, 07:00 and 19:00 local, each running all 4 stages", async () => {
+  const ran: number[] = [];
+  for (let hour = 0; hour < 24; hour++) {
+    const { runStageCalls, deps } = makeDispatcherDeps(new Date(2026, 8, 5, hour, 5).getTime());
+    await new PulseAnimaDispatcher(deps).tick();
+    if (runStageCalls.length === PULSE_ANIMA_STAGES.length) ran.push(hour);
+  }
+  expect(ran).toEqual([7, 19]);
 });
 
 test("SC-1: a tick outside any configured hour does nothing", async () => {
@@ -425,10 +435,10 @@ test("SC-P30: a fresh dispatcher instance sharing the same persisted slot store 
 });
 
 test("SC-1: a new configured slot later fires again", async () => {
-  const { runStageCalls, setTime, deps } = makeDispatcherDeps(Date.parse("2026-09-05T04:00:00-04:00"));
+  const { runStageCalls, setTime, deps } = makeDispatcherDeps(Date.parse("2026-09-05T07:00:00-04:00"));
   const dispatcher = new PulseAnimaDispatcher(deps);
   await dispatcher.tick();
-  setTime(Date.parse("2026-09-05T07:00:00-04:00"));
+  setTime(Date.parse("2026-09-05T19:00:00-04:00"));
   await dispatcher.tick();
   expect(runStageCalls).toHaveLength(8);
 });
@@ -475,7 +485,7 @@ test("SC-1: stage 2 does not start until stage 1's promise resolves", async () =
     claimSlot: () => "claimed",
     checkOverdueRestores: () => {},
     markLibraryActive: () => {},
-    now: () => Date.parse("2026-09-05T04:00:00-04:00"),
+    now: () => Date.parse("2026-09-05T07:00:00-04:00"),
   });
   const tickPromise = dispatcher.tick();
   await Promise.resolve();
@@ -501,7 +511,7 @@ test("SC-1: stage 2 does not start until stage 1's promise resolves", async () =
 // drift.
 
 test("SC-PA1: tick() marks the library active before running any stage — the flag room-scene-dispatcher checks instead of guessing from a combo list that can drift", async () => {
-  const { deps, getMarkLibraryActiveCalls, runStageCalls } = makeDispatcherDeps(Date.parse("2026-09-05T04:00:00-04:00"));
+  const { deps, getMarkLibraryActiveCalls, runStageCalls } = makeDispatcherDeps(Date.parse("2026-09-05T07:00:00-04:00"));
   const order: string[] = [];
   const withOrder = {
     ...deps,
@@ -576,7 +586,7 @@ test("SC-PP2: the durable flag carries the snapshot, so restoreOverdueAgentsHome
 });
 
 test("SC-PP3: tick() snapshots the stage-agents' places BEFORE any stage runs, and hands the snapshot to restoreHome", async () => {
-  const { runStageCalls, restoreHomeArgs, deps } = makeSnapshotDispatcherDeps(Date.parse("2026-09-05T04:00:00-04:00"));
+  const { runStageCalls, restoreHomeArgs, deps } = makeSnapshotDispatcherDeps(Date.parse("2026-09-05T07:00:00-04:00"));
   await new PulseAnimaDispatcher(deps).tick();
   expect(restoreHomeArgs).toHaveLength(1);
   expect(restoreHomeArgs[0].priorPlaces).toEqual({ milo: "hall_main", cleo: "workshop" });
@@ -621,7 +631,7 @@ function makeSnapshotDispatcherDeps(nowMs: number) {
 
 // ── pulse-single-owner: one owner per slot ──────────────────────────────────
 
-const SLOT_10 = Date.parse("2026-10-22T10:05:00-04:00");
+const SLOT_19 = Date.parse("2026-10-22T19:05:00-04:00");
 const FULL_ORDER = ["pre", "observe", "reflect", "dream", "integrate", "disruption-check", "post", "restore"];
 
 test("PO-5: runPulseAnimaStage returns the script's exit code", async () => {
@@ -632,7 +642,7 @@ test("PO-5: runPulseAnimaStage returns the script's exit code", async () => {
 });
 
 test("PO-5: after each stage the dispatcher emits one event: ok on exit 0, failed on a non-zero exit or a throw", async () => {
-  const t = makeDispatcherDeps(SLOT_10);
+  const t = makeDispatcherDeps(SLOT_19);
   t.control.stageExit.reflect = 1;
   t.control.stageThrow.add("dream");
   await new PulseAnimaDispatcher(t.deps).tick();
@@ -645,7 +655,7 @@ test("PO-5: after each stage the dispatcher emits one event: ok on exit 0, faile
 });
 
 test("PO-5: a failing event emit is logged and does not stop the sequence", async () => {
-  const t = makeDispatcherDeps(SLOT_10);
+  const t = makeDispatcherDeps(SLOT_19);
   const deps = { ...t.deps, emitStageEvent: async () => { throw new Error("hub down"); } };
   await new PulseAnimaDispatcher(deps).tick();
   expect(t.order).toEqual(FULL_ORDER);
@@ -653,24 +663,24 @@ test("PO-5: a failing event emit is logged and does not stop the sequence", asyn
 });
 
 test("regression: two ticks in one slot run each stage once, not twice — PO-4: the claim is named by local date and slot hour, zero-padded", async () => {
-  const t = makeDispatcherDeps(SLOT_10);
+  const t = makeDispatcherDeps(SLOT_19);
   const dispatcher = new PulseAnimaDispatcher(t.deps);
   await dispatcher.tick();
-  t.setTime(SLOT_10 + 5 * 60_000);
+  t.setTime(SLOT_19 + 5 * 60_000);
   await dispatcher.tick();
-  expect(t.claimCalls).toEqual(["2026-10-22-10", "2026-10-22-10"]);
+  expect(t.claimCalls).toEqual(["2026-10-22-19", "2026-10-22-19"]);
   expect(t.order.filter((step) => step === "pre")).toHaveLength(1);
   expect(t.runStageCalls).toHaveLength(4);
 });
 
 test("PO-4: a single-digit month and hour are zero-padded in the claim name", async () => {
-  const t = makeDispatcherDeps(Date.parse("2026-03-05T04:00:00-05:00"));
+  const t = makeDispatcherDeps(Date.parse("2026-03-05T07:00:00-05:00"));
   await new PulseAnimaDispatcher(t.deps).tick();
-  expect(t.claimCalls[0]).toMatch(/^2026-03-05-0[34]$/);
+  expect(t.claimCalls[0]).toMatch(/^2026-03-05-0[67]$/);
 });
 
 test("PO-4: a claim error other than 'exists' is logged once and starts no work", async () => {
-  const t = makeDispatcherDeps(SLOT_10);
+  const t = makeDispatcherDeps(SLOT_19);
   t.control.claimError = Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
   await new PulseAnimaDispatcher(t.deps).tick();
   expect(t.order).toEqual([]);
@@ -685,31 +695,31 @@ test("PO-4: outside a slot hour no claim is made and nothing runs", async () => 
 });
 
 test("PO-8: the legacy zero-based-month DB mark makes tick() create the claim and run nothing", async () => {
-  const t = makeDispatcherDeps(SLOT_10);
-  t.legacyFlags.add("2026-9-22-10"); // October is month index 9 in the old key
+  const t = makeDispatcherDeps(SLOT_19);
+  t.legacyFlags.add("2026-9-22-19"); // October is month index 9 in the old key
   await new PulseAnimaDispatcher(t.deps).tick();
-  expect(t.claims.has("2026-10-22-10")).toBe(true);
+  expect(t.claims.has("2026-10-22-19")).toBe(true);
   expect(t.order).toEqual([]);
 });
 
 test("PO-1: tick() runs pre, the four stages, the disruption check, post, then the restore, each once", async () => {
-  const t = makeDispatcherDeps(SLOT_10);
+  const t = makeDispatcherDeps(SLOT_19);
   await new PulseAnimaDispatcher(t.deps).tick();
   expect(t.order).toEqual(FULL_ORDER);
 });
 
 test("PO-2: forceTick() runs the same sequence with an existing claim and neither reads nor creates a claim", async () => {
-  const t = makeDispatcherDeps(SLOT_10);
-  t.claims.add("2026-10-22-10");
-  t.legacyFlags.add("2026-9-22-10");
+  const t = makeDispatcherDeps(SLOT_19);
+  t.claims.add("2026-10-22-19");
+  t.legacyFlags.add("2026-9-22-19");
   await new PulseAnimaDispatcher(t.deps).forceTick();
   expect(t.order).toEqual(FULL_ORDER);
   expect(t.claimCalls).toEqual([]);
-  expect([...t.claims]).toEqual(["2026-10-22-10"]);
+  expect([...t.claims]).toEqual(["2026-10-22-19"]);
 });
 
 test("PO-3: a pre that throws is logged and the stages, disruption check, post and restore still run", async () => {
-  const t = makeDispatcherDeps(SLOT_10);
+  const t = makeDispatcherDeps(SLOT_19);
   t.control.preError = new Error("pre exploded");
   await new PulseAnimaDispatcher(t.deps).tick();
   expect(t.order).toEqual(FULL_ORDER);
@@ -717,21 +727,21 @@ test("PO-3: a pre that throws is logged and the stages, disruption check, post a
 });
 
 test("PO-3: a stage that throws is logged and the later stages, disruption check, post and restore still run", async () => {
-  const t = makeDispatcherDeps(SLOT_10);
+  const t = makeDispatcherDeps(SLOT_19);
   t.control.stageThrow.add("dream");
   await new PulseAnimaDispatcher(t.deps).tick();
   expect(t.order).toEqual(FULL_ORDER);
 });
 
 test("PO-3: a post that throws does not skip the restore", async () => {
-  const t = makeDispatcherDeps(SLOT_10);
+  const t = makeDispatcherDeps(SLOT_19);
   t.control.postError = new Error("post exploded");
   await new PulseAnimaDispatcher(t.deps).tick();
   expect(t.order).toEqual(FULL_ORDER);
 });
 
 test("PO-3: a non-zero exit from pre or post is logged and the sequence continues", async () => {
-  const t = makeDispatcherDeps(SLOT_10);
+  const t = makeDispatcherDeps(SLOT_19);
   const deps = { ...t.deps, runPre: async () => { t.order.push("pre"); return { exitCode: 3 }; } };
   await new PulseAnimaDispatcher(deps).tick();
   expect(t.order).toEqual(FULL_ORDER);
