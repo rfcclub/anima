@@ -23,6 +23,12 @@ import type {
   RecentFilterOptions,
 } from "./contract";
 import { MemoryWriteError } from "./errors";
+import {
+  type SynapseImportReport,
+  emptySynapseReport,
+  readSynapseRow,
+  sameSynapsePayload,
+} from "./synapse-row";
 
 // ── Backend row types ────────────────────────────────────────────────────────
 
@@ -440,38 +446,158 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     return { neurons: filtered, synapses };
   }
 
-  importAll(entries: unknown[], _synapses: unknown[], merge: boolean): { imported: number; skipped: number; errors: string[] } {
+  /**
+   * Restore a dump into this store.
+   *
+   * Two things make this more than "insert the edges too" (#1003):
+   *
+   * 1. **Ids have to be preserved where they are free.** This backend assigns
+   *    `INTEGER PRIMARY KEY AUTOINCREMENT` ids on insert, so a row restored
+   *    without its `id` is renumbered, and every exported edge — which refers to
+   *    the *source* ids — would then point at nothing. The dump's id is used
+   *    when that id is not already taken here; when it is, the row lands under
+   *    a fresh id and the edge endpoints are rewritten through `idMap` rather
+   *    than being bound to the unrelated row that occupies the old id.
+   * 2. **`INSERT OR IGNORE` is not a restore.** The synapse table has a UNIQUE
+   *    `(source_id, target_id, type)` index, so re-importing a row that
+   *    conflicts is silently dropped by `insertSynapse`. Here the payload is
+   *    compared first: identical is `skipped`, divergent is a reported
+   *    conflict, and neither rewrites the target.
+   */
+  importAll(
+    entries: unknown[],
+    synapses: unknown[],
+    merge: boolean,
+  ): { imported: number; skipped: number; errors: string[]; synapses: SynapseImportReport } {
     let imported = 0;
     let skipped = 0;
     const errors: string[] = [];
+    /** Dump id (as text) → the id the row actually has in this store. */
+    const idMap = new Map<string, number>();
+
     for (const raw of entries as Array<Record<string, unknown>>) {
       const content = typeof raw.content === "string" ? raw.content : "";
+      const dumpId = typeof raw.id === "string" ? raw.id.trim() : typeof raw.id === "number" ? String(raw.id) : "";
       try {
         if (merge && this.contentExists(content)) {
           skipped++;
+          // The edge endpoints still have to resolve, so a skipped row is
+          // mapped to the row already holding this content.
+          const held = dumpId ? this.memoryIdByContent(content) : null;
+          if (dumpId && held !== null) idMap.set(dumpId, held);
           continue;
         }
-        this.db
-          .prepare(
-            `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, scope, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, 'direct', ?, ?, ?)`,
-          )
-          .run(
-            String(raw.memoryType ?? raw.type ?? scopeToMemoryType(String(raw.scope ?? "fact"))),
-            content,
-            typeof raw.confidence === "number" ? raw.confidence : 0.5,
-            JSON.stringify(Array.isArray(raw.tags) ? raw.tags : []),
-            typeof raw.source === "string" && raw.source.length > 0 ? raw.source : this.agentName,
-            typeof raw.scope === "string" && isMemoryScope(raw.scope) ? raw.scope : null,
-            typeof raw.createdAt === "string" ? raw.createdAt : new Date().toISOString(),
-            typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
-          );
+        const requested = dumpId && /^\d+$/.test(dumpId) ? Number.parseInt(dumpId, 10) : null;
+        const free = requested !== null && this.memoryIdTaken(requested) === false;
+        const insert = this.db.prepare(
+          free
+            ? `INSERT INTO memories (id, memory_type, content, confidence, tags, source, abstraction_level, scope, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, 'direct', ?, ?, ?)`
+            : `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, scope, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, 'direct', ?, ?, ?)`,
+        );
+        const values: Array<string | number | null> = [
+          String(raw.memoryType ?? raw.type ?? scopeToMemoryType(String(raw.scope ?? "fact"))),
+          content,
+          typeof raw.confidence === "number" ? raw.confidence : 0.5,
+          JSON.stringify(Array.isArray(raw.tags) ? raw.tags : []),
+          typeof raw.source === "string" && raw.source.length > 0 ? raw.source : this.agentName,
+          typeof raw.scope === "string" && isMemoryScope(raw.scope) ? raw.scope : null,
+          typeof raw.createdAt === "string" ? raw.createdAt : new Date().toISOString(),
+          typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
+        ];
+        const result = insert.run(...((free ? [requested, ...values] : values) as never[]));
+        const writtenId = Number(result.lastInsertRowid);
+        if (dumpId) idMap.set(dumpId, writtenId);
         imported++;
       } catch (err) {
         errors.push(errorMessage(err));
       }
     }
-    return { imported, skipped, errors };
+    return { imported, skipped, errors, synapses: this.importSynapses(synapses, idMap, errors) };
+  }
+
+  /**
+   * Write the edge half of a dump, resolving each endpoint through `idMap`.
+   *
+   * Resolution is closed over the dump: an endpoint must be a neuron this dump
+   * carried, which `idMap` records as dump id → the id the row actually holds
+   * here. An id that is merely *present* in this store is not an answer —
+   * `exportAll(scopes)` filters the neuron half and leaves the synapse half
+   * whole, so a scoped dump carries edges whose endpoints it never named, and
+   * this backend's ids are small integers that almost always collide with
+   * something. Falling back to "a row with this id exists here" would bind such
+   * an edge to an unrelated record and report success (#1003).
+   */
+  private importSynapses(
+    edges: unknown[],
+    idMap: Map<string, number>,
+    errors: string[],
+  ): SynapseImportReport {
+    const report = emptySynapseReport();
+    const resolve = (id: string): number | null => idMap.get(id) ?? null;
+    const existing = (from: number, to: number, type: string) =>
+      this.db
+        .prepare("SELECT id, weight, metadata FROM synapses WHERE source_id = ? AND target_id = ? AND type = ?")
+        .get(from, to, type) as { id: number; weight: number; metadata: string } | null;
+
+    for (const raw of edges) {
+      const parsed = readSynapseRow(raw);
+      if (!parsed.ok) {
+        errors.push(`synapse rejected: ${parsed.reason}`);
+        continue;
+      }
+      const edge = parsed.value;
+      try {
+        const from = resolve(edge.sourceId);
+        const to = resolve(edge.targetId);
+        if (from === null || to === null) {
+          const missing = [
+            from === null ? `source ${edge.sourceId}` : "",
+            to === null ? `target ${edge.targetId}` : "",
+          ].filter(Boolean).join(" and ");
+          errors.push(`synapse rejected: missing endpoint (${missing}; not named by this dump)`);
+          continue;
+        }
+        const held = existing(from, to, edge.type);
+        if (held) {
+          if (sameSynapsePayload(held, edge)) {
+            report.skipped++;
+          } else {
+            report.conflicts.push({
+              sourceId: edge.sourceId,
+              targetId: edge.targetId,
+              type: edge.type,
+              reason: `existing edge ${held.id} has weight ${held.weight} and different metadata`,
+            });
+          }
+          continue;
+        }
+        this.db
+          .prepare(
+            `INSERT INTO synapses (source_id, target_id, type, weight, metadata)
+             VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run(from, to, edge.type, edge.weight, edge.metadata);
+        report.imported++;
+      } catch (err) {
+        errors.push(errorMessage(err));
+      }
+    }
+    return report;
+  }
+
+  private memoryIdTaken(id: number): boolean {
+    if (!Number.isFinite(id)) return false;
+    const row = this.db.prepare("SELECT 1 FROM memories WHERE id = ?").get(id);
+    return row !== null;
+  }
+
+  private memoryIdByContent(content: string): number | null {
+    const row = this.db
+      .prepare("SELECT id FROM memories WHERE content = ? AND is_active = 1 LIMIT 1")
+      .get(content) as { id: number } | null;
+    return row ? row.id : null;
   }
 
   /**
