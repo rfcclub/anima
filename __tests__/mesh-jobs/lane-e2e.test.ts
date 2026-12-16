@@ -37,7 +37,12 @@ const approvedBody = "approved issue";
 /** An approved issue list (`orca:approved`) and an intent list (`orca:intent`) the poll can be re-fed. */
 function feed(state: { approved: unknown[]; intents: unknown[] }) {
   const enqueued: Array<Record<string, unknown>> = [];
-  const gh = async (args: string[]) => JSON.stringify(args.includes("orca:approved") ? state.approved : state.intents);
+  // The status read's one GraphQL call is the merged-closing-PR probe for a blocked candidate; answer it with an
+  // open issue no pull request closes, the way the dispatcher's own `issueStillNeedsWork` query is answered.
+  const gh = async (args: string[]) => (args[0] === "api" && args[1] === "graphql"
+    ? JSON.stringify({ data: { repository: { issue: {
+      closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } } } } } })
+    : JSON.stringify(args.includes("orca:approved") ? state.approved : state.intents));
   const gated = async () => JSON.stringify({ data: { repository: { issue: { state: "OPEN", body: approvedBody,
     labels: { nodes: [{ name: "orca:approved" }], pageInfo: { hasNextPage: false } },
     closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } } } } } });

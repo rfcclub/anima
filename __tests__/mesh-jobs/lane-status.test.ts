@@ -42,8 +42,14 @@ function issue(number: number, body: string | null, labels: string[], createdAt 
 /** The `gh issue list` answer for the approved poll, then for the intent poll. */
 function github(approved: unknown[], intents: unknown[]) {
   const calls: string[][] = [];
+  // The one GraphQL read the status makes is the merged-closing-PR probe for a blocked candidate; answer it the way
+  // the dispatcher's own `issueStillNeedsWork` query is answered, with no closing pull request.
   const gh = async (args: string[]) => {
     calls.push(args);
+    if (args[0] === "api" && args[1] === "graphql") {
+      return JSON.stringify({ data: { repository: { issue: {
+        closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } } } } } });
+    }
     return JSON.stringify(args.includes("orca:approved") ? approved : intents);
   };
   return { gh, calls };
@@ -594,6 +600,61 @@ describe("a candidate says who can act, from the dispatcher's own bounded-step c
     const other = github([issue(7, "body", ["orca:approved", "orca:assigned"])], []);
     const assigned = await laneStatus({ store, repos: ["rfcclub/anima"], gh: other.gh, work: pool });
     expect(assigned.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
+  });
+
+  test("a continuation accepts the work's own claim and refuses a foreign one", async () => {
+    // A limit block keeps its own `claimed:<author>` label, and `issueStillNeedsWork` is called with
+    // `claimLabelFor(record.author)`, so the work's own claim is the normal state of the very works this read is
+    // about; only a foreign claim refuses the continuation (`pipeline.ts:761`, covered by the pipeline's own
+    // "own claimed:<author> does not block ... issueStillNeedsWork"). An unattempted start has no author of its own,
+    // so the dispatcher's start path (`issueIsLaneEligible`) reads any claim as another agent's
+    // (rfcclub/anima#801 review).
+    const workId = stalled("execution time limit reached", 7);
+    mkdirSync(store.getWork(workId)!.root, { recursive: true });
+    const own = github([issue(7, "body", ["orca:approved", "claimed:finn"])], []);
+    const mine = await laneStatus({ store, repos: ["rfcclub/anima"], gh: own.gh, work: pool });
+    expect(mine.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "lane"]]);
+    expect(mine.idle).toBe(false);
+
+    // A claim held by another agent is exactly what the dispatcher's re-read refuses.
+    const foreign = github([issue(7, "body", ["orca:approved", "claimed:aria"])], []);
+    const theirs = await laneStatus({ store, repos: ["rfcclub/anima"], gh: foreign.gh, work: pool });
+    expect(theirs.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
+  });
+
+  test("an unattempted start reads any claim label as another agent's", async () => {
+    // The start path has no own author to excuse, so `issueIsLaneEligible` refuses every `claimed:*` label; a start
+    // offered as `lane` behind a claim would be a start the dispatcher skips (rfcclub/anima#801 review).
+    const { gh } = github([issue(15, "body 15", ["orca:approved", "claimed:finn"])], []);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
+    expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[15, "owner"]]);
+  });
+
+  test("a merged pull request already closing the issue makes the blocked step the owner's", async () => {
+    // The last gate needs a remote read: `issueStillNeedsWork` refuses an issue whose closing pull request is merged,
+    // so the dispatcher takes no continuation. The read runs the same query and, when it cannot answer, fails closed
+    // (rfcclub/anima#801 review).
+    const workId = stalled("execution time limit reached", 7);
+    mkdirSync(store.getWork(workId)!.root, { recursive: true });
+    const mergedGh = async (args: string[]) => {
+      if (args[0] === "api" && args[1] === "graphql") {
+        return JSON.stringify({ data: { repository: { issue: {
+          closedByPullRequestsReferences: { nodes: [{ merged: true }], pageInfo: { hasNextPage: false } } } } } });
+      }
+      return JSON.stringify(args.includes("orca:approved") ? [issue(7, "body", ["orca:approved"])] : []);
+    };
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh: mergedGh, work: pool });
+    expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
+    // Nothing of the lane's own is left, so the lane records its idle state.
+    expect(status.idle).toBe(true);
+
+    // An unreadable answer blocks the step too, the same way the dispatcher fails closed.
+    const unreadableGh = async (args: string[]) => {
+      if (args[0] === "api" && args[1] === "graphql") throw new Error("graphql failed");
+      return JSON.stringify(args.includes("orca:approved") ? [issue(7, "body", ["orca:approved"])] : []);
+    };
+    const closed = await laneStatus({ store, repos: ["rfcclub/anima"], gh: unreadableGh, work: pool });
+    expect(closed.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
   });
 
   test("the slot count uses the dispatcher's reviseStallMs, not the default", async () => {

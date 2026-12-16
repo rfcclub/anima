@@ -22,7 +22,7 @@ import { PARKED_LABEL } from "./labels";
 import { boundedStep, type BoundedStepStore } from "./bounded-step";
 import { ACTIVE_WORK_STATES, freeAuthorsForNewWork, slotsInUse } from "./slots";
 import { blockRaiseStatus, blockReasonClass, currentBlockRaiseKey, type BlockReasonClass } from "../work/block-raise";
-import { ASSIGNED_LABEL, findClaimedLabels, issueDigest12 } from "../work/approval";
+import { ASSIGNED_LABEL, findClaimedLabels, hasForeignClaimLabel, issueDigest12 } from "../work/approval";
 import { sameApprovalDigest, type WorkRecord, type WorkStore } from "../work/store";
 import type { TreeRead } from "../work/stops";
 
@@ -291,9 +291,12 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
     const open = works.filter((work) => work.repo.toLowerCase() === repo.toLowerCase() && work.issue === issue.number &&
       ACTIVE_WORK_STATES.has(work.state));
     if (open.length === 0) return false;
+    // Without the write the dispatcher supersedes a stale queued work with, it cannot start the edited approval either:
+    // the open work blocks it (rfcclub/anima#801 review).
+    if (!store.setState) return true;
     const digest = issueDigest12(issue.body ?? "");
     return !(open.length === 1 && open[0]!.state === "queued" && open[0]!.sessionsUsed === 0 &&
-      !sameApprovalDigest(open[0]!.approvedDigest, digest) && Boolean(store.setState));
+      !sameApprovalDigest(open[0]!.approvedDigest, digest));
   };
 
   const candidates: LaneCandidate[] = [];
@@ -332,6 +335,37 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
     if (!record) continue;
     blockedByIssue.set(`${work.repo.toLowerCase()}#${work.issue}#${work.approvedDigest.toLowerCase().slice(0, 12)}`, { work, record });
   }
+  /** One remote answer per issue: whether a merged pull request already closes it, and `true` when it cannot be read. */
+  const mergedCloser = new Map<string, boolean>();
+  /**
+   * Whether a merged pull request already closes this issue. `issueStillNeedsWork` refuses such an issue, so the
+   * dispatcher takes no continuation step for it. This is the one gate the poll cannot answer, so it costs one
+   * GraphQL read per retry-eligible blocked work; an unreadable answer blocks the step, the same way the dispatcher
+   * fails closed (rfcclub/anima#801 review).
+   */
+  const closingPullRequestMerged = async (repo: string, issue: number): Promise<boolean> => {
+    const key = `${repo.toLowerCase()}#${issue}`;
+    const cached = mergedCloser.get(key);
+    if (cached !== undefined) return cached;
+    const [owner, name] = repo.split("/");
+    const query = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){closedByPullRequestsReferences(first:100,includeClosedPrs:true){nodes{merged} pageInfo{hasNextPage}}}}}`;
+    let merged = true;
+    try {
+      const raw = await gh(["api", "graphql", "-f", `query=${query}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${issue}`]);
+      const parsed = JSON.parse(raw) as { errors?: unknown; data?: { repository?: { issue?: {
+        closedByPullRequestsReferences?: { nodes?: Array<{ merged?: unknown }>; pageInfo?: { hasNextPage?: unknown } };
+      } } } };
+      const refs = parsed.data?.repository?.issue?.closedByPullRequestsReferences;
+      if (!parsed.errors && Array.isArray(refs?.nodes) && refs.pageInfo?.hasNextPage === false) {
+        merged = refs.nodes.some((entry) => entry?.merged === true);
+      }
+    } catch {
+      merged = true;
+    }
+    mergedCloser.set(key, merged);
+    return merged;
+  };
+
   /**
    * The issue-level gates the dispatcher applies before it moves *any* work for an issue: an `orca:assigned` issue,
    * one carrying a `claimed:<agent>` label, one created before `notBefore`, one whose own read would fail closed, and
@@ -339,11 +373,18 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
    * can offer the lane a step read them: an unattempted approval's start, and a blocked work's continuation, whose
    * dispatcher path (`recoverCheckpointedWork`) re-reads the issue with `issueStillNeedsWork` and
    * `verifyAssigneeDispatch` before it enqueues (rfcclub/anima#801 review).
+   *
+   * `ownAgent` is the author of the work being continued. A continuation reads the claim as
+   * `issueStillNeedsWork(…, claimLabelFor(record.author))` does — the work's own claim is expected, only a foreign one
+   * refuses it — while an unattempted start reads any claim as someone else's, the way `issueIsLaneEligible` does
+   * (rfcclub/anima#801 review).
    */
-  const issueGatesOpen = (repo: string, issue: NonNullable<ReturnType<typeof toIssue>>): boolean => {
+  const issueGatesOpen = (repo: string, issue: NonNullable<ReturnType<typeof toIssue>>, ownAgent?: string): boolean => {
     if (deps.dispatchMode === "assignee") return false;
     if (issue.labels.includes(ASSIGNED_LABEL)) return false;
-    if (findClaimedLabels(issue.labels).length > 0) return false;
+    if (ownAgent === undefined
+      ? findClaimedLabels(issue.labels).length > 0
+      : hasForeignClaimLabel(issue.labels, ownAgent)) return false;
     const notBefore = deps.notBefore;
     if (notBefore !== undefined && !(typeof issue.createdAt === "string" && Date.parse(issue.createdAt) >= notBefore)) {
       return false;
@@ -373,10 +414,11 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
     const entry = blockedByIssue.get(key);
     if (entry) {
       // The bounded step is necessary but not sufficient: the dispatcher's continuation path also re-reads the issue
-      // (labels, claim, cutoff, assignee mode) before it enqueues, so the same gates decide the offer here
-      // (rfcclub/anima#801 review).
+      // before it enqueues — the poll filters and `issueStillNeedsWork` (labels, claim, cutoff, assignee mode) and its
+      // merged-closing-PR check, the one gate that costs a remote read (rfcclub/anima#801 review).
       const step = boundedStep(stepDeps, entry.record);
-      const action: CandidateAction = step && issueGatesOpen(repo, issue) ? "lane" : "owner";
+      const action: CandidateAction = step && issueGatesOpen(repo, issue, entry.record.author) &&
+        !(await closingPullRequestMerged(repo, issue.number)) ? "lane" : "owner";
       approvedCandidates.push({ kind: "approved", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt,
         reason: entry.work.reasonClass, action });
       blockedByIssue.delete(key);
