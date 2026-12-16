@@ -37,6 +37,14 @@ beforeEach(() => {
 
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
+// True when the filesystem treats the two paths as the same directory, which is
+// how a differently cased spelling of SCENT reaches the real residues
+// directory. Neither path needs to exist as its own entry: on a case-insensitive
+// filesystem the kernel resolves the variant to the existing directory.
+function caseInsensitiveFilesystem(a: string, b: string) {
+  return Bun.spawnSync(["bash", "-c", `[[ "${a}" -ef "${b}" ]]`]).exitCode === 0;
+}
+
 function run(env: Record<string, string> = {}) {
   // "cwd" is a spawn option, not an environment variable: it lets a test run
   // the script from inside the BLADE directory with a relative path.
@@ -448,26 +456,106 @@ describe("check-consistency.sh", () => {
     expect(result.report).toContain("Mismatches: 0");
   });
 
+  test("a report path with .. that steps out of the residues directory is accepted", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    const out = join(blade, "out");
+
+    // The ancestor walk compares inodes; the raw "SCENT/.." names the residues
+    // directory even though the file the kernel creates is beside it. Walk the
+    // canonical form so a legitimate ".." is not rejected as an alias.
+    const result = run({ REPORT_FILE: `${scent}/../out` });
+
+    expect(result.code).toBe(0);
+    expect(result.err).toBe("");
+    expect(readFileSync(out, "utf-8")).toContain("Mismatches: 0");
+  });
+
+  test("a report path with .. behind a differently cased residues directory is accepted", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    const out = join(blade, "out");
+
+    const result = run({ REPORT_FILE: `${blade}/sCent/../out` });
+
+    if (caseInsensitiveFilesystem(join(blade, "sCent"), scent)) {
+      // The kernel resolves the case variant to the real SCENT directory, so
+      // "sCent/.." leaves it again and the report lands beside it.
+      expect(result.code).toBe(0);
+      expect(result.err).toBe("");
+      expect(readFileSync(out, "utf-8")).toContain("Mismatches: 0");
+    } else {
+      // A genuinely different directory that does not exist: the ".." is left
+      // in the canonical form and rejected, as the phantom-shape guard requires.
+      expect(result.code).toBe(2);
+      expect(result.err).toContain("..");
+      expect(existsSync(out)).toBe(false);
+    }
+  });
+
+  test("a relative .. report path run from inside the residues directory is accepted", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    const out = join(blade, "out");
+
+    const result = run({ REPORT_FILE: "../out", cwd: scent });
+
+    expect(result.code).toBe(0);
+    expect(result.err).toBe("");
+    expect(readFileSync(out, "utf-8")).toContain("Mismatches: 0");
+  });
+
+  test("a failed run clears a read-only report left by a previous run", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    expect(run().code).toBe(0);
+    expect(readFileSync(report, "utf-8")).toContain("No mismatches");
+
+    chmodSync(report, 0o444);
+    try {
+      const result = run({ MEMORY_FILE: join(root, "missing-MEMORY.md") });
+
+      expect(result.code).toBe(2);
+      // A read-only stale report must not survive: a plain ">" would fail and
+      // leave the previous run's clean verdict behind a nonzero exit.
+      expect(readFileSync(report, "utf-8")).toBe("");
+    } finally {
+      chmodSync(report, 0o644);
+    }
+  });
+
+  test("a clean run replaces a read-only report left by a previous run", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    writeFileSync(report, "No mismatches: stale body\n", "utf-8");
+
+    chmodSync(report, 0o444);
+    try {
+      const result = run();
+
+      expect(result.code).toBe(0);
+      expect(result.err).toBe("");
+      // The report is written to a temporary file and renamed into place, so the
+      // read-only mode of the old file cannot turn a clean run into an error.
+      expect(readFileSync(report, "utf-8")).toContain("No mismatches: every SCENT residue");
+    } finally {
+      chmodSync(report, 0o644);
+    }
+  });
+
   test("a report destination spelled with a different letter case than SCENT is rejected", () => {
     writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
     writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
     // The string guard is case-sensitive; on a case-insensitive filesystem the
     // kernel treats this directory as the real SCENT directory, so a new report
-    // would land among the residues and be parsed as one by the next run.
+    // would land among the residues as silent litter: nothing cleans it up. It
+    // is not a false mismatch — the residue parser requires a "# topic:" line
+    // and a report body has none.
     const variant = join(blade, "scent", "consistency-report.md");
-    const caseInsensitive = (() => {
-      try {
-        return (
-          Bun.spawnSync(["bash", "-c", `[[ "${join(blade, "scent")}" -ef "${scent}" ]]`]).exitCode === 0
-        );
-      } catch {
-        return false;
-      }
-    })();
 
     const result = run({ REPORT_FILE: variant });
 
-    if (caseInsensitive) {
+    if (caseInsensitiveFilesystem(join(blade, "scent"), scent)) {
       expect(result.code).toBe(2);
       expect(result.err).toContain("SCENT");
       expect(existsSync(join(scent, "consistency-report.md"))).toBe(false);

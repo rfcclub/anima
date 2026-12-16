@@ -59,13 +59,32 @@ REPORT_FILE="${REPORT_FILE:-$BLADE_DIR/consistency-report.md}"
 # pass, the report file must not be touched at all.
 report_guarded=0
 
+# Replace the report with an empty file by creating a temporary file next to it
+# and renaming that into place. Opening the report for writing is not enough:
+# the file left by a previous run may be read-only, and then a plain "> $REPORT_FILE"
+# fails after the run has already decided to fail, leaving the old verdict
+# behind. A rename only needs a writable directory, so it replaces the file
+# whatever its own mode. Both paths use the canonical destination, so a report
+# spelled through a symlink is replaced at the target and the link survives,
+# exactly as an append-free ">" used to truncate the target. Best effort by
+# design: if the directory is missing or unwritable, nothing can be written and
+# no stale report can be cleared either. Only reached once report_guarded is 1,
+# which is after report_canon has been resolved.
+clear_report() {
+  local dir tmp
+  dir="$(dirname "$report_canon")"
+  [[ -d "$dir" && -w "$dir" ]] || return 0
+  tmp="$dir/.check-consistency-clear.$$"
+  if : > "$tmp" 2>/dev/null; then
+    mv -f "$tmp" "$report_canon" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+  fi
+  return 0
+}
+
 die() {
   echo "check-consistency: $*" >&2
   if [[ "$report_guarded" -eq 1 ]]; then
-    report_dir="$(dirname "$REPORT_FILE")"
-    if [[ -d "$report_dir" && -w "$report_dir" ]]; then
-      : > "$REPORT_FILE" 2>/dev/null || true
-    fi
+    clear_report
   fi
   exit 2
 }
@@ -146,14 +165,21 @@ fi
 # The string comparison above is case-sensitive; on a case-insensitive
 # filesystem (APFS, NTFS) a report directory spelled with different letter case
 # is the same directory to the kernel, so a new file would be created inside the
-# real SCENT directory and parsed as a residue by the next run. Compare the
-# report's nearest existing ancestor directories by inode as well: -ef is a
-# filesystem identity check and catches the case variant. Only existing
-# directories can be compared, which is exactly the set that matters: a
-# component that does not exist yet cannot be the SCENT directory.
-report_ancestor="$(dirname "$REPORT_FILE")"
+# real SCENT directory. That file is silent litter rather than a false mismatch:
+# nothing cleans it up, but the residue parser needs a "# topic:" line and a
+# report body does not have one, so the next run ignores it. Compare the
+# report's nearest existing ancestor directories by inode as well, to keep the
+# litter out: -ef is a filesystem identity check and catches the case variant.
+# Only existing directories can be compared, which is exactly the set that
+# matters: a component that does not exist yet cannot be the SCENT directory.
+# Walk the canonical form, not the raw value: a legitimate ".." (a report at
+# SCENT/../out, or ../out run from inside the residues directory) is applied by
+# the kernel when the file is created, so the raw path still names the residues
+# directory as an ancestor and would be rejected even though the file lands
+# beside it.
+report_ancestor="$(dirname "$report_canon")"
 while :; do
-  if [[ -d "$report_ancestor" && "$report_ancestor" -ef "$SCENT_DIR" ]]; then
+  if [[ -d "$report_ancestor" && "$report_ancestor" -ef "$scent_canon" ]]; then
     die "REPORT_FILE must not be inside the SCENT directory: $REPORT_FILE"
   fi
   case "$report_ancestor" in
@@ -188,7 +214,7 @@ fi
 # set, so every remaining failure path (input checks, an unreadable residue, an
 # unwritable destination) leaves an empty report rather than an old clean one.
 report_guarded=1
-report_dir="$(dirname "$REPORT_FILE")"
+report_dir="$(dirname "$report_canon")"
 
 # Input errors use exit 2. Check readability, not just existence: a file that
 # exists but cannot be opened must not be mistaken for a mismatch run (exit 1).
@@ -307,6 +333,15 @@ unset MEM_MATCH_LINES MEM_MATCH_TEXTS line body topic residue mem_text
 
 mkdir -p "$report_dir" || die "cannot create report directory: $report_dir"
 
+# Write to a temporary file beside the report and rename it into place, so a
+# failed write never leaves a half-written report and a report left read-only by
+# a previous run is replaced rather than being an unwritable destination. The
+# rename is the last step: either the complete report appears or the previous
+# one is cleared, never a partial body. The destination is the canonical path so
+# a symlinked report keeps its link and the target receives the content.
+report_tmp="$report_dir/.check-consistency-report.$$"
+trap 'rm -f "$report_tmp" 2>/dev/null || true' EXIT
+
 {
   echo "# SCENT consistency report"
   echo
@@ -321,7 +356,9 @@ mkdir -p "$report_dir" || die "cannot create report directory: $report_dir"
   else
     printf '%s\n' "${details[@]}"
   fi
-} > "$REPORT_FILE" || die "cannot write report: $REPORT_FILE"
+} > "$report_tmp" || die "cannot write report: $REPORT_FILE"
+mv -f "$report_tmp" "$report_canon" || die "cannot write report: $REPORT_FILE"
+trap - EXIT
 
 echo "Mismatches: $mismatch_count — report: $REPORT_FILE"
 [[ "$mismatch_count" -eq 0 ]] || exit 1
