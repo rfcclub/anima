@@ -180,6 +180,8 @@ const TRANSIENT_ERROR_PATTERNS = [
   /socket hang up/i,
   // A deadline kill, worded either by the gh runner (`gh pr view timed out after 60000ms`) or by a transport.
   /timed out(?: after \d+\s*ms)?/i,
+  // A gh killed by SIGTERM: 143 is the death a deadline produces, worded as an exit when the text is all we have.
+  /exited 143\b/i,
   // A GitHub 5xx, as gh prints it (`gh: Server Error (HTTP 502)`).
   /HTTP 50\d/i,
   /gh: Server Error/i,

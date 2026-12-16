@@ -468,6 +468,16 @@ describe("a remote read before the session (#426)", () => {
     expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
   });
 
+  test("an older `exited 143` deadline kill is a transient remote read too", async () => {
+    // The shape a runner without the timeout wording produced: silence before the SIGTERM is the outage, not a verdict.
+    const { handler } = handlerWith({
+      validateRevision: async () => { throw new Error("gh pr view exited 143: "); },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+  });
+
   test("GitHub's rate limit answer is a transient remote read", async () => {
     const { handler } = handlerWith({
       validateRevision: async () => { throw new Error("gh: API rate limit exceeded for 203.0.113.7. (HTTP 403)"); },
@@ -475,6 +485,17 @@ describe("a remote read before the session (#426)", () => {
     const revise = revising();
     const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
     expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
+  });
+
+  test("a secondary rate limit answer is a transient remote read", async () => {
+    const { handler } = handlerWith({
+      validateRevision: async () => { throw new Error("gh: You have exceeded a secondary rate limit. (HTTP 403)"); },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
   });
 
   test("a GitHub 5xx in the revision feedback check is a transient remote read", async () => {
