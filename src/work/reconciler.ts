@@ -19,7 +19,7 @@ import type { Evidence } from "./consumer";
 import type { PullRequestInfo, ReviewInfo, ReviewReading } from "./evidence";
 import type { IssueClaimPort } from "./issue-claims";
 import { checkRecoveryCheckpoint } from "./recover";
-import { DEFAULT_REVISE_STALL_MS, LEGACY_ALLOWANCE_BLOCK_REASON, LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, REVISE_STALLED_REASON, latestReviseProgressMs, type OutboxEntry, type SessionRecord, type StopRecord, type WorkRecord, type WorkStore } from "./store";
+import { DEFAULT_REVISE_STALL_MS, LEGACY_ALLOWANCE_BLOCK_REASON, LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, REVISION_UNRUNNABLE_BLOCK_REASON, REVISE_STALLED_REASON, latestReviseProgressMs, type OutboxEntry, type SessionRecord, type StopRecord, type WorkRecord, type WorkStore } from "./store";
 import type { TreeRead } from "./stops";
 import { acquireWorkLock } from "./supervisor";
 
@@ -234,7 +234,16 @@ export class Reconciler {
     if (options.revise && work.prHead && pr.headSha.toLowerCase() === work.prHead.toLowerCase()) {
       return { ok: false, reason: "no new commit since the review that asked for changes" };
     }
+    // A push that moved the head leaves any operation still pending for the head it replaced with nothing to do: the
+    // new head is what gets reviewed, and a revise queued for the old one would be refused for the wrong head anyway.
+    const moved = work.prHead !== null && work.prHead.toLowerCase() !== pr.headSha.toLowerCase();
     store.recordPullRequest(workId, { number: pr.number, head: pr.headSha, url: pr.url });
+    if (moved) {
+      const retired = store.supersedeOlderHeads(workId, { number: pr.number, head: pr.headSha });
+      if (retired.length > 0) {
+        store.appendEvent(workId, "head-jobs-retired", { number: pr.number, head: pr.headSha, keys: retired });
+      }
+    }
     this.queueReview(work, pr.number, pr.headSha);
     // A revision session's push is a head change too: the reviewers who asked on the earlier head are told here,
     // because the reconciler may never observe this head as a change (rfcclub/anima#730). A draft, closed or merged
@@ -478,14 +487,22 @@ export class Reconciler {
     const rows = outbox.filter((entry) => entry.purpose === "revise");
     const events = store.listEvents(work.workId);
     const dispatched = events.filter((event) => event.kind === "revise-dispatched");
-    if (rows.length === 0 || rows.length !== dispatched.length || rows.some((row) => row.status !== "done")) return;
+    // A retired operation is one the loop closed without sending, because the head it named moved on
+    // (rfcclub/anima#646). It has no Mesh job to prove, and requiring one would keep the author's priority held for
+    // ever; anything else that is not `done` may still be in flight, so its evidence is ambiguous and settles nothing.
+    const retired = rows.filter((row) => row.status === "superseded");
+    const sent = rows.filter((row) => row.status === "done");
+    if (rows.length !== sent.length + retired.length) return;
 
-    // Every durable send needs one recorded job for the same PR and head; ambiguous history is not a proof.
+    // Every durable send needs one recorded job for the same PR and head; ambiguous history is not a proof. Only sent
+    // rows are matched, so a job whose row was retired after the enqueue crossed the boundary is still caught here: its
+    // dispatched event would have no sent row of that head left to claim it.
     const counts = new Map<string, number>();
     for (const row of rows) {
       const payload = row.payload as { repo?: unknown; number?: unknown; head?: unknown } | null;
       if (typeof payload?.repo !== "string" || payload.repo.toLowerCase() !== work.repo.toLowerCase() ||
           payload.number !== pr.number || typeof payload.head !== "string" || !payload.head) return;
+      if (row.status !== "done") continue;
       const head = payload.head.toLowerCase();
       counts.set(head, (counts.get(head) ?? 0) + 1);
     }
@@ -931,13 +948,15 @@ export class Reconciler {
 
   /**
    * Whether a moved pull request head may lift this work's block. A no-progress block is exactly what the new head
-   * answers, and a lane limit (sessions or time) ended a round whose work is now on GitHub, so both defer to the new
-   * head. Any other block — an approval change, a reconciliation finding — is not answered by a commit and keeps it.
+   * answers, a lane limit (sessions or time) ended a round whose work is now on GitHub, and a revision the reconciler
+   * could not run named a head nobody has any more, so all three defer to the new head (rfcclub/anima#646). Any other
+   * block — an approval change, a finding a commit cannot answer — keeps it.
    */
   private mayLift(work: WorkRecord): boolean {
     if (work.state !== "blocked") return true;
     const reason = work.blockedReason ?? "";
-    return NO_PROGRESS_BLOCK_REASON.test(reason) || LIMIT_BLOCK_REASON.test(reason);
+    return NO_PROGRESS_BLOCK_REASON.test(reason) || LIMIT_BLOCK_REASON.test(reason) ||
+      reason === REVISION_UNRUNNABLE_BLOCK_REASON;
   }
 
   /**
@@ -1111,8 +1130,12 @@ export class Reconciler {
       const payload = entry.payload as { head?: unknown } | null;
       if (typeof payload?.head !== "string" || !payload.head) throw new Error("a previous revision has no outbox head binding");
     }
+    // A retired row is an operation the loop closed without sending because the head it named moved on
+    // (rfcclub/anima#646): it has no Mesh job to bind, so it neither proves nor blocks this re-arm. Anything else that
+    // is not `done` may have been sent, so its binding is ambiguous and the re-arm is refused.
     const rows = revisions.filter((entry) => {
       const payload = entry.payload as { head: string };
+      if (entry.status === "superseded") return false;
       return entry.key === normalKey || payload.head.toLowerCase() === head.toLowerCase();
     });
     if (rows.some((entry) => entry.status !== "done") || rows.length > ids.length ||
