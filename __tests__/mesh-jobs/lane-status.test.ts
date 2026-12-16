@@ -680,13 +680,39 @@ describe("a candidate says who can act, from the dispatcher's own bounded-step c
     // Nothing of the lane's own is left, so the lane records its idle state.
     expect(status.idle).toBe(true);
 
-    // An unreadable answer blocks the step too, the same way the dispatcher fails closed.
+    // An unreadable answer blocks the step too, the same way the dispatcher fails closed — but it is not an idle
+    // lane: an unreadable probe proves nothing about the work behind the block, so no idle claim is made and no
+    // `idle` event is written (rfcclub/anima#801 review).
     const unreadableGh = async (args: string[]) => {
       if (args[0] === "api" && args[1] === "graphql") throw new Error("graphql failed");
       return JSON.stringify(args.includes("orca:approved") ? [issue(7, "body", ["orca:approved"])] : []);
     };
+    // The first read already recorded its idle stretch; an unreadable probe must add nothing to it — neither a new
+    // `idle` nor an `idle-end` that would close a stretch nothing proved had ended.
+    const before = store.listLaneEvents().length;
     const closed = await laneStatus({ store, repos: ["rfcclub/anima"], gh: unreadableGh, work: pool });
     expect(closed.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
+    expect(closed.idle).toBe(false);
+    expect(store.listLaneEvents().length).toBe(before);
+  });
+
+  test("a closing-PR node the dispatcher would refuse makes the blocked step the owner's", async () => {
+    // `issueStillNeedsWork` allows only when every node reports `merged === false`; a node whose `merged` is missing
+    // or null is refused there, so the read must refuse it too instead of calling "some node merged" the whole
+    // predicate (rfcclub/anima#801 review).
+    const workId = stalled("execution time limit reached", 8);
+    mkdirSync(store.getWork(workId)!.root, { recursive: true });
+    for (const nodes of [[{}], [{ merged: null }]] as unknown[][]) {
+      const gh = async (args: string[]) => {
+        if (args[0] === "api" && args[1] === "graphql") {
+          return JSON.stringify({ data: { repository: { issue: {
+            closedByPullRequestsReferences: { nodes, pageInfo: { hasNextPage: false } } } } } });
+        }
+        return JSON.stringify(args.includes("orca:approved") ? [issue(8, "body", ["orca:approved"])] : []);
+      };
+      const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
+      expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[8, "owner"]]);
+    }
   });
 
   test("the slot count uses the dispatcher's reviseStallMs, not the default", async () => {
