@@ -1,0 +1,30 @@
+import type { StopReason } from "../agents/run-checkpoint";
+import type { AcpStopReason } from "./stdio-adapter";
+
+/**
+ * The host-side half of the ACP stop-reason contract.
+ *
+ * The adapter only understands ACP's `StopReason` union. An ANIMA `StopReason`
+ * is a different vocabulary: `quota`, `provider_error` and `blocked` are host
+ * failures, not ACP values. Passing one through would put host text in the
+ * stop-reason position, and the adapter would settle the turn as `end_turn`,
+ * telling the editor a failed turn completed normally.
+ *
+ * A host must map its own stop reasons through this function (or an equivalent
+ * explicit mapping) before returning from `AcpHost.prompt`. `refusal` is the
+ * only ACP stop reason that is not a clean success, so all three failure
+ * reasons map there. `max_reached` is a turn budget exhausted, and
+ * `interrupted` is a cancelled turn.
+ */
+const ANIMA_TO_ACP_STOP_REASON: Record<StopReason, AcpStopReason> = {
+  max_reached: "max_turn_requests",
+  interrupted: "cancelled",
+  quota: "refusal",
+  provider_error: "refusal",
+  blocked: "refusal",
+};
+
+/** Map an ANIMA checkpoint stop reason onto ACP's closed stop-reason union. */
+export function toAcpStopReason(reason: StopReason): AcpStopReason {
+  return ANIMA_TO_ACP_STOP_REASON[reason];
+}

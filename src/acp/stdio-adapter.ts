@@ -58,11 +58,27 @@ export interface AcpTurnRequest {
   requestPermission(request: AcpPermissionRequest): Promise<AcpPermissionOutcome>;
 }
 
+export const ACP_STOP_REASONS = ["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"] as const;
+
+/** A member of ACP's closed `StopReason` union. */
+export type AcpStopReason = (typeof ACP_STOP_REASONS)[number];
+
 export interface AcpHost {
   /** Start a session for the one agent this flag names. The client cannot choose the agent. */
   newSession(): Promise<{ sessionId: string }>;
-  /** Run one room turn. `stopReason` is an ACP stop reason such as `end_turn`. */
-  prompt(request: AcpTurnRequest): Promise<{ stopReason: string }>;
+  /**
+   * Run one room turn. `stopReason` must already be translated to ACP's
+   * `StopReason` union; ANIMA stop reasons belong in the host mapping, not
+   * here.
+   *
+   * A host must not pass its own failure vocabulary through. The adapter
+   * cannot distinguish a host failure from host text in this field, so an
+   * out-of-union value settles as `end_turn`; a host that maps a provider
+   * failure straight through would therefore tell the editor the turn
+   * completed normally. Map failures onto an ACP reason that is not a clean
+   * success — `refusal` — before returning it. See `host-stop-reason.ts`.
+   */
+  prompt(request: AcpTurnRequest): Promise<{ stopReason: AcpStopReason }>;
   cancel(sessionId: string): Promise<void> | void;
 }
 
@@ -146,16 +162,23 @@ const TOOL_KINDS = new Set([
 
 const TOOL_CALL_STATUSES = new Set(["pending", "in_progress", "completed", "failed"]);
 
-const STOP_REASONS = new Set(["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"]);
-
-/** A member of one of the ACP unions above, or `undefined` for host text. */
-function unionMember(allowed: Set<string>, value: unknown): string | undefined {
+/**
+ * A member of one of the ACP unions above, or `undefined` for host text.
+ */
+function unionMember(allowed: ReadonlySet<string>, value: unknown): string | undefined {
   return typeof value === "string" && allowed.has(value) ? value : undefined;
 }
 
-/** A host stop reason projected to ACP's own union; anything else is `end_turn`. */
-function stopReason(value: unknown): string {
-  return unionMember(STOP_REASONS, value) ?? "end_turn";
+/**
+ * A host stop reason projected to ACP's own union; anything else is `end_turn`.
+ *
+ * This is the leak guard: a host string in the stop-reason position must not
+ * reach the client. It is deliberately not a failure signal. A host's own
+ * failure vocabulary has to be mapped to an ACP reason before it gets here,
+ * because a non-member is indistinguishable from leaked host text.
+ */
+function stopReason(value: unknown): AcpStopReason {
+  return ACP_STOP_REASONS.find((reason) => reason === value) ?? "end_turn";
 }
 
 /** Prompt content blocks to plain text. Only `text` blocks are used; others are ignored. */

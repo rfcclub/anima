@@ -159,4 +159,32 @@ describe("ACP stdio adapter over a real subprocess", () => {
       await client.stop();
     }
   });
+
+  test("a host maps ANIMA stop reasons onto ACP's union, never a clean end_turn", async () => {
+    const client = await start();
+    try {
+      client.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } });
+      await client.waitFor((frame) => frame.id === 1);
+      client.send({ jsonrpc: "2.0", id: 2, method: "session/new", params: {} });
+      const sessionId = (await client.waitFor((frame) => frame.id === 2)).result?.sessionId as string;
+
+      const cases: Array<[string, string]> = [
+        ["max_reached", "max_turn_requests"],
+        ["interrupted", "cancelled"],
+        ["quota", "refusal"],
+        ["provider_error", "refusal"],
+        ["blocked", "refusal"],
+      ];
+      let id = 3;
+      for (const [animaReason, expected] of cases) {
+        const promptId = id++;
+        client.send({ jsonrpc: "2.0", id: promptId, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: `fail ${animaReason}` }] } });
+        const done = await client.waitFor((frame) => frame.id === promptId);
+        expect(done.result?.stopReason).toBe(expected);
+        expect(done.result?.stopReason).not.toBe("end_turn");
+      }
+    } finally {
+      await client.stop();
+    }
+  });
 });

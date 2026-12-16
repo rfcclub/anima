@@ -51,11 +51,13 @@ drive. Measured:
 | `fs/*`, `terminal/*`, `session/load` | answered `-32601` (method not found), params never echoed |
 | `session/new` with a substrate/secrets segment in `cwd` | refused `-32602` |
 | a host cancel that throws | does not break the read loop; the turn still ends |
+| a host mapping an ANIMA stop reason onto ACP's union (`max_reached`, `interrupted`, `quota`, `provider_error`, `blocked`) | `max_turn_requests` for an exhausted turn budget, `cancelled` for an interrupted turn, and `refusal` for host failures; no failure settles as a clean `end_turn` |
 
-Three suites measure this: `__tests__/acp/stdio-subprocess.test.ts` spawns the fixture as a
+Four suites measure this: `__tests__/acp/stdio-subprocess.test.ts` spawns the fixture as a
 subprocess and speaks newline-delimited JSON-RPC over its pipes (handshake, session, streamed
-prompt, cancel, cancel-during-permission, and a scan of every frame for absolute paths);
-`__tests__/acp/stdio-adapter.test.ts` pins the mapping and the field projection in-process;
+prompt, cancel, cancel-during-permission, host stop-reason mapping, and a scan of every frame for
+absolute paths); `__tests__/acp/stdio-adapter.test.ts` pins the mapping and the field projection
+in-process; `__tests__/acp/host-stop-reason.test.ts` pins every ANIMA-to-ACP stop-reason mapping;
 `__tests__/acp/real-client-sdk.test.ts` drives the same subprocess with an unmodified external
 client (below).
 
@@ -95,7 +97,7 @@ session for one agent, with the agent's `policy` applied by `executeTool`.
 | `initialize` | capability handshake only. No turn state. Reports version, and asserts the client may not use this agent's file system or terminals. |
 | `authenticate` | no-op. The agent identity is the flag plus its room config; the client never supplies or changes it. |
 | `session/new` | open a `SessionManager` session for the configured agent (the `talk` channel equivalent). `mcpServers` from the client are ignored: ANIMA starts none of them. The returned handle is an opaque ANIMA session id, never a path. |
-| `session/prompt` | one room turn: the text blocks become the user message, `AgentSession.runStream` runs the turn, and each provider text chunk becomes an `agent_message_chunk` update. The terminal `stopReason` is `end_turn`. |
+| `session/prompt` | one room turn: the text blocks become the user message, `AgentSession.runStream` runs the turn, and each provider text chunk becomes an `agent_message_chunk` update. The terminal `stopReason` is `end_turn` for a normal turn; the host maps every other terminal outcome through the explicit host stop-reason mapping below. |
 | `session/update` (agent → client) | provider text chunks (`agent_message_chunk`) and tool activity (`tool_call`) from the existing turn event stream. No new event source. |
 | `session/cancel` | abort the `AbortSignal` the turn already accepts (`RunAgentSessionOptions.signal`), and settle any outstanding permission prompt with a `cancelled` outcome so the turn can finish. The prompt request's `stopReason` becomes `cancelled`. ACP defines this as a notification; a client that sends it as a request (with an `id`) is answered with an empty result so it does not wait forever. |
 | `session/request_permission` | a display of the existing policy gate, not a second gate. Today the gate is `checkPolicy` (path and denied-pattern rules) plus `createAutoGuard`, which is an existing allowlist check over `policy.allowedTools` that appends a `tool_blocked` event; neither is an interactive approval hook. ACP therefore has nothing to *ask* in this prototype. The adapter only carries an option list the host chose and returns a choice from that list; it does not decide whether a tool runs, so a client's Allow means only what the host makes of it. Wiring the prompt to a real decision is follow-up work. |
@@ -151,6 +153,16 @@ session for one agent, with the agent's `policy` applied by `executeTool`.
   host offered; it does not decide whether the tool runs. Enforcement stays in `executeTool` and
   the host's gate, which a follow-up must wire the prompt to before any client-facing allow means
   anything.
+- **A host must translate its own stop reasons.** The adapter's `end_turn` fallback for a
+  `stopReason` outside ACP's union neutralises host text; it is not a failure signal. The adapter
+  cannot tell host text from a host's own failure vocabulary, so an ANIMA `StopReason`
+  (`src/agents/run-checkpoint.ts`) must never be passed straight through: `quota`,
+  `provider_error` and `blocked` would settle as a clean `end_turn` and tell the editor a failed
+  turn completed normally. `src/acp/host-stop-reason.ts` is the explicit mapping a host must use
+  (or an equivalent one): `max_reached` → `max_turn_requests`, `interrupted` → `cancelled`, and
+  `quota` / `provider_error` / `blocked` → `refusal`, the only ACP stop reason that is not a clean
+  success. Tested in-process for every ANIMA reason, and end to end through the fixture
+  subprocess for the mapped wire values.
 
 ## What could not be mapped
 

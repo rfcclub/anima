@@ -5,7 +5,9 @@
 // It binds the adapter to the process's real stdin/stdout and a scripted host.
 // It never loads an agent, never reads the substrate and never runs a provider
 // call. It refuses to start unless ANIMA_ACP_AGENT names one agent.
+import type { StopReason } from "../../src/agents/run-checkpoint";
 import { AcpStdioAdapter, acpEnabled, type AcpHost } from "../../src/acp/stdio-adapter";
+import { toAcpStopReason } from "../../src/acp/host-stop-reason";
 
 if (!acpEnabled(process.env)) {
   process.stderr.write("acp evaluation agent is off: set ANIMA_ACP_AGENT\n");
@@ -48,6 +50,19 @@ function fixtureHost(): AcpHost {
         return { stopReason: "cancelled" };
       }
       if (request.signal.aborted) return { stopReason: "cancelled" };
+
+      const animaReason = ((): StopReason | undefined => {
+        if (request.prompt.includes("max_reached")) return "max_reached";
+        if (request.prompt.includes("interrupted")) return "interrupted";
+        if (request.prompt.includes("quota")) return "quota";
+        if (request.prompt.includes("provider_error")) return "provider_error";
+        if (request.prompt.includes("blocked")) return "blocked";
+        return undefined;
+      })();
+      if (animaReason !== undefined) {
+        return { stopReason: toAcpStopReason(animaReason) };
+      }
+
       request.onUpdate({
         sessionUpdate: "tool_call",
         toolCallId: "fixture-tool-2",
