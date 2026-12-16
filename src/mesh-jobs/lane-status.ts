@@ -387,9 +387,10 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
 
   // The lane is idle only when it holds no slot and offers itself no start: an approved issue the dispatcher's gates
   // would refuse (or one behind a still-open work) is the owner's, so it never keeps the lane from being called idle
-  // (rfcclub/anima#801 review).
-  const approvedWaiting = approvedCandidates.some((candidate) => candidate.reason === "unattempted" && candidate.action === "lane");
-  const idle = polled && slots === 0 && !approvedWaiting;
+  // (rfcclub/anima#801 review). A blocked work whose candidate action is `lane` is such a start too — a bounded step
+  // the dispatcher takes on its own — so it keeps the lane busy just as an unattempted start does.
+  const offersStart = candidates.some((candidate) => candidate.action === "lane");
+  const idle = polled && slots === 0 && !offersStart;
 
   // An idle *stretch* is what is recorded, not the last fingerprint: the stretch ends when the lane stops being idle,
   // and the next idle poll — even with the same candidates — starts a new one (rfcclub/anima#801 review).

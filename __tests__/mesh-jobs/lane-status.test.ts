@@ -569,6 +569,18 @@ describe("a candidate says who can act, from the dispatcher's own bounded-step c
     expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(1);
   });
 
+  test("a blocked work the lane may continue keeps the lane from being called idle", async () => {
+    // A blocked work whose bounded step the dispatcher takes is a start the lane offers itself, so it is not an idle
+    // lane even with no slot held and no unattempted approval waiting (rfcclub/anima#801 review).
+    const workId = stalled("execution time limit reached", 7);
+    mkdirSync(store.getWork(workId)!.root, { recursive: true });
+    const { gh } = github([issue(7, "body", ["orca:approved"])], []);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
+    expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "lane"]]);
+    expect(status.slots).toBe(0);
+    expect(status.idle).toBe(false);
+  });
+
   test("the slot count uses the dispatcher's reviseStallMs, not the default", async () => {
     // A revising work whose last progress is older than `work.reviseStallMs` is idle by the dispatcher's own clock, so
     // the read must count the same way or it reports a busy lane the dispatch sees as idle (rfcclub/anima#801 review).
