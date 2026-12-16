@@ -19,7 +19,8 @@ export interface JobsPort {
 /** What a work handler decided about a claimed start-work or revise job. */
 export type WorkOutcome =
   | { kind: "report"; report: MeshJobReport; retryClaim?: boolean }
-  | { kind: "release" }
+  /** Hand the claim back for a later attempt; `reason` says why, and is attached to the confirmed release. */
+  | { kind: "release"; reason?: string }
   | { kind: "lease-lost" };
 
 /** Runs claimed start-work and revise jobs (anima#135). Review jobs never reach it. */
@@ -422,7 +423,7 @@ export class MeshJobConsumer {
     }
     if (outcome.kind === "lease-lost") return false;
     if (outcome.kind === "release") {
-      await this.handBack(worker, claim);
+      await this.handBack(worker, claim, outcome.reason ? { reason: outcome.reason } : undefined);
       return false;
     }
     try {
@@ -435,13 +436,25 @@ export class MeshJobConsumer {
     }
   }
 
-  /** Release the claim and stay away from the queue for the backoff. A port without `release` reports failed, as before. */
-  private async handBack(worker: Worker, claim: MeshClaim): Promise<void> {
+  /**
+   * Release the claim and stay away from the queue for the backoff. A port without `release` reports failed, as before.
+   * The completed release is logged only once the queue confirmed it, and only when a release is what actually happened:
+   * a refused release or a release-less port must not read as a handback that will be retried (#426 review).
+   */
+  private async handBack(worker: Worker, claim: MeshClaim, detail?: Record<string, unknown>): Promise<void> {
     this.cooldownUntil.set(worker.agent, this.now() + (this.options.releaseBackoffMs ?? 30_000));
     try {
-      if (worker.jobs.release) await worker.jobs.release(claim.id);
-      else await worker.jobs.report(claim.id, { outcome: "failed" });
-      this.log("info", "mesh job claim handed back", { agent: worker.agent, claimId: claim.id });
+      if (worker.jobs.release) {
+        await worker.jobs.release(claim.id);
+        this.log("info", "mesh job claim handed back", { agent: worker.agent, claimId: claim.id, ...detail });
+      } else {
+        // No release on this port: the claim is reported failed, which the queue confirms but never retries. Say so
+        // instead of claiming a handback that will not happen.
+        await worker.jobs.report(claim.id, { outcome: "failed" });
+        this.log("info", "mesh job claim reported failed: this port cannot release", {
+          agent: worker.agent, claimId: claim.id, ...detail,
+        });
+      }
     } catch (error) {
       if (error instanceof LeaseLostError) return;
       this.log("error", "mesh job release failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });

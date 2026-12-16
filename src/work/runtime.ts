@@ -69,7 +69,7 @@ export interface WorkRuntimeDeps {
   random?: () => number;
   /** Manages `claimed:<agent>` labels on approved issues (rfcclub/anima#833); absent skips claim label writes. */
   issueClaims?: IssueClaimPort;
-  /** When true (`orderMode === "active"`), skips legacy crash/checkpoint recovery (#917). */
+  /** When true (`orderMode === "active"`), skips legacy crash/checkpoint recovery (#917) and revise rounds (#983). */
   skipLegacyRecovery?: boolean;
   log: ConsumerLog;
   now?: () => number;
@@ -102,6 +102,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     store: deps.store,
     github: deps.workGithub,
     mesh: deps.enqueuer,
+    ...(deps.skipLegacyRecovery ? { orderLaneRevises: true } : {}),
     config: {
       base: config.base,
       ...(config.repoBases ? { repoBases: config.repoBases } : {}),
@@ -149,7 +150,9 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     heartbeatMs: deps.heartbeatMs,
     collectEvidence: (workId, options) => reconciler.collectEvidence(workId, options),
     findPublishedPr: async (repo, branch) => (await deps.workGithub.findPullRequest(repo, branch)) !== null,
-    validateRevision: validateRevisionFeedback(deps.workGithub, config, deps.store),
+    validateRevision: deps.skipLegacyRecovery
+      ? orderLaneRevision(deps.store, validateRevisionFeedback(deps.workGithub, config, deps.store))
+      : validateRevisionFeedback(deps.workGithub, config, deps.store),
     ...(deps.budgetEvidence ? { budgetEvidence: deps.budgetEvidence } : {}),
     ...(deps.publishFallback ? { publishFallback: deps.publishFallback } : {}),
     ...(deps.checkpointCommit ? { checkpointCommit: deps.checkpointCommit } : {}),
@@ -230,6 +233,23 @@ function authorizedExtraReviewers(
 
 /** The work-loop config the revision reads need, including the author-to-actor mapping (rfcclub/anima#714). */
 type RevisionConfig = Pick<MeshJobsWorkConfig, "author" | "authorActor" | "reviewers" | "extraAuthors"> & { externalReviewers?: string[] };
+
+/**
+ * With the order lane active, its orders revise pull requests: a revise job still in the mesh queue runs no session
+ * (rfcclub/anima#983). An operator's retry that has not been run yet is the exception.
+ */
+export function orderLaneRevision(
+  store: Pick<WorkStore, "listEvents">,
+  validate: (work: WorkRecord) => Promise<{ ok: true } | { ok: false; reason: string }>,
+): (work: WorkRecord) => Promise<{ ok: true } | { ok: false; reason: string }> {
+  return async (work) => {
+    const events = store.listEvents(work.workId);
+    const lastSession = events.filter((event) => event.kind === "session-reserved").at(-1)?.seq ?? 0;
+    const retry = events.some((event) => event.kind === "operator-revise-retry" && event.seq > lastSession &&
+      (event.detail as { head?: unknown } | null)?.head === work.prHead);
+    return retry ? validate(work) : { ok: false, reason: "the order lane revises this pull request" };
+  };
+}
 
 /** Refuse an obsolete request before reserving a session, including any explicitly selected reviewer. */
 export function validateRevisionFeedback(

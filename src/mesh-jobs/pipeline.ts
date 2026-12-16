@@ -22,7 +22,7 @@ import type { ConsumerLog } from "./consumer";
 import type { MeshJobsPresence } from "./start";
 import type { MeshJobsWorkConfig } from "./config";
 import { DEFAULT_REVISE_STALL_MS, LIMIT_BLOCK_REASON, WorkStore, latestReviseProgressMs, type WorkRecord, type WorkState } from "../work/store";
-import { HIGH_PRIORITY, REVIEW_CR_PRIORITY, hasHighPriority } from "../work/priority";
+import { HIGH_PRIORITY, REVIEW_CR_PRIORITY, START_WORK_PRIORITY, hasHighPriority } from "../work/priority";
 import { ghWorkGitHub } from "../work/gh-adapter";
 import { notifyStandingReviewers, rereviewMessageId, rereviewNoticeKey, type RereviewNotify } from "../work/rereview";
 import type { ReviewInfo } from "../work/evidence";
@@ -244,7 +244,7 @@ export interface StartWorkJobInput {
   attempt?: number;
   /** A continuation or operator-recovery event scopes replacement keys to that allowance. */
   continuation?: number;
-  /** Queue priority; defaults to -10. An issue labelled orca:high-priority passes HIGH_PRIORITY. */
+  /** Queue priority; defaults to START_WORK_PRIORITY. An issue labelled orca:high-priority passes HIGH_PRIORITY. */
   priority?: number;
 }
 
@@ -255,7 +255,7 @@ export function buildStartWorkJob(input: StartWorkJobInput): Record<string, unkn
     target: { repo: input.repo, kind: "issue", number: input.issue },
     slots: 1,
     eligible: input.workId ? [input.authorMeshId] : [input.authorMeshId, ...(input.extraAuthorMeshIds ?? [])],
-    priority: input.priority ?? -10,
+    priority: input.priority ?? START_WORK_PRIORITY,
     workRef: `${input.workId ?? `w${randomBytes(5).toString("hex")}`}.${input.digest}`,
     expiresAt: input.now + DAY_MS,
     idempotencyKey: `work:${input.repo}#${input.issue}:${input.digest}${input.continuation ? `:c${input.continuation}` : ""}${input.attempt ? `:r${input.attempt}` : ""}`,

@@ -123,14 +123,14 @@ function seedPrior(mesh: FakeMesh, changes: Partial<MeshJobDetails> = {}): MeshJ
   return prior;
 }
 
-function make(read?: TreeRead) {
+function make(read?: TreeRead, orderLaneRevises = false) {
   const github = new FakeGitHub();
   const mesh = new FakeMesh();
   const work = store.getWork(workId)!;
   return {
     github, mesh,
     reconciler: new Reconciler({
-      store, github, mesh, config, now: () => clock, read: read ?? treeRead(HEAD1, work.branch),
+      store, github, mesh, config, now: () => clock, read: read ?? treeRead(HEAD1, work.branch), orderLaneRevises,
     }),
   };
 }
@@ -405,6 +405,25 @@ describe("a blocked work with a recorded pull request", () => {
     expect(store.getWork(workId)!.state).toBe("blocked");
     expect(mesh.jobs("revise")).toHaveLength(0);
     expect(store.listOutbox(workId)).toHaveLength(1);
+  });
+
+  test("a retired revise row for the current head does not block a re-arm (#646)", async () => {
+    // The head moved away and came back, so a revise queued for this same head was retired unsent: it has no Mesh
+    // job to bind, and it must not hold the author's priority the way a sent-but-unproven row does.
+    blockedWork();
+    const { github, mesh, reconciler } = make();
+    github.reviewList = [review()];
+    seedPrior(mesh);
+    const retiredKey = `revise-retired:${workId}@${HEAD1}`;
+    store.enqueueOutbox({ key: retiredKey, workId, purpose: "revise", payload: { repo: "rfcclub/anima", number: 12, head: HEAD1 } });
+    store.supersedeOutbox(retiredKey);
+
+    await reconciler.tick();
+
+    expect(store.getWork(workId)!.state).toBe("revising");
+    expect(mesh.jobs("revise")).toHaveLength(2);
+    expect(store.listOutbox(workId).find((entry) => entry.key.startsWith("revise-rearm:"))?.status)
+      .toBe("done");
   });
 
   test("a terminal earlier revise is replaced, rather than replayed by the old Mesh key", async () => {
@@ -740,6 +759,33 @@ describe("a blocked work with a recorded pull request", () => {
     expect(work.state).toBe("blocked");
     expect(work.blockedReason).toContain("closed without merge");
     expect(store.listEvents(workId).filter((event) => event.kind === "not-accepted").length).toBe(1);
+  });
+});
+
+describe("a blocked work while the order lane answers reviews (#983)", () => {
+  test("is not re-armed for a standing change request, and is back in review once an order pushes a new head", async () => {
+    blockedWork();
+    const { github, mesh, reconciler } = make(undefined, true);
+    github.reviewList = [review()];
+
+    await reconciler.tick();
+    await reconciler.tick();
+    expect(mesh.jobs("revise")).toEqual([]);
+    expect(store.listOutbox(workId).filter((entry) => entry.key.startsWith("revise-rearm:"))).toEqual([]);
+    expect(store.getWork(workId)!.state).toBe("blocked");
+
+    github.current = pr({ headSha: HEAD2 });
+    await reconciler.tick();
+    expect(store.getWork(workId)).toMatchObject({ state: "in-review", prHead: HEAD2 });
+  });
+
+  test("has its allowance block lifted when no change request stands, as without the order lane", async () => {
+    legacyAllowanceBlock();
+    const { reconciler } = make(undefined, true);
+
+    await reconciler.tick();
+
+    expect(store.getWork(workId)!.state).toBe("in-review");
   });
 });
 

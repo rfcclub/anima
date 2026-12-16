@@ -502,6 +502,52 @@
       ]
     },
     {
+      "id": "recall-dedup-orientation-key",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of an orientation head's stable key",
+      "purpose": "Key an injected orientation head in the recall dedup state so the same head is not re-injected on a later turn",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one recall pass",
+      "trustBoundary": "developer tooling on one host: a dedup key, never an authorization",
+      "retention": "the dedup state",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "scripts",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "scripts/claude/recall-dedup.ts",
+      "symbols": [
+        "orientationItem"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "orientation-head-key",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of a project's canonical orientation content",
+      "purpose": "Give one orientation head a stable key so deduplication recognises the same head across turns without depending on budget or freshness text",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the head it identifies",
+      "trustBoundary": "developer tooling on one host: a dedup key, never an authorization",
+      "retention": "carried with the head and recorded in the dedup state",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "scripts",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "scripts/claude/orientation.ts",
+      "symbols": [
+        "orientationKey"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
       "id": "recall-guard-shard",
       "category": "non-security-hash",
       "algorithm": "SHA-256 of a session id, first 32 bits as a shard index",
@@ -2569,6 +2615,204 @@
       ],
       "apis": [
         "createHash"
+      ]
+    },
+    {
+      "id": "uuid-src-substrate-attributed-claims-ts-withAppendLock",
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "Nonce for the append lock marker so stale locks are identifiable",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the lock acquisition that holds it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "not persisted beyond the lock file",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "src/substrate",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/substrate/attributed-claims.ts",
+      "symbols": [
+        "withAppendLock"
+      ],
+      "apis": [
+        "randomUUID"
+      ]
+    },
+    {
+      "id": "hashId-src-substrate-attributed-claims-ts",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 truncated to 64 bits (16 hex characters)",
+      "purpose": "Short deterministic id for claim and resolution records",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the record that carries it",
+      "trustBoundary": "local only: a correlation id, never an authorization or integrity gate",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none: the value is internal to anima",
+      "rotation": "not applicable: a fingerprint of the input, not a credential",
+      "owner": "src/substrate",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "64 bits are kept for compactness only; collisions are tolerated because the id is paired with author/topic/version"
+      ],
+      "truncatedDigest": "correlation",
+      "file": "src/substrate/attributed-claims.ts",
+      "symbols": [
+        "hashId"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "uuid-src-substrate-attributed-claims-ts-appendClaim",
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "Salt in claim id computation so concurrent appends do not collide",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the claim record that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the claim record",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "src/substrate",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/substrate/attributed-claims.ts",
+      "symbols": [
+        "appendClaim"
+      ],
+      "apis": [
+        "randomUUID"
+      ]
+    },
+    {
+      "id": "uuid-src-substrate-attributed-claims-ts-recordResolution",
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "Salt in resolution id computation so concurrent resolutions do not collide",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the resolution record that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the resolution record",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "src/substrate",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/substrate/attributed-claims.ts",
+      "symbols": [
+        "recordResolution"
+      ],
+      "apis": [
+        "randomUUID"
+      ]
+    },
+    {
+      "id": "sha256-src-substrate-attributed-claims-ts",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Hash file content for the attribution manifest",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the manifest entry that carries it",
+      "trustBoundary": "local identity state; it detects drift, it does not authenticate a peer",
+      "retention": "stored with the manifest",
+      "externalConstraints": "none: the value is internal to anima",
+      "rotation": "recomputed on every freeze",
+      "owner": "src/substrate",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "an unsigned hash detects accidental drift but not a deliberate local rewrite; custody of the manifest is outside this ticket"
+      ],
+      "file": "src/substrate/attributed-claims.ts",
+      "symbols": [
+        "sha256"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "signature-envelope-sha256",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters (no truncation)",
+      "purpose": "Fingerprint the accepted envelope bytes, the canonical payload bytes and the trusted public key for an inspection result",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the inspection result that carries it",
+      "trustBoundary": "local inspection evidence only: a digest names bytes, it does not authenticate a peer and it grants no authority",
+      "retention": "returned inside the inspection result; no key material is retained",
+      "externalConstraints": "the payload digest is over the canonical payload alone so a re-signed or migrated envelope can be checked against the payload it carries",
+      "rotation": "not applicable: a fingerprint of bytes, not a credential",
+      "owner": "src/security",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "an unsigned digest detects drift but not a deliberate rewrite; custody and publication of the signed artifact are outside this module"
+      ],
+      "file": "src/security/signature-envelope.ts",
+      "symbols": [
+        "sha256"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "signature-envelope-sign-ed25519",
+      "category": "asymmetric-signature",
+      "algorithm": "Ed25519 signature over the domain-separated canonical envelope bytes (alg ed25519)",
+      "purpose": "Sign an ANIMA-owned versioned envelope so a verifier can prove the bytes were signed by the holder of the trusted key",
+      "keySource": "a caller-supplied Ed25519 private KeyObject; this module never loads, stores or derives keys",
+      "lifetime": "the envelope's own iat/exp window as declared by the caller and enforced by the verifier policy",
+      "trustBoundary": "verification proves signature math only: a valid signature is never authorization, never automatic merge, and never issuer/custody/revocation proof",
+      "retention": "the signed envelope is returned to the caller; no key material is retained",
+      "externalConstraints": "domain anima-signed-envelope/v1; payload is strict canonical JSON only; external wire formats (GitHub App RS256 JWTs, Colony Mesh grants) are out of scope",
+      "rotation": "the verifier binds kid+alg+purpose+issuer to a trusted key set and refuses revoked or out-of-window keys; key distribution is outside this module",
+      "owner": "src/security",
+      "impact": "high",
+      "urgency": "P2",
+      "unknowns": [
+        "who issues and publishes the trusted public keys for ANIMA-owned envelopes, and how revocation is distributed",
+        "which caller is allowed to treat a verified inspection as an approval signal; this module always reports authorization unproven"
+      ],
+      "file": "src/security/signature-envelope.ts",
+      "symbols": [
+        "signEnvelope"
+      ],
+      "apis": [
+        "sign"
+      ]
+    },
+    {
+      "id": "signature-envelope-verify-ed25519",
+      "category": "signature-verification",
+      "algorithm": "Ed25519 verification over the domain-separated canonical envelope bytes, plus SPKI construction from the trusted raw public key",
+      "purpose": "Verify an ANIMA-owned versioned envelope against an explicit trusted-key policy and report a typed accept/refuse inspection",
+      "keySource": "trusted Ed25519 raw public keys supplied in the verification policy; nothing is fetched, stored or derived here",
+      "lifetime": "per call; freshness is enforced only through a caller-supplied nonce claim (claimNonce) when requireFreshness is true",
+      "trustBoundary": "proves signature math and policy binding only: reports authorization unproven and automaticMerge false, and never treats a valid signature as authority",
+      "retention": "returns SHA-256 fingerprints of envelope/payload/key; no key material is retained",
+      "externalConstraints": "domain anima-signed-envelope/v1; strict canonical JSON wire bytes; unknown version/algorithm/key/purpose/issuer fail closed; small-order Ed25519 public keys are refused",
+      "rotation": "policy carries the trusted key set with notBefore/notAfter/revokedAt; a revoked key never verifies again",
+      "owner": "src/security",
+      "impact": "high",
+      "urgency": "P2",
+      "unknowns": [
+        "who issues and publishes the trusted public keys and revocation state for ANIMA-owned envelopes",
+        "nonce claim storage is caller-owned; replay resistance is only as strong as the claimNonce implementation supplied in policy"
+      ],
+      "file": "src/security/signature-envelope.ts",
+      "symbols": [
+        "checkEnvelope"
+      ],
+      "apis": [
+        "createPublicKey",
+        "verify"
       ]
     }
   ]

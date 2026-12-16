@@ -8,6 +8,7 @@ import { loadWorkConfig } from "../../src/work/config";
 import { buildWorkRuntime, reviewFeedback, validateRevisionFeedback } from "../../src/work/runtime";
 import { authorActorFor, authorActorsByAgent } from "../../src/work/evidence";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
+import { approvedSnapshot } from "../helpers/approved-issue";
 
 const config: MeshJobsWorkConfig = {
   author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn-anima-1@mac", enqueuer: "bruno", base: "master",
@@ -35,6 +36,56 @@ test("sessions a dead process left open are charged in full when the runtime is 
   expect(store.getWork(w.workId)!.execMsUsed).toBe(10 * 60_000);
   expect(logs.join(" ")).toContain("charged in full");
   store.close();
+});
+
+test.each([
+  { lane: "with the order lane active", skipLegacyRecovery: true, runs: false },
+  { lane: "without the order lane", skipLegacyRecovery: false, runs: true },
+])("$lane a queued revise job is handled accordingly (rfcclub/anima#983)", async ({ skipLegacyRecovery, runs }) => {
+  const { issueDigest12 } = await import("../../src/work/approval");
+  const head = "a".repeat(40);
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const root = mkdtempSync(join(tmpdir(), "work-order-gate-"));
+  const store = WorkStore.open(":memory:", { rootBase: root });
+  const w = store.createWork({ repo: "a/x", issue: 1, approvedDigest: issueDigest12("b"), config: loadWorkConfig({ author: "finn" }) }).work;
+  store.recordPullRequest(w.workId, { number: 12, head, url: "u" });
+  store.setState(w.workId, "revising");
+  store.appendEvent(w.workId, "revise-dispatched", { jobId: "job-1", head, number: 12 });
+  let ran = false;
+  const logs: string[] = [];
+  const pr = { headSha: head, state: "open", merged: false, title: "t", body: "Closes #1", author: "finn-gotako[bot]" };
+  const { handler } = buildWorkRuntime(config, {
+    ...fakes(store, logs),
+    skipLegacyRecovery,
+    executor: {
+      ready: () => ({ ok: true as const }),
+      runSession: async () => { ran = true; return { stopCause: "max_reached", iterations: 1, execMs: 1, cessation: "proven" }; },
+    },
+    // The claim-time approval gate reads the issue snapshot before any session is reserved (rfcclub/anima#780),
+    // so the reader serves the approval evidence bound to the very text the work was approved for.
+    github: {
+      issue: async () => ({ title: "t", body: "b" }), issueState: async () => approvedSnapshot("t", "b"),
+      pullRequest: async () => pr, diff: async () => "", reviews: async () => [],
+    },
+    workGithub: {
+      findPullRequest: async () => null, pullRequest: async () => pr,
+      reviews: async () => [{ id: 1, state: "CHANGES_REQUESTED", commitId: head, authorLogin: "cleo-gotako[bot]", authorType: "Bot", url: "u", submittedAt: "t" }],
+    },
+  } as never);
+  const claim = { id: "claim", jobId: "job-1", worker: "finn-anima-1@mac", state: "active", leaseExpiresAt: Date.now() + 60_000, evidenceRef: null };
+  const job = {
+    id: "job-1", type: "revise", slots: 1, state: "queued", claims: [], eligible: ["finn-anima-1@mac"],
+    target: { repo: "a/x", kind: "pr", number: 12, headSha: head }, workRef: `${w.workId}.${w.approvedDigest.slice(0, 12)}`,
+    createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+  };
+  const outcome = await handler.run({ worker: "finn", claim, job, jobs: { heartbeat: async () => claim } } as never);
+  expect([ran, logs.filter((line) => line.startsWith("revision refused"))])
+    .toEqual([runs, runs ? [] : ["revision refused: review feedback changed"]]);
+  expect(outcome.kind).not.toBe("lease-lost");
+  store.close();
+  rmSync(root, { recursive: true, force: true });
 });
 
 test("a runtime from a config pins the author, and a missing evidence source is a refusal, not a pass", async () => {

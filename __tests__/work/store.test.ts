@@ -358,6 +358,35 @@ describe("fallback head recovery (rfcclub/anima#726)", () => {
   });
 });
 
+describe("outbox enqueue and retirement (rfcclub/anima#646)", () => {
+  const review = (s: WorkStore, workId: string, head: string) => s.enqueueOutbox({
+    key: `review:${workId}:12@${head}`, workId, purpose: "review",
+    payload: { repo: "rfcclub/anima", number: 12, head },
+  });
+
+  test("a head that comes back revives exactly the operation retired for it", () => {
+    const s = open();
+    const w = create(s).work;
+    const a = "a".repeat(40);
+    expect(review(s, w.workId, a)).toBe(true);
+    s.supersedeOutbox(`review:${w.workId}:12@${a}`);
+    expect(review(s, w.workId, a)).toBe(true);
+    expect(s.listOutbox(w.workId).map((e) => [e.key, e.status]))
+      .toEqual([[`review:${w.workId}:12@${a}`, "pending"]]);
+  });
+
+  test("a done or pending operation stays idempotent", () => {
+    const s = open();
+    const w = create(s).work;
+    const a = "a".repeat(40);
+    review(s, w.workId, a);
+    expect(review(s, w.workId, a)).toBe(false);
+    s.completeOutbox(`review:${w.workId}:12@${a}`);
+    expect(review(s, w.workId, a)).toBe(false);
+    expect(s.listOutbox(w.workId).map((e) => e.status)).toEqual(["done"]);
+  });
+});
+
 describe("database path", () => {
   test("ANIMA_WORK_DB wins", () => {
     expect(resolveWorkDbPath({ ANIMA_WORK_DB: "/x/y.db", NODE_ENV: "test" })).toBe("/x/y.db");

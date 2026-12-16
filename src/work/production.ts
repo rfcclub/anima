@@ -26,6 +26,7 @@ import { baseForRepo, DEFAULT_AUTHOR, DEFAULT_CAPS } from "./config";
 import { createSessionExecutor } from "./executor";
 import type { WorkerAdapter, WorkerAdapterInput, WorkerAdapterResult } from "./adapter";
 import { createLowAdapter } from "./adapter-low";
+import { buildLaneView, type LaneView } from "./lane";
 import { workAuthorIdentity } from "./author-identity";
 import { createContainerRunner } from "./container-runner";
 import { laneAgents } from "./lane-agents";
@@ -134,6 +135,24 @@ export function buildHostCheckpoint(
 /** Recovery additionally binds Git's worktree and gitdir to the recorded workspace. */
 export function gitInRecoveryTree(cwd: string, args: string[]): string {
   return readRecoveryTreeGit(cwd, args, { denyReadRoots: defaultDenyReadRoots() });
+}
+
+/**
+ * The author's programming view for a work session (rfcclub/anima#420), resolved from the agent's substrate map.
+ * An author without a map has no view and works exactly as before, so adding this context never blocks an author
+ * that has no map. A map that exists but cannot be read or parsed is a load failure (a named stop), never a
+ * silent "no substrate map".
+ */
+export function authorSubstrateView(
+  loader: Pick<AgentLoader, "substrate">,
+): (author: string) => Promise<LaneView | undefined> {
+  return async (author) => {
+    const { substrateAdapter, substrateViewLayer, substrateError } = await loader.substrate(author);
+    if (substrateError) throw substrateError;
+    if (!substrateAdapter || !substrateViewLayer) return undefined;
+    // The view is built for the map's own agent id, so an aliased author name still reads the canonical identity.
+    return buildLaneView({ layer: substrateViewLayer, adapter: substrateAdapter, agentId: substrateAdapter.agentId });
+  };
 }
 
 /** Bind a retry's producer identity and both requests to one registration, even if presence rejoins. */
@@ -295,7 +314,14 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
       },
       onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: config.fallback?.provider, error: String(error) }),
     }),
+    // A session that follows a classified provider/tool fault runs on the configured fallback (rfcclub/anima#883).
+    ...(config.fallback ? { fallbackProvider: async () => ({
+      provider: await createProviderForType({ type: config.fallback!.provider, model: config.fallback!.model } as never),
+      model: config.fallback!.model,
+      type: config.fallback!.provider,
+    }) } : {}),
     loadIdentity: (name) => loader.loadIdentity(name),
+    substrateView: authorSubstrateView(loader),
     issue: (work) => github.issue(work.repo, work.issue),
     reviewFeedback: reviewFeedback(workGithub, config, store),
     readHandoff: (work) => readLimitHandoff(store, work),
@@ -498,7 +524,8 @@ export async function createProductionOrderWorker(input: {
       if (order.kind === "resolve-review" && order.prNumber !== null) {
         const prs = await scannerGh.listOpenPrs(order.repo);
         const pr = prs.find((p) => p.number === order.prNumber);
-        const branch = pr?.headRefName;
+        if (!pr) throw new Error(`pull request #${order.prNumber} is not open`);
+        const branch = pr.headRefName;
         const standing = await readOrderFeedback({
           author: order.assignee ?? config.author,
           repo: order.repo,
@@ -519,7 +546,7 @@ export async function createProductionOrderWorker(input: {
         // Only a hint for the prompt: a failed read must not fail the order.
         const conflicting = await workGithub.pullRequest(order.repo, order.prNumber)
           .then((open) => open.mergeable === false, () => false);
-        return { ...(branch ? { branch } : {}), feedback, base, ...(conflicting ? { conflicting } : {}) };
+        return { ...(branch ? { branch } : {}), head: pr.headSha, feedback, base, ...(conflicting ? { conflicting } : {}) };
       }
       return { base };
     },

@@ -21,6 +21,7 @@ import { createSessionExecutor } from "../../src/work/executor";
 import { createStopRecorder, reconcileLimitCheckpoints } from "../../src/work/stops";
 import { runHostCheckpoint, type HostCheckpointCommit } from "../../src/work/publish-checkpoint";
 import { readTreeGit } from "../../src/work/workspace";
+import { APPROVAL_LABEL, intentRevision, ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
 
 const BODY = "Intent body v1";
 const DIGEST = issueDigest12(BODY);
@@ -90,14 +91,57 @@ class FakeJobs implements JobsPort {
   async release(claimId: string) { this.released.push(claimId); const claim = this.claimsMade.find((c) => c.id === claimId)!; this.queued.push(this.jobsById.get(claim.jobId)!); return { id: claimId } as MeshClaim; }
 }
 
+/** The text the reader serves for an issue number; the snapshot below must carry approval for exactly this. */
+const issueText = (n: number): { title: string; body: string } =>
+  ({ title: "t", body: n === 7 || n === 8 ? currentBody : `PR #${n} body` });
+
 const github: GitHubReader = {
   async pullRequest() { return { headSha: "a".repeat(40), state: "open", merged: false, title: "PR", body: "", author: "author" }; },
   async diff() { throw new Error("not used"); },
-  async issue(_repo, n) { return { title: "t", body: n === 7 || n === 8 ? currentBody : `PR #${n} body`, labels: currentLabels }; },
+  async issue(_repo, n) { return { ...issueText(n), labels: currentLabels }; },
   async reviews() { return []; },
+  /**
+   * The claim-time approval gate (rfcclub/anima#780) reads the issue snapshot and the evidence bound to it. These tests
+   * are about the loop after the approval, so the snapshot carries the owner's revision-scoped grant for the text the
+   * reader serves; the gate's own refusals are covered in intent-approval-claim.test.ts.
+   */
+  async issueState(_repo, n) {
+    const { title, body } = issueText(n);
+    return {
+      // These tests cover the loop after an approval, so the snapshot carries the label the gate requires; the gate's
+      // own refusals (an unlabelled or edited issue) are covered in intent-approval-claim.test.ts.
+      title, body, labels: [...new Set([...currentLabels, APPROVAL_LABEL])], authorLogin: "author",
+      comments: [{
+        id: 900, author: "github-actions[bot]",
+        body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision(title, body))}`,
+      }],
+    };
+  },
 };
 let currentBody = BODY;
 let currentLabels: string[] = [];
+
+/** The snapshot the approval gate reads, carrying the owner's revision-scoped grant for `title`/`body`. */
+function approvedSnapshot(title: string, body: string, labels: string[]): IssueState {
+  return {
+    title, body, labels, authorLogin: "author",
+    comments: [{
+      id: 900, author: "github-actions[bot]",
+      body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision(title, body))}`,
+    }],
+  };
+}
+
+/**
+ * A reader that serves one fixed issue for every number, with the approval evidence bound to that exact text: a test
+ * that gives its own title must not leave the gate reading the shared snapshot of another revision.
+ */
+function issueServing(title: string, body: string) {
+  return {
+    issue: async () => ({ title, body, labels: [...new Set([...currentLabels, APPROVAL_LABEL])] }),
+    issueState: async () => approvedSnapshot(title, body, [...new Set([...currentLabels, APPROVAL_LABEL])]),
+  };
+}
 beforeEach(() => { currentBody = BODY; currentLabels = []; });
 
 class FakeExecutor implements SessionExecutor {
@@ -181,7 +225,7 @@ test("work-pool-lane-limit: four lanes run six queued works without duplicate wr
     },
   };
   const handler = createWorkHandler({
-    store, executor, github: { ...github, issue: async () => ({ title: "Work", body: BODY }) },
+    store, executor, github: { ...github, ...issueServing("Work", BODY) },
     heartbeatMs: 1000, authors: agents.slice(1), ...{ maxConcurrentWorks: 4 },
     collectEvidence: async () => ({ ok: false, reason: "no pull request" }),
   });
@@ -195,7 +239,9 @@ test("work-pool-lane-limit: four lanes run six queued works without duplicate wr
     workRef: `w${(1000 + index).toString(16).padStart(10, "0")}.${DIGEST}`,
   })));
   const tick = consumer.tick();
-  await new Promise<void>((resolve) => setImmediate(resolve));
+  // The claim-time approval gate (rfcclub/anima#780) reads the issue snapshot before a session is reserved, so reaching
+  // the four running sessions takes more than one turn of the event loop; wait for them instead of counting turns.
+  for (let i = 0; i < 200 && started.length < 4; i++) await new Promise<void>((resolve) => setImmediate(resolve));
   const overlapped = started.length;
   const persisted = store.listWorks().length;
   const returned = jobs.queued.map((job) => job.id).sort();
@@ -359,7 +405,7 @@ describe("a failing issue lookup (#643)", () => {
     for (const message of ["gh issue view exited 1: HTTP 404: Not Found", "gh issue view exited 1: getaddrinfo: host not found", "gh: command not found"]) {
       const { handler } = handlerWith(async () => { throw new Error(message); });
       const result = await handler.run({ worker: "finn", claim, job: workJob(), jobs: new FakeJobs() });
-      expect(result).toEqual({ kind: "release" });
+      expect(result).toEqual({ kind: "release", reason: "issue lookup failed" });
       expect(store.getWork("wabc1234ef0")!.state).toBe("queued");
     }
   });
@@ -381,6 +427,13 @@ describe("a failing issue lookup (#643)", () => {
     expect(executorUsed).toBe(false);
   });
 
+  test("a GitHub 5xx server error is a transient remote read, not a verdict", async () => {
+    const { handler } = handlerWith(async () => { throw new Error("gh issue view exited 1: gh: Server Error (HTTP 502)"); });
+    const result = await handler.run({ worker: "finn", claim, job: workJob(), jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "issue lookup failed" });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("queued");
+  });
+
   test("a successful lookup resets the count", async () => {
     let fail = true;
     const { handler } = handlerWith(async () => { if (fail) throw new Error("gh issue view exited 1: timeout"); return { title: "t", body: BODY }; });
@@ -391,6 +444,177 @@ describe("a failing issue lookup (#643)", () => {
     const outcomes = [];
     for (let i = 0; i < 5; i++) outcomes.push((await handler.run({ worker: "finn", claim, job: workJob(), jobs: new FakeJobs() })).kind);
     expect(outcomes).toEqual(Array(5).fill("release"));
+  });
+});
+
+describe("a remote read before the session (#426)", () => {
+  const HEAD = "a".repeat(40);
+  const claim = { id: "claim-1", jobId: "job-1" } as MeshClaim;
+
+  /** A revising work whose pull request the read must confirm before any session is reserved. */
+  function revising() {
+    const created = store.createWork({
+      repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config: loadWorkConfig({}),
+    }).work;
+    store.recordPullRequest(created.workId, { number: 12, head: HEAD, url: "https://github.com/rfcclub/anima/pull/12" });
+    store.setState(created.workId, "revising");
+    const revise = workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD } });
+    store.appendEvent(created.workId, "revise-dispatched", { jobId: revise.id, head: HEAD, number: 12 });
+    return revise;
+  }
+
+  function handlerWith(overrides: Partial<Parameters<typeof createWorkHandler>[0]> = {}) {
+    const executor = new FakeExecutor();
+    const handler = createWorkHandler({
+      store, executor, github, heartbeatMs: 10, now: () => clock,
+      collectEvidence: async () => ({ ok: false, reason: "unused" }),
+      ...overrides,
+    });
+    return { handler, executor };
+  }
+
+  test("a failing pull-request lookup releases the claim with its reason before any session", async () => {
+    const { handler, executor } = handlerWith({
+      github: { ...github, pullRequest: async () => { throw new Error("error connecting to ghes.example.test:443"); } },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "pull request lookup failed" });
+    expect(executor.inputs).toEqual([]);
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
+  });
+
+  test("a pull request GitHub says is gone is a verdict on the job, not an outage", async () => {
+    const { handler } = handlerWith({
+      github: { ...github, pullRequest: async () => { throw new Error("GraphQL: Could not resolve to a PullRequest with the number of 12."); } },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "report", report: { outcome: "failed" } });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
+  });
+
+  test("a failing revision feedback check releases the claim with its reason", async () => {
+    const { handler } = handlerWith({
+      validateRevision: async () => { throw new Error("error connecting to ghes.example.test:443"); },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+  });
+
+  test("the gh runner's own timeout text is a transient remote read, not a verdict", async () => {
+    // The exact message spawnGh throws when Bun's spawn deadline kills gh (src/mesh-jobs/github.ts).
+    const { handler } = handlerWith({
+      validateRevision: async () => { throw new Error("gh pr view timed out after 60000ms"); },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
+  });
+
+  test("an older `exited 143` deadline kill is a transient remote read too", async () => {
+    // The shape a runner without the timeout wording produced: silence before the SIGTERM is the outage, not a verdict.
+    const { handler } = handlerWith({
+      validateRevision: async () => { throw new Error("gh pr view exited 143: "); },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+  });
+
+  test("GitHub's rate limit answer is a transient remote read", async () => {
+    const { handler } = handlerWith({
+      validateRevision: async () => { throw new Error("gh: API rate limit exceeded for 203.0.113.7. (HTTP 403)"); },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
+  });
+
+  test("a secondary rate limit answer is a transient remote read", async () => {
+    const { handler } = handlerWith({
+      validateRevision: async () => { throw new Error("gh: You have exceeded a secondary rate limit. (HTTP 403)"); },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
+  });
+
+  test("a GitHub 5xx in the revision feedback check is a transient remote read", async () => {
+    const { handler } = handlerWith({
+      validateRevision: async () => { throw new Error("gh: Server Error (HTTP 502)"); },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
+  });
+
+  test("a permanent misconfiguration is not released forever: after the bound the work blocks with the cause", async () => {
+    const { handler } = handlerWith({
+      github: { ...github, pullRequest: async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:8080"); } },
+    });
+    const revise = revising();
+    const outcomes: Array<{ kind: string }> = [];
+    for (let i = 0; i < 241; i++) {
+      outcomes.push(await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() }) as never);
+    }
+    expect(outcomes.slice(0, 240).every((o) => o.kind === "release")).toBe(true);
+    expect(outcomes[240]).toEqual({ kind: "report", report: { outcome: "failed" } });
+    const work = store.getWork("wabc1234ef0")!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toBe("pull request lookup kept failing");
+  });
+
+  test("a non-transient pull-request error is reported failed, not released", async () => {
+    const { handler } = handlerWith({
+      github: { ...github, pullRequest: async () => { throw new Error("GraphQL: Resource not accessible by integration"); } },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "report", report: { outcome: "failed" } });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
+  });
+
+  test("a successful feedback check after a failed one resets the consecutive-failure count", async () => {
+    // The counter must count consecutive failures: a work whose feedback read failed once per revision and then
+    // answered every time must never accumulate its way into the bound (rfcclub/anima#426 review).
+    let fail = true;
+    const { handler } = handlerWith({
+      validateRevision: async () => { if (fail) throw new Error("error connecting to ghes.example.test:443"); return { ok: true }; },
+    });
+    const revise = revising();
+    const retries = () => store.countEventsSince("wabc1234ef0",
+      "remote-lookup-retry:revision feedback check", "remote-lookup-recovered:revision feedback check");
+    expect((await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() })).kind).toBe("release");
+    expect(retries()).toBe(1);
+    fail = false;
+    await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(retries()).toBe(0);
+    fail = true;
+    for (let i = 0; i < 5; i++) {
+      expect((await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() })).kind).toBe("release");
+    }
+    expect(retries()).toBe(5);
+  });
+
+  test("a connection error thrown after the session is never turned into a release", async () => {
+    // The session already ran and closed: releasing here would re-run the whole start-work turn (#426 review).
+    const executor = new FakeExecutor();
+    executor.results.push({ stopCause: "done", iterations: 1, execMs: 100, cessation: "proven" });
+    const { jobs, consumer } = build({
+      executor,
+      evidence: async () => { throw new Error("error connecting to ghes.example.test:443"); },
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(store.listSessions("wabc1234ef0")).toHaveLength(1);
+    expect(jobs.released).toEqual([]);
+    expect(jobs.reports.map(({ report }) => report.outcome)).toEqual(["failed"]);
   });
 });
 

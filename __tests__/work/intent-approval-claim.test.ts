@@ -128,7 +128,8 @@ test("a failed read of the approval evidence hands the claim back instead of spe
     collectEvidence: async () => ({ ok: false, reason: "no pull request" }),
   });
   const outcome = await handler.run({ worker: "finn", claim, job: job(), jobs: { pending: async () => 0 } as never });
-  expect(outcome).toEqual({ kind: "release" });
+  // The release names what failed, so an operator can tell which read kept failing.
+  expect(outcome).toEqual({ kind: "release", reason: "approval evidence read failed" });
   expect(executor.ran).toBe(0);
 });
 
@@ -149,7 +150,7 @@ test("a reader without the issue snapshot hands the claim back: an unproven appr
     collectEvidence: async () => ({ ok: false, reason: "no pull request" }),
   });
   const outcome = await handler.run({ worker: "finn", claim, job: job(), jobs: { pending: async () => 0 } as never });
-  expect(outcome).toEqual({ kind: "release" });
+  expect(outcome).toEqual({ kind: "release", reason: "approval evidence read failed" });
   expect(executor.ran).toBe(0);
   expect(store.getWork("wabc1234ef0")?.state).not.toBe("blocked");
 });

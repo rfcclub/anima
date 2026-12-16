@@ -73,8 +73,50 @@ export interface LoopHostTools {
 
 const TOOL_RESULT_CAP = 8_000;
 
+/**
+ * Consecutive tool calls that each returned nothing before the session is judged degenerate (rfcclub/anima#883). Empty
+ * output is sometimes legitimate (`git add -A`, `mkdir -p`), so one tool is not enough either: the streak must also
+ * span more than one tool kind. A model whose tools return nothing at all reaches this within a few iterations instead
+ * of burning a whole session and ending as `blocked`.
+ */
+const EMPTY_TOOL_RESULT_STREAK = 5;
+
+/**
+ * A worker that says its own tools return nothing is describing a tool/provider fault, not a blocked task
+ * (rfcclub/anima#883). The tool word must be the subject of the empty-result clause — `tools return empty results`,
+ * `tool results are empty` — so a genuine blocker that merely mentions a tool and a separate `no output`
+ * ("the edit command is blocked, no output from CI") still blocks.
+ */
+const REPORTED_EMPTY_TOOL_RESULTS = /\b(?:tool|command)s?(?:\s+(?:results?|outputs?))?\s+(?:is|are|was|were|return|returns|returned|returning|produce|produces|produced|give|gives|gave)\s+(?:empty|nothing|blank|no\s+(?:results?|outputs?))\b/i;
+
 function capToolResult(text: string): string {
   return text.length > TOOL_RESULT_CAP ? `${text.slice(0, TOOL_RESULT_CAP)}\n…[truncated ${text.length - TOOL_RESULT_CAP} characters]` : text;
+}
+
+/**
+ * Watches the results of the ordinary tool calls of one run (rfcclub/anima#883). A session whose tools keep returning
+ * nothing is a broken model/provider, not a blocked task: the run stops as `tool_fault` so the lane can try another
+ * model instead of blocking the work. Empty output is legitimate occasionally, so the streak must be long and must
+ * involve more than one tool kind (a model stuck on one idempotent command is a different problem).
+ */
+function emptyResultStreak() {
+  let streak = 0;
+  let tools = new Set<string>();
+  return {
+    observe(toolName: string, text: string) {
+      if (text.trim() !== "") {
+        streak = 0;
+        tools = new Set();
+        return;
+      }
+      streak += 1;
+      tools.add(toolName);
+    },
+    /** True once enough consecutive empty results, across more than one tool, were seen. */
+    degenerate(): boolean {
+      return streak >= EMPTY_TOOL_RESULT_STREAK && tools.size > 1;
+    },
+  };
 }
 
 /**
@@ -92,6 +134,11 @@ export interface LoopHost {
   endStep(id: string, outcome: "completed" | "unknown"): void;
   /** Tools the host runs for the model. Without them no tools are offered. */
   tools?: LoopHostTools;
+  /**
+   * One record per tool call, after it ran (rfcclub/anima#883): its outcome and duration, so a degenerate session is
+   * visible from the work store. Never receives the untrusted tool name beyond the host's own sanitising.
+   */
+  recordToolResult?(info: { stepId?: string; toolName: string; outcome: "ok" | "error" | "empty"; durationMs: number }): void;
   /** Markers still open from earlier sessions of this work, oldest first. */
   openSteps(): LoopHostStep[];
   /** Check what the open steps left behind and mark them verified; returns text for the model's first message. */
@@ -113,6 +160,11 @@ export interface LoopRunOptions {
   resume?: boolean;
   /** Work-scoped recovery, step markers and signal-aware calls for the castle work loop. */
   host?: LoopHost;
+  /**
+   * Per-session context appended to the first message and kept out of the goal the checkpoint hashes
+   * (rfcclub/anima#420): a refreshed substrate view must not read as a changed task on resume.
+   */
+  taskContext?: string;
   /** A work host's technical prompt; starts a new conversation while continuing its checkpoint. */
   cleanWorkPrompt?: { full: string; staticPrefix: string; staticHash: string };
   /** Allows the host to close the fresh work conversation without running agent memory hooks. */
@@ -148,7 +200,7 @@ export interface LoopRunOptions {
 
 export interface LoopRunResult {
   iterations: number;
-  exitReason: "done" | "max_reached" | "error" | "interrupted" | "blocked" | "deadline";
+  exitReason: "done" | "max_reached" | "error" | "interrupted" | "blocked" | "deadline" | "tool_fault";
   interruptionSource?: "abort" | "sigint";
   checkpoint?: RunCheckpoint;
 }
@@ -249,6 +301,9 @@ export async function runLoopMode(
   const last = first + max - 1;
   const initialHint = options.windDown?.(first - 1, last);
   if (initialHint) currentMessage += `\n\n${initialHint}`;
+  // Context that changes between sessions of the same work never enters `goal` or its hash; it is only the first
+  // message's tail. The checkpoint still records the stable goal.
+  if (options.taskContext) currentMessage += `\n\n${options.taskContext}`;
   let remaining = resumedRemaining;
 
   const sigintHandler = () => { interrupted = true; interruptionSource ??= "sigint"; };
@@ -297,6 +352,7 @@ export async function runLoopMode(
   let pendingSwap = false;
   let swappedToExecutor = false;
   let pendingSteering: string | undefined;
+  const degenerate = emptyResultStreak();
   for (let i = first; ; i++) {
     if (handoffFrom === undefined) {
       const overLimit = i > last;
@@ -406,14 +462,25 @@ export async function runLoopMode(
         }
         let toolStep: string | undefined;
         let text: string;
+        const callStartedAt = now();
+        const recordResult = (outcome: "ok" | "error" | "empty") => {
+          if (!toolStep || !options.host!.recordToolResult) return;
+          try {
+            options.host!.recordToolResult({ stepId: toolStep, toolName: toolCall.name, outcome, durationMs: Math.max(0, now() - callStartedAt) });
+          } catch {
+            // Observability must not change the session's result.
+          }
+        };
         if (!inHandoff && skillSession && toolCall.name === ACTIVATE_SKILL_TOOL_NAME) {
           try {
             toolStep = options.host?.beginStep({ seq: i, kind: "tool", sessionId, toolName: toolCall.name });
             const outcome = await executeActivateSkillTool(skillSession, toolCall.arguments);
             text = outcome.text;
             if (toolStep) options.host!.endStep(toolStep, "completed");
+            recordResult(outcome.text.trim() === "" ? "empty" : "ok");
           } catch (error) {
             text = `Error: ${error instanceof Error ? error.message : String(error)}`;
+            recordResult("error");
             if (toolStep) {
               try { options.host!.endStep(toolStep, "unknown"); } catch { /* left open */ }
             }
@@ -427,6 +494,7 @@ export async function runLoopMode(
             toolStep = options.host!.beginStep({ seq: i, kind: "tool", sessionId, toolName: toolCall.name });
             text = capToolResult(preDecision.handleText);
             options.host!.endStep(toolStep, "completed");
+            recordResult(preDecision.ok === false ? "error" : "ok");
             if (preDecision.ok !== false && activePhase && options.prewalk?.afterToolCall?.(toolCall, activePhase, text, true)) {
               pendingSwap = true;
             }
@@ -452,16 +520,19 @@ export async function runLoopMode(
               ok = !/^Error:/i.test(trimmed) && !/(?:^|\n)(?:\[exit code [1-9]\d*\]|\[timed out after \d+s and stopped\]|\[aborted:[^\n]*\])$/.test(trimmed);
             }
             options.host!.endStep(toolStep, "completed");
+            recordResult(ok ? (text.trim() === "" ? "empty" : "ok") : "error");
             if (!inHandoff && activePhase && options.prewalk?.afterToolCall?.(toolCall, activePhase, text, ok)) {
               pendingSwap = true;
             }
           } catch (error) {
             text = `Error: ${error instanceof Error ? error.message : String(error)}`;
+            recordResult("error");
             if (toolStep) {
               try { options.host!.endStep(toolStep, "unknown"); } catch { /* left open */ }
             }
           }
         }
+        if (!inHandoff) degenerate.observe(toolCall.name, text);
         sections.push(`#${toolCall.id} ${toolCall.name} ${toolCall.arguments.slice(0, 300)}\n${text}`);
       }
       toolResults = sections.join("\n\n");
@@ -475,6 +546,13 @@ export async function runLoopMode(
     const signal = parseLoopSignal(output);
     if (signal.type === "loop") remaining = signal.reason;
     options.onTurn?.(i, output, signal);
+
+    // Several consecutive calls across different tools returned nothing: no tool can serve this session, so stop it
+    // now and let the lane try the fallback provider rather than run the whole session out (rfcclub/anima#883).
+    if (!inHandoff && toolCalls.length > 0 && degenerate.degenerate()) {
+      remaining = `the ${EMPTY_TOOL_RESULT_STREAK} most recent tool calls returned empty output`;
+      return finish("tool_fault", i, { reason: "tool_fault", outcome: "completed" });
+    }
 
     if (interrupted) {
       return finish("interrupted", i, { reason: "interrupted", outcome: "completed" });
@@ -496,6 +574,12 @@ export async function runLoopMode(
       const blocker = options.cleanWorkPrompt !== undefined && /^blocked\s*:/i.test(signal.reason)
         ? signal.reason.replace(/^blocked\s*:\s*/i, "").replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 500) || "unspecified blocker"
         : "";
+      // A worker reporting that its tools return nothing is describing a broken model/provider, not a blocked task
+      // (rfcclub/anima#883): the work must reach a fallback session instead of being blocked on its say-so.
+      if (blocker && REPORTED_EMPTY_TOOL_RESULTS.test(blocker)) {
+        remaining = blocker;
+        return finish("tool_fault", i, { reason: "tool_fault", outcome: "completed" });
+      }
       if (blocker) {
         remaining = blocker;
         return finish("blocked", i, { reason: "blocked", outcome: "completed" });
