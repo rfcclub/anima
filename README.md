@@ -321,14 +321,18 @@ Three supported shapes:
 | Tailscale | `ANIMA_BIND=<tailnet ip>` + `ANIMA_API_TOKEN` + the tailnet origins in `ANIMA_UI_ALLOWED_ORIGINS` / `ANIMA_CORE_ALLOWED_ORIGINS`; TLS is the tailnet's |
 | Reverse proxy | bind loopback, forward to it, terminate TLS at the proxy; add the public host to `ANIMA_UI_ALLOWED_ORIGINS` / `ANIMA_CORE_ALLOWED_ORIGINS` and send the bearer token from the proxy or the client |
 
-Only three route groups stay reachable without the token: `GET /health` and
-`GET /api/health` (liveness probes that return no operational data) and
-`POST /webhook/telegram` (which authenticates the caller with Telegram's own
-secret token header). Everything else needs the token. This is the same token
-for the CLI, the desktop wrappers, the eli/bruno/identity runtimes (they read
-`ANIMA_API_TOKEN` for their continuity calls) and any script that calls the
-HTTP API. The Web UI server keeps `/api/*` behind the token; its SPA shell and
-static assets stay public so the login page can load.
+Only these routes stay reachable without the token: `GET /health` and
+`GET /api/health` (liveness probes that return no operational data), the session
+exchange itself — `POST /api/login`, which takes the token and returns the cookie
+described above and is throttled like a wrong bearer token, and
+`POST /api/logout`, which clears it — and `POST /webhook/telegram` (which
+authenticates the caller with Telegram's own secret token header). None of them
+answers operational data. Everything else needs the token or a session cookie.
+This is the same token for the CLI, the desktop wrappers, the
+eli/bruno/identity runtimes (they read `ANIMA_API_TOKEN` for their continuity
+calls) and any script that calls the HTTP API. The Web UI server keeps every
+other `/api/*` route behind the token; its SPA shell and static assets stay
+public so the login page can load.
 
 
 ### Repository-local OpenSpec skills

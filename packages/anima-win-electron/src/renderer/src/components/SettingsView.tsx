@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { normalizeApiUrl, type SettingsStore } from "../lib/settings";
+import { normalizeApiUrl, tokenForSave, type SettingsStore } from "../lib/settings";
 
 interface Props {
   store: SettingsStore;
@@ -17,9 +17,15 @@ export function SettingsView({ store }: Props) {
       setSaved(false);
       return;
     }
+    // Resolve the credential against the origin it was entered for *before*
+    // the URL moves: an unchanged token belongs to the previous server and must
+    // not be rebound to the new one. Null means "write nothing": the new origin
+    // keeps whatever credential it already had.
+    const nextToken = tokenForSave(store, value, token);
     store.setApiUrl(value);
-    store.setApiToken(token);
+    if (nextToken !== null) store.setApiToken(nextToken);
     setValue(store.getApiUrl());
+    setToken(store.getApiToken());
     setError(null);
     setSaved(true);
     setTimeout(() => setSaved(false), 2000);

@@ -90,10 +90,13 @@ warning: the process exits non-zero with an explanatory message. With a token
 configured the core listener is **deny by default**: every route it serves
 (`/api/*`, `/ai/v1/*`, `/internal/continuity/*`, `/dream`, `/reflection/tick`,
 anything else) needs `Authorization: Bearer $ANIMA_API_TOKEN` or the Web UI
-login cookie. Only three exemptions exist: `GET /health` and `GET /api/health`
-(liveness probes that return no operational data) and `POST /webhook/telegram`
-(which authenticates the caller with Telegram's own secret token header). The
-Web UI listener keeps every `/api/*` route behind the token; its SPA shell and
+login cookie. Only these exemptions exist: `GET /health` and `GET /api/health`
+(liveness probes that return no operational data), `POST /api/login` and
+`POST /api/logout` (the session exchange itself, which must be reachable before
+a cookie exists; the login attempt is throttled like a wrong bearer token and
+neither route returns operational data) and `POST /webhook/telegram` (which
+authenticates the caller with Telegram's own secret token header). The Web UI
+listener keeps every other `/api/*` route behind the token; its SPA shell and
 static assets stay public so the login page can load. The token is compared
 through SHA-256 digests with `timingSafeEqual`, so neither its content nor its
 length leaks. Wrong bearer tokens and wrong `POST /api/login` attempts are

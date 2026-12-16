@@ -3,6 +3,7 @@ import {
   DEFAULT_API_URL,
   normalizeApiUrl,
   createSettingsStore,
+  tokenForSave,
 } from "./settings";
 
 describe("normalizeApiUrl", () => {
@@ -169,5 +170,76 @@ describe("credentials are bound to the server origin", () => {
     expect(store.getApiToken()).toBe("");
     store.setApiUrl("http://a.dev:3700/");
     expect(backend.get("anima.apiToken")).toBe("");
+  });
+});
+
+describe("saving the URL and the token together", () => {
+  const memoryBackend = () => {
+    const m = new Map<string, string>();
+    return { get: (k: string) => m.get(k) ?? null, set: (k: string, v: string) => void m.set(k, v) };
+  };
+
+  test("a URL-only edit does not rebind the previous origin's token to the new one", () => {
+    const store = createSettingsStore(memoryBackend());
+    store.setApiUrl("http://a.example:3700");
+    store.setApiToken("token-for-a");
+    // The form mounted while A was current, so its token field still holds A's token.
+    const mounted = store.getApiToken();
+
+    const next = tokenForSave(store, "http://b.example:3700", mounted);
+    // Nothing is written for B: A's credential never reaches the new origin.
+    expect(next).toBeNull();
+    store.setApiUrl("http://b.example:3700");
+    if (next !== null) store.setApiToken(next);
+
+    expect(store.getApiToken()).toBe("");
+    // A keeps its own credential, untouched by the edit.
+    store.setApiUrl("http://a.example:3700");
+    expect(store.getApiToken()).toBe("token-for-a");
+  });
+
+  test("a URL-only edit does not erase a credential the new origin already has", () => {
+    const store = createSettingsStore(memoryBackend());
+    store.setApiUrl("http://a.example:3700");
+    store.setApiToken("token-for-a");
+    store.setApiUrl("http://b.example:3700");
+    store.setApiToken("token-for-b");
+    store.setApiUrl("http://a.example:3700");
+    const mounted = store.getApiToken();
+
+    // Back on A: the URL moves to B again and B's own token must survive.
+    const next = tokenForSave(store, "http://b.example:3700", mounted);
+    store.setApiUrl("http://b.example:3700");
+    if (next !== null) store.setApiToken(next);
+    expect(store.getApiToken()).toBe("token-for-b");
+  });
+
+  test("a token typed for the new origin is kept", () => {
+    const store = createSettingsStore(memoryBackend());
+    store.setApiUrl("http://a.example:3700");
+    store.setApiToken("token-for-a");
+
+    const next = tokenForSave(store, "http://b.example:3700", "token-for-b");
+    store.setApiUrl("http://b.example:3700");
+    if (next !== null) store.setApiToken(next);
+    expect(store.getApiToken()).toBe("token-for-b");
+  });
+
+  test("an unchanged origin keeps the token, so a token-only save still works", () => {
+    const store = createSettingsStore(memoryBackend());
+    store.setApiUrl("http://a.example:3700");
+    store.setApiToken("token-for-a");
+    const mounted = store.getApiToken();
+
+    expect(tokenForSave(store, "http://a.example:3700/", mounted)).toBe(mounted);
+    store.setApiToken(tokenForSave(store, "http://a.example:3700/", mounted) ?? "");
+    expect(store.getApiToken()).toBe("token-for-a");
+  });
+
+  test("an emptied token field clears the current origin's token", () => {
+    const store = createSettingsStore(memoryBackend());
+    store.setApiUrl("http://a.example:3700");
+    store.setApiToken("token-for-a");
+    expect(tokenForSave(store, "http://a.example:3700", "   ")).toBe("");
   });
 });

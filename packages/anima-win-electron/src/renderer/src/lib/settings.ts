@@ -113,6 +113,28 @@ export function createSettingsStore(backend: StorageBackend): SettingsStore {
   };
 }
 
+/**
+ * The token to write when the URL and the token are saved together, or null
+ * when nothing should be written for the new origin.
+ *
+ * A credential is bound to the origin it was entered for, so it must not follow
+ * a URL-only edit to another server: when the URL moves to a different origin
+ * and the entered value is still the previous origin's stored token, that token
+ * is not carried over. Null rather than "" because the new origin may already
+ * have a credential of its own, which a URL-only edit must not erase.
+ *
+ * A different value was typed for the server the URL now points at (the
+ * migration flow), so it is kept.
+ */
+export function tokenForSave(store: SettingsStore, rawUrl: string, typed: string): string | null {
+  const trimmed = typed.trim();
+  if (trimmed === "") return "";
+  const previousOrigin = apiOrigin(store.getApiUrl());
+  const nextOrigin = apiOrigin(rawUrl);
+  if (previousOrigin === null || nextOrigin === null || nextOrigin === previousOrigin) return typed;
+  return trimmed === store.getApiToken().trim() ? null : typed;
+}
+
 export function localStorageBackend(): StorageBackend {
   return {
     get: (k) => {
