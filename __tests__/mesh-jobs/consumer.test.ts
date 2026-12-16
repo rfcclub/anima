@@ -894,3 +894,73 @@ describe("MeshJobConsumer: reviewer code-map impact injection (#278)", () => {
     expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);
   });
 });
+
+describe("MeshJobConsumer: handing a work claim back (#426)", () => {
+  const workJob = () => job({ type: "start-work", target: { repo: "rfcclub/anima", kind: "issue", number: 7 } });
+
+  /** A port that records the release, as the real one can. */
+  class ReleasePort extends FakeJobs {
+    released: string[] = [];
+    releaseError: Error | null = null;
+    async release(id: string) {
+      this.calls.push(`release:${id}`);
+      if (this.releaseError) throw this.releaseError;
+      this.released.push(id);
+      return { ...CLAIM, state: "released" as const };
+    }
+  }
+
+  function workConsumer(jobs: JobsPort, run: (() => Promise<never>) | (() => Promise<{ kind: "release"; reason?: string }>)) {
+    const lines: string[] = [];
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }],
+      github: github(),
+      runTurn: turn().run,
+      heartbeatMs: 60_000,
+      turnTimeoutMs: 600_000,
+      work: { run: run as unknown as WorkJobHandler["run"] },
+      releaseBackoffMs: 30_000,
+      now: () => CLAIM_AT,
+      log: (level, message, fields) => lines.push(`${level} ${message} ${JSON.stringify(fields ?? {})}`),
+    });
+    return { c, lines };
+  }
+
+  test("an error thrown by the handler is never read as an outage: it fails the claim", async () => {
+    // Provoking a connection error after the session (post-session evidence collection) must not release the claim:
+    // releasing it re-runs the whole session, and the author is the only eligible worker (#426 review).
+    const jobs = new ReleasePort(); jobs.jobResult = workJob();
+    const { c, lines } = workConsumer(jobs, async () => { throw new Error("error connecting to api.github.com"); });
+    await c.tick();
+    expect(jobs.released).toEqual([]);
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    expect(lines.some((line) => line.startsWith("error mesh work job failed"))).toBe(true);
+  });
+
+  test("a release the handler asked for is logged with its reason only once the queue confirms it", async () => {
+    const jobs = new ReleasePort(); jobs.jobResult = workJob();
+    const { c, lines } = workConsumer(jobs, async () => ({ kind: "release", reason: "pull request lookup failed" }));
+    await c.tick();
+    expect(jobs.released).toEqual(["claim-1"]);
+    const handedBack = lines.filter((line) => line.includes("mesh job claim handed back"));
+    expect(handedBack).toHaveLength(1);
+    expect(handedBack[0]).toContain("pull request lookup failed");
+  });
+
+  test("a refused release logs the failure and never a completed handback", async () => {
+    const jobs = new ReleasePort(); jobs.jobResult = workJob();
+    jobs.releaseError = new Error("release refused");
+    const { c, lines } = workConsumer(jobs, async () => ({ kind: "release", reason: "pull request lookup failed" }));
+    await c.tick();
+    expect(lines.some((line) => line.startsWith("error mesh job release failed"))).toBe(true);
+    expect(lines.some((line) => line.includes("mesh job claim handed back"))).toBe(false);
+  });
+
+  test("a port without release reports the claim failed and logs no completed handback", async () => {
+    const jobs = new FakeJobs(); jobs.jobResult = workJob();
+    const { c, lines } = workConsumer(jobs, async () => ({ kind: "release" }));
+    await c.tick();
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    expect(lines.some((line) => line.includes("mesh job claim handed back"))).toBe(false);
+  });
+});
