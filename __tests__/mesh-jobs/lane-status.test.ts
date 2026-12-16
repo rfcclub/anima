@@ -335,6 +335,38 @@ describe("the pipeline records the lane with the configured parked label", () =>
   });
 });
 
+describe("the pipeline reads the lane with the dispatcher's own stall window", () => {
+  test("recordLaneStatus forwards reviseStallMs, so its slot count matches the dispatch", async () => {
+    // Eve reproduced this at 80147aba: with a 10-minute configured stall a revision 30 minutes old no longer holds a
+    // slot, but a read on the 2-hour default counts one and reports `idle: false`. The automatic record must pass the
+    // dispatcher's own bound through, or it writes the opposite of what the dispatch sees (rfcclub/anima#801 review).
+    const work = store.createWork({ repo: "rfcclub/anima", issue: 92, approvedDigest: issueDigest12("revising"),
+      config: loadWorkConfig({ author: "finn" }) }).work;
+    store.recordPullRequest(work.workId, { number: 92, head: "c".repeat(40), url: "https://example.test/pull/92" });
+    store.setState(work.workId, "revising");
+    store.appendEvent(work.workId, "revise-dispatched", { head: "c".repeat(40) });
+    const now = () => Date.parse(work.updatedAt) + 30 * 60_000;
+    const gh = async () => JSON.stringify([]);
+    const { recordLaneStatus } = await import("../../src/mesh-jobs/pipeline");
+    const deps = {
+      config: { repos: ["rfcclub/anima"], reviewRepos: [], intervalMs: 300_000, issueLabel: "orca:approved",
+        intentLabel: "orca:intent", notBefore: 0, maxPerPoll: 3, maxIntentPerPoll: 2, maxReviewPerPoll: 3 },
+      work: { author: "finn", authorMeshId: "finn@anima", enqueuer: "finn", base: "master", reviewers: [] } as never,
+      store: store as never,
+      mesh: { enqueue: async () => ({ id: "job-1" }) as never },
+      gh, log: () => {}, now,
+    };
+
+    // The two-hour default counts the stalled revision, so the lane is not idle and no `idle` event is written.
+    await recordLaneStatus({ ...deps } as never);
+    expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(0);
+
+    // The dispatcher's 10-minute window says the revision stalled: no slot is held and the idle stretch is recorded.
+    await recordLaneStatus({ ...deps, reviseStallMs: 10 * 60_000 } as never);
+    expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(1);
+  });
+});
+
 describe("the one-call status read", () => {
   test("one line carries the slots, the blocked works with their raise status and the candidates", async () => {
     blockedWork("no progress in 3 revise rounds", 9);
