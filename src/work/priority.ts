@@ -6,8 +6,14 @@
 
 export const HIGH_PRIORITY_LABEL = "orca:high-priority";
 
-/** Mesh job priority of a labelled item; the queue claims higher values first (start-work -10, review 0). */
+/** Mesh job priority of a labelled item; the queue claims higher values first (see START_WORK_PRIORITY, review 0). */
 export const HIGH_PRIORITY = 100;
+
+/** Mesh job priority of a new work (rfcclub/anima#654): the lowest, so anything already begun is claimed first. */
+export const START_WORK_PRIORITY = -10;
+
+/** A reviewer's own change request comes back before any new pull request, labelled or not. */
+export const REVIEW_CR_PRIORITY = 200;
 
 /**
  * Mesh job priority of a pinned revise job row created by the updated producer: strictly above HIGH_PRIORITY so a

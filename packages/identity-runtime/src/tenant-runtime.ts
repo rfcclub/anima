@@ -37,8 +37,17 @@ export interface TenantMeshRegistrationPort {
   }): void;
 }
 
+/** Optional shared-knowledge filters a direct recall question may carry. */
+export interface TenantDirectRecallFilters {
+  /** Restrict shared-knowledge results to one source kind (a top-level directory). */
+  kind?: string;
+  /** Keep shared-knowledge documents dated on or after this `YYYY-MM-DD` day. */
+  since?: string;
+}
+
 export interface TenantDirectRecallPolicy {
-  recall(query: string): Promise<unknown>;
+  /** The second argument only appears when the question carried a filter, so a plain recall is unchanged. */
+  recall(query: string, filters?: TenantDirectRecallFilters): Promise<unknown>;
 }
 
 /**
@@ -154,6 +163,10 @@ export interface TenantDirectRecallInput {
   /** Same guard as recall/remember: the caller must hold the lease's current projection state. */
   stateHash: string;
   query: string;
+  /** Optional: restrict shared-knowledge results to one source kind (a top-level directory). */
+  kind?: string;
+  /** Optional: keep shared-knowledge documents dated on or after this `YYYY-MM-DD` day. */
+  since?: string;
 }
 
 export interface TenantRoomReadInput extends Omit<TenantDirectRecallInput, "query"> {
@@ -475,12 +488,20 @@ export class TenantIdentityRuntime {
     if (!input.query.trim()) {
       throw new Error("query is required");
     }
-    if (tenant.recallPolicy) return tenant.recallPolicy.recall(input.query);
+    if (tenant.recallPolicy) {
+      const filters = {
+        ...(input.kind ? { kind: input.kind } : {}),
+        ...(input.since ? { since: input.since } : {}),
+      };
+      return tenant.recallPolicy.recall(input.query, Object.keys(filters).length > 0 ? filters : undefined);
+    }
     if (tenant.continuity.directRecall) {
       return tenant.continuity.directRecall({
         grantId: session.grantId,
         stateHash: input.stateHash,
         query: input.query,
+        ...(input.kind ? { kind: input.kind } : {}),
+        ...(input.since ? { since: input.since } : {}),
       });
     }
     throw new Error("tenant direct recall is unavailable");

@@ -60,7 +60,12 @@ export interface OutboxEntry {
   workId: string;
   purpose: "review" | "revise" | "confirm" | "contact" | "owner-notice";
   payload: unknown;
-  status: "pending" | "done";
+  /**
+   * `superseded` is an operation that was never sent and never will be: the head it named moved on, so the pull
+   * request's new head owns the work instead (rfcclub/anima#646). It is not `done`, so a later slide cannot read it
+   * as an enqueue that happened.
+   */
+  status: "pending" | "done" | "superseded";
   attempts: number;
   retryAt: number;
   lastError: string | null;
@@ -319,6 +324,19 @@ function toStop(r: Row): StopRecord {
 
 export type RereviewNoticeKind = "review" | "offer" | "owner";
 
+export interface PrReviewerRecord {
+  meshId: string;
+  replaced: boolean;
+  coveredHead: string | null;
+  offeredHead: string | null;
+  /** True while their change request on this pull request is unanswered by an approval, even if GitHub dismissed it. */
+  heldCr: boolean;
+  /** The head they were last asked about. */
+  askedHead: string | null;
+  /** When they were last seen busy elsewhere, which restarts the handover clock. */
+  waitingSince: number | null;
+}
+
 export interface RereviewJobRecord {
   jobId: string;
   repo: string;
@@ -346,6 +364,9 @@ function toOutbox(r: Row): OutboxEntry {
 
 const RESERVABLE: ReadonlySet<WorkState> = new Set(["queued", "checkpointed", "revising"]);
 
+/** The tool names the store accepts from a provider: anything else is recorded as `unknown`. */
+const KNOWN_TOOLS: ReadonlySet<string> = new Set(["bash", "read", "write", "edit", "publish", "record_plan"]);
+
 /**
  * A block written when a work reached a lane limit; only such a block may be continued.
  *
@@ -366,6 +387,13 @@ export const LEGACY_ALLOWANCE_BLOCK_REASON =
 
 /** A block written when consecutive revise rounds ended without a new pull request head (rfcclub/anima#712). */
 export const NO_PROGRESS_BLOCK_REASON = /^no progress in \d+ revise rounds$/;
+
+/**
+ * The block the reconciler writes when the revision it queued for a head can no longer run (rfcclub/anima#646).
+ * A new head on the pull request is exactly what answers it: the revision it named is history, and the new head
+ * deserves its own review instead of the work waiting for a person.
+ */
+export const REVISION_UNRUNNABLE_BLOCK_REASON = "revision job cannot run; recovery required";
 
 /** Block reason written when a revising work has no job progress within reviseStallMs (rfcclub/anima#781). */
 export const REVISE_STALLED_REASON = "revise job stalled";
@@ -557,6 +585,33 @@ export class WorkStore {
       )
     `);
     this.db.run("CREATE INDEX IF NOT EXISTS idx_rereview_notices_head ON rereview_notices(repo, number, head)");
+    // Who a pull request outside the work loop was given to: they stay with it across heads.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS pr_reviewers (
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        mesh_id TEXT NOT NULL,
+        assigned_at INTEGER NOT NULL,
+        replaced INTEGER NOT NULL DEFAULT 0,
+        covered_head TEXT,
+        offered_head TEXT,
+        PRIMARY KEY (repo, number, mesh_id)
+      )
+    `);
+    const reviewerColumns = (this.db.query("PRAGMA table_info(pr_reviewers)").all() as Array<{ name: string }>).map((c) => c.name);
+    for (const column of ["held_cr INTEGER NOT NULL DEFAULT 0", "asked_head TEXT", "waiting_since INTEGER"]) {
+      if (!reviewerColumns.includes(column.split(" ")[0]!)) this.db.run(`ALTER TABLE pr_reviewers ADD COLUMN ${column}`);
+    }
+    this.db.run("CREATE TABLE IF NOT EXISTS pr_review_queue (mesh_id TEXT PRIMARY KEY, position INTEGER NOT NULL)");
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS pr_review_heads (
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        head TEXT NOT NULL,
+        first_asked_at INTEGER NOT NULL,
+        PRIMARY KEY (repo, number, head)
+      )
+    `);
     // A notice is recorded before it is sent (`delivered_at` null) and marked delivered only once the mesh took it,
     // so a send that failed is retried on a later tick instead of being lost (rfcclub/anima#730).
     const noticeColumns = (this.db.query("PRAGMA table_info(rereview_notices)").all() as Array<{ name: string }>).map((c) => c.name);
@@ -1788,7 +1843,12 @@ export class WorkStore {
       this.latestEventSequence(expected.workId) === eventSeq);
   }
 
-  /** Record a moved head and its review intent only if the observed work is still current. */
+  /**
+   * Record a moved head and its review intent only if the observed work is still current, and retire the review and
+   * revise operations still waiting for an older head of the same pull request in the same transaction
+   * (rfcclub/anima#646). A revision queued for a head nobody has any more can only be refused by its author, and a
+   * review queued for it reviews code that is gone, so neither is left pending behind the new head.
+   */
   recordObservedHead(input: {
     expected: WorkRecord; eventSeq: number; pr: { number: number; head: string; url: string };
     review: { key: string; payload: unknown };
@@ -1798,9 +1858,29 @@ export class WorkStore {
       if (!this.matchesObservation(expected, eventSeq, pr.number)) return false;
       this.recordPullRequest(expected.workId, pr);
       this.setState(expected.workId, "in-review");
+      const retired = this.supersedeOlderHeads(expected.workId, { number: pr.number, head: pr.head });
       this.enqueueOutbox({ ...review, workId: expected.workId, purpose: "review" });
+      if (retired.length > 0) this.writeEvent(expected.workId, "head-jobs-retired", { number: pr.number, head: pr.head, keys: retired });
       return true;
     }).immediate();
+  }
+
+  /**
+   * Close every review and revise operation still pending for another head of the same pull request, and return the
+   * keys that were closed. Only operations that were never handed to Mesh are touched: a dispatched job's own
+   * lifecycle is what settles it.
+   */
+  supersedeOlderHeads(workId: string, pr: { number: number; head: string }): string[] {
+    const head = pr.head.toLowerCase();
+    const retired: string[] = [];
+    for (const entry of this.listOutbox(workId)) {
+      if (entry.status !== "pending" || (entry.purpose !== "review" && entry.purpose !== "revise")) continue;
+      const target = entry.payload as { number?: unknown; head?: unknown } | null;
+      if (target?.number !== pr.number || typeof target.head !== "string" || target.head.toLowerCase() === head) continue;
+      this.supersedeOutbox(entry.key);
+      retired.push(entry.key);
+    }
+    return retired;
   }
 
   /** Settle terminal PR evidence without replacing a newer work decision. */
@@ -1837,10 +1917,18 @@ export class WorkStore {
     this.db.run("UPDATE works SET start_job_id = COALESCE(start_job_id, ?), updated_at = ? WHERE work_id = ?", [jobId, this.stamp(), workId]);
   }
 
-  /** Returns false when an operation with this key already exists (done or pending). */
+  /**
+   * Returns false when an operation with this key already exists and is done or pending. A `superseded` row is the one
+   * exception: it was retired because the head it named moved on, and when that same head comes back the operation is
+   * due again, so the row is re-armed for exactly the operation being enqueued (rfcclub/anima#646). Only that key is
+   * revived, in the same statement, so a concurrent reader never sees a retired row as both closed and pending.
+   */
   enqueueOutbox(entry: { key: string; workId: string; purpose: OutboxEntry["purpose"]; payload: unknown }): boolean {
     const r = this.db.run(
-      "INSERT OR IGNORE INTO work_outbox (key, work_id, purpose, payload_json, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
+      `INSERT INTO work_outbox (key, work_id, purpose, payload_json, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)
+       ON CONFLICT(key) DO UPDATE SET status = 'pending', payload_json = excluded.payload_json,
+         attempts = 0, retry_at = 0, last_error = NULL, done_at = NULL
+       WHERE work_outbox.status = 'superseded'`,
       [entry.key, entry.workId, entry.purpose, JSON.stringify(redact(entry.payload)), this.stamp()],
     );
     return r.changes > 0;
@@ -1904,7 +1992,7 @@ export class WorkStore {
         if (session.endedUnknown || !stop?.trusted || stop.interrupted || stop.cessation !== "proven") return false;
       }
       this.setState(input.workId, input.next,
-        input.next === "blocked" ? "revision job cannot run; recovery required" : undefined);
+        input.next === "blocked" ? REVISION_UNRUNNABLE_BLOCK_REASON : undefined);
       return true;
     }).immediate();
   }
@@ -2041,6 +2129,25 @@ export class WorkStore {
     this.db.run("UPDATE work_outbox SET status = 'done', done_at = ?, last_error = NULL WHERE key = ?", [this.stamp(), key]);
   }
 
+  /** Close an operation that was never sent and never will be, because the head it named moved on (rfcclub/anima#646). */
+  supersedeOutbox(key: string): void {
+    this.db.run("UPDATE work_outbox SET status = 'superseded', done_at = ?, last_error = NULL WHERE key = ? AND status = 'pending'", [this.stamp(), key]);
+  }
+
+  /**
+   * Re-queues a completed outbox row whose operation ended without reaching Mesh (rfcclub/anima#762 review): a row
+   * completed on an earlier silent early return, or one whose enqueue returned before its event was written, is not a
+   * queued operation the work can wait for. Re-queued once, so a row that keeps ending there is left to a person.
+   */
+  reopenOutbox(key: string): boolean {
+    const r = this.db.run(
+      "UPDATE work_outbox SET status = 'pending', done_at = NULL, retry_at = 0, attempts = attempts + 1, last_error = ? " +
+      "WHERE key = ? AND status = 'done' AND attempts = 0",
+      ["re-queued: completed without a dispatch", key],
+    );
+    return r.changes > 0;
+  }
+
   retryOutbox(key: string, retryAtMs: number, error: string): void {
     this.db.run("UPDATE work_outbox SET attempts = attempts + 1, retry_at = ?, last_error = ? WHERE key = ? AND status = 'pending'", [retryAtMs, error.slice(0, 300), key]);
   }
@@ -2058,8 +2165,7 @@ export class WorkStore {
     );
     if (step.kind === "tool") {
       // Never persist a provider-supplied tool name unless it is one of the host's known tools.
-      const tool = step.toolName === "bash" || step.toolName === "read" || step.toolName === "write" ||
-        step.toolName === "edit" || step.toolName === "publish" || step.toolName === "record_plan" ? step.toolName : "unknown";
+      const tool = step.toolName !== undefined && KNOWN_TOOLS.has(step.toolName) ? step.toolName : "unknown";
       this.db.transaction(() => {
         insert();
         this.writeEvent(step.workId, "tool-started", {
@@ -2071,6 +2177,22 @@ export class WorkStore {
       insert();
     }
     return stepId;
+  }
+
+  /**
+   * Records the result of one tool call (rfcclub/anima#883): its outcome and duration, never its arguments or output.
+   * A session whose calls keep returning nothing is then visible from the work store alone.
+   */
+  recordToolResult(input: {
+    workId: string; toolName: string; outcome: "ok" | "error" | "empty"; durationMs: number;
+    stepId?: string; conversationSessionId?: string; workSessionId?: string;
+  }): void {
+    const tool = KNOWN_TOOLS.has(input.toolName) ? input.toolName : "unknown";
+    this.writeEvent(input.workId, "tool-result", {
+      stepId: input.stepId ?? null, conversationSessionId: input.conversationSessionId ?? null,
+      workSessionId: input.workSessionId ?? null,
+      tool, outcome: input.outcome, durationMs: Math.max(0, Math.round(input.durationMs)),
+    });
   }
 
   /** `completed` closes the step for good; `unknown` keeps it open until `resolveSteps`. A finished step never reopens. */
@@ -2138,6 +2260,68 @@ export class WorkStore {
       [key, input.repo.toLowerCase(), input.number, input.head.toLowerCase(), input.login.toLowerCase(), input.kind, this.now()],
     );
     return r.changes > 0;
+  }
+
+  /** Everyone this pull request was ever given to, oldest first. */
+  prReviewers(repo: string, number: number): PrReviewerRecord[] {
+    const rows = this.db.query(
+      `SELECT mesh_id, replaced, covered_head, offered_head, held_cr, asked_head, waiting_since
+         FROM pr_reviewers WHERE repo = ? AND number = ? ORDER BY assigned_at, rowid`,
+    ).all(repo.toLowerCase(), number) as Array<{
+      mesh_id: string; replaced: number; covered_head: string | null; offered_head: string | null;
+      held_cr: number; asked_head: string | null; waiting_since: number | null;
+    }>;
+    return rows.map((row) => ({
+      meshId: row.mesh_id, replaced: row.replaced === 1, coveredHead: row.covered_head, offeredHead: row.offered_head,
+      heldCr: row.held_cr === 1, askedHead: row.asked_head, waitingSince: row.waiting_since,
+    }));
+  }
+
+  addPrReviewer(repo: string, number: number, meshId: string, offeredHead: string | null = null): void {
+    this.db.run(
+      "INSERT OR IGNORE INTO pr_reviewers (repo, number, mesh_id, assigned_at, offered_head) VALUES (?, ?, ?, ?, ?)",
+      [repo.toLowerCase(), number, meshId, this.now(), offeredHead],
+    );
+  }
+
+  /** Someone else was asked in this reviewer's place for this head; `replaced` also drops them from later heads. */
+  coverPrReviewer(repo: string, number: number, meshId: string, head: string, replaced: boolean): void {
+    this.db.run(
+      "UPDATE pr_reviewers SET covered_head = ?, replaced = MAX(replaced, ?) WHERE repo = ? AND number = ? AND mesh_id = ?",
+      [head, replaced ? 1 : 0, repo.toLowerCase(), number, meshId],
+    );
+  }
+
+  /** What the queue learns about one reviewer of one pull request; an omitted field is left as it was. */
+  markPrReviewer(repo: string, number: number, meshId: string, mark: { heldCr?: boolean; askedHead?: string; waitingSince?: number }): void {
+    this.db.run(
+      `UPDATE pr_reviewers SET held_cr = COALESCE(?, held_cr), asked_head = COALESCE(?, asked_head),
+         waiting_since = COALESCE(?, waiting_since) WHERE repo = ? AND number = ? AND mesh_id = ?`,
+      [mark.heldCr === undefined ? null : mark.heldCr ? 1 : 0, mark.askedHead ?? null, mark.waitingSince ?? null,
+        repo.toLowerCase(), number, meshId],
+    );
+  }
+
+  reviewQueue(): Record<string, number> {
+    const rows = this.db.query("SELECT mesh_id, position FROM pr_review_queue").all() as Array<{ mesh_id: string; position: number }>;
+    return Object.fromEntries(rows.map((row) => [row.mesh_id, row.position]));
+  }
+
+  moveReviewerToBack(meshId: string): void {
+    this.db.run(
+      `INSERT INTO pr_review_queue (mesh_id, position) VALUES (?, (SELECT COALESCE(MAX(position), 0) + 1 FROM pr_review_queue))
+         ON CONFLICT(mesh_id) DO UPDATE SET position = excluded.position`,
+      [meshId],
+    );
+  }
+
+  /** When this head was first put to a reviewer; records it on the first call. */
+  prHeadFirstAsked(repo: string, number: number, head: string): number {
+    const key = [repo.toLowerCase(), number, head.toLowerCase()];
+    this.db.run("INSERT OR IGNORE INTO pr_review_heads (repo, number, head, first_asked_at) VALUES (?, ?, ?, ?)", [...key, this.now()]);
+    const row = this.db.query("SELECT first_asked_at FROM pr_review_heads WHERE repo = ? AND number = ? AND head = ?")
+      .get(...key) as { first_asked_at: number };
+    return row.first_asked_at;
   }
 
   /** True once the mesh took this notice, so it is never sent again. */

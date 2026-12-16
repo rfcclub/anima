@@ -3,7 +3,6 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CartridgeRegistry, validateEntry } from "../../src/cartridge/registry";
-import { SkillSession } from "../../src/skills";
 
 export function makeRoots() {
   const base = mkdtempSync(join(tmpdir(), "cart-"));
@@ -172,6 +171,10 @@ test("SC-010 missing skill skipped with warning", async () => {
 });
 
 // ── Agent Skills declared by a cartridge (#670) ────────────────────────────
+//
+// A declared name resolves to a flat `skills/<name>.md` or to an Agent Skills
+// directory `skills/<name>/SKILL.md`. A directory skill is inlined by default and
+// only goes on demand behind a passing eval (see __tests__/skills/on-demand-gate).
 
 export function writeAgentSkill(root: string, name: string, description: string, body: string) {
   const dir = join(root, "skills", name);
@@ -179,61 +182,71 @@ export function writeAgentSkill(root: string, name: string, description: string,
   writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n---\n\n${body}\n`);
 }
 
-test("AS-001 declared agent skill contributes only its name and description", async () => {
-  const roots = makeRoots();
-  writeAgentSkill(roots.projectRoot, "pdf-forms", "Fill PDF form fields.", "SECRET SKILL BODY");
-  writeCartridge(roots.projectRoot, "shared", "ops.md",
-    "type: cartridge\nname: ops\ncategory: operate\nskills:\n  - pdf-forms", "BODY");
-  const registry = new CartridgeRegistry(roots);
-  const entry = (await registry.list("tester")).find((e) => e.name === "ops")!;
-  const expanded = await registry.expand(entry);
-  expect(expanded).toContain("pdf-forms");
-  expect(expanded).toContain("Fill PDF form fields.");
-  expect(expanded).not.toContain("SECRET SKILL BODY");
-});
-
-test("AS-002 activating a declared skill adds the body once", async () => {
+test("AS-001 a declared Agent Skill directory resolves and is inlined by default", async () => {
   const roots = makeRoots();
   writeAgentSkill(roots.projectRoot, "pdf-forms", "Fill PDF form fields.", "FULL SKILL BODY");
   writeCartridge(roots.projectRoot, "shared", "ops.md",
-    "type: cartridge\nname: ops\ncategory: operate\nskills:\n  - pdf-forms", "BODY");
+    "type: cartridge\nname: ops\ncategory: operate\nguides:\n  - pdf-forms", "BODY");
   const registry = new CartridgeRegistry(roots);
   const entry = (await registry.list("tester")).find((e) => e.name === "ops")!;
-  const declared = await registry.declaredSkills(entry);
-  expect(declared.map((s) => s.name)).toEqual(["pdf-forms"]);
-
-  const session = new SkillSession(declared);
-  expect(session.renderCatalog()).toContain("Fill PDF form fields.");
-  expect(session.render()).toBe("");
-
-  expect(session.activate("pdf-forms").activated).toBe(true);
-  expect(session.render()).toContain("FULL SKILL BODY");
-  expect(session.activate("pdf-forms").activated).toBe(false);
-  expect(session.render().match(/FULL SKILL BODY/g)).toHaveLength(1);
+  const expanded = await registry.expand(entry);
+  // Inline is the default: the body is present without any eval.
+  expect(expanded).toContain("FULL SKILL BODY");
+  expect(expanded).toContain("BODY");
 });
 
-test("AS-003 a skill declared by an inactive cartridge is not in the catalog", async () => {
+test("AS-002 an untrusted project root does not load a project directory skill", async () => {
   const roots = makeRoots();
-  writeAgentSkill(roots.projectRoot, "pdf-forms", "Fill PDF form fields.", "PDF BODY");
-  writeAgentSkill(roots.projectRoot, "k8s-deploy", "Roll out a deployment.", "K8S BODY");
-  writeCartridge(roots.projectRoot, "pluggable", "ops.md",
-    "type: cartridge\nname: ops\ncategory: operate\nskills:\n  - pdf-forms", "OPS BODY");
-  writeCartridge(roots.projectRoot, "pluggable", "infra.md",
-    "type: cartridge\nname: infra\ncategory: operate\nskills:\n  - k8s-deploy", "INFRA BODY");
-  const registry = new CartridgeRegistry(roots);
-  const entries = await registry.list("tester");
-  const ops = entries.find((e) => e.name === "ops")!;
-  const infra = entries.find((e) => e.name === "infra")!;
+  writeAgentSkill(roots.projectRoot, "pdf-forms", "Fill PDF form fields.", "PROJECT SKILL BODY");
+  // The same name in the global root, which is the operator's own and always loads.
+  writeAgentSkill(roots.globalRoot, "pdf-forms", "Fill PDF form fields.", "GLOBAL SKILL BODY");
+  writeCartridge(roots.projectRoot, "shared", "ops.md",
+    "type: cartridge\nname: ops\ncategory: operate\nguides:\n  - pdf-forms", "BODY");
 
-  const opsExpanded = await registry.expand(ops);
-  expect(opsExpanded).toContain("pdf-forms");
-  expect(opsExpanded).not.toContain("k8s-deploy");
+  const warnings: string[] = [];
+  const original = console.warn;
+  console.warn = (msg: unknown) => { warnings.push(String(msg)); };
+  let untrusted = "";
+  try {
+    const registry = new CartridgeRegistry({ ...roots, trustedWorkspace: false });
+    const entry = (await registry.list("tester")).find((e) => e.name === "ops")!;
+    untrusted = await registry.expand(entry);
+  } finally {
+    console.warn = original;
+  }
 
-  expect((await registry.declaredSkills(ops)).map((s) => s.name)).toEqual(["pdf-forms"]);
-  expect((await registry.declaredSkills(infra)).map((s) => s.name)).toEqual(["k8s-deploy"]);
+  expect(untrusted).not.toContain("PROJECT SKILL BODY");
+  expect(untrusted).toContain("GLOBAL SKILL BODY");
 });
 
-test("AS-004 a legacy flat guide is still inlined in full", async () => {
+test("AS-003 a trusted project root loads a project directory skill and shadows the global one", async () => {
+  const roots = makeRoots();
+  writeAgentSkill(roots.projectRoot, "pdf-forms", "Fill PDF form fields.", "PROJECT SKILL BODY");
+  writeAgentSkill(roots.globalRoot, "pdf-forms", "Fill PDF form fields.", "GLOBAL SKILL BODY");
+  writeCartridge(roots.projectRoot, "shared", "ops.md",
+    "type: cartridge\nname: ops\ncategory: operate\nguides:\n  - pdf-forms", "BODY");
+  const registry = new CartridgeRegistry({ ...roots, trustedWorkspace: true });
+  const entry = (await registry.list("tester")).find((e) => e.name === "ops")!;
+  const expanded = await registry.expand(entry);
+  expect(expanded).toContain("PROJECT SKILL BODY");
+  expect(expanded).not.toContain("GLOBAL SKILL BODY");
+});
+
+test("AS-004 a project directory skill shadows a colony flat skill of the same name", async () => {
+  const roots = makeRoots();
+  writeAgentSkill(roots.projectRoot, "qa-code", "Review a change.", "PROJECT DIRECTORY SKILL");
+  writeSkill(roots.colonyRoot, "qa-code", "COLONY FLAT SKILL");
+  writeCartridge(roots.projectRoot, "shared", "prog.md",
+    "type: cartridge\nname: prog\ncategory: craft\nguides:\n  - qa-code", "BODY");
+  const registry = new CartridgeRegistry(roots);
+  const entry = (await registry.list("tester")).find((e) => e.name === "prog")!;
+  const expanded = await registry.expand(entry);
+  // Flat-then-directory per root, roots in project -> global -> colony order.
+  expect(expanded).toContain("PROJECT DIRECTORY SKILL");
+  expect(expanded).not.toContain("COLONY FLAT SKILL");
+});
+
+test("AS-005 a legacy flat guide is still inlined in full", async () => {
   const roots = makeRoots();
   writeSkill(roots.projectRoot, "qa-code", "QA CODE SKILL");
   writeCartridge(roots.projectRoot, "shared", "prog.md",
@@ -243,13 +256,12 @@ test("AS-004 a legacy flat guide is still inlined in full", async () => {
   const expanded = await registry.expand(entry);
   expect(expanded).toContain("QA CODE SKILL");
   expect(expanded).toContain("BODY");
-  expect((await registry.declaredSkills(entry)).length).toBe(0);
 });
 
-test("AS-005 a declared skill that cannot be found is skipped with a warning", async () => {
+test("AS-006 a declared skill that cannot be found is skipped with a warning", async () => {
   const roots = makeRoots();
   writeCartridge(roots.projectRoot, "shared", "ops.md",
-    "type: cartridge\nname: ops\ncategory: operate\nskills:\n  - missing-skill", "BODY");
+    "type: cartridge\nname: ops\ncategory: operate\nguides:\n  - missing-skill", "BODY");
   const registry = new CartridgeRegistry(roots);
   const entry = (await registry.list("tester")).find((e) => e.name === "ops")!;
   const warnings: string[] = [];
@@ -258,7 +270,6 @@ test("AS-005 a declared skill that cannot be found is skipped with a warning", a
   let expanded = "";
   try {
     expanded = await registry.expand(entry);
-    expect((await registry.declaredSkills(entry)).length).toBe(0);
   } finally {
     console.warn = original;
   }
@@ -266,18 +277,16 @@ test("AS-005 a declared skill that cannot be found is skipped with a warning", a
   expect(warnings.some((w) => w.includes("ops") && w.includes("missing-skill"))).toBe(true);
 });
 
-test("AS-006 the catalog counts toward the budget and an activated body on top", async () => {
+test("AS-007 a skill whose resource bucket is a plain file does not fail expansion", async () => {
   const roots = makeRoots();
-  writeAgentSkill(roots.projectRoot, "pdf-forms", "Fill PDF form fields.", "y".repeat(4000));
+  writeAgentSkill(roots.projectRoot, "pdf-forms", "Fill PDF form fields.", "FULL SKILL BODY");
+  // `assets` is an ordinary file, not a directory: listing it must degrade to [].
+  writeFileSync(join(roots.projectRoot, "skills", "pdf-forms", "assets"), "not a directory");
   writeCartridge(roots.projectRoot, "shared", "ops.md",
-    "type: cartridge\nname: ops\ncategory: operate\nbudget_tokens: 1000\nskills:\n  - pdf-forms", "BODY");
+    "type: cartridge\nname: ops\ncategory: operate\nguides:\n  - pdf-forms", "BODY");
   const registry = new CartridgeRegistry(roots);
   const entry = (await registry.list("tester")).find((e) => e.name === "ops")!;
-  const catalogOnly = await registry.budgetCheck(entry);
-  const declared = await registry.declaredSkills(entry);
-  const withBody = await registry.budgetCheck(entry, declared);
-  expect(catalogOnly.estimate).toBeGreaterThan(0);
-  expect(catalogOnly.over).toBe(false);
-  expect(withBody.estimate).toBe(catalogOnly.estimate + 1000);
-  expect(withBody.over).toBe(true);
+  const expanded = await registry.expand(entry);
+  expect(expanded).toContain("FULL SKILL BODY");
+  expect(expanded).toContain("BODY");
 });

@@ -475,4 +475,23 @@ describe("scanWorkOrders (#917)", () => {
     expect(res.created.map((o) => o.issue)).toEqual([402]);
     expect(res.skippedLegacy).toBe(1);
   });
+
+  test("an assigned: or claimed: label holds the issue unless it names a configured author", async () => {
+    gh.issues.set("org/anima", [
+      { repo: "org/anima", number: 301, labels: ["orca:approved", "claimed:lumina"] },
+      { repo: "org/anima", number: 302, labels: ["orca:approved", "assigned:finn"] },
+    ]);
+    await scanWorkOrders({
+      queue, github: gh, repos: ["org/anima"],
+      knownAgents: ["finn", "lumina"], labelAgents: ["finn"],
+    });
+    expect(queue.list({ state: "open" }).map((o) => [o.issue, o.assignee])).toEqual([[302, "finn"]]);
+
+    // The wider lane still keeps what one of its agents claimed.
+    const enq = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 303 });
+    queue.claim(enq.order.orderId, "lumina");
+    gh.issues.set("org/anima", [{ repo: "org/anima", number: 303, labels: ["orca:approved"] }]);
+    await scanWorkOrders({ queue, github: gh, repos: ["org/anima"], knownAgents: ["finn", "lumina"], labelAgents: ["finn"] });
+    expect(queue.list({ state: "claimed" }).map((o) => [o.issue, o.assignee])).toEqual([[303, "lumina"]]);
+  });
 });

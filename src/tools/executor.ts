@@ -3,16 +3,28 @@ import { homedir } from "node:os";
 import { promises as dns } from "node:dns";
 import type { ProviderToolCall } from "../providers/interface";
 import { runMeshTool } from "../mesh-a2a/agent-tools";
-import type { AgentMemoryStore } from "../memory/contract";
+import type { AgentMemoryStore, MemoryScope } from "../memory/contract";
+import { isMemoryScope } from "../memory/scope";
 import type { AnimaEntityStore } from "../memory/anima-entity-store";
+import {
+  guardAgentWrites,
+  InvalidMemoryScopeError,
+  lockedScopeFor,
+  lockedScopeOf,
+  MemoryScopeViolationError,
+  ScopedMemoryStore,
+  type ScopeReadable,
+} from "../memory/scoped-store";
 import type { ContextEngine } from "@anima/context-engine";
-import type { ToolPolicy } from "../config/types";
+import { DEFAULT_POLICY_ENFORCE, type ToolPolicy } from "../config/types";
+import { activateSkill, ACTIVATE_TOOL, type SkillCatalog } from "../skills/activation";
 import { checkBroadScan, checkPolicy, checkSecretsPath, type PolicyRule } from "./policy-enforcer";
 import { handleWebChatTool } from "../web-chat/tool";
 import type { WebChatClient } from "../web-chat/client";
 import { currentToolBoundary, sandboxToolCommand, sandboxToolEnvironment } from "../web-chat/tool-boundary";
 import { handleGithubTool } from "./github-app";
 import { redactSecrets } from "../work/publish-secrets";
+import { codeModeCall } from "./code-mode";
 
 const MAX_OUTPUT_CHARS = 110_000;
 /** Default limit for a bash or grep tool call; `ANIMA_TOOL_COMMAND_TIMEOUT_MS` overrides it. */
@@ -60,6 +72,8 @@ export interface ExecuteToolOptions {
   logCommand?: (record: ToolCommandRecord) => void;
   /** Limit for a bash or grep call, after which the command and everything it started are stopped. */
   commandTimeoutMs?: number;
+  /** The skills this turn served as catalog lines; only these can be activated. */
+  skillCatalog?: SkillCatalog;
 }
 
 /** Option, then `ANIMA_TOOL_COMMAND_TIMEOUT_MS`, then the default; only a finite positive value counts. */
@@ -176,7 +190,7 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
     return `Error: policy violation (${secrets.rule}): ${secrets.reason}`;
   }
 
-  const mode = policy?.enforce ?? "warn";
+  const mode = policy?.enforce ?? DEFAULT_POLICY_ENFORCE;
   if (policy && mode !== "off") {
     const decision = checkPolicy({ tool: call.name, args, policy, cwd });
     if (!decision.allowed) {
@@ -195,8 +209,13 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
 
   try {
     switch (call.name) {
+      case ACTIVATE_TOOL:
+        return await activateSkill(opts.skillCatalog, args);
       case "anima_web_chat":
         return await handleWebChatTool(args, opts);
+      case "anima_exec":
+        // Code Mode (rfcclub/anima#70): one bounded program, every step through this same executor.
+        return await codeModeCall(call, opts);
       case "bash":
         return await runBash(String(args.command ?? ""), timeoutMs, cwd);
       case "read":
@@ -622,6 +641,38 @@ function truncate(text: string): string {
 
 // ── Phase 3b: Memory Tool Handlers ───────────────────────────────────────────
 
+/**
+ * The refusal a write to a locked scope must return.
+ *
+ * One predicate for every tool path that does not route through the store's own
+ * write boundary, so the locked set is stated once instead of restated per
+ * handler (#986). The message comes from `MemoryScopeViolationError` so this
+ * refusal and `anima_remember`'s guard cannot drift into two copies of one
+ * invariant.
+ */
+function lockedScopeRefusal(scope: MemoryScope | null): string | undefined {
+  if (!scope) return undefined;
+  return JSON.stringify({ status: "error", message: new MemoryScopeViolationError(scope).message });
+}
+
+/**
+ * The store that actually holds the record for the write guard.
+ *
+ * `handleAnimaMemoryTool` receives whatever the caller passed: a raw backend
+ * (CLI `talk`) or the `ScopedMemoryStore` a cartridge session builds. The guard
+ * needs `getNeuron`, which is not on the contract, so it has to read underneath
+ * the decorator (#986).
+ */
+function recordStore(store: AgentMemoryStore): AnimaEntityStore {
+  const target = store instanceof ScopedMemoryStore ? store.underlying() : store;
+  return target as unknown as AnimaEntityStore;
+}
+
+/** The locked scope one stored record belongs to, or `null` when agents may write it. */
+function lockedRecordScope(target: AnimaEntityStore, id: string): MemoryScope | null {
+  return lockedScopeFor(target as unknown as ScopeReadable, id);
+}
+
 async function handleAnimaMemoryTool(
   toolName: string,
   args: Record<string, unknown>,
@@ -636,27 +687,71 @@ async function handleAnimaMemoryTool(
 
   switch (toolName) {
     case "anima_remember": {
-      const entry = await store.remember({
-        content: String(args.content ?? ""),
-        scope: (args.scope as string | undefined) as never ?? "fact",
-        confidence: typeof args.confidence === "number" ? args.confidence : 0.8,
-        tags: Array.isArray(args.tags) ? args.tags as string[] : [],
-        source: String(args.source ?? "agent-tool"),
-        parentIds: Array.isArray(args.parent_ids) ? args.parent_ids as string[] : undefined,
-        constraints: Array.isArray(args.constraints) ? args.constraints as string[] : undefined,
-      });
-      return JSON.stringify({ id: entry.id, createdAt: entry.createdAt });
+      // Providers that emit explicit nulls for omitted optional args must still
+      // get the default scope, so only an absent/null value falls back to "fact".
+      const scope = args.scope ?? "fact";
+      if (!isMemoryScope(scope)) {
+        return JSON.stringify({ status: "error", message: `unknown memory scope: ${String(scope)}` });
+      }
+      try {
+        // The shared agent-write boundary: an already-guarded store keeps its
+        // cartridge policy, a raw one (CLI `talk`) gets the default policy, so
+        // locked scopes are refused on the tool write path here (the other
+        // mutating `anima_*` handlers are covered separately — see #986).
+        const entry = await guardAgentWrites(store).remember({
+          content: String(args.content ?? ""),
+          scope,
+          confidence: typeof args.confidence === "number" ? args.confidence : 0.8,
+          tags: Array.isArray(args.tags) ? args.tags as string[] : [],
+          source: String(args.source ?? "agent-tool"),
+          parentIds: Array.isArray(args.parent_ids) ? args.parent_ids as string[] : undefined,
+          constraints: Array.isArray(args.constraints) ? args.constraints as string[] : undefined,
+        });
+        return JSON.stringify({ id: entry.id, createdAt: entry.createdAt });
+      } catch (err) {
+        if (err instanceof MemoryScopeViolationError || err instanceof InvalidMemoryScopeError) {
+          return JSON.stringify({ status: "error", message: err.message });
+        }
+        throw err;
+      }
     }
     case "anima_recall": {
+      // A filter that cannot be honoured narrows nothing: reject it instead of
+      // dropping the invalid values (an empty filter array would match everything).
+      let scopes: MemoryScope[] | undefined;
+      // An explicit null is a provider's way of saying "not supplied"; treat it
+      // like an omitted filter rather than rejecting it as a malformed array.
+      if (args.scopes != null) {
+        if (!Array.isArray(args.scopes)) {
+          return JSON.stringify({ status: "error", message: "scopes must be an array of memory scopes" });
+        }
+        const invalid = args.scopes.filter((scope) => !isMemoryScope(scope));
+        if (invalid.length > 0) {
+          return JSON.stringify({ status: "error", message: `unknown memory scope: ${invalid.map(String).join(", ")}` });
+        }
+        scopes = args.scopes as MemoryScope[];
+        // An explicit empty list asks for nothing; it is not an omitted filter.
+        if (scopes.length === 0) return JSON.stringify([]);
+      }
       const entries = await store.recall(String(args.query ?? ""), {
         topK: typeof args.top_k === "number" ? args.top_k : 5,
-        scopes: Array.isArray(args.scopes) ? args.scopes as never[] : undefined,
+        scopes,
         minConfidence: typeof args.min_confidence === "number" ? args.min_confidence : 0,
       });
       return JSON.stringify(entries.map((e) => ({ id: e.id, content: e.content, scope: e.scope, confidence: e.confidence })));
     }
     case "anima_forget": {
-      await store.forget(String(args.id ?? ""));
+      try {
+        // Same write boundary `anima_remember` uses: a raw store gets the
+        // default policy, so a locked record is refused on the deletion path too
+        // and not only on the creation path (#986).
+        await guardAgentWrites(store).forget(String(args.id ?? ""));
+      } catch (err) {
+        if (err instanceof MemoryScopeViolationError) {
+          return JSON.stringify({ status: "error", message: err.message });
+        }
+        throw err;
+      }
       return JSON.stringify({ status: "ok", message: "entry removed (or not found — nothing to remove)" });
     }
     case "anima_bootstrap": {
@@ -671,8 +766,16 @@ async function handleAnimaMemoryTool(
         return JSON.stringify({ status: "error", message: "update not supported by this store" });
       }
       const id = String(args.id ?? "");
-      const existing = entityStore.getNeuron?.(id);
-      if (!existing) return JSON.stringify({ status: "error", message: "entry not found" });
+      // Resolve the record through the backend, not the cast: under a cartridge
+      // the cast points at a `ScopedMemoryStore`, which has no `getNeuron`, so
+      // this guard would read `undefined` and let the write through (#986).
+      const target = recordStore(store);
+      if (!target.getNeuron?.(id)) return JSON.stringify({ status: "error", message: "entry not found" });
+      // `updateNeuron` takes no scope, so the guard cannot live in the store
+      // method: the record's own scope is the only thing that can tell a
+      // writable entry from one the owner wrote (#986).
+      const locked = lockedScopeRefusal(lockedRecordScope(target, id));
+      if (locked) return locked;
       entityStore.updateNeuron(
         id,
         args.content !== undefined ? String(args.content) : undefined,
@@ -700,14 +803,69 @@ async function handleAnimaMemoryTool(
       let parsed: { neurons?: unknown[]; synapses?: unknown[] };
       try { parsed = JSON.parse(String(args.data ?? "")); } catch { return JSON.stringify({ status: "error", message: "invalid JSON" }); }
       const merge = args.merge !== false;
-      const result = entityStore.importAll(parsed.neurons ?? [], parsed.synapses ?? [], merge);
+      const neurons = parsed.neurons ?? [];
+      const target = recordStore(store);
+      // `importAll` writes with INSERT OR REPLACE, so an incoming record can land
+      // in a locked scope two ways: it declares one, or it reuses the id of an
+      // existing locked record and overwrites it from a writable scope. Both are
+      // refusals, and the whole snapshot is refused rather than applied in part
+      // — a half-imported identity layer is worse than an unchanged one (#986).
+      for (const neuron of neurons as Array<Record<string, unknown>>) {
+        // `importAll` reports a non-object entry in its `errors`; the guard must
+        // not turn that report into a throw (#986 review).
+        if (!neuron || typeof neuron !== "object") continue;
+        const id = String(neuron.id ?? "");
+        // Under `merge`, an id that already exists is skipped, so nothing is
+        // written and a locked row carried by an `anima_export` dump never
+        // lands. Refusing there would block a backup restore and close nothing.
+        if (merge && id && target.getNeuron?.(id)) continue;
+        // Resolve the incoming row with `||`, the rule both stores' read paths
+        // use, not `??`: an empty-string scope falls through to `type` when the
+        // record is read back, so `??` would let `{scope: "", type: "identity"}`
+        // past a guard that then reports the record as writable (#986 review).
+        // `type` is checked on its own too — it is a persisted column that
+        // `exportAll` selects on, so a writable scope does not license a locked
+        // type — and so is the metadata marker the egress guard honours.
+        const refusal = lockedScopeRefusal(lockedScopeOf({
+          scope: neuron.scope || neuron.type || "fact",
+          type: neuron.type,
+          metadata: neuron.metadata,
+        }))
+          // This row replaces the record its id names, so that record decides
+          // whether an agent may touch it.
+          ?? lockedScopeRefusal(id ? lockedRecordScope(target, id) : null);
+        if (refusal) return refusal;
+      }
+      const result = entityStore.importAll(neurons, parsed.synapses ?? [], merge);
       return JSON.stringify(result);
     }
     case "anima_invalidate": {
-      if (!entityStore.dryRunInvalidateBySource) return JSON.stringify({ status: "error", message: "invalidate not supported" });
+      // A backend that cannot enumerate the set it would write is refused here
+      // rather than allowed to write unenumerated: without `dryRunInvalidateBySource`
+      // there is no preflight to gate on, so "not supported" is the safe answer,
+      // not a bypass (#986 review, finding 1 — confirmed by probe: the handler
+      // returns `{"status":"error","message":"invalidate not supported"}`).
+      if (!entityStore.dryRunInvalidateBySource || !entityStore.invalidateBySource) {
+        return JSON.stringify({ status: "error", message: "invalidate not supported" });
+      }
       const source = String(args.source ?? "");
+      const ids = entityStore.dryRunInvalidateBySource(source);
+      // Zeroing confidence is a write to every record the source wrote, so a
+      // source that also wrote a locked record cannot be invalidated at all: a
+      // partial invalidation would leave the caller believing the source was
+      // retired while its identity entries survived (#986).
+      //
+      // The preflight and the mutation are both keyed on `source` alone, so the
+      // set guarded here is exactly the set `invalidateBySource` updates.
+      const target = recordStore(store);
+      const lockedId = ids.find((id) => lockedRecordScope(target, id) !== null);
+      if (lockedId) {
+        return JSON.stringify({
+          status: "error",
+          message: `source "${source}" wrote a record in a locked scope; refusing to invalidate the whole source`,
+        });
+      }
       if (!args.confirm) {
-        const ids = entityStore.dryRunInvalidateBySource(source);
         return JSON.stringify({ dry_run: true, affected_ids: ids, count: ids.length });
       }
       const changed = entityStore.invalidateBySource(source);
