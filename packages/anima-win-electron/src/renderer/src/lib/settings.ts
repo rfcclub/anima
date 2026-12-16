@@ -125,13 +125,19 @@ export function createSettingsStore(backend: StorageBackend): SettingsStore {
  *
  * A different value was typed for the server the URL now points at (the
  * migration flow), so it is kept.
+ *
+ * An emptied field means "clear this server's token" only when the origin did
+ * not change; on an origin change it is the new origin's field, and the new
+ * origin's own credential must survive.
  */
 export function tokenForSave(store: SettingsStore, rawUrl: string, typed: string): string | null {
   const trimmed = typed.trim();
-  if (trimmed === "") return "";
   const previousOrigin = apiOrigin(store.getApiUrl());
   const nextOrigin = apiOrigin(rawUrl);
-  if (previousOrigin === null || nextOrigin === null || nextOrigin === previousOrigin) return typed;
+  const originChanged =
+    previousOrigin !== null && nextOrigin !== null && nextOrigin !== previousOrigin;
+  if (trimmed === "") return originChanged ? null : "";
+  if (previousOrigin === null || nextOrigin === null || !originChanged) return typed;
   return trimmed === store.getApiToken().trim() ? null : typed;
 }
 
