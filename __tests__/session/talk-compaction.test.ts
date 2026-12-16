@@ -6,15 +6,14 @@ import { SessionStore, type TurnRecord } from "../../src/memory/session-store";
 import { COMPACTING_TURN_BUDGET, keptTailStart, startCastleCompaction, waitForCastleCompactions } from "../../src/session/castle-compaction";
 import {
   decideTalkCompaction,
-  decideTalkCompactionWithModel,
   estimateReplyTokens,
   talkCompactThreshold,
   talkCompactionPlan,
 } from "../../src/session/talk-compaction";
 import type { Provider, ProviderResponse } from "../../src/providers/interface";
 
-// the talk path's automatic compaction: T = 50% of min(window, 256,000), the arithmetic rule, the optional
-// decision model with its arithmetic fallback, and one castle compaction per crossing with a bounded prompt.
+// the talk path's automatic compaction: T = 50% of min(window, 256,000), the arithmetic rule, and one castle
+// compaction per crossing with a bounded prompt.
 
 let dir: string;
 let store: SessionStore;
@@ -56,7 +55,6 @@ test("the arithmetic rule compacts only when the pre-turn and the predicted post
   const turns = turnsOf(session.id);
   const under = decideTalkCompaction({ turns, incomingMessage: "x".repeat(4 * 500), threshold: 15_000 });
   expect(under.compact).toBe(false);
-  expect(under.source).toBe("arithmetic");
 
   // 16 messages of 1,000 tokens: 16,000 pre-turn, plus 500 for the message and the reply estimate of 1,000.
   append(session.id, 2, 1000, 14);
@@ -75,33 +73,6 @@ test("the reply estimate averages the newest assistant turns and falls back to a
   const session = store.createSession("jade", "ui");
   append(session.id, 4); // two assistant turns of 1,000 tokens
   expect(estimateReplyTokens(turnsOf(session.id))).toBe(1_000);
-});
-
-test("the decision model never writes the summary; its error or timeout leaves the arithmetic answer in place", async () => {
-  const session = store.createSession("jade", "ui");
-  append(session.id, 16);
-  const turns = turnsOf(session.id);
-  const input = { turns, incomingMessage: "x".repeat(4 * 500), threshold: 15_000 };
-
-  const asked: number[] = [];
-  const model = { decide: async (features: { predictedPostTurnTokens: number }) => { asked.push(features.predictedPostTurnTokens); return { probability: 0.9 }; } };
-  const modelled = await decideTalkCompactionWithModel({ ...input, model });
-  expect(asked).toEqual([17_500]);
-  expect(modelled).toMatchObject({ compact: true, source: "model" });
-
-  const declines = await decideTalkCompactionWithModel({ ...input, model: { decide: async () => ({ probability: 0.1 }) } });
-  expect(declines).toMatchObject({ compact: false, source: "model" });
-
-  // Errors, out-of-range answers and timeouts fall back to the arithmetic rule and never throw.
-  const failing = [
-    { decide: async () => { throw new Error("model down"); } },
-    { decide: async () => ({ probability: 4 }) },
-    { decide: () => new Promise<{ probability: number }>((resolve) => setTimeout(() => resolve({ probability: 0.9 }), 200)) },
-  ];
-  for (const candidate of failing) {
-    const decided = await decideTalkCompactionWithModel({ ...input, model: candidate, timeoutMs: 20 });
-    expect(decided).toEqual(decideTalkCompaction(input));
-  }
 });
 
 test("a growing talk session compacts once per crossing and every turn's prompt stays within budget", async () => {
