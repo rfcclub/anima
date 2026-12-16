@@ -715,6 +715,27 @@ describe("a candidate says who can act, from the dispatcher's own bounded-step c
     }
   });
 
+  test("a truncated closing-PR page is unreadable, not an idle lane", async () => {
+    // `issueStillNeedsWork` requires `pageInfo.hasNextPage === false`: a truncated page is an incomplete answer, so the
+    // dispatcher refuses the step. A flag set only in the `catch` would miss this trigger — the reply parses fine, so
+    // the read must keep "unknown" as its initial state rather than starting from "merged" (rfcclub/anima#801 review).
+    const workId = stalled("execution time limit reached", 9);
+    mkdirSync(store.getWork(workId)!.root, { recursive: true });
+    for (const pageInfo of [{ hasNextPage: true }, { hasNextPage: undefined }]) {
+      const gh = async (args: string[]) => {
+        if (args[0] === "api" && args[1] === "graphql") {
+          return JSON.stringify({ data: { repository: { issue: {
+            closedByPullRequestsReferences: { nodes: [{ merged: false }], pageInfo } } } } });
+        }
+        return JSON.stringify(args.includes("orca:approved") ? [issue(9, "body", ["orca:approved"])] : []);
+      };
+      const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
+      // The step stays the owner's, and the read makes no idle claim: nothing was proven about the issue.
+      expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[9, "owner"]]);
+      expect(status.idle).toBe(false);
+    }
+  });
+
   test("the slot count uses the dispatcher's reviseStallMs, not the default", async () => {
     // A revising work whose last progress is older than `work.reviseStallMs` is idle by the dispatcher's own clock, so
     // the read must count the same way or it reports a busy lane the dispatch sees as idle (rfcclub/anima#801 review).
