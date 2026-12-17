@@ -31,13 +31,13 @@ echo codexia: AGENT_IDENTITY_FILE is not set 1>&2
 exit /b 1
 
 :missing
-echo codexia: identity file is missing: %AGENT_IDENTITY_FILE% 1>&2
+echo codexia: identity file is missing: "%AGENT_IDENTITY_FILE%" 1>&2
 exit /b 1
 
 :unreadable
-echo codexia: unreadable identity: %AGENT_IDENTITY_FILE% 1>&2
+echo codexia: unreadable identity: "%AGENT_IDENTITY_FILE%" 1>&2
 exit /b 1
 
 :empty
-echo codexia: identity file is empty: %AGENT_IDENTITY_FILE% 1>&2
+echo codexia: identity file is empty: "%AGENT_IDENTITY_FILE%" 1>&2
 exit /b 1
