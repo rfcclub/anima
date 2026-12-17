@@ -100,9 +100,11 @@ describe("reasonix-patched.cmd (static, any platform)", () => {
   test("it fails closed and passes the identity through REASONIX_APPENDIX_FILE", () => {
     expect(text).toContain("AGENT_NAME");
     expect(text).toContain("AGENT_IDENTITY_FILE");
-    expect((text.match(/exit \/b 1/g) ?? []).length).toBeGreaterThanOrEqual(4);
+    expect((text.match(/exit \/b 1/g) ?? []).length).toBeGreaterThanOrEqual(5);
     expect(text).toContain('set "REASONIX_APPENDIX_FILE=%AGENT_IDENTITY_FILE%"');
-    // Existence alone is not readability: the identity must actually be read before the harness starts.
+    // Existence and readability are separated so a missing file reports missing rather than unreadable.
+    expect(text).toMatch(/if not exist "%AGENT_IDENTITY_FILE%" goto :missing\r\n/);
+    expect(text).toMatch(/:missing\r\necho reasonix-patched: identity file is missing: %AGENT_IDENTITY_FILE% 1>&2\r\nexit \/b 1/);
     expect(text).toMatch(/type "%AGENT_IDENTITY_FILE%" >nul 2>&1\r\nif errorlevel 1 goto :unreadable/);
     expect(text).toContain("exit /b %ERRORLEVEL%");
   });
@@ -212,9 +214,12 @@ describe.skipIf(process.platform !== "win32")("reasonix-patched.cmd (runs on Win
     writeFileSync(empty, "");
     const missing = run({ AGENT_NAME: "lena", AGENT_IDENTITY_FILE: join(dir, "nope.md") });
     expect(missing.result.status).toBe(1);
+    expect(missing.result.stderr).toContain("reasonix-patched: identity file is missing:");
+    expect(missing.result.stderr).not.toContain("unreadable identity");
     expect(existsSync(missing.out)).toBe(false);
     const blank = run({ AGENT_NAME: "lena", AGENT_IDENTITY_FILE: empty });
     expect(blank.result.status).toBe(1);
+    expect(blank.result.stderr).toContain("reasonix-patched: identity file is empty:");
     expect(existsSync(blank.out)).toBe(false);
   });
 });

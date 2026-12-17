@@ -12,7 +12,7 @@ rem The name must be a safe roster name. set | findstr reads it through a pipe, 
 set AGENT_NAME | findstr /r /c:"^AGENT_NAME=[A-Za-z0-9][A-Za-z0-9_-]*$" >nul
 if errorlevel 1 goto :badname
 if "%AGENT_IDENTITY_FILE%"=="" goto :noidentity
-if not exist "%AGENT_IDENTITY_FILE%" goto :unreadable
+if not exist "%AGENT_IDENTITY_FILE%" goto :missing
 type "%AGENT_IDENTITY_FILE%" >nul 2>&1
 if errorlevel 1 goto :unreadable
 for %%I in ("%AGENT_IDENTITY_FILE%") do if %%~zI==0 goto :empty
@@ -31,6 +31,10 @@ exit /b 1
 
 :noidentity
 echo reasonix-patched: AGENT_IDENTITY_FILE is not set 1>&2
+exit /b 1
+
+:missing
+echo reasonix-patched: identity file is missing: %AGENT_IDENTITY_FILE% 1>&2
 exit /b 1
 
 :unreadable
