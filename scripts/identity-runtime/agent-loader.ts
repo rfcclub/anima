@@ -50,7 +50,13 @@ export type LauncherPlatform = "posix" | "win32";
 
 export type LauncherSpec =
   | { kind: "path"; segments: readonly string[]; extensions: readonly string[] }
-  | { kind: "command"; command: string; extensions: readonly string[] };
+  | {
+      kind: "command";
+      command: string;
+      extensions: readonly string[];
+      /** Also looked up in the launch directory, so the launcher shipped in this repository is found. */
+      launchDirSegments?: readonly string[];
+    };
 
 export type PathApi = Pick<typeof nativePath, "join" | "resolve" | "dirname" | "extname">;
 
@@ -70,7 +76,12 @@ export const LAUNCHERS: Record<LauncherPlatform, Record<string, LauncherSpec>> =
     claude: { kind: "path", segments: ["claude", "claudia"], extensions: WIN32_SCRIPT_EXTS },
     codex: { kind: "path", segments: ["codex", "codexia"], extensions: WIN32_SCRIPT_EXTS },
     omp: { kind: "path", segments: ["omp", "omp-agent"], extensions: WIN32_SCRIPT_EXTS },
-    reasonix: { kind: "command", command: "reasonix-patched", extensions: WIN32_COMMAND_EXTS },
+    reasonix: {
+      kind: "command",
+      command: "reasonix-patched",
+      extensions: WIN32_COMMAND_EXTS,
+      launchDirSegments: ["reasonix-patched"],
+    },
     agy: { kind: "path", segments: ["agy", "agyia"], extensions: WIN32_SCRIPT_EXTS },
   },
 };
@@ -286,6 +297,17 @@ export function resolveLauncher(options: ResolveLauncherOptions): string {
 
   const spec = LAUNCHERS[plat][options.harness]!;
   if (spec.kind === "command") {
+    // A launcher shipped in the launch directory wins over PATH, like the other harnesses, so the
+    // repository's own launcher (with its identity checks) is the one that runs on Windows.
+    const launchDirBase = spec.launchDirSegments
+      ? pathApi.join(options.launchDir, ...spec.launchDirSegments)
+      : undefined;
+    if (launchDirBase) {
+      for (const ext of spec.extensions) {
+        const candidate = `${launchDirBase}${ext}`;
+        if (check(candidate, plat)) return candidate;
+      }
+    }
     const sep = plat === "win32" ? ";" : ":";
     const dirs = (options.pathEnv ?? "")
       .split(sep)
@@ -297,7 +319,8 @@ export function resolveLauncher(options: ResolveLauncherOptions): string {
         if (check(candidate, plat)) return candidate;
       }
     }
-    throw new LoaderError(EXIT_USAGE, `agent-loader: launcher not found on PATH: ${spec.command}`);
+    const where = launchDirBase ? `${launchDirBase} or on PATH` : "on PATH";
+    throw new LoaderError(EXIT_USAGE, `agent-loader: launcher not found ${where}: ${spec.command}`);
   }
 
   const base = pathApi.join(options.launchDir, ...spec.segments);

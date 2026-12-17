@@ -1,0 +1,178 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, win32 as win32Path } from "node:path";
+import { EXIT_USAGE, LoaderError, defaultLaunchDir, resolveLauncher } from "./agent-loader.ts";
+
+const LAUNCH_DIR = join(import.meta.dir, "launchers", "win32");
+const REASONIX_CMD = join(LAUNCH_DIR, "reasonix-patched.cmd");
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+function temp(prefix = "launcher-win32-reasonix-"): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+describe("reasonix-patched.cmd (static, any platform)", () => {
+  const text = readFileSync(REASONIX_CMD, "utf8");
+
+  test("it exists and the loader finds it without a PATH hit", () => {
+    expect(existsSync(REASONIX_CMD)).toBe(true);
+
+    const winLaunchDir = defaultLaunchDir("win32", "H:\\home", "D:\\repo", {}, win32Path);
+    const resolved = resolveLauncher({
+      harness: "reasonix",
+      launchDir: winLaunchDir,
+      pathEnv: "",
+      platform: "win32",
+      pathApi: win32Path,
+      accessCheck: (candidate) =>
+        candidate === "D:\\repo\\scripts\\identity-runtime\\launchers\\win32\\reasonix-patched.cmd",
+    });
+    expect(resolved).toBe("D:\\repo\\scripts\\identity-runtime\\launchers\\win32\\reasonix-patched.cmd");
+  });
+
+  test("the shipped launcher wins over a PATH hit and a miss everywhere still exits 64", () => {
+    const launchDir = "D:\\repo\\scripts\\identity-runtime\\launchers\\win32";
+    const shipped = "D:\\repo\\scripts\\identity-runtime\\launchers\\win32\\reasonix-patched.cmd";
+    const onPath = "D:\\tools\\reasonix-patched.exe";
+
+    expect(
+      resolveLauncher({
+        harness: "reasonix",
+        launchDir,
+        pathEnv: "D:\\tools",
+        platform: "win32",
+        pathApi: win32Path,
+        accessCheck: (candidate) => candidate === shipped || candidate === onPath,
+      }),
+    ).toBe(shipped);
+
+    // PATH still resolves when the repository does not ship the file (an installed layout without it).
+    expect(
+      resolveLauncher({
+        harness: "reasonix",
+        launchDir,
+        pathEnv: "D:\\tools",
+        platform: "win32",
+        pathApi: win32Path,
+        accessCheck: (candidate) => candidate === onPath,
+      }),
+    ).toBe(onPath);
+
+    try {
+      resolveLauncher({
+        harness: "reasonix",
+        launchDir,
+        pathEnv: "D:\\tools",
+        platform: "win32",
+        pathApi: win32Path,
+        accessCheck: () => false,
+      });
+      throw new Error("expected resolveLauncher to throw");
+    } catch (error) {
+      expect(error).toBeInstanceOf(LoaderError);
+      expect((error as LoaderError).code).toBe(EXIT_USAGE);
+      expect((error as LoaderError).message).toContain("launcher not found");
+    }
+  });
+
+  test("it uses CRLF line endings so cmd.exe labels resolve", () => {
+    expect(text.includes("\r\n")).toBe(true);
+    expect(/[^\r]\n/.test(text)).toBe(false);
+  });
+
+  test("it fails closed and passes the identity through REASONIX_APPENDIX_FILE", () => {
+    expect(text).toContain("AGENT_NAME");
+    expect(text).toContain("AGENT_IDENTITY_FILE");
+    expect((text.match(/exit \/b 1/g) ?? []).length).toBeGreaterThanOrEqual(4);
+    expect(text).toContain('set "REASONIX_APPENDIX_FILE=%AGENT_IDENTITY_FILE%"');
+    // Existence alone is not readability: the identity must actually be read before the harness starts.
+    expect(text).toMatch(/type "%AGENT_IDENTITY_FILE%" >nul 2>&1\r\nif errorlevel 1 goto :unreadable/);
+    expect(text).toContain("exit /b %ERRORLEVEL%");
+  });
+
+  test("it contains no key, token, endpoint or absolute user path", () => {
+    expect(text).not.toMatch(/(sk-|ghp_|github_pat_|xpl_|tp-|cb_)[A-Za-z0-9]/);
+    expect(text).not.toMatch(/https?:\/\//);
+    expect(text).not.toMatch(/[A-Za-z]:\\Users\\/i);
+    expect(text).not.toMatch(/\/Users\/|\/home\//);
+  });
+});
+
+// cmd.exe is only available on Windows, so the runtime cases run there and skip elsewhere.
+describe.skipIf(process.platform !== "win32")("reasonix-patched.cmd (runs on Windows with a stub harness)", () => {
+  function run(env: Record<string, string | undefined>, args: string[] = []) {
+    const dir = temp();
+    const out = join(dir, "stub-out.txt");
+    const stub = join(dir, "stub-reasonix.cmd");
+    writeFileSync(
+      stub,
+      [
+        "@echo off",
+        'echo name=%AGENT_NAME%> "%STUB_OUT%"',
+        'echo appendix=%REASONIX_APPENDIX_FILE%>> "%STUB_OUT%"',
+        ":loop",
+        'if "%~1"=="" if "%1"=="" goto :done',
+        'echo ARG:[%~1]>> "%STUB_OUT%"',
+        "shift",
+        "goto :loop",
+        ":done",
+        "exit /b 7",
+      ].join("\r\n") + "\r\n",
+    );
+    const base: Record<string, string | undefined> = {
+      ...process.env,
+      REASONIXIA_BIN: stub,
+      STUB_OUT: out,
+      AGENT_NAME: undefined,
+      AGENT_IDENTITY_FILE: undefined,
+      REASONIX_APPENDIX_FILE: undefined,
+    };
+    const result = spawnSync("cmd.exe", ["/d", "/c", REASONIX_CMD, ...args], {
+      env: { ...base, ...env } as NodeJS.ProcessEnv,
+      encoding: "utf8",
+    });
+    return { result, out, dir };
+  }
+
+  test("WHEN the identity is present THEN the stub gets the appendix file, the arguments and the exit code", () => {
+    const dir = temp();
+    const identity = join(dir, "CORE_IDENTITY.md");
+    writeFileSync(identity, "# identity\n");
+    const { result, out } = run({ AGENT_NAME: "lena", AGENT_IDENTITY_FILE: identity }, ["-p", "hello world"]);
+    expect(result.status).toBe(7);
+    const seen = readFileSync(out, "utf8");
+    expect(seen).toContain("name=lena");
+    expect(seen).toContain(`appendix=${identity}`);
+    expect(seen).toContain("ARG:[-p]");
+    expect(seen).toContain("ARG:[hello world]");
+  });
+
+  test("WHEN AGENT_NAME is unset THEN it exits 1 and the harness is not started", () => {
+    const dir = temp();
+    const identity = join(dir, "CORE_IDENTITY.md");
+    writeFileSync(identity, "# identity\n");
+    const { result, out } = run({ AGENT_IDENTITY_FILE: identity });
+    expect(result.status).toBe(1);
+    expect(existsSync(out)).toBe(false);
+  });
+
+  test("WHEN the identity file is missing or empty THEN it exits 1 and the harness is not started", () => {
+    const dir = temp();
+    const empty = join(dir, "empty.md");
+    writeFileSync(empty, "");
+    const missing = run({ AGENT_NAME: "lena", AGENT_IDENTITY_FILE: join(dir, "nope.md") });
+    expect(missing.result.status).toBe(1);
+    expect(existsSync(missing.out)).toBe(false);
+    const blank = run({ AGENT_NAME: "lena", AGENT_IDENTITY_FILE: empty });
+    expect(blank.result.status).toBe(1);
+    expect(existsSync(blank.out)).toBe(false);
+  });
+});
