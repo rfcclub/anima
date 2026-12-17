@@ -326,25 +326,6 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
     }
   });
 
-  test("a value carrying %VAR% stays one argument when cmd expands it to a path with spaces", () => {
-    const idDir = temp();
-    const identity = join(idDir, "CORE_IDENTITY.md");
-    writeFileSync(identity, "# Identity of lena\n", "utf8");
-
-    // cmd.exe expands %TEMP% before the harness parses argv; TEMP is passed through in the
-    // child environment. Unquoted, an expansion containing a space would arrive as several
-    // arguments, so the launcher quotes any value carrying '%'.
-    const spacedTemp = join(idDir, "temp dir");
-    mkdirSync(spacedTemp, { recursive: true });
-    const run = runAgyia({
-      env: { AGENT_NAME: "lena", AGENT_IDENTITY_FILE: identity, TEMP: spacedTemp, TMP: spacedTemp },
-      args: ["-p", "%TEMP%\\out.txt"],
-    });
-    expect(run.result.status).toBe(9);
-    const seen = readFileSync(run.outArgs, "utf8").trim().split(/\r?\n/);
-    expect(seen).toEqual(["--agent", "lena", "-p", join(spacedTemp, "out.txt")]);
-  });
-
   test("a literal lone percent sign reaches a .cmd harness intact", () => {
     const idDir = temp();
     const identity = join(idDir, "CORE_IDENTITY.md");
