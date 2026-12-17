@@ -22,6 +22,7 @@ import { verifiedMeshSender } from "../mesh-a2a/inbox-envelope";
 import type { A2AInboxRequest } from "../continuity/mesh-ingress";
 import { BudgetDecisionRejected, parseBudgetDecision, type BudgetDecisionPolicy } from "./budget-mesh";
 import { ensureWorkOrdersSchema } from "./order-queue";
+import type { ReviewClaimCounts, ReviewClaimReservation } from "../mesh-jobs/review-limits";
 
 export type WorkState = "queued" | "running" | "checkpointed" | "in-review" | "revising" | "accepted" | "blocked";
 
@@ -236,6 +237,16 @@ function redact(value: unknown): unknown {
   return value;
 }
 
+/**
+ * Whether a store call lost the write lock to another connection within `busy_timeout` (rfcclub/anima#823 review).
+ * SQLite reports `SQLITE_BUSY` for a lock it could not take; that is a reason to offer the work again, never a fault
+ * of the call itself, so the caller can hand the claim back instead of failing it.
+ */
+function isSqliteBusy(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^SQLITE_BUSY(?:_|$)/.test(code);
+}
+
 const id = (prefix: string) => prefix + randomBytes(5).toString("hex");
 /** Generates an opaque non-credential correlation ID reusing the store's ID helper. */
 export const createWorkOpaqueId = (prefix: string): string => id(prefix);
@@ -374,6 +385,15 @@ const RESERVABLE: ReadonlySet<WorkState> = new Set(["queued", "checkpointed", "r
 
 /** The tool names the store accepts from a provider: anything else is recorded as `unknown`. */
 const KNOWN_TOOLS: ReadonlySet<string> = new Set(["bash", "read", "write", "edit", "publish", "record_plan"]);
+
+/**
+ * How long an *unposted* review-claim row may stay untouched before it can no longer describe a live claim
+ * (rfcclub/anima#823 review). A claim that was posted (`done`) is never pruned by age: it stops counting only when its
+ * pull request is known to be closed or merged, so a long review of a pull request that is still open can never hand
+ * its slot to somebody else. A lease the worker lost is dropped by the claim path itself; this bound only clears a
+ * `claimed` row a crash left behind.
+ */
+const REVIEW_CLAIM_LEASE_MS = 24 * 3_600_000;
 
 /**
  * A block written when a work reached a lane limit; only such a block may be continued.
@@ -677,6 +697,27 @@ export class WorkStore {
     if (!jobColumns.includes("no_alternate")) this.db.run("ALTER TABLE rereview_jobs ADD COLUMN no_alternate INTEGER NOT NULL DEFAULT 0");
     if (!jobColumns.includes("author_mesh_id")) this.db.run("ALTER TABLE rereview_jobs ADD COLUMN author_mesh_id TEXT");
     if (!jobColumns.includes("author_login")) this.db.run("ALTER TABLE rereview_jobs ADD COLUMN author_login TEXT");
+    // Review load (rfcclub/anima#823): one row per review one pool reviewer holds on a pull request, so the claim
+    // path can count a reviewer's open pull requests and the reviewers on one head from data the store already keeps,
+    // without a GitHub call. A row is written when the review job is claimed, kept after the review is posted (the
+    // reviewer holds that pull request until it closes or merges) and removed when the claim ends without a review.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS review_claims (
+        claim_id TEXT PRIMARY KEY,
+        reviewer_mesh_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        head TEXT NOT NULL,
+        state TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT,
+        lease_expires_at INTEGER
+      )
+    `);
+    const claimColumns = (this.db.query("PRAGMA table_info(review_claims)").all() as Array<{ name: string }>).map((c) => c.name);
+    if (!claimColumns.includes("lease_expires_at")) this.db.run("ALTER TABLE review_claims ADD COLUMN lease_expires_at INTEGER");
+    this.db.run("CREATE INDEX IF NOT EXISTS idx_review_claims_reviewer ON review_claims(reviewer_mesh_id)");
+    this.db.run("CREATE INDEX IF NOT EXISTS idx_review_claims_pr ON review_claims(repo, number, head)");
     // Budget is granted to an agent, not to a work (rfcclub/anima#776).
     this.db.run(`
       CREATE TABLE IF NOT EXISTS agent_budgets (
@@ -2525,4 +2566,152 @@ export class WorkStore {
       detail: JSON.parse(r.detail_json as string),
     }));
   }
+
+  // ---- review claims (rfcclub/anima#823) ------------------------------------
+  // One row per review one pool reviewer holds on a pull request, so the claim path can count load from data the
+  // service already has, never from a GitHub call. A claim row is written when the review job is claimed and kept
+  // after the review is posted (state `done`): the reviewer holds that review until its pull request closes or
+  // merges, which is what frees the slot. A row dropped without a review (a released claim) frees the slot at once.
+
+  /**
+   * Counts the load the other claims hold and records this claim in one transaction (rfcclub/anima#823 review). The
+   * caller decides inside `admit` from those counts: true admits the claim and records it, false refuses it and writes
+   * nothing, so a refused claim never leaves a row behind and the decision can never disagree with the reservation.
+   * The claimed pull request and the claiming reviewer are excluded from both counts, so re-reviewing a pull request a
+   * reviewer already holds adds nothing to either cap.
+   *
+   * The transaction is taken with `BEGIN IMMEDIATE`, so the write lock is held before the counts are read: two claims
+   * on separate connections cannot both read an available slot and then both insert (rfcclub/anima#823 review). The
+   * result is typed, so a caller can tell a refusal from a reservation that failed to be written and never runs a
+   * review without a recorded row.
+   *
+   * A lock this connection could not take within `busy_timeout` is reported as `busy`, not thrown: another writer
+   * holding the store is a reason to offer the job again, never a failed review (rfcclub/anima#823 review).
+   */
+  reserveReviewClaim(input: {
+    claimId: string; reviewerMeshId: string; repo: string; number: number; head: string;
+    /** The queue's own lease expiry for the claim, in epoch ms: the evidence that keeps an unposted row alive. */
+    leaseExpiresAt?: number;
+    admit: (counts: ReviewClaimCounts) => boolean;
+  }): ReviewClaimReservation {
+    const reviewer = input.reviewerMeshId.toLowerCase();
+    const repo = input.repo.toLowerCase();
+    const head = input.head.toLowerCase();
+    try {
+      return this.db.transaction((): ReviewClaimReservation => {
+        this.pruneReviewClaims();
+        // An existing row for this claim is the same reservation: idempotent, and it must not be counted against itself.
+        const existing = this.db.query(
+          "SELECT reviewer_mesh_id, repo, number FROM review_claims WHERE claim_id = ?",
+        ).get(input.claimId) as { reviewer_mesh_id: string; repo: string; number: number } | null;
+        if (existing) {
+          if (existing.reviewer_mesh_id !== reviewer || existing.repo !== repo || existing.number !== input.number) {
+            return { kind: "conflict" };
+          }
+          // The same claim being reserved again is the same live reservation, and this call is itself fresh evidence:
+          // its lease is pushed forward so a retried claim is never pruned from under the worker running it.
+          if (input.leaseExpiresAt !== undefined) {
+            this.db.run(
+              "UPDATE review_claims SET lease_expires_at = ?, updated_at = ? WHERE claim_id = ? AND state = 'claimed'",
+              [input.leaseExpiresAt, this.stamp(), input.claimId],
+            );
+          }
+          return { kind: "existing" };
+        }
+        const otherOpenReviews = (this.db.query(
+          "SELECT COUNT(DISTINCT repo || '#' || number) AS n FROM review_claims WHERE reviewer_mesh_id = ? AND NOT (repo = ? AND number = ?)",
+        ).get(reviewer, repo, input.number) as { n: number }).n;
+        const otherReviewersOnHead = (this.db.query(
+          "SELECT COUNT(DISTINCT reviewer_mesh_id) AS n FROM review_claims WHERE repo = ? AND number = ? AND head = ? AND reviewer_mesh_id <> ?",
+        ).get(repo, input.number, head, reviewer) as { n: number }).n;
+        // Whether this reviewer already holds this very pull request: then this claim adds no open pull request, so no
+        // cap it is not adding to may refuse it — not even one the reviewer is already above (rfcclub/anima#823 review).
+        const holdsTarget = (this.db.query(
+          "SELECT EXISTS(SELECT 1 FROM review_claims WHERE reviewer_mesh_id = ? AND repo = ? AND number = ?) AS held",
+        ).get(reviewer, repo, input.number) as { held: number }).held === 1;
+        if (!input.admit({ otherOpenReviews, otherReviewersOnHead, holdsTarget })) return { kind: "refused" };
+        const written = this.db.run(
+          "INSERT OR IGNORE INTO review_claims (claim_id, reviewer_mesh_id, repo, number, head, state, created_at, updated_at, lease_expires_at) VALUES (?, ?, ?, ?, ?, 'claimed', ?, ?, ?)",
+          [input.claimId, reviewer, repo, input.number, head, this.stamp(), this.stamp(), input.leaseExpiresAt ?? null],
+        );
+        // A row for this claim_id is what the review runs under: without one, the caller must not start the review.
+        return written.changes > 0 ? { kind: "reserved" } : { kind: "conflict" };
+      }).immediate();
+    } catch (error) {
+      // Only a lock this connection could not take within `busy_timeout` is `busy`: nothing was decided or written, so
+      // the caller hands the claim back instead of failing the review. Any other error is a store fault and thrown.
+      if (!isSqliteBusy(error)) throw error;
+      return { kind: "busy" };
+    }
+  }
+
+  /**
+   * Records fresh lease evidence for a claim the queue has just confirmed still live (rfcclub/anima#823 review): the
+   * row's `lease_expires_at` is pushed forward, so an unposted claim is expired only once its lease really stopped
+   * being renewed — never by the wall clock alone.
+   */
+  renewReviewClaim(input: { claimId: string; leaseExpiresAt: number }): void {
+    this.db.run(
+      "UPDATE review_claims SET lease_expires_at = ?, updated_at = ? WHERE claim_id = ? AND state = 'claimed'",
+      [input.leaseExpiresAt, this.stamp(), input.claimId],
+    );
+  }
+
+  /** The review was posted: the pull request stays counted as one the reviewer holds until it closes or merges. */
+  completeReviewClaim(claimId: string): void {
+    this.db.run("UPDATE review_claims SET state = 'done', updated_at = ? WHERE claim_id = ?", [this.stamp(), claimId]);
+  }
+
+  /** The claim ended without a review (released, lost, failed): it never counted and is removed. */
+  dropReviewClaim(claimId: string): void {
+    this.db.run("DELETE FROM review_claims WHERE claim_id = ?", [claimId]);
+  }
+
+  /** A pull request closed or merged: nobody holds a review on it any more, so every slot it held is freed. */
+  finishReviewClaims(input: { repo: string; number: number }): void {
+    this.db.run("DELETE FROM review_claims WHERE repo = ? AND number = ?", [input.repo.toLowerCase(), input.number]);
+  }
+
+  /** Open pull requests one reviewer holds a review or a live claim on right now. */
+  openReviewCountForReviewer(reviewerMeshId: string): number {
+    const row = this.db.query(
+      "SELECT COUNT(DISTINCT repo || '#' || number) AS n FROM review_claims WHERE reviewer_mesh_id = ?",
+    ).get(reviewerMeshId.toLowerCase()) as { n: number };
+    return row.n;
+  }
+
+  /** Reviewers already on one pull request head: a review written on it, or a live claim for it. */
+  reviewersOnHead(input: { repo: string; number: number; head: string }): number {
+    const row = this.db.query(
+      "SELECT COUNT(DISTINCT reviewer_mesh_id) AS n FROM review_claims WHERE repo = ? AND number = ? AND head = ?",
+    ).get(input.repo.toLowerCase(), input.number, input.head.toLowerCase()) as { n: number };
+    return row.n;
+  }
+
+  /** The pull requests of one repository that carry a review-claim row right now. */
+  reviewClaimNumbers(repo: string): number[] {
+    return (this.db.query(
+      "SELECT DISTINCT number FROM review_claims WHERE repo = ? ORDER BY number",
+    ).all(repo.toLowerCase()) as Array<{ number: number }>).map((row) => row.number);
+  }
+
+  /**
+   * Clears only an *unposted* claim whose lease evidence says it is dead (rfcclub/anima#823 review). A `done` row — a
+   * review that was posted — is never pruned here: it stops counting only when its pull request is known closed or
+   * merged, so a long but live review can never have its slot handed to somebody else.
+   *
+   * A `claimed` row is expired on the lease the queue itself confirmed for it: every heartbeat renews
+   * `lease_expires_at`, so a row whose lease has run out is one nobody is holding any more. A row with no lease
+   * evidence at all (written before this evidence existed) falls back to the untouched-for-a-day bound, so a crash
+   * cannot block its reviewer forever. The prune runs inside the reservation transaction, before the counts are read,
+   * so a reviewer whose own stale row is what fills its cap still reaches it.
+   */
+  private pruneReviewClaims(): void {
+    const now = this.now();
+    this.db.run(
+      "DELETE FROM review_claims WHERE state = 'claimed' AND ((lease_expires_at IS NOT NULL AND lease_expires_at < ?) OR (lease_expires_at IS NULL AND updated_at IS NOT NULL AND updated_at < ?))",
+      [now, new Date(now - REVIEW_CLAIM_LEASE_MS).toISOString()],
+    );
+  }
+
 }

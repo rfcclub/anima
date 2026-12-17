@@ -44,13 +44,20 @@ export const SURFACES: Record<string, Surface> = {
   omp: { clientId: "omp", surfaceId: (agent) => `${agent}-omp` },
   reasonix: { clientId: "reasonix", surfaceId: (agent) => `reasonix-${agent}` },
   agy: { clientId: "agy", surfaceId: (agent) => `agy-${agent}` },
+  kiro: { clientId: "kiro", surfaceId: (agent) => `kiro-${agent}` },
 };
 
 export type LauncherPlatform = "posix" | "win32";
 
 export type LauncherSpec =
   | { kind: "path"; segments: readonly string[]; extensions: readonly string[] }
-  | { kind: "command"; command: string; extensions: readonly string[] };
+  | {
+      kind: "command";
+      command: string;
+      extensions: readonly string[];
+      /** Also looked up in the launch directory, so the launcher shipped in this repository is found. */
+      launchDirSegments?: readonly string[];
+    };
 
 export type PathApi = Pick<typeof nativePath, "join" | "resolve" | "dirname" | "extname">;
 
@@ -65,13 +72,20 @@ export const LAUNCHERS: Record<LauncherPlatform, Record<string, LauncherSpec>> =
     omp: { kind: "path", segments: ["omp", "omp-agent"], extensions: [""] },
     reasonix: { kind: "command", command: "reasonix-patched", extensions: [""] },
     agy: { kind: "path", segments: ["agy", "agyia"], extensions: [""] },
+    kiro: { kind: "path", segments: ["kiro", "kiroia"], extensions: [""] },
   },
   win32: {
     claude: { kind: "path", segments: ["claude", "claudia"], extensions: WIN32_SCRIPT_EXTS },
     codex: { kind: "path", segments: ["codex", "codexia"], extensions: WIN32_SCRIPT_EXTS },
     omp: { kind: "path", segments: ["omp", "omp-agent"], extensions: WIN32_SCRIPT_EXTS },
-    reasonix: { kind: "command", command: "reasonix-patched", extensions: WIN32_COMMAND_EXTS },
+    reasonix: {
+      kind: "command",
+      command: "reasonix-patched",
+      extensions: WIN32_COMMAND_EXTS,
+      launchDirSegments: ["reasonix-patched"],
+    },
     agy: { kind: "path", segments: ["agy", "agyia"], extensions: WIN32_SCRIPT_EXTS },
+    kiro: { kind: "path", segments: ["kiro", "kiroia"], extensions: WIN32_SCRIPT_EXTS },
   },
 };
 
@@ -172,6 +186,26 @@ function validateAgentAndHarness(agent: string, harness: string, candidates: str
   return surface;
 }
 
+/**
+ * Directory that holds the per-harness launchers. `AGENT_LOADER_LAUNCH_DIR` always wins. Without
+ * it, the main (POSIX) host keeps its launchers under the home `scripts` directory, and Windows
+ * uses the launchers shipped in this repository.
+ */
+export function defaultLaunchDir(
+  platform: LauncherPlatform | NodeJS.Platform,
+  home: string,
+  repoRoot: string,
+  env: Record<string, string | undefined> = process.env,
+  pathApi?: Pick<typeof nativePath, "join">,
+): string {
+  const override = env.AGENT_LOADER_LAUNCH_DIR;
+  if (override) return override;
+  const plat = launcherPlatform(platform);
+  const api = pathApi ?? (plat === "win32" ? win32Path : posixPath);
+  if (plat === "win32") return api.join(repoRoot, "scripts", "identity-runtime", "launchers", "win32");
+  return api.join(home, "scripts");
+}
+
 export function rosterCandidates(
   repoRoot: string,
   home: string = homedir(),
@@ -266,6 +300,17 @@ export function resolveLauncher(options: ResolveLauncherOptions): string {
 
   const spec = LAUNCHERS[plat][options.harness]!;
   if (spec.kind === "command") {
+    // A launcher shipped in the launch directory wins over PATH, like the other harnesses, so the
+    // repository's own launcher (with its identity checks) is the one that runs on Windows.
+    const launchDirBase = spec.launchDirSegments
+      ? pathApi.join(options.launchDir, ...spec.launchDirSegments)
+      : undefined;
+    if (launchDirBase) {
+      for (const ext of spec.extensions) {
+        const candidate = `${launchDirBase}${ext}`;
+        if (check(candidate, plat)) return candidate;
+      }
+    }
     const sep = plat === "win32" ? ";" : ":";
     const dirs = (options.pathEnv ?? "")
       .split(sep)
@@ -277,7 +322,8 @@ export function resolveLauncher(options: ResolveLauncherOptions): string {
         if (check(candidate, plat)) return candidate;
       }
     }
-    throw new LoaderError(EXIT_USAGE, `agent-loader: launcher not found on PATH: ${spec.command}`);
+    const where = launchDirBase ? `${launchDirBase} or on PATH` : "on PATH";
+    throw new LoaderError(EXIT_USAGE, `agent-loader: launcher not found ${where}: ${spec.command}`);
   }
 
   const base = pathApi.join(options.launchDir, ...spec.segments);
@@ -473,7 +519,7 @@ if (import.meta.main) {
       process.stdout.write(`${path}\n`);
     } else if (subcommand === "launch") {
       const args = parseLaunchArgs(argv);
-      const launchDir = Bun.env.AGENT_LOADER_LAUNCH_DIR || join(home, "scripts");
+      const launchDir = defaultLaunchDir(process.platform, home, repoRoot, Bun.env);
       const code = await launch({
         ...args,
         origin,

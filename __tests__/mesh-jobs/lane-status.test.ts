@@ -335,6 +335,38 @@ describe("the pipeline records the lane with the configured parked label", () =>
   });
 });
 
+describe("the pipeline reads the lane with the dispatcher's own stall window", () => {
+  test("recordLaneStatus forwards reviseStallMs, so its slot count matches the dispatch", async () => {
+    // Eve reproduced this at 80147aba: with a 10-minute configured stall a revision 30 minutes old no longer holds a
+    // slot, but a read on the 2-hour default counts one and reports `idle: false`. The automatic record must pass the
+    // dispatcher's own bound through, or it writes the opposite of what the dispatch sees (rfcclub/anima#801 review).
+    const work = store.createWork({ repo: "rfcclub/anima", issue: 92, approvedDigest: issueDigest12("revising"),
+      config: loadWorkConfig({ author: "finn" }) }).work;
+    store.recordPullRequest(work.workId, { number: 92, head: "c".repeat(40), url: "https://example.test/pull/92" });
+    store.setState(work.workId, "revising");
+    store.appendEvent(work.workId, "revise-dispatched", { head: "c".repeat(40) });
+    const now = () => Date.parse(work.updatedAt) + 30 * 60_000;
+    const gh = async () => JSON.stringify([]);
+    const { recordLaneStatus } = await import("../../src/mesh-jobs/pipeline");
+    const deps = {
+      config: { repos: ["rfcclub/anima"], reviewRepos: [], intervalMs: 300_000, issueLabel: "orca:approved",
+        intentLabel: "orca:intent", notBefore: 0, maxPerPoll: 3, maxIntentPerPoll: 2, maxReviewPerPoll: 3 },
+      work: { author: "finn", authorMeshId: "finn@anima", enqueuer: "finn", base: "master", reviewers: [] } as never,
+      store: store as never,
+      mesh: { enqueue: async () => ({ id: "job-1" }) as never },
+      gh, log: () => {}, now,
+    };
+
+    // The two-hour default counts the stalled revision, so the lane is not idle and no `idle` event is written.
+    await recordLaneStatus({ ...deps } as never);
+    expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(0);
+
+    // The dispatcher's 10-minute window says the revision stalled: no slot is held and the idle stretch is recorded.
+    await recordLaneStatus({ ...deps, reviseStallMs: 10 * 60_000 } as never);
+    expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(1);
+  });
+});
+
 describe("the one-call status read", () => {
   test("one line carries the slots, the blocked works with their raise status and the candidates", async () => {
     blockedWork("no progress in 3 revise rounds", 9);
@@ -636,25 +668,83 @@ describe("a candidate says who can act, from the dispatcher's own bounded-step c
     // (rfcclub/anima#801 review).
     const workId = stalled("execution time limit reached", 7);
     mkdirSync(store.getWork(workId)!.root, { recursive: true });
+    const probeArgs: string[][] = [];
     const mergedGh = async (args: string[]) => {
       if (args[0] === "api" && args[1] === "graphql") {
+        probeArgs.push(args);
         return JSON.stringify({ data: { repository: { issue: {
           closedByPullRequestsReferences: { nodes: [{ merged: true }], pageInfo: { hasNextPage: false } } } } } });
       }
       return JSON.stringify(args.includes("orca:approved") ? [issue(7, "body", ["orca:approved"])] : []);
     };
     const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh: mergedGh, work: pool });
+    // The probe binds its variables the way the dispatcher's own `issueStillNeedsWork` does: `-F` for the typed
+    // `$number:Int!`, `-f` for the strings. `-F` is not "read a file" — only an `@`-prefixed value is a filename — and
+    // `$number` is an `Int!`, so a raw string would be refused by the API and the probe would answer nothing
+    // (rfcclub/anima#801 review).
+    expect(probeArgs[0]![probeArgs[0]!.indexOf("number=7") - 1]).toBe("-F");
     expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
     // Nothing of the lane's own is left, so the lane records its idle state.
     expect(status.idle).toBe(true);
 
-    // An unreadable answer blocks the step too, the same way the dispatcher fails closed.
+    // An unreadable answer blocks the step too, the same way the dispatcher fails closed — but it is not an idle
+    // lane: an unreadable probe proves nothing about the work behind the block, so no idle claim is made and no
+    // `idle` event is written (rfcclub/anima#801 review).
     const unreadableGh = async (args: string[]) => {
       if (args[0] === "api" && args[1] === "graphql") throw new Error("graphql failed");
       return JSON.stringify(args.includes("orca:approved") ? [issue(7, "body", ["orca:approved"])] : []);
     };
+    // The first read already recorded its idle stretch; an unreadable probe must add nothing to it — neither a new
+    // `idle` nor an `idle-end` that would close a stretch nothing proved had ended.
+    const before = store.listLaneEvents().length;
     const closed = await laneStatus({ store, repos: ["rfcclub/anima"], gh: unreadableGh, work: pool });
     expect(closed.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
+    expect(closed.idle).toBe(false);
+    expect(store.listLaneEvents().length).toBe(before);
+  });
+
+  test("a closing-PR node the dispatcher would refuse makes the blocked step the owner's", async () => {
+    // `issueStillNeedsWork` allows only when every node reports `merged === false`; a node whose `merged` is missing
+    // or null is refused there, so the read must refuse it too instead of calling "some node merged" the whole
+    // predicate (rfcclub/anima#801 review).
+    const workId = stalled("execution time limit reached", 8);
+    mkdirSync(store.getWork(workId)!.root, { recursive: true });
+    for (const nodes of [[{}], [{ merged: null }], [null]] as unknown[][]) {
+      const gh = async (args: string[]) => {
+        if (args[0] === "api" && args[1] === "graphql") {
+          return JSON.stringify({ data: { repository: { issue: {
+            closedByPullRequestsReferences: { nodes, pageInfo: { hasNextPage: false } } } } } });
+        }
+        return JSON.stringify(args.includes("orca:approved") ? [issue(8, "body", ["orca:approved"])] : []);
+      };
+      const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
+      expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[8, "owner"]]);
+      expect(status.idle).toBe(false);
+      expect(store.listLaneEvents()).toHaveLength(0);
+    }
+  });
+
+  test("a truncated closing-PR page is unreadable, not an idle lane", async () => {
+    // `issueStillNeedsWork` requires `pageInfo.hasNextPage === false`: a truncated page is an incomplete answer, so the
+    // dispatcher refuses the step. A flag set only in the `catch` would miss this trigger — the reply parses fine, so
+    // the read must keep "unknown" as its initial state rather than starting from "merged" (rfcclub/anima#801 review).
+    const workId = stalled("execution time limit reached", 9);
+    mkdirSync(store.getWork(workId)!.root, { recursive: true });
+    for (const pageInfo of [{ hasNextPage: true }, { hasNextPage: undefined }]) {
+      const gh = async (args: string[]) => {
+        if (args[0] === "api" && args[1] === "graphql") {
+          return JSON.stringify({ data: { repository: { issue: {
+            closedByPullRequestsReferences: { nodes: [{ merged: false }], pageInfo } } } } });
+        }
+        return JSON.stringify(args.includes("orca:approved") ? [issue(9, "body", ["orca:approved"])] : []);
+      };
+      const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
+      // The step stays the owner's, and the read makes no idle claim: nothing was proven about the issue.
+      expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[9, "owner"]]);
+      expect(status.idle).toBe(false);
+      // No idle claim either: an unfinished answer proves nothing about the work behind the block.
+      expect(store.listLaneEvents()).toHaveLength(0);
+    }
   });
 
   test("the slot count uses the dispatcher's reviseStallMs, not the default", async () => {

@@ -43,12 +43,20 @@ function feed(state: { approved: unknown[]; intents: unknown[] }) {
     ? JSON.stringify({ data: { repository: { issue: {
       closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } } } } } })
     : JSON.stringify(args.includes("orca:approved") ? state.approved : state.intents));
-  const gated = async () => JSON.stringify({ data: { repository: { issue: { state: "OPEN", body: approvedBody,
-    labels: { nodes: [{ name: "orca:approved" }], pageInfo: { hasNextPage: false } },
-    closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } } } } } });
+  // The approval gates are answered for the issue being dispatched: `issueStillNeedsWork` compares the body's digest,
+  // so a fixed body would refuse every issue but the one it belongs to (rfcclub/anima#801 review).
+  const gated = async (args: string[]) => {
+    const numberArg = args.find((arg) => arg.startsWith("number="));
+    const number = numberArg === undefined ? NaN : Number(numberArg.slice("number=".length));
+    const matched = (state.approved as Array<{ number?: number; body?: string }>).find((entry) => entry.number === number);
+    return JSON.stringify({ data: { repository: { issue: { state: "OPEN", body: matched?.body ?? approvedBody,
+      labels: { nodes: [{ name: "orca:approved" }], pageInfo: { hasNextPage: false } },
+      closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } } } } } });
+  };
   // The claim-label re-read before the first enqueue is a plain `api` call; the approval gate is the GraphQL one.
   const ghDispatch = async (args: string[]) =>
-    (args[0] === "issue" ? gh(args) : args[0] === "api" && args[1] !== "graphql" ? JSON.stringify(["orca:approved"]) : gated());
+    (args[0] === "issue" ? gh(args) : args[0] === "api" && args[1] !== "graphql"
+      ? JSON.stringify(["orca:approved"]) : gated(args));
   const mesh = {
     async enqueue(input: Record<string, unknown>) {
       enqueued.push(input);
