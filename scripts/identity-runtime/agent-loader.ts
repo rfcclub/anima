@@ -172,6 +172,26 @@ function validateAgentAndHarness(agent: string, harness: string, candidates: str
   return surface;
 }
 
+/**
+ * Directory that holds the per-harness launchers. `AGENT_LOADER_LAUNCH_DIR` always wins. Without
+ * it, the main (POSIX) host keeps its launchers under the home `scripts` directory, and Windows
+ * uses the launchers shipped in this repository.
+ */
+export function defaultLaunchDir(
+  platform: LauncherPlatform | NodeJS.Platform,
+  home: string,
+  repoRoot: string,
+  env: Record<string, string | undefined> = process.env,
+  pathApi?: Pick<typeof nativePath, "join">,
+): string {
+  const override = env.AGENT_LOADER_LAUNCH_DIR;
+  if (override) return override;
+  const plat = launcherPlatform(platform);
+  const api = pathApi ?? (plat === "win32" ? win32Path : posixPath);
+  if (plat === "win32") return api.join(repoRoot, "scripts", "identity-runtime", "launchers", "win32");
+  return api.join(home, "scripts");
+}
+
 export function rosterCandidates(
   repoRoot: string,
   home: string = homedir(),
@@ -473,7 +493,7 @@ if (import.meta.main) {
       process.stdout.write(`${path}\n`);
     } else if (subcommand === "launch") {
       const args = parseLaunchArgs(argv);
-      const launchDir = Bun.env.AGENT_LOADER_LAUNCH_DIR || join(home, "scripts");
+      const launchDir = defaultLaunchDir(process.platform, home, repoRoot, Bun.env);
       const code = await launch({
         ...args,
         origin,
