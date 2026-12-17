@@ -518,7 +518,7 @@ export async function createProductionOrderWorker(input: {
       kiroConfig = kiroCfg.config;
       const publicRepos: string[] = [];
       for (const repo of kiroConfig.repos) {
-        const visibility = await github.repositoryVisibility(repo);
+        const visibility = (await github.repositoryVisibility?.(repo)) ?? "unknown";
         if (visibility === "public") {
           publicRepos.push(repo);
         } else {
