@@ -375,7 +375,7 @@ describe.skipIf(process.platform !== "win32")("codexia.cmd (runs on Windows with
     // Records argv one per line and the identity size, then exits 7 to prove the code passes through.
     writeFileSync(
       stub,
-      `@echo off\r\n:loop\r\nif "%~1"=="" goto :done\r\n(echo %~1) >> "%STUB_OUT%"\r\nshift\r\ngoto :loop\r\n:done\r\necho name=%AGENT_NAME% >> "%STUB_OUT%"\r\nexit /b 7\r\n`,
+      `@echo off\r\n:loop\r\nif "%~1"=="" goto :done\r\n(echo %~1) >> "%STUB_OUT%"\r\nshift\r\ngoto :loop\r\n:done\r\n(echo name=%AGENT_NAME%) >> "%STUB_OUT%"\r\nexit /b 7\r\n`,
     );
     const base: Record<string, string | undefined> = {
       ...process.env,
