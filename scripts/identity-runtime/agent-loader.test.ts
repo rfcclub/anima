@@ -288,8 +288,10 @@ test("parsePrepareArgs fails closed on a missing or flag-shaped flag value", () 
 });
 
 async function runCli(args: string[], env: Record<string, string>) {
-  const proc = Bun.spawn(["bun", join(import.meta.dir, "agent-loader.ts"), ...args], {
-    env: { ...process.env, ...env },
+  // os.homedir() reads USERPROFILE on Windows; mirror HOME so CLI tests stay isolated.
+  const isolatedEnv = env.HOME ? { USERPROFILE: env.HOME, ...env } : env;
+  const proc = Bun.spawn([process.execPath, join(import.meta.dir, "agent-loader.ts"), ...args], {
+    env: { ...process.env, ...isolatedEnv },
     stdout: "pipe",
     stderr: "pipe",
   });
