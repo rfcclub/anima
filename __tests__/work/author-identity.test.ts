@@ -11,28 +11,28 @@ describe("work author identity", () => {
     expect(workAuthorIdentity("erza", apps)).toEqual({ name: "erza-gotako[bot]", email: "338367015+erza-gotako[bot]@users.noreply.github.com" });
   });
 
-  test("never builds <agent>@users.noreply.github.com or <agent>@anima.local", () => {
+  test("unregistered agents use the reserved GitHub noreply domain, not .local", () => {
     for (const agent of ["maria", "2b", "coda", "nobot", "unknown", "A B", "torvalds"]) {
-      expect(workAuthorIdentity(agent, apps).email).toMatch(/@anima\.invalid$/);
-      expect(workAuthorIdentity(agent, apps).email).not.toBe(`${agent.toLowerCase()}@users.noreply.github.com`);
-      expect(workAuthorIdentity(agent, apps).email).not.toBe(`${agent.toLowerCase()}@anima.local`);
+      const email = workAuthorIdentity(agent, apps).email;
+      expect(email).toMatch(/@users\.noreply\.github\.com$/);
+      expect(email).not.toMatch(/@anima\.local$/);
     }
     expect(workAuthorIdentity("erza", apps).email).toMatch(/^\d+\+[a-z0-9-]+\[bot\]@users\.noreply\.github\.com$/);
   });
 
-  test("an App without a bot id and an unregistered agent get a reserved .invalid address", () => {
-    expect(workAuthorIdentity("nobot", apps)).toEqual({ name: "nobot", email: "nobot@anima.invalid" });
-    expect(workAuthorIdentity("2B", apps).email).toBe("2b@anima.invalid");
-    expect(workAuthorIdentity("weird name!", apps).email).toBe("weird-name@anima.invalid");
-    expect(workAuthorIdentity("", apps).email).toBe("agent@anima.invalid");
+  test("an App without a bot id and an unregistered agent get a reserved GitHub noreply address", () => {
+    expect(workAuthorIdentity("nobot", apps)).toEqual({ name: "nobot", email: "nobot@users.noreply.github.com" });
+    expect(workAuthorIdentity("2B", apps).email).toBe("2b@users.noreply.github.com");
+    expect(workAuthorIdentity("weird name!", apps).email).toBe("weird-name@users.noreply.github.com");
+    expect(workAuthorIdentity("", apps).email).toBe("agent@users.noreply.github.com");
   });
 
   test("prototype keys are not agents", () => {
-    expect(workAuthorIdentity("constructor", apps).email).toBe("constructor@anima.invalid");
+    expect(workAuthorIdentity("constructor", apps).email).toBe("constructor@users.noreply.github.com");
   });
 
-  test("an unsafe slug or a non-positive bot id falls back to .invalid", () => {
-    expect(workAuthorIdentity("x", { x: { appId: 1, slug: "bad slug", botId: 5 } }).email).toBe("x@anima.invalid");
-    expect(workAuthorIdentity("x", { x: { appId: 1, slug: "ok", botId: 0 } }).email).toBe("x@anima.invalid");
+  test("an unsafe slug or a non-positive bot id falls back to the noreply address", () => {
+    expect(workAuthorIdentity("x", { x: { appId: 1, slug: "bad slug", botId: 5 } }).email).toBe("x@users.noreply.github.com");
+    expect(workAuthorIdentity("x", { x: { appId: 1, slug: "ok", botId: 0 } }).email).toBe("x@users.noreply.github.com");
   });
 });
