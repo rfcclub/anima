@@ -222,9 +222,12 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
       // The consumer is built after the runtime (it needs the handler), but the reconciler needs the consumer's busy
       // set. The closure is only read on a reconcile tick, long after both exist, so the reference is safe.
       let consumerRef: MeshJobConsumer | null = null;
+      // Read-only git in a work tree, so a bounded no-progress transfer can prove its checkpoint before moving.
+      let readTree: ((tree: string, args: string[]) => string) | undefined;
       try {
-        const { createProductionWorkRuntime, defaultDenyReadRoots } = await import("../work/production");
+        const { createProductionWorkRuntime, defaultDenyReadRoots, gitInTree } = await import("../work/production");
         denyReadRoots = defaultDenyReadRoots();
+        readTree = gitInTree;
         const runtime = await createProductionWorkRuntime({
           config: work, gatewayUrl: config.gatewayUrl, heartbeatMs: config.heartbeatMs, presence, log,
           busyAgents: () => consumerRef?.busyAgents() ?? [],
@@ -315,6 +318,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
             configPath: defaultPipelineConfigPath(), gatewayUrl: config.gatewayUrl, work, presence, log,
             beforeIssueDispatch: reconcile,
             busyReviewers: busyReviewerMeshIds(work, () => consumerRef?.busyAgents() ?? []),
+            ...(readTree ? { readTree } : {}),
             ...issueDispatchOptions(work),
           });
         } catch (error) {
