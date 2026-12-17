@@ -80,6 +80,37 @@ describe("agyia.cmd and agyia.ps1 (static, any platform)", () => {
     expect(ps1Text).toContain("model: inherit");
   });
 
+  test("AGENT_NAME is validated as a tenant id so it cannot break or extend the YAML frontmatter", () => {
+    expect(ps1Text).toContain("$agentName -cnotmatch '^[a-z0-9][a-z0-9-]*\\z'");
+    // The old allow-everything-but-separators check let '#' and newlines through into the YAML.
+    expect(ps1Text).not.toContain("$agentName -match '[/\\\\:]'");
+  });
+
+  test("the agent.md frontmatter closes before the identity body, and a '---' document marker in the body is neutralized", () => {
+    // The closing delimiter is the last frontmatter line and the body is concatenated after it.
+    const append = ps1Text.indexOf("$agentMdContent = $frontmatter + ");
+    const close = ps1Text.lastIndexOf("'---'");
+    expect(append).toBeGreaterThan(-1);
+    expect(close).toBeGreaterThan(-1);
+    expect(append).toBeGreaterThan(close);
+    expect(ps1Text).not.toContain("$identityText + ");
+
+    // A YAML reader that scans past the closing delimiter must not see the identity's own
+    // separators as a second document, so the body is passed through Protect-YamlBody.
+    expect(ps1Text).toContain("Protect-YamlBody $identityText");
+    expect(ps1Text).toContain("function Protect-YamlBody");
+    expect(ps1Text).toContain("'(?m)^(---(?=\\s|$))'");
+  });
+
+  test("a .cmd/.bat harness gets every literal percent doubled for the inner cmd.exe", () => {
+    expect(ps1Text).toContain("$Value.Replace('%', '%%')");
+  });
+
+  test("an already named --agent is not prepended a second time", () => {
+    expect(ps1Text).toContain("-ceq '--agent'");
+    expect(ps1Text).toContain("StartsWith('--agent=')");
+  });
+
   test("neither file contains keys, tokens, URLs, user paths, or macOS-only hooks", () => {
     for (const text of [cmdText, ps1Text]) {
       expect(text).not.toMatch(/(sk-|ghp_|github_pat_|xpl_|tp-|cb_)[A-Za-z0-9]/);
@@ -196,6 +227,40 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
     expect(seenFlags).toEqual(["--agent", "lena", "-p", "hello world", "", "--effort", "high"]);
   });
 
+  test("an explicit --agent argument is passed through once, not duplicated", () => {
+    const idDir = temp();
+    const identity = join(idDir, "CORE_IDENTITY.md");
+    writeFileSync(identity, "# Identity of lena\n", "utf8");
+
+    for (const args of [
+      ["--agent", "other", "-p", "hi"],
+      ["--agent=other", "-p", "hi"],
+    ]) {
+      const run = runAgyia({
+        env: { AGENT_NAME: "lena", AGENT_IDENTITY_FILE: identity },
+        args,
+        stubType: "ps1",
+      });
+      expect(run.result.status).toBe(9);
+      const seen = readFileSync(run.outArgs, "utf8").trim().split(/\r?\n/);
+      expect(seen).toEqual(args);
+    }
+  });
+
+  test("a literal percent sign reaches a .cmd harness intact instead of being expanded by cmd.exe", () => {
+    const idDir = temp();
+    const identity = join(idDir, "CORE_IDENTITY.md");
+    writeFileSync(identity, "# Identity of lena\n", "utf8");
+
+    const run = runAgyia({
+      env: { AGENT_NAME: "lena", AGENT_IDENTITY_FILE: identity },
+      args: ["-p", "100% done", "--percent=%PATH%"],
+    });
+    expect(run.result.status).toBe(9);
+    const seen = readFileSync(run.outArgs, "utf8").trim().split(/\r?\n/);
+    expect(seen).toEqual(["--agent", "lena", "-p", "100% done", "--percent=%PATH%"]);
+  });
+
   test("subcommand passthrough does not prepend --agent when first arg does not start with '-'", () => {
     const idDir = temp();
     const identity = join(idDir, "CORE_IDENTITY.md");
@@ -209,6 +274,31 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
     expect(run.result.status).toBe(9);
     const seen = readFileSync(run.outArgs, "utf8").trim().split(/\r?\n/);
     expect(seen).toEqual(["models", "list"]);
+  });
+
+  test("a --- line inside the identity stays in the body and cannot extend the frontmatter", () => {
+    const idDir = temp();
+    const identity = join(idDir, "CORE_IDENTITY.md");
+    const identityText = "# Identity of lena\n\n---\nname: evil\nmainAgent: false\n";
+    writeFileSync(identity, identityText, "utf8");
+
+    const run = runAgyia({
+      env: { AGENT_NAME: "lena", AGENT_IDENTITY_FILE: identity },
+      stubType: "ps1",
+    });
+    expect(run.result.status).toBe(9);
+
+    const content = readFileSync(
+      join(run.baseDir, "agy-home", ".gemini", "config", "agents", "lena", "agent.md"),
+      "utf8",
+    );
+    expect(content.startsWith("---\nname: lena\n")).toBe(true);
+    // The generated frontmatter closes before the identity body, so the injected document
+    // is body text rather than frontmatter.
+    expect(content).toContain("---\n\n# Identity of lena\n\n ---\nname: evil\nmainAgent: false\n");
+    expect(content.match(/^name: lena$/gm)?.length).toBe(1);
+    expect(content.match(/^mainAgent: true$/gm)?.length).toBe(1);
+    expect(content).not.toContain("\nmainAgent: false");
   });
 
   test("writes agent.md atomically as UTF-8 without BOM and selects work vs anima directory", () => {
@@ -310,6 +400,12 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
       { AGENT_NAME: "../evil", AGENT_IDENTITY_FILE: identity },
       { AGENT_NAME: "a/b", AGENT_IDENTITY_FILE: identity },
       { AGENT_NAME: "a\\b", AGENT_IDENTITY_FILE: identity },
+      // Anything that is not a tenant id would leak into the YAML frontmatter or a path.
+      { AGENT_NAME: "lena: evil", AGENT_IDENTITY_FILE: identity },
+      { AGENT_NAME: "lena # evil", AGENT_IDENTITY_FILE: identity },
+      { AGENT_NAME: "lena\nmore", AGENT_IDENTITY_FILE: identity },
+      { AGENT_NAME: 'na"me', AGENT_IDENTITY_FILE: identity },
+      { AGENT_NAME: "Lena", AGENT_IDENTITY_FILE: identity },
       { AGENT_NAME: "lena" },
       { AGENT_NAME: "lena", AGENT_IDENTITY_FILE: join(idDir, "missing.md") },
       { AGENT_NAME: "lena", AGENT_IDENTITY_FILE: empty },
