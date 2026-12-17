@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -372,6 +373,107 @@ describe("check-consistency.sh", () => {
 
     expect(result.code).toBe(2);
     expect(result.err).toContain("report");
+  });
+
+  test("a missing report directory is created", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    const nested = join(blade, "reports/2026/05/report.md");
+
+    const result = run({ REPORT_FILE: nested });
+
+    expect(result.code).toBe(0);
+    expect(result.err).toBe("");
+    expect(readFileSync(nested, "utf-8")).toContain("Mismatches: 0");
+  });
+
+  test("a report destination that is an existing directory is an input error", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    const destination = join(blade, "reports");
+    mkdirSync(destination, { recursive: true });
+
+    const result = run({ REPORT_FILE: destination });
+
+    expect(result.code).toBe(2);
+    expect(result.err).toContain("directory");
+    // "mv -f" onto a directory moves the file *inside* it and returns 0, so the
+    // run would print a report path that holds no report. Nothing may be left
+    // behind inside the destination instead.
+    expect(readdirSync(destination)).toEqual([]);
+  });
+
+  test("a report destination symlinked to a directory is an input error", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    const target = join(root, "real-reports");
+    mkdirSync(target, { recursive: true });
+    const link = join(blade, "link-reports");
+    symlinkSync(target, link);
+
+    const result = run({ REPORT_FILE: link });
+
+    expect(result.code).toBe(2);
+    expect(result.err).toContain("directory");
+    expect(readdirSync(target)).toEqual([]);
+  });
+
+  test("a failing run with a directory destination leaves nothing inside it", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    const destination = join(blade, "reports");
+    mkdirSync(destination, { recursive: true });
+
+    // die() clears the previous report; clear_report() must not rename the
+    // empty temp file into the destination directory either.
+    const result = run({ REPORT_FILE: destination, MEMORY_FILE: join(root, "missing.md") });
+
+    expect(result.code).toBe(2);
+    expect(readdirSync(destination)).toEqual([]);
+  });
+
+  test("a clean run writes a writable report inside a read-only directory", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    const dir = join(blade, "readonly");
+    mkdirSync(dir, { recursive: true });
+    const destination = join(dir, "report.md");
+    writeFileSync(destination, "stale\n", "utf-8");
+
+    chmodSync(dir, 0o555);
+    try {
+      const result = run({ REPORT_FILE: destination });
+
+      // The directory forbids creating an entry, so the temp-and-rename cannot
+      // work; the file itself is writable, so truncating in place still does.
+      expect(result.code).toBe(0);
+      expect(result.err).toBe("");
+      expect(readFileSync(destination, "utf-8")).toContain("Mismatches: 0");
+    } finally {
+      chmodSync(dir, 0o755);
+    }
+  });
+
+  test("a failing run clears a writable report inside a read-only directory", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    const dir = join(blade, "readonly");
+    mkdirSync(dir, { recursive: true });
+    const destination = join(dir, "report.md");
+    expect(run({ REPORT_FILE: destination }).code).toBe(0);
+    expect(readFileSync(destination, "utf-8")).toContain("No mismatches");
+
+    chmodSync(dir, 0o555);
+    try {
+      const result = run({ REPORT_FILE: destination, MEMORY_FILE: join(root, "missing.md") });
+
+      expect(result.code).toBe(2);
+      // The rename needs a writable directory; the truncation fallback does not,
+      // so the stale clean verdict must not survive the nonzero exit.
+      expect(readFileSync(destination, "utf-8")).toBe("");
+    } finally {
+      chmodSync(dir, 0o755);
+    }
   });
 
   test("a memory path with a .. component behind a missing directory is rejected before the report truncation", () => {

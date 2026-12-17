@@ -43,8 +43,11 @@
 #
 # Exit codes: 0 clean, 1 mismatches found, 2 input error.
 # The report is overwritten on every run. A run that fails after the alias
-# guards have passed leaves an empty report rather than the previous run's
-# verdict, so a nonzero exit never leaves a stale "No mismatches" behind.
+# guards have passed empties the report rather than leaving the previous run's
+# verdict, so a nonzero exit does not leave a stale "No mismatches" behind. That
+# clear is best effort: if the report file is read-only and its directory is
+# read-only too, neither a rename nor a truncation is possible and the old
+# verdict remains.
 
 set -euo pipefail
 
@@ -72,11 +75,24 @@ report_guarded=0
 # which is after report_canon has been resolved.
 clear_report() {
   local dir tmp
+  # A destination that is a directory cannot hold a report, so there is no
+  # verdict to clear; renaming onto it would move the empty file inside it and
+  # leave the stale verdict in place. The write path dies on this shape.
+  [[ ! -d "$report_canon" ]] || return 0
   dir="$(dirname "$report_canon")"
-  [[ -d "$dir" && -w "$dir" ]] || return 0
-  tmp="$dir/.check-consistency-clear.$$"
-  if : > "$tmp" 2>/dev/null; then
-    mv -f "$tmp" "$report_canon" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+  if [[ -d "$dir" && -w "$dir" ]]; then
+    tmp="$dir/.check-consistency-clear.$$"
+    if : > "$tmp" 2>/dev/null; then
+      mv -f "$tmp" "$report_canon" 2>/dev/null && return 0
+      rm -f "$tmp" 2>/dev/null || true
+    fi
+  fi
+  # The directory is missing or read-only, so the temp-and-rename cannot work.
+  # Truncating the report file in place still clears a stale verdict whenever
+  # the file itself is writable: a read-only directory forbids creating or
+  # renaming entries, not writing the bytes of an existing file.
+  if [[ -f "$report_canon" ]]; then
+    : > "$report_canon" 2>/dev/null || true
   fi
   return 0
 }
@@ -216,6 +232,14 @@ fi
 report_guarded=1
 report_dir="$(dirname "$report_canon")"
 
+# A destination that is an existing directory (or a symlink to one) cannot hold
+# a report, and neither can a file be created at that path: renaming a temp file
+# onto a directory moves it *inside* the directory and succeeds, so the run
+# would print a report path that holds no report. Fail before writing anything;
+# clear_report() skips this shape too, so no temp file is left inside it.
+[[ ! -d "$report_canon" ]] ||
+  die "REPORT_FILE must not be a directory: $REPORT_FILE"
+
 # Input errors use exit 2. Check readability, not just existence: a file that
 # exists but cannot be opened must not be mistaken for a mismatch run (exit 1).
 # This runs after the alias guards so a failed input check cannot leave a stale
@@ -331,18 +355,7 @@ for file in ${residue_files[@]+"${residue_files[@]}"}; do
 done
 unset MEM_MATCH_LINES MEM_MATCH_TEXTS line body topic residue mem_text
 
-mkdir -p "$report_dir" || die "cannot create report directory: $report_dir"
-
-# Write to a temporary file beside the report and rename it into place, so a
-# failed write never leaves a half-written report and a report left read-only by
-# a previous run is replaced rather than being an unwritable destination. The
-# rename is the last step: either the complete report appears or the previous
-# one is cleared, never a partial body. The destination is the canonical path so
-# a symlinked report keeps its link and the target receives the content.
-report_tmp="$report_dir/.check-consistency-report.$$"
-trap 'rm -f "$report_tmp" 2>/dev/null || true' EXIT
-
-{
+report_body() {
   echo "# SCENT consistency report"
   echo
   echo "- Generated: $(date -u +"%Y-%m-%dT%H:%M:%SZ")"
@@ -356,9 +369,35 @@ trap 'rm -f "$report_tmp" 2>/dev/null || true' EXIT
   else
     printf '%s\n' "${details[@]}"
   fi
-} > "$report_tmp" || die "cannot write report: $REPORT_FILE"
-mv -f "$report_tmp" "$report_canon" || die "cannot write report: $REPORT_FILE"
-trap - EXIT
+}
+
+[[ -d "$report_dir" ]] || mkdir -p "$report_dir" ||
+  die "cannot create report directory: $report_dir"
+
+if [[ -w "$report_dir" ]]; then
+  # Write to a temporary file beside the report and rename it into place, so a
+  # failed write never leaves a half-written report and a report left read-only
+  # by a previous run is replaced rather than being an unwritable destination.
+  # The rename is the last step: either the complete report appears or the
+  # previous one is cleared, never a partial body. The destination is the
+  # canonical path so a symlinked report keeps its link and the target receives
+  # the content.
+  report_tmp="$report_dir/.check-consistency-report.$$"
+  trap 'rm -f "$report_tmp" 2>/dev/null || true' EXIT
+
+  report_body > "$report_tmp" || die "cannot write report: $REPORT_FILE"
+  mv -f "$report_tmp" "$report_canon" || die "cannot write report: $REPORT_FILE"
+  trap - EXIT
+  # An existing directory was rejected above, so the rename can only have landed
+  # on the report path itself; check anyway, so a destination that turned into a
+  # directory underneath us cannot be reported as success.
+  [[ -f "$report_canon" ]] || die "cannot write report: $REPORT_FILE"
+else
+  # A read-only directory cannot hold a new entry, so the temp-and-rename is
+  # impossible; truncating the report file in place still writes it whenever the
+  # file itself is writable, which is the configuration a plain ">" supported.
+  report_body > "$report_canon" || die "cannot write report: $REPORT_FILE"
+fi
 
 echo "Mismatches: $mismatch_count — report: $REPORT_FILE"
 [[ "$mismatch_count" -eq 0 ]] || exit 1
