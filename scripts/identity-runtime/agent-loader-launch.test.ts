@@ -271,6 +271,25 @@ describe("parseLaunchArgs", () => {
     });
   });
 
+  test("rejects a flag-shaped positional where agent or harness belongs", () => {
+    for (const argv of [
+      ["launch", "--agent", "claude"],
+      ["launch", "--harness", "claude", "---model"],
+      ["launch", "--force", "--agent", "claude"],
+    ]) {
+      let thrown: unknown;
+      try {
+        parseLaunchArgs(argv);
+      } catch (error) {
+        thrown = error;
+      }
+      expect({ argv, error: thrown }).toEqual({
+        argv,
+        error: expect.objectContaining({ code: EXIT_USAGE }),
+      });
+    }
+  });
+
   test("rejects bad subcommand or fewer than two positional args with EXIT_USAGE", () => {
     for (const argv of [[], ["prepare", "lena", "claude"], ["launch"], ["launch", "lena"], ["launch", "--force", "lena"]]) {
       try {
