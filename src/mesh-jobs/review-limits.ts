@@ -32,7 +32,10 @@ export interface ReviewClaimFacts {
   poolReviewer: boolean;
   /** Other open pull requests this reviewer holds a review on: the one being claimed never counts against itself. */
   otherOpenReviews: number;
-  /** Whether this reviewer already holds this very pull request: a re-review of it is never refused by the open cap. */
+  /**
+   * Whether this reviewer already holds this very pull request: a re-review of it adds neither an open pull request
+   * nor a reviewer, so neither cap refuses it.
+   */
   holdsTarget?: boolean;
   /** Other pool reviewers already on the claimed head: this reviewer never counts against itself. */
   otherReviewersOnHead: number;
@@ -61,7 +64,9 @@ export function reviewClaimRefusal(facts: ReviewClaimFacts): ReviewClaimRefusal 
     };
   }
   const perPr = limits.maxReviewersPerPr;
-  if (perPr !== undefined && facts.otherReviewersOnHead >= perPr) {
+  // The same goes for the head cap: a reviewer that already holds this pull request is re-reviewing it, not becoming
+  // one of its reviewers, so a cap it is not adding to never refuses the re-review (rfcclub/anima#823 review).
+  if (perPr !== undefined && facts.holdsTarget !== true && facts.otherReviewersOnHead >= perPr) {
     return {
       limit: "reviewers-per-pr",
       reason: `this pull request already has ${facts.otherReviewersOnHead} other pool reviewers; the limit is ${perPr}`,

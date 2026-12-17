@@ -1606,13 +1606,25 @@ describe("pull request review dispatch", () => {
     expect(finished).toEqual([]);
   });
 
-  test("assignee mode never sweeps claims: its list is filtered, not the open set (rfcclub/anima#823)", async () => {
+  /**
+   * rfcclub/anima#823 review: assignee mode's list is filtered by `--assignee`, so a claimed pull request missing from
+   * it has not necessarily closed. Closing a claim there needs a per-claim state read instead; an open one keeps its
+   * slot, and a closed one frees it — otherwise a `done` row outside the work loop would lock its reviewer forever.
+   */
+  const assigneeDispatch = (stateOf: (number: number) => "open" | "closed") => async (args: string[]): Promise<string> => {
+    if (args[0] !== "api") return JSON.stringify([pr(230)]);
+    // Only the claimed pull requests the filtered list does not prove open are read.
+    const number = Number(args[1]!.split("/").pop());
+    return JSON.stringify({ number, state: stateOf(number), draft: false, created_at: "2026-11-01T20:30:00Z" });
+  };
+  const assigneeConfig: PipelineConfig = {
+    ...CONFIG, dispatchMode: "assignee", laneAssignee: "lane-bot", allowedAssigners: ["owner-user"],
+  };
+
+  test("assignee mode keeps the claim of an open pull request its filtered list does not show (rfcclub/anima#823)", async () => {
     const finished: Array<{ repo: string; number: number }> = [];
     await dispatchPrReviews({
-      config: {
-        ...CONFIG, dispatchMode: "assignee", laneAssignee: "lane-bot", allowedAssigners: ["owner-user"],
-      },
-      work: WORK,
+      config: assigneeConfig, work: WORK,
       store: {
         listWorks: () => [],
         reviewClaimNumbers: () => [230, 231],
@@ -1620,10 +1632,79 @@ describe("pull request review dispatch", () => {
       },
       mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
       // The poll returns only what is assigned to the lane: 231 is open but unassigned, not closed.
-      gh: async () => JSON.stringify([pr(230)]),
+      gh: assigneeDispatch(() => "open"),
       log: () => {},
     });
     expect(finished).toEqual([]);
+  });
+
+  test("assignee mode frees the claim of a closed pull request, which nothing else would release (rfcclub/anima#823)", async () => {
+    const finished: Array<{ repo: string; number: number }> = [];
+    const read: number[] = [];
+    await dispatchPrReviews({
+      config: assigneeConfig, work: WORK,
+      store: {
+        listWorks: () => [],
+        reviewClaimNumbers: () => [230, 231, 232],
+        finishReviewClaims: (input) => { finished.push(input); },
+      },
+      mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+      gh: async (args: string[]) => {
+        if (args[0] !== "api") return JSON.stringify([pr(230)]);
+        // The per-claim state read is the pull itself; the review list of the dispatched pull request answers empty.
+        const pull = /\/pulls\/(\d+)$/.exec(args[1]!);
+        if (!pull) return "";
+        const number = Number(pull[1]);
+        read.push(number);
+        return JSON.stringify({ number, state: number === 232 ? "closed" : "open" });
+      },
+      log: () => {},
+    });
+    // 230 is proven open by the list; the other two are read, and only the closed one frees its reviewer.
+    expect(read).toEqual([231, 232]);
+    expect(finished).toEqual([{ repo: "rfcclub/anima", number: 232 }]);
+  });
+
+  test("assignee mode frees nothing when a claimed pull request cannot be read (rfcclub/anima#823)", async () => {
+    const finished: Array<{ repo: string; number: number }> = [];
+    const lines: string[] = [];
+    await dispatchPrReviews({
+      config: assigneeConfig, work: WORK,
+      store: {
+        listWorks: () => [],
+        reviewClaimNumbers: () => [231],
+        finishReviewClaims: (input) => { finished.push(input); },
+      },
+      mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+      gh: async (args: string[]) => {
+        if (args[0] !== "api") return JSON.stringify([pr(230)]);
+        throw new Error("gh api failed");
+      },
+      log: (level, message) => lines.push(`${level} ${message}`),
+    });
+    // Fail closed: an unreadable state is not evidence of closure, so the slot is kept and the failure is logged.
+    expect(finished).toEqual([]);
+    expect(lines.some((line) => line.includes("could not read a claimed pull request"))).toBe(true);
+  });
+
+  test("assignee mode reads a bounded number of claimed pull requests per poll (rfcclub/anima#823)", async () => {
+    const read: number[] = [];
+    const claims = Array.from({ length: 25 }, (_, i) => 300 + i);
+    await dispatchPrReviews({
+      config: assigneeConfig, work: WORK,
+      store: { listWorks: () => [], reviewClaimNumbers: () => claims, finishReviewClaims: () => {} },
+      mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+      gh: async (args: string[]) => {
+        if (args[0] !== "api") return JSON.stringify([pr(230)]);
+        const pull = /\/pulls\/(\d+)$/.exec(args[1]!);
+        if (!pull) return "";
+        read.push(Number(pull[1]));
+        return JSON.stringify({ number: 0, state: "open" });
+      },
+      log: () => {},
+    });
+    // One poll never becomes a scan of every claim; the rest are read on later polls, in the store's stable order.
+    expect(read).toEqual(claims.slice(0, 10));
   });
 
   test("honors the cutoff and the per-poll cap", async () => {

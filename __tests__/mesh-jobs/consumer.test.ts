@@ -759,6 +759,38 @@ describe("MeshJobConsumer: a written review is posted (#725)", () => {
     // Nothing was posted, so the claim never counted and its slot is free without waiting for the pull request.
     expect(dropped).toEqual(["claim-1"]);
   });
+
+  /**
+   * rfcclub/anima#823 review: the bookkeeping writes go to a second store connection, so they can hit `SQLITE_BUSY`.
+   * A busy store must never turn a posted review into `failed`, and must never lose the report the queue needs.
+   */
+  test("a busy store on the terminal claim write still reports the review that was posted", async () => {
+    const jobs = new FakeJobs();
+    const world = postingGitHub();
+    const t = textTurn("Reviewer: jade\nAPPROVE\nNo findings");
+    const busy = () => { throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }); };
+    const { c, lines } = consumerWith(jobs, world.gh, t as unknown as FakeTurn, {
+      postReview: world.postReview,
+      reviewLoad: { reserve: () => null, renew: () => {}, complete: busy, drop: busy },
+    });
+    await c.tick();
+    // The review is on GitHub: the report says so, and the busy row is left for the lease prune.
+    expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);
+    expect(lines.some((line) => line.includes("review claim bookkeeping failed"))).toBe(true);
+  });
+
+  test("a busy store while dropping a failed claim never suppresses the failed report", async () => {
+    const jobs = new FakeJobs();
+    const world = postingGitHub();
+    const t = turn(async () => { throw new Error("cli exited 1"); });
+    const busy = () => { throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }); };
+    const { c } = consumerWith(jobs, world.gh, t, {
+      reviewLoad: { reserve: () => null, renew: () => {}, complete: busy, drop: busy },
+    });
+    await c.tick();
+    // The report still reaches the queue: a busy store frees the row later, it does not swallow the outcome.
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+  });
 });
 
 describe("parseReviewText", () => {

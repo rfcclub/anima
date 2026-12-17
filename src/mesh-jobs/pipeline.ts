@@ -1220,6 +1220,13 @@ const REREVIEW_POLL_BACKOFF_BASE_MS = 60_000;
 const POLL_LIMIT = 100;
 
 /**
+ * How many claimed pull requests one assignee-mode poll reads one by one for their state (rfcclub/anima#823): the
+ * filtered list is not the open set, so closure has to be read per pull request, and the reads are bounded so one
+ * poll never becomes a scan. Claims beyond the bound are read on the following polls, in the store's stable order.
+ */
+const ASSIGNEE_CLAIM_READS = 10;
+
+/**
  * One poll for open pull requests outside the work loop whose head moved on: a reviewer with a standing review
  * (approval or change request) on an earlier head is told once that the new head needs one (rfcclub/anima#730).
  * Duck-typed PRs, drafts, closed pull requests and lane pull requests produce nothing. The notice is recorded in
@@ -1410,6 +1417,28 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
       const open = new Set(listed.map((entry) => entry?.number).filter((n): n is number => Number.isInteger(n)));
       for (const number of deps.store.reviewClaimNumbers?.(repo) ?? []) {
         if (!open.has(number)) deps.store.finishReviewClaims?.({ repo, number });
+      }
+    } else if (assigneeMode && deps.store.reviewClaimNumbers && deps.store.finishReviewClaims) {
+      // In assignee mode the list is filtered by `--assignee`, so a missing pull request has not necessarily closed.
+      // A posted claim (`done`) has no other release outside the work loop — the reconciler's `settle` only sees
+      // works, and this poll is by design about pull requests without one — so a closed one would hold its
+      // reviewer's slot forever. Each claimed pull request the list does not already prove open is read for its
+      // state instead: only when claims exist, and bounded so one poll never becomes a scan of every pull request
+      // (rfcclub/anima#823 review). An unreadable one frees nothing (fail closed).
+      const open = new Set(listed.map((entry) => entry?.number).filter((n): n is number => Number.isInteger(n)));
+      const claimed = deps.store.reviewClaimNumbers(repo).filter((number) => !open.has(number));
+      if (claimed.length > ASSIGNEE_CLAIM_READS) {
+        log("info", "PR review dispatch reads a bounded number of claimed pull requests", {
+          repo, claimed: claimed.length, read: ASSIGNEE_CLAIM_READS,
+        });
+      }
+      for (const number of claimed.slice(0, ASSIGNEE_CLAIM_READS)) {
+        try {
+          const pull = await github.pullRequest(repo, number);
+          if (pull.state !== "open") deps.store.finishReviewClaims({ repo, number });
+        } catch (error) {
+          log("error", "PR review dispatch could not read a claimed pull request", { repo, pr: number, error: errorText(error) });
+        }
       }
     }
     for (const pr of prs) polled.push({ repo, pr });

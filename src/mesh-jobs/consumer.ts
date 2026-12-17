@@ -419,9 +419,12 @@ export class MeshJobConsumer {
         return false;
       }
       report = outcome;
-      if (job.type === "review" && this.options.reviewLoad) {
-        if (report.outcome === "done") this.options.reviewLoad.complete({ claimId: claim.id });
-        else this.options.reviewLoad.drop({ claimId: claim.id });
+      if (job.type === "review") {
+        if (report.outcome === "done") {
+          this.bookkeeping(worker.agent, claim.id, "complete", () => this.options.reviewLoad?.complete({ claimId: claim.id }));
+        } else {
+          this.bookkeeping(worker.agent, claim.id, "drop", () => this.options.reviewLoad?.drop({ claimId: claim.id }));
+        }
       }
     } catch (error) {
       if (error instanceof LeaseLostError) {
@@ -431,7 +434,9 @@ export class MeshJobConsumer {
       this.log("error", "mesh job failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
       report = { outcome: "failed" };
       // A review that threw posted nothing: its slot is free at once rather than waiting for the pull request to close.
-      if (job.type === "review") this.options.reviewLoad?.drop({ claimId: claim.id });
+      if (job.type === "review") {
+        this.bookkeeping(worker.agent, claim.id, "drop", () => this.options.reviewLoad?.drop({ claimId: claim.id }));
+      }
     }
     try {
       await worker.jobs.report(claim.id, report);
@@ -471,6 +476,20 @@ export class MeshJobConsumer {
     } catch (error) {
       this.log("error", "mesh job report failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
       return false;
+    }
+  }
+
+  /**
+   * Records the review claim's bookkeeping without ever letting it suppress the report (rfcclub/anima#823 review).
+   * The store is a second connection beside the work lane's, so a write here can hit `SQLITE_BUSY`: a busy store is
+   * a reason to leave the row for the lease prune, never to fail a review that was already posted or to lose the
+   * report the queue needs. The failure is logged and the caller goes on.
+   */
+  private bookkeeping(agent: string, claimId: string, what: "complete" | "drop", write: () => void): void {
+    try {
+      write();
+    } catch (error) {
+      this.log("error", "mesh job review claim bookkeeping failed", { agent, claimId, what, error: errorText(error) });
     }
   }
 
