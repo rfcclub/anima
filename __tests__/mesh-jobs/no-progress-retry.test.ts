@@ -276,6 +276,43 @@ describe("the retry dispatch is durable and independently keyed", () => {
     expect(store.listEvents(workId).filter((event) => event.kind === "no-progress-retry")).toHaveLength(0);
   });
 
+  test("a claim taken since the poll stops the retry, like the dispatcher's own re-read of the issue", async () => {
+    // The poll's labels are a snapshot. A `claimed:<agent>` label taken since, or a pull request that already closed
+    // the issue, is refused by the re-read the dispatcher makes before any replacement enqueue; the retry branch is
+    // such an enqueue, so it must not enqueue a session the read would have to report as the owner's
+    // (rfcclub/anima#801 review).
+    const { workId, head, number } = stalled();
+    const enqueued: Array<Record<string, unknown>> = [];
+    const mesh = { async enqueue(input: Record<string, unknown>) { enqueued.push(input);
+      return { id: "job-retry", state: "queued", createdAt: 1_000 } as never; } };
+    // The snapshot still shows the plain approval; the re-read carries the foreign claim.
+    const claimedGh = async (args: string[]) =>
+      (args[0] === "issue" ? JSON.stringify([{ number, title: `issue ${number}`, body, createdAt: "2026-11-01T00:00:00Z",
+        labels: [{ name: "orca:approved" }] }])
+        : args[0] === "api" && args[1] !== "graphql" ? JSON.stringify(["orca:approved"])
+        : JSON.stringify({ data: { repository: { issue: { state: "OPEN", body,
+          labels: { nodes: [{ name: "orca:approved" }, { name: "claimed:cleo" }], pageInfo: { hasNextPage: false } },
+          closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } } } } } }));
+    await dispatchApprovedIssues({ config: CONFIG, work: workConfig, store, mesh, gh: claimedGh, log: () => {},
+      now: () => 1_000, readTree: atCheckpoint(head) } as never);
+    expect(enqueued).toHaveLength(0);
+    expect(store.getWork(workId)).toMatchObject({ state: "blocked", author: "worker" });
+    expect(store.listEvents(workId).filter((event) => event.kind.startsWith("no-progress-retry"))).toHaveLength(0);
+
+    // The same holds for a merged pull request that already closed the issue: the issue no longer needs work.
+    const closedGh = async (args: string[]) =>
+      (args[0] === "issue" ? JSON.stringify([{ number, title: `issue ${number}`, body, createdAt: "2026-11-01T00:00:00Z",
+        labels: [{ name: "orca:approved" }] }])
+        : args[0] === "api" && args[1] !== "graphql" ? JSON.stringify(["orca:approved"])
+        : JSON.stringify({ data: { repository: { issue: { state: "OPEN", body,
+          labels: { nodes: [{ name: "orca:approved" }], pageInfo: { hasNextPage: false } },
+          closedByPullRequestsReferences: { nodes: [{ merged: true }], pageInfo: { hasNextPage: false } } } } } }));
+    await dispatchApprovedIssues({ config: CONFIG, work: workConfig, store, mesh, gh: closedGh, log: () => {},
+      now: () => 1_000, readTree: atCheckpoint(head) } as never);
+    expect(enqueued).toHaveLength(0);
+    expect(store.getWork(workId)).toMatchObject({ state: "blocked", author: "worker" });
+  });
+
   test("a block from an older approval is not retried; the fresh approval is dispatched instead", async () => {
     // The work is blocked for the previous body: the issue has since been edited and approved again.
     const { workId } = stalled();
