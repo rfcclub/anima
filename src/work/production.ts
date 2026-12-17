@@ -52,14 +52,21 @@ import { spawnRun } from "./publish-tests";
 import { publishCommittedWork, type PublishFallbackInput } from "./publish-fallback";
 import { meshRereviewNotify } from "./rereview-notify";
 import { buildWorkRuntime, reviewFeedback, type WorkRuntime } from "./runtime";
-import { WorkStore } from "./store";
+import { WorkStore, createWorkOpaqueId } from "./store";
 import { readRecoveryTreeGit, readTreeGit } from "./workspace";
 import { buildWorkOrder } from "./work-order";
 import { handoffFileName, readHandoffNote } from "./handoff-note";
 import { createProviderErrorLog, defaultProviderErrorLogPath } from "./provider-error-log";
 import { createWorkProvider, providerErrorText } from "./provider-fallback";
-import { LANE_PROVIDERS_ENV, parseLaneProviders, unknownLaneProvider } from "./lane-providers";
-import type { BudgetEvidence, StopRecord, WorkRecord } from "./store";
+import {
+  LANE_PROVIDERS_ENV,
+  filterKnownLaneProviders,
+  parseKiroSlotConfig,
+  parseLaneProviders,
+  type KiroSlotConfig,
+} from "./lane-providers";
+import { buildKiroOrderPrompt, createKiroAdapter } from "./adapter-kiro";
+import type { BudgetEvidence, SessionRecord, StopRecord, WorkRecord } from "./store";
 
 export interface ProductionWorkInput {
   config: MeshJobsWorkConfig;
@@ -490,10 +497,40 @@ export async function createProductionOrderWorker(input: {
     log("error", "order lane providers ignored; using the work config provider", { env: LANE_PROVIDERS_ENV, error: parsedLanes.error });
   }
   let lanes = parsedLanes && "lanes" in parsedLanes ? parsedLanes.lanes : undefined;
-  const unknown = lanes ? await unknownLaneProvider(lanes, (cfg) => createProviderForType(cfg as never)) : null;
-  if (unknown) {
-    log("error", "order lane providers ignored; using the work config provider", { env: LANE_PROVIDERS_ENV, error: `unknown provider "${unknown}"` });
-    lanes = undefined;
+  if (lanes) {
+    const filtered = await filterKnownLaneProviders(lanes, (cfg) => createProviderForType(cfg as never));
+    if (filtered.unknown.length > 0) {
+      log("error", "order lane skipped unknown provider entries; keeping valid slots", {
+        env: LANE_PROVIDERS_ENV,
+        unknown: filtered.unknown.join(","),
+      });
+    }
+    lanes = filtered.lanes.length > 0 ? filtered.lanes : undefined;
+  }
+  let kiroConfig: KiroSlotConfig | undefined;
+  if (lanes?.some((l) => l.kind === "kiro")) {
+    const kiroCfg = parseKiroSlotConfig(process.env);
+    if ("error" in kiroCfg) {
+      log("error", "kiro lane slots disabled; invalid kiro slot config", { error: kiroCfg.error });
+      const remaining = lanes.filter((l) => l.kind !== "kiro");
+      lanes = remaining.length > 0 ? remaining : undefined;
+    } else {
+      kiroConfig = kiroCfg.config;
+      const publicRepos: string[] = [];
+      for (const repo of kiroConfig.repos) {
+        const visibility = await github.repositoryVisibility(repo);
+        if (visibility === "public") {
+          publicRepos.push(repo);
+        } else {
+          log("info", "kiro repo excluded; repository is not public", { repo, visibility });
+        }
+      }
+      lanes = lanes.map((lane) => (lane.kind === "kiro" ? { ...lane, repos: publicRepos } : lane));
+      log("info", "order lane kiro configured", {
+        repos: publicRepos.join(","),
+        ...(kiroConfig.budget !== undefined ? { budget: kiroConfig.budget } : {}),
+      });
+    }
   }
   if (lanes) log("info", "order lane providers", { slots: lanes.map((l) => `${l.provider}/${l.model}=${l.slots}`).join(",") });
   const readOrderFeedback = reviewFeedback(workGithub, config, undefined, actors);
@@ -551,10 +588,148 @@ export async function createProductionOrderWorker(input: {
       }
       return { base };
     },
-    runSession: async ({ order, workspace, context, lane }): Promise<OrderSessionOutcome> => {
+    runSession: async ({ order, workspace, context, lane, signal }): Promise<OrderSessionOutcome> => {
       const agentName = order.assignee ?? config.author;
       const use = { provider: lane?.provider ?? providerName, model: lane?.model ?? modelName };
       log("info", "work order session", { orderId: order.orderId, agent: agentName, ...use });
+      if (lane?.kind === "kiro") {
+        if (!kiroConfig) {
+          return { status: "error", reason: "kiro slot is not configured", credits: "unreported" };
+        }
+        const kiroEnvelope: WorkRecord = {
+          workId: order.orderId,
+          repo: order.repo,
+          issue: order.issue ?? 0,
+          approvedDigest: "0".repeat(12),
+          author: agentName,
+          provider: lane.provider,
+          model: lane.model,
+          state: "running",
+          generation: 1,
+          branch: workspace.branch,
+          root: workspace.root,
+          caps: { maxStalledRounds: DEFAULT_CAPS.maxStalledRounds, maxIterationsPerSession: maxIterations, sessionWallMs: wallMs },
+          sessionsUsed: 0,
+          iterationsUsed: 0,
+          execMsUsed: 0,
+          prNumber: order.prNumber,
+          prHead: order.prHead,
+          prUrl: null,
+          blockedReason: null,
+          startJobId: null,
+          createdAt: order.createdAt,
+          updatedAt: order.updatedAt,
+        };
+        const kiroSession: SessionRecord = {
+          sessionId: createWorkOpaqueId("ses_"),
+          workId: order.orderId,
+          no: 1,
+          jobId: order.orderId,
+          claimId: order.orderId,
+          generation: 1,
+          deadlineMs: wallMs,
+          graceMs: 0,
+          heldMs: 0,
+          startedAt: new Date().toISOString(),
+          endedAt: null,
+          stopCause: null,
+          iterations: 0,
+          execMs: 0,
+          endedUnknown: false,
+        };
+        const adapter = createKiroAdapter({
+          buildTask: () =>
+            buildKiroOrderPrompt({
+              repo: order.repo,
+              branch: workspace.branch,
+              kind: order.kind === "resolve-review" ? "resolve-review" : "implement",
+              issue: order.issue,
+              prNumber: order.prNumber,
+              prHead: order.prHead,
+              title: context.title,
+              body: context.body,
+              feedback: context.feedback,
+              conflicting: context.conflicting,
+              base: context.base,
+              handoffNote: order.handoffNote,
+            }),
+          allowedRepos: lane.repos ?? [],
+          binary: kiroConfig.binary,
+          trust: lane.trust || kiroConfig.trust,
+          ...(kiroConfig.budget !== undefined ? { budget: kiroConfig.budget } : {}),
+          treeGit: gitInTree,
+          author: () => workAuthorIdentity(agentName),
+          log: (message) => log("info", message, { orderId: order.orderId }),
+        });
+        const res = await adapter.run({
+          work: kiroEnvelope,
+          session: kiroSession,
+          claim: { id: order.orderId, jobId: order.orderId },
+          kind: order.kind === "resolve-review" ? "revise" : "start-work",
+          maxIterations: 1,
+          deadlineMs: wallMs,
+          signal,
+          workspace: {
+            root: workspace.root,
+            tree: workspace.tree,
+            gitDir: join(workspace.root, "git"),
+            tmp: workspace.tmp,
+            home: workspace.home,
+            branch: workspace.branch,
+            created: true,
+          },
+        });
+        const credits = res.credits ?? "unreported";
+        if (res.stopCause === "interrupted") {
+          return { status: "error", reason: "order cancelled", cancelled: true, credits };
+        }
+        if (res.cessation !== "proven") {
+          return { status: "error", reason: res.cessationCheck ?? "kiro child process tree cessation unproven", credits };
+        }
+        if (res.stopCause === "done") {
+          let prHead: string | undefined;
+          try {
+            const fallback = await publishCommittedWork(
+              {
+                publish: publisher,
+                findPullRequest: (repo, branch) => workGithub.findPullRequest(repo, branch),
+                issue: (repo, number) => github.issue(repo, number),
+                base: config.base,
+                ...(config.repoBases ? { repoBases: config.repoBases } : {}),
+                git: gitInTree,
+              },
+              {
+                work: kiroEnvelope,
+                kind: order.kind === "resolve-review" ? "revise" : "start-work",
+                stopCause: "done",
+              },
+            );
+            if (fallback.published && fallback.pushedSha) prHead = fallback.pushedSha;
+          } catch (error) {
+            log("error", "kiro publish fallback failed", {
+              orderId: order.orderId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+          return { status: "done", ...(prHead ? { prHead } : {}), credits };
+        }
+        if (res.stopCause === "deadline" || res.stopCause === "max_reached") {
+          return {
+            status: "limit",
+            reason: res.stopCause,
+            ...(res.blockedReason ? { agentNote: res.blockedReason } : {}),
+            credits,
+          };
+        }
+        if (res.stopCause === "question") {
+          return {
+            status: "error",
+            reason: res.blockedReason ? `needs a person: ${res.blockedReason}` : "needs a person (exit code 3)",
+            credits,
+          };
+        }
+        return { status: "error", reason: res.blockedReason ?? res.stopCause, credits };
+      }
       const identity = await loader.loadIdentity(agentName);
       const provider = await createWorkProvider({
         work: use,

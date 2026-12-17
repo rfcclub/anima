@@ -253,7 +253,8 @@ function formatOrder(order: WorkOrder): string {
     ? `${order.repo}#${order.issue}`
     : `${order.repo}#PR-${order.prNumber}@${order.prHead ?? "-"}`;
   const who = order.assignee ?? "unassigned";
-  return `${order.orderId} [${order.state}] ${order.kind} ${target} assignee=${who} priority=${order.priority} round=${order.reviewRound}`;
+  const credits = order.credits !== null ? ` credits=${order.credits}` : "";
+  return `${order.orderId} [${order.state}] ${order.kind} ${target} assignee=${who} priority=${order.priority} round=${order.reviewRound}${credits}`;
 }
 
 /** Execute a parsed `anima work orders` command against `queue` and return printable stdout lines. */

@@ -1,0 +1,767 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { WorkerAdapterInput } from "../../src/work/adapter";
+import {
+  buildKiroOrderPrompt,
+  createKiroAdapter,
+  extractKiroCredits,
+  parseKiroJsonResult,
+  scrubKiroText,
+} from "../../src/work/adapter-kiro";
+import type { LaneProvider } from "../../src/work/lane-providers";
+import { parseWorkOrdersArgs, runWorkOrdersCommand } from "../../src/work/order-cli";
+import { createOrderGitCheckpointCommit, startWorkOrderWorkerTick } from "../../src/work/order-production";
+import { WorkOrderQueue } from "../../src/work/order-queue";
+import { runNextWorkOrder } from "../../src/work/order-runner";
+import type { SessionRecord, WorkRecord } from "../../src/work/store";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function runGit(cwd: string, args: string[]): string {
+  const res = Bun.spawnSync(["git", ...args], {
+    cwd,
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (res.exitCode !== 0) {
+    throw new Error(`git ${args.join(" ")} failed: ${res.stderr.toString()}`);
+  }
+  return res.stdout.toString().trim();
+}
+
+function createBareOrigin(baseDir: string, name = "origin.git"): string {
+  const seed = join(baseDir, `${name}-seed`);
+  const bare = join(baseDir, name);
+  Bun.spawnSync(["mkdir", "-p", seed]);
+  runGit(seed, ["init", "-b", "master"]);
+  runGit(seed, ["config", "user.name", "Test Bot"]);
+  runGit(seed, ["config", "user.email", "test@example.invalid"]);
+  writeFileSync(join(seed, "README.md"), "# test repo\n");
+  runGit(seed, ["add", "README.md"]);
+  runGit(seed, ["commit", "-m", "initial commit"]);
+  runGit(baseDir, ["clone", "--bare", seed, bare]);
+  return bare;
+}
+
+function makeHighEntropySample(): string {
+  const alphabet = "aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789";
+  return Array.from({ length: 42 }, (_, i) => alphabet[(i * 7 + 3) % alphabet.length]).join("");
+}
+
+/** Writes an executable shell shim invoking `bun <script.ts> "$@"`. */
+function createFakeKiroBinary(dir: string, scriptBody: string): string {
+  const scriptPath = join(dir, "fake-kiro.ts");
+  const wrapperPath = join(dir, "kirocrew");
+  writeFileSync(scriptPath, scriptBody, "utf8");
+  writeFileSync(wrapperPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`, "utf8");
+  chmodSync(wrapperPath, 0o755);
+  return wrapperPath;
+}
+
+function makeAdapterInput(overrides: Partial<WorkerAdapterInput> & { root: string; tree: string; tmp: string; home: string }): WorkerAdapterInput {
+  const ac = new AbortController();
+  const work: WorkRecord = {
+    workId: "ord_test_1",
+    repo: "acme/public-app",
+    issue: 42,
+    approvedDigest: "0".repeat(12),
+    author: "worker-a",
+    provider: "kiro",
+    model: "auto",
+    state: "running",
+    generation: 1,
+    branch: "worker-a/42-ord_test_1",
+    root: overrides.root,
+    caps: { maxStalledRounds: 3, maxIterationsPerSession: 1, sessionWallMs: 60_000 },
+    sessionsUsed: 0,
+    iterationsUsed: 0,
+    execMsUsed: 0,
+    prNumber: null,
+    prHead: null,
+    prUrl: null,
+    blockedReason: null,
+    startJobId: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    ...(overrides.work ?? {}),
+  };
+  const session: SessionRecord = {
+    sessionId: "ses_test_1",
+    workId: work.workId,
+    no: 1,
+    jobId: work.workId,
+    claimId: work.workId,
+    generation: 1,
+    deadlineMs: 10_000,
+    graceMs: 0,
+    heldMs: 0,
+    startedAt: new Date().toISOString(),
+    endedAt: null,
+    stopCause: null,
+    iterations: 0,
+    execMs: 0,
+    endedUnknown: false,
+    ...(overrides.session ?? {}),
+  };
+  return {
+    work,
+    session,
+    claim: { id: work.workId, jobId: work.workId },
+    kind: "start-work",
+    maxIterations: 1,
+    deadlineMs: 10_000,
+    signal: ac.signal,
+    workspace: {
+      root: overrides.root,
+      tree: overrides.tree,
+      gitDir: join(overrides.root, "git"),
+      tmp: overrides.tmp,
+      home: overrides.home,
+      branch: work.branch,
+      created: true,
+    },
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("adapter-kiro unit helpers", () => {
+  test("extractKiroCredits and parseKiroJsonResult parse headless JSON output", () => {
+    expect(extractKiroCredits({ credits: 0.1459 })).toBe(0.1459);
+    expect(extractKiroCredits({ usage: { credits: 0 } })).toBe(0);
+    expect(extractKiroCredits({ cost: { credits: 1.75 } })).toBe(1.75);
+    expect(extractKiroCredits({ credits: -1 })).toBe("unreported");
+    expect(extractKiroCredits({})).toBe("unreported");
+
+    const parsed = parseKiroJsonResult('starting gateway turn...\n{"status":"completed","completed":true,"credits":0.1459,"exit_code":0}');
+    expect(parsed?.completed).toBe(true);
+    expect(parsed?.credits).toBe(0.1459);
+  });
+
+  test("scrubKiroText removes explicit secret values, auth headers, and URLs", () => {
+    const shortSecret = "kiro-secret-123";
+    const highEntropy = makeHighEntropySample();
+    const text = `Bearer ${shortSecret} failed at http://127.0.0.1:4096/run with ${highEntropy}`;
+    const scrubbed = scrubKiroText(text, [shortSecret]);
+    expect(scrubbed).not.toContain(shortSecret);
+    expect(scrubbed).not.toContain(highEntropy);
+    expect(scrubbed).not.toContain("127.0.0.1");
+    expect(scrubbed).toContain("<url>");
+  });
+
+  test("buildKiroOrderPrompt contains order text and repo instructions without ANIMA identity substrate", () => {
+    const prompt = buildKiroOrderPrompt({
+      repo: "acme/public-app",
+      branch: "worker-a/42-ord_1",
+      kind: "implement",
+      issue: 42,
+      title: "Fix widget",
+      body: "Please fix the widget.",
+    });
+    expect(prompt).toContain("Repository: acme/public-app");
+    expect(prompt).toContain("Issue: #42 — Fix widget");
+    expect(prompt).toContain("Repository instructions:");
+    expect(prompt).not.toContain("SOUL.md");
+    expect(prompt).not.toContain("substrate-view");
+  });
+});
+
+describe("createKiroAdapter (#1051)", () => {
+  test("passes exact headless CLI args, keeps trust off by default, enables trust per slot, and commits host work on done", async () => {
+    const dir = makeTempDir("anima-kiro-ok-");
+    const tree = join(dir, "tree");
+    const tmp = join(dir, "tmp");
+    const home = join(dir, "home");
+    Bun.spawnSync(["mkdir", "-p", tree, tmp, home]);
+    runGit(tree, ["init", "-b", "worker-a/42-ord_test_1"]);
+    runGit(tree, ["config", "user.name", "Test Bot"]);
+    runGit(tree, ["config", "user.email", "test@example.invalid"]);
+    writeFileSync(join(tree, "README.md"), "seed\n");
+    runGit(tree, ["add", "README.md"]);
+    runGit(tree, ["commit", "-m", "initial"]);
+
+    const capturePath = join(dir, "captured.json");
+    const bin = createFakeKiroBinary(
+      dir,
+      `
+      import { readFileSync, writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      const args = process.argv.slice(2);
+      const msgIdx = args.indexOf("--message-file");
+      const cwdIdx = args.indexOf("--cwd");
+      const msgFile = args[msgIdx + 1];
+      const cwd = args[cwdIdx + 1];
+      const msgText = readFileSync(msgFile, "utf8");
+      writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({
+        args,
+        msgText,
+        hasAnimaEnv: Object.keys(process.env).some((k) => k.startsWith("ANIMA_") || k === "GH_TOKEN"),
+      }));
+      writeFileSync(join(cwd, "FIX.txt"), "fixed by kiro\\n");
+      console.log(JSON.stringify({
+        status: "completed",
+        completed: true,
+        credits: 0.1459,
+        wall_s: 5,
+        exit_code: 0,
+        transcript: "done",
+        asks: [],
+      }));
+      `,
+    );
+
+    const prevToken = process.env.GH_TOKEN;
+    process.env.GH_TOKEN = "should-not-leak-to-kiro";
+    try {
+      const adapterDefault = createKiroAdapter({
+        binary: bin,
+        allowedRepos: ["acme/public-app"],
+        budget: 1.5,
+        buildTask: () => "Order #42: fix widget",
+        treeGit: (cwd, args) => runGit(cwd, args),
+        author: () => ({ name: "Worker A", email: "worker-a@users.noreply.github.com" }),
+      });
+
+      const res = await adapterDefault.run(makeAdapterInput({ root: dir, tree, tmp, home }));
+      expect(res.stopCause).toBe("done");
+      expect(res.iterations).toBe(1);
+      expect(res.cessation).toBe("proven");
+      expect(res.credits).toBe(0.1459);
+
+      const captured = JSON.parse(readFileSync(capturePath, "utf8")) as {
+        args: string[];
+        msgText: string;
+        hasAnimaEnv: boolean;
+      };
+      expect(captured.args[0]).toBe("chat");
+      expect(captured.args).toContain("--headless");
+      expect(captured.args).toContain("--model");
+      expect(captured.args[captured.args.indexOf("--model") + 1]).toBe("auto");
+      expect(captured.args).toContain("--budget");
+      expect(captured.args[captured.args.indexOf("--budget") + 1]).toBe("1.5");
+      expect(captured.args).toContain("--json");
+      expect(captured.args).not.toContain("--approval-mode");
+      expect(captured.msgText).toBe("Order #42: fix widget");
+      expect(captured.hasAnimaEnv).toBe(false);
+      // Host committed FIX.txt cleanly on the work branch.
+      expect(runGit(tree, ["status", "--porcelain"])).toBe("");
+      expect(runGit(tree, ["log", "-1", "--pretty=%s"])).toContain("work for #42");
+
+      // Now verify per-slot trust option adds --approval-mode trust.
+      const adapterTrusted = createKiroAdapter({
+        binary: bin,
+        trust: true,
+        allowedRepos: ["acme/public-app"],
+        buildTask: () => "Order #42 trusted",
+      });
+      await adapterTrusted.run(makeAdapterInput({ root: dir, tree, tmp, home }));
+      const capturedTrust = JSON.parse(readFileSync(capturePath, "utf8")) as { args: string[] };
+      expect(capturedTrust.args).toContain("--approval-mode");
+      expect(capturedTrust.args[capturedTrust.args.indexOf("--approval-mode") + 1]).toBe("trust");
+    } finally {
+      if (prevToken === undefined) delete process.env.GH_TOKEN;
+      else process.env.GH_TOKEN = prevToken;
+    }
+  });
+
+  test("handles exit code 3 (needs a person) -> stopCause 'question' with credits", async () => {
+    const dir = makeTempDir("anima-kiro-exit3-");
+    const tree = join(dir, "tree");
+    const tmp = join(dir, "tmp");
+    const home = join(dir, "home");
+    Bun.spawnSync(["mkdir", "-p", tree, tmp, home]);
+
+    const bin = createFakeKiroBinary(
+      dir,
+      `
+      console.log(JSON.stringify({
+        status: "asked",
+        completed: false,
+        credits: 0.05,
+        wall_s: 1,
+        exit_code: 3,
+        transcript: "paused",
+        asks: ["Confirm running database migration?"],
+      }));
+      process.exit(3);
+      `,
+    );
+
+    const adapter = createKiroAdapter({
+      binary: bin,
+      allowedRepos: ["acme/public-app"],
+      buildTask: () => "Run task",
+    });
+
+    const res = await adapter.run(makeAdapterInput({ root: dir, tree, tmp, home }));
+    expect(res).toEqual({
+      stopCause: "question",
+      iterations: 1,
+      cessation: "proven",
+      blockedReason: "Confirm running database migration?",
+      credits: 0.05,
+    });
+  });
+
+  test("handles nonzero exit and scrubs credentials from logs and blockedReason", async () => {
+    const dir = makeTempDir("anima-kiro-err-");
+    const tree = join(dir, "tree");
+    const tmp = join(dir, "tmp");
+    const home = join(dir, "home");
+    Bun.spawnSync(["mkdir", "-p", tree, tmp, home]);
+
+    const shortToken = "kiro-short-tok";
+    const highEntropy = makeHighEntropySample();
+    const logs: string[] = [];
+
+    const bin = createFakeKiroBinary(
+      dir,
+      `
+      console.error("fatal: Bearer ${shortToken} key=${highEntropy} http://127.0.0.1:4096/v1");
+      console.log(JSON.stringify({
+        status: "failed",
+        completed: false,
+        exit_code: 1,
+        error: { message: "refused Bearer ${shortToken} and ${highEntropy}" },
+      }));
+      process.exit(1);
+      `,
+    );
+
+    const adapter = createKiroAdapter({
+      binary: bin,
+      allowedRepos: ["acme/public-app"],
+      secretValues: [shortToken],
+      buildTask: () => "Run task",
+      log: (msg) => logs.push(msg),
+    });
+
+    const res = await adapter.run(makeAdapterInput({ root: dir, tree, tmp, home }));
+    expect(res.stopCause).toBe("worker_error");
+    expect(res.cessation).toBe("proven");
+    expect(res.credits).toBe("unreported");
+    expect(res.blockedReason).not.toContain(shortToken);
+    expect(res.blockedReason).not.toContain(highEntropy);
+    expect(logs.join("\n")).not.toContain(shortToken);
+    expect(logs.join("\n")).not.toContain(highEntropy);
+  });
+
+  test("timeout kills child process tree (including grandchild) and reports cessation 'proven' with commit-at-limit", async () => {
+    const dir = makeTempDir("anima-kiro-timeout-");
+    const origin = createBareOrigin(dir);
+    const workRootBase = join(dir, "work");
+    const queue = WorkOrderQueue.open(":memory:");
+    const grandchildPidFile = join(dir, "grandchild.pid");
+
+    const bin = createFakeKiroBinary(
+      dir,
+      `
+      import { writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      const cwd = process.argv[process.argv.indexOf("--cwd") + 1];
+      writeFileSync(join(cwd, "partial.txt"), "wip before timeout\\n");
+      const sub = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
+      writeFileSync(${JSON.stringify(grandchildPidFile)}, String(sub.pid));
+      await new Promise((r) => setTimeout(r, 30000));
+      `,
+    );
+
+    try {
+      queue.enqueue({ kind: "implement", repo: "acme/public-app", issue: 15, assignee: "worker-a" });
+      const res = await runNextWorkOrder({
+        agent: "worker-a",
+        queue,
+        workRootBase,
+        resolveRepoSource: () => origin,
+        allowedRepos: ["acme/public-app"],
+        checkpointCommit: createOrderGitCheckpointCommit((cwd, _home, args) => {
+          const out = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+          return { ok: out.exitCode === 0, out: out.stdout.toString().trim(), err: out.stderr.toString().trim() };
+        }),
+        runSession: async ({ order, workspace, context, signal }) => {
+          const adapter = createKiroAdapter({
+            binary: bin,
+            allowedRepos: ["acme/public-app"],
+            buildTask: () =>
+              buildKiroOrderPrompt({
+                repo: order.repo,
+                branch: workspace.branch,
+                kind: "implement",
+                issue: order.issue,
+                title: context.title,
+                body: context.body,
+              }),
+          });
+          const r = await adapter.run(
+            makeAdapterInput({
+              root: workspace.root,
+              tree: workspace.tree,
+              tmp: workspace.tmp,
+              home: workspace.home,
+              deadlineMs: 250,
+              signal,
+              work: {
+                workId: order.orderId,
+                repo: order.repo,
+                issue: order.issue ?? 0,
+                approvedDigest: "0".repeat(12),
+                author: "worker-a",
+                provider: "kiro",
+                model: "auto",
+                state: "running",
+                generation: 1,
+                branch: workspace.branch,
+                root: workspace.root,
+                caps: { maxStalledRounds: 3, maxIterationsPerSession: 1, sessionWallMs: 250 },
+                sessionsUsed: 0,
+                iterationsUsed: 0,
+                execMsUsed: 0,
+                prNumber: null,
+                prHead: null,
+                prUrl: null,
+                blockedReason: null,
+                startJobId: null,
+                createdAt: order.createdAt,
+                updatedAt: order.updatedAt,
+              },
+            }),
+          );
+          expect(r.stopCause).toBe("deadline");
+          expect(r.cessation).toBe("proven");
+          return {
+            status: "limit",
+            reason: r.stopCause,
+            credits: r.credits ?? "unreported",
+          };
+        },
+      });
+
+      expect(res.status).toBe("handed-off");
+      if (res.status === "handed-off") {
+        expect(res.previous.state).toBe("dropped");
+        expect(res.previous.credits).toBe("unreported");
+        expect(res.next.credits).toBeNull();
+        expect(res.next.handoffNote).toContain("stop=deadline");
+        expect(res.next.handoffNote).toContain("partial.txt");
+      }
+
+      if (existsSync(grandchildPidFile)) {
+        const gpid = Number(readFileSync(grandchildPidFile, "utf8").trim());
+        let alive = false;
+        try {
+          process.kill(gpid, 0);
+          alive = true;
+        } catch {
+          alive = false;
+        }
+        expect(alive).toBe(false);
+      }
+    } finally {
+      queue.close();
+    }
+  });
+
+  test("reports cessation 'unproven' if child process tree remains alive after kill", async () => {
+    const dir = makeTempDir("anima-kiro-unproven-");
+    const tree = join(dir, "tree");
+    const tmp = join(dir, "tmp");
+    const home = join(dir, "home");
+    Bun.spawnSync(["mkdir", "-p", tree, tmp, home]);
+
+    const adapter = createKiroAdapter({
+      allowedRepos: ["acme/public-app"],
+      killGraceMs: 50,
+      buildTask: () => "Task",
+      spawnProcess: () => ({
+        pid: 999999,
+        exited: new Promise<number>(() => {}),
+        stdout: null,
+        stderr: null,
+        kill: () => {},
+      }),
+      isProcessGroupAlive: () => true,
+    });
+
+    const res = await adapter.run(makeAdapterInput({ root: dir, tree, tmp, home, deadlineMs: 40 }));
+    expect(res).toEqual({
+      stopCause: "deadline",
+      iterations: 1,
+      cessation: "unproven",
+      cessationCheck: "kiro-process-tree-alive",
+      credits: "unreported",
+    });
+  });
+
+  test("external AbortSignal and queue.drop cancel in-flight kiro child without checkpoint commit or handoff", async () => {
+    const dir = makeTempDir("anima-kiro-cancel-");
+    const origin = createBareOrigin(dir);
+    const workRootBase = join(dir, "work");
+    const queue = WorkOrderQueue.open(":memory:");
+    let checkpointCalled = false;
+
+    const bin = createFakeKiroBinary(
+      dir,
+      `await new Promise((r) => setTimeout(r, 30000));`,
+    );
+
+    try {
+      const enq = queue.enqueue({ kind: "implement", repo: "acme/public-app", issue: 16, assignee: "worker-a" });
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 100);
+
+      const res = await runNextWorkOrder({
+        agent: "worker-a",
+        queue,
+        workRootBase,
+        resolveRepoSource: () => origin,
+        allowedRepos: ["acme/public-app"],
+        signal: ac.signal,
+        checkpointCommit: async () => {
+          checkpointCalled = true;
+          return { committed: false };
+        },
+        runSession: async ({ order, workspace, signal }) => {
+          const adapter = createKiroAdapter({
+            binary: bin,
+            allowedRepos: ["acme/public-app"],
+            buildTask: () => "Task",
+          });
+          const r = await adapter.run(
+            makeAdapterInput({
+              root: workspace.root,
+              tree: workspace.tree,
+              tmp: workspace.tmp,
+              home: workspace.home,
+              deadlineMs: 10_000,
+              signal,
+            }),
+          );
+          expect(r.stopCause).toBe("interrupted");
+          expect(r.cessation).toBe("proven");
+          return {
+            status: "error",
+            reason: "order cancelled",
+            cancelled: true,
+            credits: r.credits ?? "unreported",
+          };
+        },
+      });
+
+      expect(checkpointCalled).toBe(false);
+      expect(res.status).toBe("dropped");
+      if (res.status === "dropped") {
+        expect(res.order.orderId).toBe(enq.order.orderId);
+        expect(res.order.state).toBe("dropped");
+        expect(res.order.credits).toBe("unreported");
+      }
+      expect(queue.list({ state: "open" })).toHaveLength(0);
+    } finally {
+      queue.close();
+    }
+  });
+
+  test("repo allow-list blocks disallowed repo before spawn and mixed layout routes public repo to kiro and others to providers", async () => {
+    const dir = makeTempDir("anima-kiro-mixed-");
+    const origin = createBareOrigin(dir);
+    const workRootBase = join(dir, "work");
+    const queue = WorkOrderQueue.open(":memory:");
+    let kiroRuns = 0;
+
+    const bin = createFakeKiroBinary(
+      dir,
+      `
+      console.log(JSON.stringify({
+        status: "completed",
+        completed: true,
+        credits: 0.25,
+        wall_s: 2,
+        exit_code: 0,
+      }));
+      `,
+    );
+
+    const lanes: LaneProvider[] = [
+      { kind: "kiro", provider: "kiro", model: "auto", slots: 1, trust: false, repos: [] },
+      { kind: "kiro", provider: "kiro", model: "auto", slots: 1, trust: false, repos: ["acme/public-app"] },
+      { provider: "coral-sub", model: "m1", slots: 1 },
+      { provider: "kourier", model: "m2", slots: 4 },
+    ];
+
+    const routed: Array<{ repo: string; provider: string; model: string }> = [];
+
+    try {
+      // Disallowed repo refused without spawning kirocrew.
+      const tree = join(dir, "disallowed-tree");
+      const tmp = join(dir, "disallowed-tmp");
+      const home = join(dir, "disallowed-home");
+      Bun.spawnSync(["mkdir", "-p", tree, tmp, home]);
+      let spawned = false;
+      const blockedAdapter = createKiroAdapter({
+        allowedRepos: ["acme/public-app"],
+        buildTask: () => "Task",
+        spawnProcess: () => {
+          spawned = true;
+          throw new Error("should not spawn");
+        },
+      });
+      const blocked = await blockedAdapter.run(
+        makeAdapterInput({
+          root: dir,
+          tree,
+          tmp,
+          home,
+          work: {
+            workId: "ord_priv",
+            repo: "acme/private-app",
+            issue: 1,
+            approvedDigest: "0".repeat(12),
+            author: "worker-a",
+            provider: "kiro",
+            model: "auto",
+            state: "running",
+            generation: 1,
+            branch: "b",
+            root: dir,
+            caps: { maxStalledRounds: 3, maxIterationsPerSession: 1, sessionWallMs: 60_000 },
+            sessionsUsed: 0,
+            iterationsUsed: 0,
+            execMsUsed: 0,
+            prNumber: null,
+            prHead: null,
+            prUrl: null,
+            blockedReason: null,
+            startJobId: null,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+        }),
+      );
+      expect(spawned).toBe(false);
+      expect(blocked.stopCause).toBe("blocked");
+
+      const priv = queue.enqueue({ kind: "implement", repo: "acme/private-app", issue: 101, assignee: "worker-a" });
+      const pub = queue.enqueue({ kind: "implement", repo: "acme/public-app", issue: 102, assignee: "worker-b" });
+
+      const stop = startWorkOrderWorkerTick({
+        queue,
+        agents: ["worker-a", "worker-b"],
+        workRootBase,
+        resolveRepoSource: () => origin,
+        lanes,
+        intervalMs: 100,
+        runOnStart: true,
+        runSession: async ({ order, workspace, context, lane, signal }) => {
+          routed.push({
+            repo: order.repo,
+            provider: lane?.provider ?? "default",
+            model: lane?.model ?? "default",
+          });
+          if (lane?.kind === "kiro") {
+            kiroRuns += 1;
+            const adapter = createKiroAdapter({
+              binary: bin,
+              allowedRepos: lane.repos ?? [],
+              trust: lane.trust,
+              buildTask: () =>
+                buildKiroOrderPrompt({
+                  repo: order.repo,
+                  branch: workspace.branch,
+                  kind: "implement",
+                  issue: order.issue,
+                  title: context.title,
+                  body: context.body,
+                }),
+            });
+            const r = await adapter.run(
+              makeAdapterInput({
+                root: workspace.root,
+                tree: workspace.tree,
+                tmp: workspace.tmp,
+                home: workspace.home,
+                signal,
+                work: {
+                  workId: order.orderId,
+                  repo: order.repo,
+                  issue: order.issue ?? 0,
+                  approvedDigest: "0".repeat(12),
+                  author: "worker-b",
+                  provider: "kiro",
+                  model: "auto",
+                  state: "running",
+                  generation: 1,
+                  branch: workspace.branch,
+                  root: workspace.root,
+                  caps: { maxStalledRounds: 3, maxIterationsPerSession: 1, sessionWallMs: 60_000 },
+                  sessionsUsed: 0,
+                  iterationsUsed: 0,
+                  execMsUsed: 0,
+                  prNumber: null,
+                  prHead: null,
+                  prUrl: null,
+                  blockedReason: null,
+                  startJobId: null,
+                  createdAt: order.createdAt,
+                  updatedAt: order.updatedAt,
+                },
+              }),
+            );
+            return {
+              status: r.stopCause === "done" ? "done" : "error",
+              reason: r.blockedReason ?? r.stopCause,
+              credits: r.credits ?? "unreported",
+            };
+          }
+          return { status: "done", prNumber: 91 };
+        },
+      });
+
+      try {
+        const deadline = Date.now() + 10_000;
+        while (Date.now() < deadline) {
+          if (queue.list({ state: "done" }).length === 2) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      } finally {
+        await stop();
+      }
+
+      expect(kiroRuns).toBe(1);
+      expect(routed.find((r) => r.repo === "acme/public-app")).toEqual({
+        repo: "acme/public-app",
+        provider: "kiro",
+        model: "auto",
+      });
+      expect(routed.find((r) => r.repo === "acme/private-app")).toEqual({
+        repo: "acme/private-app",
+        provider: "coral-sub",
+        model: "m1",
+      });
+      expect(queue.get(pub.order.orderId)?.credits).toBe(0.25);
+      expect(queue.get(priv.order.orderId)?.state).toBe("done");
+
+      const cliOut = runWorkOrdersCommand(queue, parseWorkOrdersArgs(["orders", "list", "--state", "done"]));
+      expect(cliOut).toContain("credits=0.25");
+    } finally {
+      queue.close();
+    }
+  });
+});
