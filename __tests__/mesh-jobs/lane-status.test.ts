@@ -683,6 +683,7 @@ describe("a candidate says who can act, from the dispatcher's own bounded-step c
     // An unreadable answer blocks the step too, the same way the dispatcher fails closed — but it is not an idle
     // lane: an unreadable probe proves nothing about the work behind the block, so no idle claim is made and no
     // `idle` event is written (rfcclub/anima#801 review).
+    // An unreadable answer blocks the step too, the same way the dispatcher fails closed.
     const unreadableGh = async (args: string[]) => {
       if (args[0] === "api" && args[1] === "graphql") throw new Error("graphql failed");
       return JSON.stringify(args.includes("orca:approved") ? [issue(7, "body", ["orca:approved"])] : []);
@@ -736,6 +737,8 @@ describe("a candidate says who can act, from the dispatcher's own bounded-step c
       expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[9, "owner"]]);
       expect(status.idle).toBe(false);
     }
+    const closed = await laneStatus({ store, repos: ["rfcclub/anima"], gh: unreadableGh, work: pool });
+    expect(closed.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
   });
 
   test("the slot count uses the dispatcher's reviseStallMs, not the default", async () => {
