@@ -12,6 +12,7 @@
 
 import { createHash } from "node:crypto";
 import type { MemoryScope } from "./contract";
+import { MEMORY_SCOPES } from "./scope";
 
 export const CONTINUITY_ENVELOPE_VERSION = 1;
 
@@ -198,12 +199,6 @@ export function deriveIdempotencyKey(input: {
 export function contentFingerprint(content: string): string {
   return sha256Hex(content.replace(/\s+/g, " ").trim());
 }
-
-const MEMORY_SCOPES: readonly MemoryScope[] = [
-  "episode", "fact", "observation", "scent", "preference", "private", "scar", "decision",
-  "project", "heartwood", "growth_ring", "canopy", "identity", "narrative", "behavior",
-  "skill", "relationship",
-];
 
 // A scope and a visibility answer different questions, so the same token must
 // never serve as both. Checked at load time, not just in a test, so a future
