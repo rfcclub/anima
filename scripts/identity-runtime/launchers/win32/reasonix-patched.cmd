@@ -5,7 +5,9 @@ rem file is readable and not empty. The identity is passed as the system-prompt 
 rem Reasonix reads from REASONIX_APPENDIX_FILE, and the remaining arguments pass through untouched.
 rem Set REASONIXIA_BIN to use another reasonix binary; otherwise `reasonix` is taken from PATH.
 setlocal
-if "%AGENT_NAME%"=="" goto :noname
+if not defined AGENT_NAME goto :noname
+set AGENT_NAME | findstr /r /c:"^AGENT_NAME=." >nul
+if errorlevel 1 goto :noname
 rem The name must be a safe roster name. set | findstr reads it through a pipe, so nothing in the value is parsed as a command.
 set AGENT_NAME | findstr /r /c:"^AGENT_NAME=[A-Za-z0-9][A-Za-z0-9_-]*$" >nul
 if errorlevel 1 goto :badname
