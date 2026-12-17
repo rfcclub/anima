@@ -368,7 +368,7 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
       const refs = parsed.data?.repository?.issue?.closedByPullRequestsReferences;
       if (!parsed.errors && Array.isArray(refs?.nodes) && refs.pageInfo?.hasNextPage === false) {
         // The dispatcher's predicate, not "some node merged": a node with a missing `merged` refuses the step.
-        state = refs.nodes.every((entry) => entry?.merged === false) ? "open" : "closed";
+        state = refs.nodes.some((entry) => entry?.merged === true) ? "closed" : refs.nodes.every((entry) => entry?.merged === false) ? "open" : "unknown";
       }
     } catch {
       state = "unknown";
