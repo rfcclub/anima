@@ -107,6 +107,12 @@ describe("reasonix-patched.cmd (static, any platform)", () => {
     expect(text).toContain("exit /b %ERRORLEVEL%");
   });
 
+  test("it checks AGENT_NAME without %AGENT_NAME% expansion so a double quote cannot break cmd parsing", () => {
+    expect(text).not.toMatch(/\bif\b[^\r\n]*%AGENT_NAME%/i);
+    expect(text).toContain("if not defined AGENT_NAME goto :noname");
+    expect(text).toContain('set AGENT_NAME | findstr /r /c:"^AGENT_NAME=." >nul');
+  });
+
   test("it contains no key, token, endpoint or absolute user path", () => {
     expect(text).not.toMatch(/(sk-|ghp_|github_pat_|xpl_|tp-|cb_)[A-Za-z0-9]/);
     expect(text).not.toMatch(/https?:\/\//);
@@ -177,13 +183,25 @@ describe.skipIf(process.platform !== "win32")("reasonix-patched.cmd (runs on Win
     expect(existsSync(out)).toBe(false);
   });
 
-  test("WHEN AGENT_NAME is not a safe name THEN it exits 1 and the harness is not started", () => {
+  test("WHEN AGENT_NAME is empty THEN it exits 1 with the missing-name error and the harness is not started", () => {
     const dir = temp();
     const identity = join(dir, "CORE_IDENTITY.md");
     writeFileSync(identity, "# identity\n");
-    for (const name of ["a&calc", "-lead", "has space", "x|y"]) {
+    const { result, out } = run({ AGENT_NAME: "", AGENT_IDENTITY_FILE: identity });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("reasonix-patched: AGENT_NAME is not set");
+    expect(existsSync(out)).toBe(false);
+  });
+
+  test("WHEN AGENT_NAME is not a safe name THEN it exits 1 with the safe-name error and the harness is not started", () => {
+    const dir = temp();
+    const identity = join(dir, "CORE_IDENTITY.md");
+    writeFileSync(identity, "# identity\n");
+    for (const name of ["a&calc", "-lead", "has space", "x|y", 'a"b', '"', 'a"&calc']) {
       const { result, out } = run({ AGENT_NAME: name, AGENT_IDENTITY_FILE: identity });
       expect(result.status).toBe(1);
+      expect(result.stderr).toContain("reasonix-patched: AGENT_NAME is not a safe agent name");
+      expect(result.stderr).not.toMatch(/unexpected at this time|syntax of the command/i);
       expect(existsSync(out)).toBe(false);
     }
   });
