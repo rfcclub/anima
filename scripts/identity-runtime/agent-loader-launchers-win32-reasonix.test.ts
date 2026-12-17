@@ -144,8 +144,12 @@ describe.skipIf(process.platform !== "win32")("reasonix-patched.cmd (runs on Win
       AGENT_IDENTITY_FILE: undefined,
       REASONIX_APPENDIX_FILE: undefined,
     };
+    // Remove undefined entries outright so a variable is really unset, whatever the runtime does with undefined.
+    const childEnv = Object.fromEntries(
+      Object.entries({ ...base, ...env }).filter(([, value]) => value !== undefined),
+    ) as NodeJS.ProcessEnv;
     const result = spawnSync("cmd.exe", ["/d", "/c", REASONIX_CMD, ...args], {
-      env: { ...base, ...env } as NodeJS.ProcessEnv,
+      env: childEnv,
       encoding: "utf8",
     });
     return { result, out, dir };
