@@ -209,6 +209,32 @@ describe.skipIf(process.platform !== "win32")("kiroia.cmd (runs on Windows with 
     expect(result.status).toBe(1);
     expect(existsSync(out)).toBe(false);
   });
+
+  test("WHEN given an empty-string argument and a spaced argument THEN the stub receives exact argv through %*", () => {
+    const { dir, env } = setup();
+    const out = join(dir, "stub-argv.json");
+    const stubScript = join(dir, "stub-argv.ts");
+    const stub = join(dir, "stub-kiro.cmd");
+    writeFileSync(
+      stubScript,
+      [
+        'import { writeFileSync } from "node:fs";',
+        'writeFileSync(process.env.STUB_OUT!, JSON.stringify(Bun.argv.slice(2)), "utf8");',
+        "process.exit(7);",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      stub,
+      ["@echo off", 'bun "%~dp0stub-argv.ts" %*', "exit /b %ERRORLEVEL%", ""].join("\r\n"),
+    );
+    const result = spawnSync("cmd.exe", ["/d", "/c", KIROIA_CMD, "", "a b"], {
+      env: { ...process.env, ...env, KIROIA_BIN: stub, STUB_OUT: out } as NodeJS.ProcessEnv,
+      encoding: "utf8",
+    });
+    expect(result.status).toBe(7);
+    expect(JSON.parse(readFileSync(out, "utf8"))).toEqual(["--agent", "anima-lena", "", "a b"]);
+  });
 });
 
 describe.skipIf(process.platform === "win32")("kiroia (main-host wrapper)", () => {
