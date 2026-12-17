@@ -332,6 +332,56 @@ describe("createKiroAdapter (#1051)", () => {
     });
   });
 
+  test("handles exit code 5 (credit budget cap) with no JSON status -> stopCause 'max_reached' and runs host commit (#1067)", async () => {
+    const dir = makeTempDir("anima-kiro-exit5-");
+    const tree = join(dir, "tree");
+    const tmp = join(dir, "tmp");
+    const home = join(dir, "home");
+    Bun.spawnSync(["mkdir", "-p", tree, tmp, home]);
+
+    runGit(dir, ["init", "-b", "master", tree]);
+    runGit(tree, ["config", "user.name", "Test"]);
+    runGit(tree, ["config", "user.email", "test@users.noreply.github.com"]);
+    writeFileSync(join(tree, "README.md"), "init\n");
+    runGit(tree, ["add", "README.md"]);
+    runGit(tree, ["commit", "-m", "initial"]);
+    runGit(tree, ["checkout", "-b", "worker-a/42-ord_1"]);
+
+    const bin = createFakeKiroBinary(
+      dir,
+      `
+      const fs = require("node:fs");
+      fs.writeFileSync("PARTIAL.txt", "budget cap work\\n");
+      process.exit(5);
+      `,
+    );
+
+    const adapter = createKiroAdapter({
+      binary: bin,
+      allowedRepos: ["acme/public-app"],
+      buildTask: () => "Run task",
+      treeGit: runGit,
+      author: () => ({ name: "worker-a[bot]", email: "123+worker-a[bot]@users.noreply.github.com" }),
+    });
+
+    const res = await adapter.run(
+      makeAdapterInput({
+        root: dir,
+        tree,
+        tmp,
+        home,
+        work: { repo: "acme/public-app", issue: 42, branch: "worker-a/42-ord_1", root: dir } as WorkRecord,
+      }),
+    );
+    expect(res).toEqual({
+      stopCause: "max_reached",
+      iterations: 1,
+      cessation: "proven",
+      credits: "unreported",
+    });
+    expect(runGit(tree, ["log", "-1", "--pretty=%s"]).trim()).toBe("work for #42 (session 1)");
+  });
+
   test("handles nonzero exit and scrubs credentials from logs and blockedReason", async () => {
     const dir = makeTempDir("anima-kiro-err-");
     const tree = join(dir, "tree");
