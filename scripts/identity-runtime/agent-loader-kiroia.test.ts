@@ -60,6 +60,9 @@ describe("agent file and arguments", () => {
     expect(buildKiroArgs("lena", [])).toEqual(["--agent", "anima-lena"]);
     expect(buildKiroArgs("lena", ["--resume", "a b", ""])).toEqual(["--agent", "anima-lena", "--resume", "a b", ""]);
     expect(buildKiroArgs("lena", ["settings", "list"])).toEqual(["settings", "list"]);
+    // A bare positional (an initial prompt) must not drop the identity.
+    expect(buildKiroArgs("lena", ["fix the build"])).toEqual(["--agent", "anima-lena", "fix the build"]);
+    expect(buildKiroArgs("lena", ["unknownword"])).toEqual(["--agent", "anima-lena", "unknownword"]);
     expect(kiroAgentName("lena")).toBe("anima-lena");
   });
 });

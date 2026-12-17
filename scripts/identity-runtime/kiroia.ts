@@ -38,13 +38,29 @@ export function buildAgentFile(agent: string, identity: string): string {
   )}\n`;
 }
 
-/** Subcommands (settings, mcp, ...) pass through; sessions get the agent. */
+/**
+ * Kiro subcommands that manage the installation rather than start a session. Only these pass
+ * through without the agent. Anything else, including a bare positional such as an initial prompt,
+ * gets `--agent`: an unknown word then fails loudly in Kiro, whereas dropping the agent would
+ * start a session without the identity and say nothing.
+ */
+export const KIRO_PASSTHROUGH_SUBCOMMANDS: readonly string[] = [
+  "settings",
+  "mcp",
+  "login",
+  "logout",
+  "whoami",
+  "doctor",
+  "update",
+  "version",
+  "help",
+  "uninstall",
+];
+
 export function buildKiroArgs(agent: string, hostArgs: readonly string[]): string[] {
   const first = hostArgs[0];
-  if (first === undefined || first === "" || first.startsWith("-")) {
-    return ["--agent", kiroAgentName(agent), ...hostArgs];
-  }
-  return [...hostArgs];
+  if (first !== undefined && KIRO_PASSTHROUGH_SUBCOMMANDS.includes(first)) return [...hostArgs];
+  return ["--agent", kiroAgentName(agent), ...hostArgs];
 }
 
 export interface KiroiaOptions {
