@@ -7,7 +7,7 @@ rem Set REASONIXIA_BIN to use another reasonix binary; otherwise `reasonix` is t
 setlocal
 if "%AGENT_NAME%"=="" goto :noname
 rem The name must be a safe roster name. set | findstr reads it through a pipe, so nothing in the value is parsed as a command.
-set AGENT_NAME 2>nul | findstr /r /c:"^AGENT_NAME=[A-Za-z0-9][A-Za-z0-9_-]*$" >nul
+set AGENT_NAME | findstr /r /c:"^AGENT_NAME=[A-Za-z0-9][A-Za-z0-9_-]*$" >nul
 if errorlevel 1 goto :badname
 if "%AGENT_IDENTITY_FILE%"=="" goto :noidentity
 if not exist "%AGENT_IDENTITY_FILE%" goto :unreadable
