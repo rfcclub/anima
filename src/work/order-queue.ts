@@ -15,6 +15,7 @@ import { HANDOFF_MAX_CHARS } from "./work-order";
 
 export type WorkOrderKind = "implement" | "resolve-review" | "review";
 export type WorkOrderState = "open" | "claimed" | "done" | "dropped";
+export type WorkOrderCredits = number | "unreported";
 
 /**
  * Orders are consumed in two independent lanes (#935). The lane is a pure function of the kind, so it needs no
@@ -71,6 +72,7 @@ export interface WorkOrder {
   claimedAt: string | null;
   doneAt: string | null;
   claimReclaims: number;
+  credits: WorkOrderCredits | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -186,6 +188,31 @@ function normalizeOptionalHandoff(note: string | null | undefined): string | nul
   return trimmed;
 }
 
+export function normalizeOrderCredits(credits: WorkOrderCredits | null | undefined): string | null {
+  if (credits === undefined || credits === null) return null;
+  if (credits === "unreported") return "unreported";
+  if (typeof credits === "number" && Number.isFinite(credits) && credits >= 0) {
+    return credits === 0 ? "0" : String(credits);
+  }
+  throw new RangeError("credits must be a non-negative finite number or 'unreported'");
+}
+
+function parseStoredCredits(raw: unknown): WorkOrderCredits | null {
+  if (raw === null || raw === undefined) return null;
+  if (raw === "unreported") return "unreported";
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 0 ? (raw === 0 ? 0 : raw) : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (trimmed === "unreported") return "unreported";
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed === 0 ? 0 : parsed;
+  }
+  return null;
+}
+
 /**
  * Validates one order input the way `enqueue` does and returns the normalized row, so a caller that writes an order
  * (the scan, the migration, the orchestrator's `create`) fails closed at the same boundary (#917).
@@ -296,6 +323,7 @@ function toWorkOrder(r: Row): WorkOrder {
     claimedAt: (r.claimed_at as string | null) ?? null,
     doneAt: (r.done_at as string | null) ?? null,
     claimReclaims: (r.claim_reclaims as number | undefined) ?? 0,
+    credits: parseStoredCredits(r.credits),
     createdAt: r.created_at as string,
     updatedAt: r.updated_at as string,
   };
@@ -321,6 +349,7 @@ export function ensureWorkOrdersSchema(db: Database): void {
       claimed_at TEXT,
       done_at TEXT,
       claim_reclaims INTEGER NOT NULL DEFAULT 0,
+      credits TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )
@@ -335,6 +364,7 @@ export function ensureWorkOrdersSchema(db: Database): void {
   if (!cols.has("claim_reclaims")) db.run("ALTER TABLE work_orders ADD COLUMN claim_reclaims INTEGER NOT NULL DEFAULT 0");
   // Which lane process holds a claim; NULL for a claim taken by hand (no heartbeat).
   if (!cols.has("claim_source")) db.run("ALTER TABLE work_orders ADD COLUMN claim_source TEXT");
+  if (!cols.has("credits")) db.run("ALTER TABLE work_orders ADD COLUMN credits TEXT");
   // Enforce uniqueness only on active ('open' | 'claimed') orders so dropped/done orders
   // do not permanently wedge re-creation when an issue or PR later still needs work.
   db.run(
@@ -537,14 +567,27 @@ export class WorkOrderQueue {
    * `priority DESC, created_at ASC, rowid ASC`. Only orders whose kind belongs to `lane` are considered; the lane
    * defaults to `work` so a caller that names no lane can never be handed a review order (#935).
    */
-  pullAndClaim(agent: string, lane: WorkOrderLane = "work", source?: string): WorkOrder | null {
+  pullAndClaim(
+    agent: string,
+    lane: WorkOrderLane = "work",
+    source?: string,
+    opts?: { repos?: readonly string[] },
+  ): WorkOrder | null {
     const claimant = normalizeRequiredAgent(agent);
     const kinds = laneKindsSql(assertLane(lane));
+    let repoClause = "";
+    let repoParams: string[] = [];
+    if (opts?.repos !== undefined) {
+      const allowed = opts.repos.map((r) => r.trim().toLowerCase()).filter(Boolean);
+      if (allowed.length === 0) return null;
+      repoClause = ` AND lower(repo) IN (${allowed.map(() => "?").join(", ")})`;
+      repoParams = allowed;
+    }
     return this.db.transaction((): WorkOrder | null => {
       const candidate = this.db
         .query(
           `SELECT * FROM work_orders
-           WHERE state = 'open' AND (assignee IS NULL OR lower(assignee) = lower(?)) AND ${kinds.sql}
+           WHERE state = 'open' AND (assignee IS NULL OR lower(assignee) = lower(?)) AND ${kinds.sql}${repoClause}
            ORDER BY
              CASE WHEN lower(assignee) = lower(?) THEN 0 ELSE 1 END ASC,
              priority DESC,
@@ -552,7 +595,7 @@ export class WorkOrderQueue {
              rowid ASC
            LIMIT 1`,
         )
-        .get(claimant, ...kinds.params, claimant) as Row | null;
+        .get(claimant, ...kinds.params, ...repoParams, claimant) as Row | null;
       if (!candidate) return null;
       const orderId = candidate.order_id as string;
       const pullTs = this.stamp();
@@ -570,11 +613,12 @@ export class WorkOrderQueue {
   complete(
     orderId: string,
     agent: string,
-    opts: { prNumber?: number; prHead?: string } = {},
+    opts: { prNumber?: number; prHead?: string; credits?: WorkOrderCredits } = {},
   ): CompleteWorkOrderResult {
     const actor = normalizeRequiredAgent(agent);
     const prNumber = opts.prNumber !== undefined ? assertPositiveInt(opts.prNumber, "prNumber") : undefined;
     const prHead = opts.prHead !== undefined ? normalizeOptionalHead(opts.prHead) : undefined;
+    const credits = normalizeOrderCredits(opts.credits);
     return this.db.transaction((): CompleteWorkOrderResult => {
       const existing = this.get(orderId);
       if (!existing) return { ok: false, reason: "not-found" };
@@ -588,10 +632,11 @@ export class WorkOrderQueue {
          SET state = 'done',
              pr_number = COALESCE(?, pr_number),
              pr_head = COALESCE(?, pr_head),
+             credits = COALESCE(?, credits),
              done_at = ?,
              updated_at = ?
          WHERE order_id = ? AND state = 'claimed'`,
-        [prNumber ?? null, prHead ?? null, ts, ts, orderId],
+        [prNumber ?? null, prHead ?? null, credits, ts, ts, orderId],
       );
       return { ok: true, order: this.get(orderId)! };
     }).immediate();
@@ -654,7 +699,7 @@ export class WorkOrderQueue {
     orderId: string,
     agent: string,
     note: string,
-    opts: { nextAssignee?: string | null; maxDepth?: number } = {},
+    opts: { nextAssignee?: string | null; maxDepth?: number; credits?: WorkOrderCredits } = {},
   ): HandoffWorkOrderResult {
     const actor = normalizeRequiredAgent(agent);
     const nextAssignee = opts.nextAssignee === undefined ? actor : normalizeOptionalAssignee(opts.nextAssignee);
@@ -664,6 +709,7 @@ export class WorkOrderQueue {
     }
     const cleanNote = normalizeOptionalHandoff(note);
     if (!cleanNote) throw new RangeError("handoff note must be non-empty");
+    const credits = normalizeOrderCredits(opts.credits);
     return this.db.transaction((): HandoffWorkOrderResult => {
       const existing = this.get(orderId);
       if (!existing) return { ok: false, reason: "not-found" };
@@ -677,17 +723,23 @@ export class WorkOrderQueue {
           normalizeOptionalHandoff(`dropped: handoff depth cap (${maxDepth}) reached: ${cleanNote}`) ?? cleanNote;
         this.db.run(
           `UPDATE work_orders
-           SET state = 'dropped', handoff_note = ?, updated_at = ?
+           SET state = 'dropped',
+               handoff_note = ?,
+               credits = COALESCE(?, credits),
+               updated_at = ?
            WHERE order_id = ? AND state = 'claimed'`,
-          [cappedNote, ts, orderId],
+          [cappedNote, credits, ts, orderId],
         );
         return { ok: false, reason: "depth-cap-reached", order: this.get(orderId)! };
       }
       this.db.run(
         `UPDATE work_orders
-         SET state = 'dropped', handoff_note = ?, updated_at = ?
+         SET state = 'dropped',
+             handoff_note = ?,
+             credits = COALESCE(?, credits),
+             updated_at = ?
          WHERE order_id = ? AND state = 'claimed'`,
-        [cleanNote, ts, orderId],
+        [cleanNote, credits, ts, orderId],
       );
 
       // Derive the next round from all historical orders on the same target so the new order gets a fresh unique key.
@@ -783,8 +835,9 @@ export class WorkOrderQueue {
   }
 
   /** Drop an open or claimed order (for example when its issue closed or assignee was removed). */
-  drop(orderId: string, note?: string): DropWorkOrderResult {
+  drop(orderId: string, note?: string, opts: { credits?: WorkOrderCredits } = {}): DropWorkOrderResult {
     const cleanNote = normalizeOptionalHandoff(note);
+    const credits = normalizeOrderCredits(opts.credits);
     return this.db.transaction((): DropWorkOrderResult => {
       const existing = this.get(orderId);
       if (!existing) return { ok: false, reason: "not-found" };
@@ -795,11 +848,32 @@ export class WorkOrderQueue {
         `UPDATE work_orders
          SET state = 'dropped',
              handoff_note = COALESCE(?, handoff_note),
+             credits = COALESCE(?, credits),
              updated_at = ?
          WHERE order_id = ? AND state IN ('open', 'claimed')`,
-        [cleanNote, this.stamp(), orderId],
+        [cleanNote, credits, this.stamp(), orderId],
       );
       return { ok: true, order: this.get(orderId)! };
+    }).immediate();
+  }
+
+  /** Idempotently records credits on an order without changing its state. */
+  recordCredits(orderId: string, credits: WorkOrderCredits): WorkOrder | null {
+    const normalized = normalizeOrderCredits(credits);
+    if (normalized === null) {
+      throw new RangeError("credits must be a non-negative finite number or 'unreported'");
+    }
+    return this.db.transaction((): WorkOrder | null => {
+      const existing = this.get(orderId);
+      if (!existing) return null;
+      this.db.run(
+        `UPDATE work_orders
+         SET credits = COALESCE(credits, ?),
+             updated_at = CASE WHEN credits IS NULL THEN ? ELSE updated_at END
+         WHERE order_id = ?`,
+        [normalized, this.stamp(), orderId],
+      );
+      return this.get(orderId);
     }).immediate();
   }
 
