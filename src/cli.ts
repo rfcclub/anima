@@ -40,7 +40,7 @@ import { MailChecker } from "./meeting/daemon";
 import { CartridgeRegistry } from "./cartridge/registry";
 import { buildHeadlessPromptParts, headlessCacheKey } from "./cartridge/headless-profile";
 import { readReviewTree, reviewTurnPolicy } from "./mesh-jobs/review-policy";
-import { applySessionProfile, GITHUB_PROFILE_ENV, parseGithubSessionProfile } from "./tools/github-actions";
+import { applyGithubProfileEnv, GITHUB_PROFILE_ENV } from "./tools/github-actions";
 import { reviewRound, reviewThread, type ReviewRound } from "./mesh-jobs/review-thread";
 import { runCartridgeCli } from "./cartridge/cli";
 import { runSkillsCli } from "./skills/cli";
@@ -289,9 +289,9 @@ async function talk(args: ParsedArgs): Promise<void> {
       // A job that names its session profile in the environment (#280) gets that profile's GitHub action allowlist,
       // so an intent-review turn can approve or comment and nothing else. The child is where the tool runs.
       const loaded = await loader.load(agentName);
-      const profile = parseGithubSessionProfile(process.env[GITHUB_PROFILE_ENV]);
-      if (!profile) return loaded;
-      return { ...loaded, config: { ...loaded.config, policy: applySessionProfile(loaded.config.policy, profile) } };
+      const policy = applyGithubProfileEnv(loaded.config.policy, process.env[GITHUB_PROFILE_ENV]);
+      if (policy === loaded.config.policy) return loaded;
+      return { ...loaded, config: { ...loaded.config, policy } };
     })();
   // A review turn's tools resolve repository-relative paths inside the checkout of the reviewed head (#725), so
   // `read src/x.ts` there reads the code under review instead of the agent's room. Ordinary talk keeps the room.

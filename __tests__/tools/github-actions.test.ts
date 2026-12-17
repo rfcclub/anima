@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import type { ToolPolicy } from "../../src/config/types";
 import { _resetGithubTokenCache, handleGithubTool, type GithubDeps } from "../../src/tools/github-app";
-import { applySessionProfile, deniedGithubAction, githubActionsFor, parseGithubSessionProfile, type SessionProfile } from "../../src/tools/github-actions";
+import { applyGithubProfileEnv, applySessionProfile, deniedGithubAction, githubActionsFor, parseGithubSessionProfile, type SessionProfile } from "../../src/tools/github-actions";
 
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const PEM = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
@@ -84,6 +84,34 @@ describe("the per-profile GitHub action allowlist (#280)", () => {
     // An unknown value must never fall back to a wider default.
     expect(parseGithubSessionProfile("intent-review ")).toBeNull();
     expect(parseGithubSessionProfile("admin")).toBeNull();
+  });
+
+  test("an unset or empty environment variable leaves the policy untouched", () => {
+    const policy: ToolPolicy = { allowedTools: ["anima_github", "read"], allowedRoots: ["/work"] };
+    expect(applyGithubProfileEnv(policy, undefined)).toBe(policy);
+    expect(applyGithubProfileEnv(policy, "")).toBe(policy);
+  });
+
+  test("a named profile applies that profile's allowlist", () => {
+    const policy: ToolPolicy = { allowedTools: ["anima_github", "read"], allowedRoots: ["/work"] };
+    expect(applyGithubProfileEnv(policy, "review").allowedGithubActions).toEqual(["review", "review_threads"]);
+    expect(applyGithubProfileEnv(policy, "intent-review").allowedGithubActions).toEqual(["issue_comment", "approve_intent"]);
+  });
+
+  test("an unrecognized value fails closed instead of granting every action", () => {
+    // A typo such as `intent_review` must never leave the session unrestricted.
+    const granted: ToolPolicy = { allowedTools: ["anima_github", "read"], allowedRoots: ["/work"] };
+    const typo = applyGithubProfileEnv(granted, "intent_review");
+    expect(typo.allowedGithubActions).toEqual([]);
+    expect(typo.allowedTools).toEqual(["read"]);
+    for (const action of ["review", "issue_comment", "push", "approve_intent"]) {
+      expect(deniedGithubAction(typo, action)).toBe(true);
+    }
+    // Even without an allowedTools list — which means "whatever the caller offers" — every action is denied.
+    const unlisted = applyGithubProfileEnv({ allowedRoots: ["/work"] }, "admin");
+    expect(unlisted.allowedTools).toBeUndefined();
+    expect(unlisted.allowedGithubActions).toEqual([]);
+    expect(deniedGithubAction(unlisted, "push")).toBe(true);
   });
 
   test("the allowlist only narrows: it never adds anima_github to a room that did not grant it", () => {

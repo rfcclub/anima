@@ -70,3 +70,23 @@ export const GITHUB_PROFILE_ENV = "ANIMA_GITHUB_PROFILE";
 export function parseGithubSessionProfile(value: string | undefined): SessionProfile | null {
   return value === "review" || value === "intent-review" || value === "work" || value === "revise" ? value : null;
 }
+
+/**
+ * The policy of the session profile the child's environment names (#280).
+ *
+ * Unset or empty leaves the policy untouched: no profile was asked for. A known name applies that profile's
+ * allowlist. Any other value is a typo or a forgery, so it fails closed — the tool is dropped where the room listed
+ * its tools, and an empty allowlist denies every action even where `allowedTools` is unset and means "whatever the
+ * caller offers" — instead of falling back to an unrestricted session.
+ */
+export function applyGithubProfileEnv(policy: ToolPolicy, value: string | undefined): ToolPolicy {
+  if (value === undefined || value === "") return policy;
+  const profile = parseGithubSessionProfile(value);
+  if (profile) return applySessionProfile(policy, profile);
+  const tools = policy.allowedTools;
+  return {
+    ...policy,
+    ...(tools === undefined ? {} : { allowedTools: tools.filter((tool) => tool !== "anima_github") }),
+    allowedGithubActions: [],
+  };
+}
