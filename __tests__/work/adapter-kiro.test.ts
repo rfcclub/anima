@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { WorkerAdapterInput } from "../../src/work/adapter";
 import {
   buildKiroOrderPrompt,
+  buildSanitizedChildEnv,
   createKiroAdapter,
   extractKiroCredits,
   findWindowsTreeDescendants,
@@ -994,5 +995,100 @@ describe("createKiroAdapter (#1051)", () => {
         listProcesses: () => null,
       }),
     ).toBe(true);
+  });
+
+  test("preserves or defaults KIROCREW_HOME in spawned child env while keeping HOME isolated", async () => {
+    const dir = makeTempDir("anima-kiro-env-");
+    const tree = join(dir, "tree");
+    const tmp = join(dir, "tmp");
+    const home = join(dir, "isolated-home");
+    const parentHome = join(dir, "parent-home");
+    const explicitCrewHome = join(dir, "custom-kirocrew");
+    const overrideCrewHome = join(dir, "override-kirocrew");
+    Bun.spawnSync(["mkdir", "-p", tree, tmp, home, parentHome]);
+
+    // Unit checks for buildSanitizedChildEnv (explicit, HOME fallback, USERPROFILE fallback, extraEnv override, secret stripping).
+    expect(
+      buildSanitizedChildEnv(
+        { PATH: "/usr/bin", HOME: parentHome, KIROCREW_HOME: explicitCrewHome, GH_TOKEN: "secret" },
+        { home, tmp },
+      ),
+    ).toEqual({
+      PATH: "/usr/bin",
+      HOME: home,
+      TMPDIR: tmp,
+      KIROCREW_HOME: explicitCrewHome,
+    });
+
+    expect(
+      buildSanitizedChildEnv({ HOME: parentHome }, { home, tmp }).KIROCREW_HOME,
+    ).toBe(join(parentHome, ".kiro", "crew"));
+
+    expect(
+      buildSanitizedChildEnv({ USERPROFILE: parentHome }, { home, tmp }).KIROCREW_HOME,
+    ).toBe(join(parentHome, ".kiro", "crew"));
+
+    expect(
+      buildSanitizedChildEnv(
+        { HOME: parentHome, KIROCREW_HOME: explicitCrewHome },
+        { home, tmp },
+        { KIROCREW_HOME: overrideCrewHome },
+      ).KIROCREW_HOME,
+    ).toBe(overrideCrewHome);
+
+    // Integration check through adapter.run() verifying the spawned env receives KIROCREW_HOME.
+    const capturedEnvs: Array<Record<string, string>> = [];
+    const makeSpawnAdapter = (childEnv?: Readonly<Record<string, string | undefined>>) =>
+      createKiroAdapter({
+        allowedRepos: ["acme/public-app"],
+        buildTask: () => "Order #42",
+        ...(childEnv ? { childEnv } : {}),
+        spawnProcess: (opts) => {
+          capturedEnvs.push(opts.env);
+          const payload = JSON.stringify({ status: "completed", completed: true, exit_code: 0 });
+          return {
+            pid: 999999,
+            exited: Promise.resolve(0),
+            stdout: new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode(payload));
+                controller.close();
+              },
+            }),
+            stderr: null,
+            kill: () => {},
+          };
+        },
+        isProcessGroupAlive: () => false,
+      });
+
+    const prevKiroCrewHome = process.env.KIROCREW_HOME;
+    const prevHome = process.env.HOME;
+    try {
+      process.env.KIROCREW_HOME = explicitCrewHome;
+      process.env.HOME = parentHome;
+      const explicitRes = await makeSpawnAdapter().run(makeAdapterInput({ root: dir, tree, tmp, home }));
+      expect(explicitRes.stopCause).toBe("done");
+      expect(capturedEnvs[0]?.HOME).toBe(home);
+      expect(capturedEnvs[0]?.KIROCREW_HOME).toBe(explicitCrewHome);
+
+      delete process.env.KIROCREW_HOME;
+      process.env.HOME = parentHome;
+      const fallbackRes = await makeSpawnAdapter().run(makeAdapterInput({ root: dir, tree, tmp, home }));
+      expect(fallbackRes.stopCause).toBe("done");
+      expect(capturedEnvs[1]?.HOME).toBe(home);
+      expect(capturedEnvs[1]?.KIROCREW_HOME).toBe(join(parentHome, ".kiro", "crew"));
+
+      const overrideRes = await makeSpawnAdapter({ KIROCREW_HOME: overrideCrewHome }).run(
+        makeAdapterInput({ root: dir, tree, tmp, home }),
+      );
+      expect(overrideRes.stopCause).toBe("done");
+      expect(capturedEnvs[2]?.KIROCREW_HOME).toBe(overrideCrewHome);
+    } finally {
+      if (prevKiroCrewHome === undefined) delete process.env.KIROCREW_HOME;
+      else process.env.KIROCREW_HOME = prevKiroCrewHome;
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    }
   });
 });
