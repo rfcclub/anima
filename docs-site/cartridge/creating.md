@@ -62,7 +62,7 @@ Within one root the flat file is tried before the directory, so a project `skill
 
 A declared name is untrusted frontmatter, so a name that could step out of `skills/` — a path separator, a `..` segment or an absolute path — is refused rather than resolved.
 
-Declared skills under `<project root>/skills/` load only from a trusted workspace. The registry defaults to trusting the project root (it is normally the agent's own repository); a caller that runs in a fresh, untrusted checkout passes `trustedWorkspace: false`, which skips project skills while the operator-owned global and colony roots stay readable.
+The project root is trusted by default, because it is normally the agent's own repository — every runtime construction in this repository relies on that default, so nothing here filters project skills on its own. A caller that runs inside a checkout the operator did not author passes `trustedWorkspace: false`, which skips `<project root>/skills/` entirely while the operator-owned global and colony roots stay readable. The gate is opt-in: it protects only the callers that set it.
 
 ## Inline or on-demand
 

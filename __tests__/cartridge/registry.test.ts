@@ -3,6 +3,9 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CartridgeRegistry, validateEntry } from "../../src/cartridge/registry";
+import { createSkillCatalogBuilder } from "../../src/skills/activation";
+import { hashDescription } from "../../src/skills/eval";
+import type { StoredSkillEval } from "../../src/skills/eval-store";
 
 export function makeRoots() {
   const base = mkdtempSync(join(tmpdir(), "cart-"));
@@ -289,4 +292,73 @@ test("AS-007 a skill whose resource bucket is a plain file does not fail expansi
   const expanded = await registry.expand(entry);
   expect(expanded).toContain("FULL SKILL BODY");
   expect(expanded).toContain("BODY");
+});
+
+test("AS-008 within one root the flat file wins over the directory form", async () => {
+  const roots = makeRoots();
+  // Both forms live in the same root: the documented rule is flat first.
+  writeSkill(roots.projectRoot, "qa-code", "FLAT SKILL BODY");
+  writeAgentSkill(roots.projectRoot, "qa-code", "Review a change.", "DIRECTORY SKILL BODY");
+  writeCartridge(roots.projectRoot, "shared", "prog.md",
+    "type: cartridge\nname: prog\ncategory: craft\nguides:\n  - qa-code", "BODY");
+  const registry = new CartridgeRegistry(roots);
+  const entry = (await registry.list("tester")).find((e) => e.name === "prog")!;
+  const expanded = await registry.expand(entry);
+  expect(expanded).toContain("FLAT SKILL BODY");
+  expect(expanded).not.toContain("DIRECTORY SKILL BODY");
+});
+
+test("AS-009 readSkill resolves the directory form and strips its frontmatter", async () => {
+  const roots = makeRoots();
+  writeAgentSkill(roots.projectRoot, "pdf-forms", "Fill PDF form fields.", "FULL SKILL BODY");
+  writeSkill(roots.colonyRoot, "qa-code", "COLONY FLAT SKILL");
+  const registry = new CartridgeRegistry(roots);
+  // The legacy `skills:` path and the reviewer QA fallback both read through
+  // readSkill, so it must see exactly what expand() would inline.
+  const directory = await registry.readSkill("pdf-forms");
+  expect(directory).toBe("FULL SKILL BODY");
+  expect(directory).not.toContain("description:");
+  expect(await registry.readSkill("qa-code")).toBe("COLONY FLAT SKILL");
+});
+
+test("AS-010 a directory skill without a frontmatter name is catalogued by its directory name", async () => {
+  const roots = makeRoots();
+  const dir = join(roots.projectRoot, "skills", "pdf-forms");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "SKILL.md"), "---\ndescription: Fill PDF form fields.\n---\n\nFULL SKILL BODY\n");
+  // A passing stored eval for this description and model, so the gate really serves
+  // the catalog line: the name it carries is what this test is about.
+  const stored: StoredSkillEval = {
+    version: 1,
+    results: {
+      "model-a": {
+        description_hash: hashDescription("Fill PDF form fields."),
+        passed: true,
+        evaluated_at: "2026-12-16T00:00:00.000Z",
+      },
+    },
+  };
+  writeFileSync(join(dir, "eval.json"), `${JSON.stringify(stored, null, 2)}\n`);
+  writeCartridge(roots.projectRoot, "shared", "ops.md",
+    "type: cartridge\nname: ops\ncategory: operate\nguides:\n  - name: pdf-forms\n    activation: on-demand", "BODY");
+  const registry = new CartridgeRegistry(roots);
+  const entry = (await registry.list("tester")).find((e) => e.name === "ops")!;
+  const expanded = await registry.expand(entry, { model: "model-a", catalog: createSkillCatalogBuilder() });
+  // The name comes from the directory, never the literal `SKILL` markdown file name.
+  expect(expanded).toContain("- pdf-forms: Fill PDF form fields.");
+  expect(expanded).not.toContain("SKILL");
+  expect(expanded).not.toContain("FULL SKILL BODY");
+});
+
+test("AS-011 the project-root trust gate is opt-in: trusted by default, skippable", async () => {
+  const roots = makeRoots();
+  writeAgentSkill(roots.projectRoot, "pdf-forms", "Fill PDF form fields.", "PROJECT SKILL BODY");
+  writeCartridge(roots.projectRoot, "shared", "ops.md",
+    "type: cartridge\nname: ops\ncategory: operate\nguides:\n  - pdf-forms", "BODY");
+  // Default: the project root is the operator's own repository.
+  const trusted = new CartridgeRegistry(roots);
+  expect(await trusted.readSkill("pdf-forms")).toBe("PROJECT SKILL BODY");
+  // Opt-in gate: a caller in a fresh, untrusted checkout skips the project root.
+  const untrusted = new CartridgeRegistry({ ...roots, trustedWorkspace: false });
+  expect(await untrusted.readSkill("pdf-forms")).toBeNull();
 });

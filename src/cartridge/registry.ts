@@ -122,7 +122,6 @@ export class CartridgeRegistry {
 
   // mtime-keyed caches to avoid re-reading disk every turn
   private readonly entryCache = new Map<string, { mtime: number; entry: CartridgeEntry | null }>();
-  private readonly skillCache = new Map<string, { mtime: number; content: string | null }>();
   /** mtime-keyed copy of a resolved skill file so expand() re-reads only when it changes. */
   private readonly resolvedSkillCache = new Map<string, { mtime: number; skill: ResolvedSkill }>();
 
@@ -266,9 +265,10 @@ export class CartridgeRegistry {
   }
 
   /**
-   * A skill file's path, description and body, from the same roots `readSkill`
-   * searches. Both forms are recognized: a flat `skills/<name>.md` and an Agent
-   * Skills directory `skills/<name>/SKILL.md`.
+   * A skill file's path, description and body. Every reader goes through here:
+   * `expand` for a guide or rule, `readSkill` for the legacy `skills:` fallback
+   * and the reviewer's QA fallback. Both forms are recognized: a flat
+   * `skills/<name>.md` and an Agent Skills directory `skills/<name>/SKILL.md`.
    */
   private async resolveSkill(name: string): Promise<ResolvedSkill | null> {
     if (!isSafeSkillName(name)) return null;
@@ -322,30 +322,15 @@ export class CartridgeRegistry {
     return { over: estimate > budget, estimate, budget };
   }
 
-  /** Read a skill file from the skills/ directories (project, global, colony).
-   *  Returns content after the YAML frontmatter, or null if not found/unreadable. */
+  /** Read a skill body from the skills/ directories (project, global, colony).
+   *  Resolves both forms exactly as `expand` does — flat `skills/<name>.md` and
+   *  directory `skills/<name>/SKILL.md`, flat first within a root, roots in
+   *  project -> global -> colony order, the project root only when trusted — so
+   *  the legacy `skills:` fallback and the reviewer QA fallback see the skill an
+   *  expansion would inline. Returns the body after the YAML frontmatter, or null
+   *  if not found, unsafe, or unreadable. */
   async readSkill(name: string): Promise<string | null> {
-    if (!isSafeSkillName(name)) return null;
-    // Search project first, then global, then colony; the project root only when trusted.
-    for (const root of this.trustedWorkspace
-      ? [this.projectRoot, this.globalRoot, this.colonyRoot]
-      : [this.globalRoot, this.colonyRoot]) {
-      const path = join(root, "skills", `${name}.md`);
-      if (!existsSync(path)) continue;
-      try {
-        const mtime = (await stat(path)).mtimeMs;
-        const cached = this.skillCache.get(path);
-        if (cached && cached.mtime === mtime) {
-          return cached.content;
-        }
-        const raw = await readFile(path, "utf8");
-        const match = raw.match(/^---\n[\s\S]*?\n---\n([\s\S]*)$/);
-        const content = match ? match[1].trim() : null;
-        this.skillCache.set(path, { mtime, content });
-        return content;
-      } catch { /* ignore */ }
-    }
-    return null;
+    return (await this.resolveSkill(name))?.body ?? null;
   }
 
   private async scanTier(root: string, _agentName: string | null, scopes?: CartridgeScope[]): Promise<CartridgeEntry[]> {

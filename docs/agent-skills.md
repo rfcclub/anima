@@ -2,7 +2,7 @@
 
 ANIMA supports the [Agent Skills](https://agentskills.io/specification) format alongside its internal cartridge system. Agent Skills live in `src/skills/` and are opt-in per room or work configuration.
 
-A cartridge's `guides`/`rules` may also name a skill. A name resolves to a flat `skills/<name>.md` or to an Agent Skills directory `skills/<name>/SKILL.md`, flat file first within each of the project, global and colony roots. A declared name is untrusted frontmatter, so a name that could step out of `skills/` is refused, and project-root skills load only from a trusted workspace (see the Cartridge "Creating" guide).
+A cartridge's `guides`/`rules` may also name a skill. A name resolves to a flat `skills/<name>.md` or to an Agent Skills directory `skills/<name>/SKILL.md`, flat file first within each of the project, global and colony roots. A declared name is untrusted frontmatter, so a name that could step out of `skills/` is refused. The `CartridgeRegistry` trusts the project root by default and can skip it for a checkout the operator did not author with the opt-in `trustedWorkspace: false` (see the Cartridge "Creating" guide).
 
 ## Directory Layout & Format
 
