@@ -42,15 +42,21 @@ describe("reviewClaimRefusal", () => {
   });
 
   /**
-   * rfcclub/anima#823 review: the reviewers-per-pr cap has the same exemption the open cap has. A reviewer that already
-   * holds the pull request is re-reviewing it (a new head), so it adds no reviewer to the head and no cap it is not
-   * adding to may refuse it — otherwise a returning reviewer on a fixed head is refused by the cap it created.
+   * rfcclub/anima#1028: the reviewers-per-pr cap counts reviewers on one head, so its exemption is head-scoped too. A
+   * reviewer that already holds the pull request but not the claimed head is a *new* reviewer there and adds to its
+   * cap; only a claim already held on this very head adds nobody and is exempt. The open-reviews cap stays
+   * pull-request-scoped, because a re-review adds no open pull request whatever the head.
    */
-  test("a reviewer holding the pull request is exempt from the reviewers-per-pr cap as well as the open one", () => {
+  test("only a claim held on the claimed head is exempt from the reviewers-per-pr cap", () => {
     const limits = { maxOpenReviewsPerReviewer: 1, maxReviewersPerPr: 1 };
-    expect(reviewClaimRefusal(facts({ otherReviewersOnHead: 1, holdsTarget: true, limits }))).toBeNull();
+    expect(reviewClaimRefusal(facts({ otherReviewersOnHead: 1, holdsHeadTarget: true, limits }))).toBeNull();
+    expect(reviewClaimRefusal(facts({ otherOpenReviews: 1, holdsTarget: true, holdsHeadTarget: true, limits }))).toBeNull();
+    // The open cap is exempt on a pull request the reviewer holds, even on a new head...
     expect(reviewClaimRefusal(facts({ otherOpenReviews: 1, holdsTarget: true, limits }))).toBeNull();
-    // Without holding it, both caps still refuse.
+    // ...but the head cap is not: that head is already full, and the returning reviewer is a reviewer it gains.
+    expect(reviewClaimRefusal(facts({ otherReviewersOnHead: 1, holdsTarget: true, limits })))
+      .toMatchObject({ limit: "reviewers-per-pr" });
+    // Without holding anything, both caps still refuse.
     expect(reviewClaimRefusal(facts({ otherReviewersOnHead: 1, limits }))).toMatchObject({ limit: "reviewers-per-pr" });
     expect(reviewClaimRefusal(facts({ otherOpenReviews: 1, limits }))).toMatchObject({ limit: "open-reviews" });
   });
@@ -100,7 +106,12 @@ function fakeStore() {
         if (row.head === head && row.reviewer !== reviewer) headReviewers.add(row.reviewer);
       }
       const held = [...rows.values()].some((row) => row.reviewer === reviewer && row.repo === repo && row.number === input.number);
-      const counts: ReviewClaimCounts = { otherOpenReviews: others.size, otherReviewersOnHead: headReviewers.size, holdsTarget: held };
+      // The head cap is head-scoped, so its exemption asks for a claim on this very head (rfcclub/anima#1028).
+      const heldHead = [...rows.values()].some((row) =>
+        row.reviewer === reviewer && row.repo === repo && row.number === input.number && row.head === head);
+      const counts: ReviewClaimCounts = {
+        otherOpenReviews: others.size, otherReviewersOnHead: headReviewers.size, holdsTarget: held, holdsHeadTarget: heldHead,
+      };
       if (!input.admit(counts)) return { kind: "refused" as const };
       rows.set(input.claimId, { reviewer, repo, number: input.number, head, state: "claimed" });
       return { kind: "reserved" as const };
@@ -239,20 +250,41 @@ describe("reviewLoadGuard", () => {
 
   /**
    * rfcclub/anima#823 review: with the head cap at one, a reviewer that posted the first review on a pull request is
-   * asked again when the head moves. `otherReviewersOnHead` already excludes the claimant, so admitting it adds no
-   * reviewer, and refusing it would lock a returning reviewer off the fixed head its own process depends on.
+   * asked again when the head moves. The moved head carries no reviewer yet, so admitting the returning reviewer fills
+   * it to one rather than exceeding it — its own earlier review was on an earlier head.
    */
   test("with a head cap of one, the reviewer that already posted on the pull request re-reviews its new head", () => {
     const store = fakeStore();
     const guard = reviewLoadGuard({ store, reviewers: POOL, limits: { maxReviewersPerPr: 1 } });
     expect(guard.reserve({ agent: "cleo", claimId: "c1", job: jobAt("rfcclub/anima", 900) })).toBeNull();
     guard.complete({ claimId: "c1" });
-    // The head moved. Cleo holds the pull request, so the head cap is not one it is adding to.
+    // The head moved and carries no reviewer: cleo becomes its one reviewer, which is what the cap allows.
     const movedHead = { target: { repo: "rfcclub/anima", number: 900, headSha: "b".repeat(40) } };
     expect(guard.reserve({ agent: "cleo", claimId: "c2", job: movedHead })).toBeNull();
     // A reviewer that does not hold it is still refused: cleo is already the one review on that head.
-    expect(guard.reserve({ agent: "jade", claimId: "c3", job: jobAt("rfcclub/anima", 900) }))
+    expect(guard.reserve({ agent: "jade", claimId: "c3", job: movedHead }))
       .toMatchObject({ limit: "reviewers-per-pr" });
+  });
+
+  /**
+   * rfcclub/anima#1028: the exemption above is head-scoped, because the cap it bypasses is. A reviewer returning from an
+   * earlier head of the same pull request is a *new* reviewer on a head that already carries the cap, so admitting it
+   * pushes that head over the cap.
+   */
+  test("a returning reviewer is refused by a head that already carries the cap", () => {
+    const store = fakeStore();
+    const guard = reviewLoadGuard({ store, reviewers: POOL, limits: { maxReviewersPerPr: 2 } });
+    const headA = { target: { repo: "rfcclub/anima", number: 9, headSha: HEAD } };
+    const headB = { target: { repo: "rfcclub/anima", number: 9, headSha: "b".repeat(40) } };
+    expect(guard.reserve({ agent: "cleo", claimId: "c1", job: headA })).toBeNull();
+    guard.complete({ claimId: "c1" });
+    // Head B is filled to the cap by two other pool reviewers.
+    expect(guard.reserve({ agent: "jade", claimId: "c2", job: headB })).toBeNull();
+    expect(guard.reserve({ agent: "nash", claimId: "c3", job: headB })).toBeNull();
+    // Cleo holds the pull request from head A, but not head B: admitting it would be the third reviewer on head B.
+    expect(guard.reserve({ agent: "cleo", claimId: "c4", job: headB })).toMatchObject({ limit: "reviewers-per-pr" });
+    // A second look at the head it does hold adds nobody, so it is admitted.
+    expect(guard.reserve({ agent: "jade", claimId: "c5", job: headB })).toBeNull();
   });
 
   test("a released claim frees the slot at once, without waiting for the pull request to close", () => {
