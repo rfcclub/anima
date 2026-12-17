@@ -112,7 +112,7 @@ describe("loadPipelineConfig", () => {
     write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z" });
     expect(loadPipelineConfig(path)).toEqual({
       repos: ["rfcclub/anima"], reviewRepos: ["rfcclub/anima"], intervalMs: 300_000,
-      issueLabel: "orca:approved", intentLabel: "orca:intent",
+      issueLabel: "orca:approved", intentLabel: "orca:intent", parkedLabel: "orca:backlog",
       notBefore: Date.parse("2026-11-01T20:00:00Z"),
       maxPerPoll: 3, maxIntentPerPoll: 2, maxReviewPerPoll: 3, maxStartRedispatch: 2,
     });
@@ -123,6 +123,13 @@ describe("loadPipelineConfig", () => {
     expect(loadPipelineConfig(path)!.maxStartRedispatch).toBe(0);
     write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z", maxStartRedispatch: 11 });
     expect(errorOf(() => loadPipelineConfig(path))).toContain("maxStartRedispatch");
+  });
+
+  test("a custom parked label is parsed and invalid ones are refused", () => {
+    write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z", parkedLabel: "orca:parked" });
+    expect(loadPipelineConfig(path)!.parkedLabel).toBe("orca:parked");
+    write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z", parkedLabel: "bad label" });
+    expect(errorOf(() => loadPipelineConfig(path))).toContain("parkedLabel");
   });
 
   test("notBefore is required so a missing field cannot drain the backlog", () => {
@@ -235,6 +242,25 @@ describe("dispatchApprovedIssues", () => {
     expect(enqueued[0]!.eligible).toEqual([WORK.authorMeshId, "jade@anima"]);
   });
 
+  test("a configured parked label keeps an approved issue from starting", async () => {
+    const enqueued: unknown[] = [];
+    const config = { ...CONFIG, parkedLabel: "orca:hold" };
+    // The label re-read before the first enqueue is a plain `api` call; the list poll is the issue snapshot.
+    const gh = async (args: string[]) => args[0] === "api" && args[1] !== "graphql"
+      ? JSON.stringify((args[1] ?? "").endsWith("/8") ? ["orca:approved"] : ["orca:approved", "orca:hold"])
+      : JSON.stringify([issue(7, "body", ["orca:approved", "orca:hold"]), issue(8, "other", ["orca:approved"])]);
+    const count = await dispatchApprovedIssues({
+      config, work: WORK,
+      store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
+      gh, log: () => {}, now: () => 1_000,
+    });
+    // Only the issue the custom label does not park starts; the default label would have let both through.
+    expect(count).toBe(1);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]).toMatchObject({ target: { number: 8 } });
+  });
+
   test("skips an issue whose work is still active", async () => {
     const enqueued: unknown[] = [];
     const count = await dispatchApprovedIssues({
@@ -283,6 +309,25 @@ describe("dispatchApprovedIssues", () => {
     });
     expect(count).toBe(0);
     expect(enqueued).toHaveLength(0);
+  });
+
+  test("an existing work is recognized whatever the case or length of its stored digest", async () => {
+    // `store.sameApproval` and the lane read compare the 12-char prefix without regard to case; dispatch must agree,
+    // or a stored digest that differs only in case or truncation starts a duplicate work (rfcclub/anima#801 review).
+    const body = "accepted body";
+    const digest = issueDigest(body);
+    for (const stored of [digest.toUpperCase(), `${digest}${"0".repeat(52)}`]) {
+      const enqueued: unknown[] = [];
+      const count = await dispatchApprovedIssues({
+        config: CONFIG, work: WORK,
+        store: { listWorks: () => [workRecord({ issue: 7, state: "accepted", approvedDigest: stored })] },
+        mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
+        gh: async () => JSON.stringify([issue(7, body)]),
+        log: () => {},
+      });
+      expect(count).toBe(0);
+      expect(enqueued).toHaveLength(0);
+    }
   });
 
   describe("a start job that expired without running (#643)", () => {
