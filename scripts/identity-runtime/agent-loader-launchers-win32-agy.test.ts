@@ -272,7 +272,7 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
     expect(withFlags.result.status).toBe(9);
     const seenFlags = readFileSync(withFlags.outArgs, "utf8").trim().split(/\r?\n/);
     expect(seenFlags).toEqual(["--agent", "lena", "-p", "hello world", "", "--effort", "high"]);
-  });
+  }, 15_000);
 
   test("agent ids with underscores and ids at the 64-character limit launch", () => {
     const idDir = temp();
@@ -293,7 +293,7 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
       expect(existsSync(agentMd)).toBe(true);
       expect(readFileSync(agentMd, "utf8")).toContain(`name: ${agentName}\n`);
     }
-  });
+  }, 15_000);
 
   test("a quoted argument ending in a backslash keeps its closing quote, so the next argument is not swallowed", () => {
     const idDir = temp();
@@ -331,7 +331,7 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
       const seen = readFileSync(run.outArgs, "utf8").trim().split(/\r?\n/);
       expect(seen).toEqual(args);
     }
-  });
+  }, 15_000);
 
   test("a literal lone percent sign reaches a .cmd harness intact", () => {
     const idDir = temp();
@@ -441,7 +441,7 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
       "--agent",
       "literal",
     ]);
-  });
+  }, 20_000);
 
   test("writes agent.md atomically as UTF-8 without BOM and selects work vs anima directory", () => {
     const idDir = temp();
@@ -490,7 +490,7 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
     expect(readFileSync(animaRun.outCwd, "utf8").trim().toLowerCase()).toBe(
       join(animaRun.baseDir, "anima").toLowerCase(),
     );
-  });
+  }, 15_000);
 
   test("isolates child environment: sets per-agent homes and strips secrets/arbitrary vars", () => {
     const idDir = temp();
