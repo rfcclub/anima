@@ -252,15 +252,26 @@ describe("local-only content contract", () => {
         for (const third of separators) runs.push(first + second + third);
       }
     }
-    for (const run of runs) {
-      const value = `${run}evil.example/v1`;
-      // Only a verdict that the resolver agrees names another host is a leak.
-      let resolvedHost: string | undefined;
-      try { resolvedHost = new URL(value, base).hostname; } catch { resolvedHost = undefined; }
-      if (resolvedHost === "evil.example") {
-        expect({ value, local: isLoopbackBaseUrl(value) }).toEqual({ value, local: false });
+    const assertRemoteSeparatorRuns = (resolveHost: (value: string) => string | undefined): number => {
+      let exercised = 0;
+      for (const run of runs) {
+        const value = `${run}evil.example/v1`;
+        // Only a verdict that the resolver agrees names another host is a leak.
+        const resolvedHost = resolveHost(value);
+        if (resolvedHost === "evil.example") {
+          exercised += 1;
+          expect({ value, local: isLoopbackBaseUrl(value) }).toEqual({ value, local: false });
+        }
       }
-    }
+      expect(exercised).toBeGreaterThanOrEqual(40);
+      return exercised;
+    };
+
+    // Guard against a silent runtime shift emptying the loop to zero assertions.
+    expect(() => assertRemoteSeparatorRuns(() => undefined)).toThrow();
+    assertRemoteSeparatorRuns((value) => {
+      try { return new URL(value, base).hostname; } catch { return undefined; }
+    });
     // The same runs naming this machine are still local.
     for (const run of ["/\t/", "\n/\r", "/\\\t/"]) {
       expect({ run, local: isLoopbackBaseUrl(`${run}127.0.0.1:11434/v1`) }).toEqual({ run, local: true });
