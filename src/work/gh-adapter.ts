@@ -266,7 +266,8 @@ export function ghOrderScannerGitHub(
       workGh.pullRequest(repo, number),
       workGh.reviews(repo, number),
       workGh.unresolvedThreads!(repo, number),
-      workGh.checks!(repo, number),
+      // Check reads supplement review feedback; a transient check query failure must not hide standing reviews or threads.
+      workGh.checks!(repo, number).catch(() => []),
     ]);
     const headLower = pr.headSha.toLowerCase();
     const changeRequests = countIndependentStandingChanges(

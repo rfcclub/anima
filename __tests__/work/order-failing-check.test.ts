@@ -204,7 +204,8 @@ describe("work orders for failing pull request checks (#994)", () => {
       { tree: "/tree", branch: "finn/9" } as never,
     );
     expect(pullPrompt).toContain("Failing check(s) on the current head: install, test injected.");
-    expect(pullPrompt).toContain("rerun the check or file an issue");
+    expect(pullPrompt).toContain("push a new commit");
+    expect(pullPrompt).toContain("blocked so a maintainer can rerun the check or file an issue");
 
     const kiroPrompt = buildKiroOrderPrompt({
       repo: "org/anima",
@@ -215,6 +216,42 @@ describe("work orders for failing pull request checks (#994)", () => {
       failingChecks: ["test"],
     });
     expect(kiroPrompt).toContain("Failing check(s) on the current head: test.");
-    expect(kiroPrompt).toContain("rerun the check or file an issue");
+    expect(kiroPrompt).toContain("push a new commit");
+    expect(kiroPrompt).toContain("blocked so a maintainer can rerun the check or file an issue");
+  });
+
+  test("gh adapter keeps review feedback if statusCheckRollup read fails", async () => {
+    const adapter = ghOrderScannerGitHub(async (args) => {
+      if (args[1] === "repos/org/anima/pulls/9") {
+        return JSON.stringify({
+          number: 9,
+          state: "open",
+          html_url: "https://example.invalid/9",
+          mergeable: true,
+          head: { sha: OLD, ref: "finn/9" },
+          base: { ref: "master", repo: { full_name: "org/anima" } },
+          body: "",
+          user: { login: "finn-bot" },
+        });
+      }
+      if (args[1]?.startsWith("repos/org/anima/pulls/9/reviews")) {
+        return JSON.stringify([
+          { id: 1, state: "CHANGES_REQUESTED", commit_id: OLD, submitted_at: "2026-12-12T10:00:00Z", user: { login: "cleo-bot", type: "Bot" }, html_url: "" },
+        ]);
+      }
+      if (args[0] === "api" && args[1] === "graphql") {
+        return JSON.stringify({
+          data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } },
+        });
+      }
+      if (args[0] === "pr" && args[1] === "view") {
+        throw new Error("gh rate limit");
+      }
+      throw new Error(`unexpected gh args: ${args.join(" ")}`);
+    }, { reviewerLogins: ["cleo-bot"] });
+
+    const feedback = await adapter.readPrFeedback("org/anima", 9);
+    expect(feedback.changeRequests).toBe(1);
+    expect(feedback.failingChecks).toBeUndefined();
   });
 });

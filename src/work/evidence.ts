@@ -69,7 +69,7 @@ export function formatFailingChecksLine(failingChecks?: readonly string[]): stri
   if (!failingChecks || failingChecks.length === 0) return null;
   const names = normalizeCheckNames(failingChecks);
   if (names.length === 0) return null;
-  return `Failing check(s) on the current head: ${names.join(", ")}. Fix the failing check(s) and push a new commit; if a failure looks unrelated to this change (for example a timing-dependent test), rerun the check or file an issue for it instead of leaving the pull request waiting.`;
+  return `Failing check(s) on the current head: ${names.join(", ")}. Fix the failing check(s) and push a new commit; the order is not done until a new head is pushed without failing checks. If a failure looks unrelated to this change (for example a timing-dependent test), report it clearly as blocked so a maintainer can rerun the check or file an issue instead of claiming done on an unchanged head.`;
 }
 
 export interface ReviewInfo {
