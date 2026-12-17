@@ -51,11 +51,12 @@ function Format-WinArg([string]$Value) {
 #   - '"', because no escaping form is read back as one literal quote by both cmd's batch
 #     tokenizer and the program the harness forwards to;
 #   - CR/LF, because cmd.exe ends the command line at a newline even inside quotes.
-# Every other argument is quoted, which makes cmd's metacharacters literal. A '%' is passed
-# through unchanged: cmd.exe only collapses '%%' back to '%' inside a batch file, not on the
-# command line built here, so doubling would corrupt the argument. A '%VAR%' reference in an
-# argument is still expanded by cmd.exe and cannot be escaped from this side; that is a
-# cmd.exe limitation, not something this quoting can prevent.
+# Every other argument is quoted, which makes cmd's metacharacters literal and keeps the result
+# of a '%VAR%' expansion a single argument: unquoted, an expanded path with spaces would split
+# into several arguments before the harness parses argv, so a value carrying a '%' is quoted
+# too. The expansion itself cannot be prevented from this side and the '%' is not doubled --
+# cmd.exe only collapses '%%' back to '%' inside a batch file, not on the command line built
+# here -- so a literal '%' is passed through unchanged and a '%VAR%' reference still expands.
 # A quoted argument that ends in backslashes needs its trailing run doubled: cmd.exe forwards
 # the command line unchanged through %*, and the program that parses it (the C runtime or
 # CommandLineToArgvW) reads the '\' before the closing quote as an escape, which would lose the
@@ -71,7 +72,7 @@ function Format-CmdArg([string]$Value) {
     if ($Value -match '["\r\n]') {
         Fail "unsupported .cmd/.bat harness argument (quote or newline): $Value"
     }
-    if ($Value -notmatch '[\s&|<>()^]') {
+    if ($Value -notmatch '[\s&|<>()^%]') {
         return $Value
     }
     $trailingBackslashes = 0

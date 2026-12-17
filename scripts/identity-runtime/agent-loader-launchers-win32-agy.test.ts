@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, win32 as win32Path } from "node:path";
+import { AGENT_ID_PATTERN } from "../../src/identity-runtime/contract/agent-identity.ts";
 import { defaultLaunchDir, resolveLauncher } from "./agent-loader.ts";
 
 const LAUNCH_DIR = join(import.meta.dir, "launchers", "win32");
@@ -85,6 +86,24 @@ describe("agyia.cmd and agyia.ps1 (static, any platform)", () => {
     // kiroia.ts: lowercase letters, digits, inner hyphens and underscores, at most 64 chars.
     // A narrower gate drops '_', which is safe in a path segment and a bare YAML scalar.
     expect(ps1Text).toContain("$agentName -cnotmatch '^[a-z0-9][a-z0-9_-]{0,63}\\z'");
+    // The gate is checked against the contract, not restated: the same ids must be accepted by
+    // both, so the uppercase policy and the 64-character limit are verified rather than assumed.
+    // JS has no \z anchor, so translate the ps1 literal with (?!\S), its exact equivalent
+    // (end of string, not "end or before a final newline" like $), and give the contract the
+    // same anchor so the two differ only in how the end of the id is asserted.
+    const ps1Literal = /\$agentName -cnotmatch '([^']+)'/.exec(ps1Text)?.[1];
+    expect(ps1Literal).toBe("^[a-z0-9][a-z0-9_-]{0,63}\\z");
+    const ps1Gate = new RegExp(ps1Literal!.replace("\\z", "(?![\\s\\S])"));
+    const contractGate = new RegExp(AGENT_ID_PATTERN.source.replace(/\$$/, "(?![\\s\\S])"));
+    for (const agentName of ["lena", "my_agent", "a".repeat(64), "a1-_", "0"]) {
+      expect(contractGate.test(agentName)).toBe(true);
+      expect(ps1Gate.test(agentName)).toBe(true);
+    }
+    // Uppercase is rejected by the contract itself, so the gate is not narrower than it.
+    for (const agentName of ["Lena", "LENA", "a".repeat(65), "", "lena # evil", "lena\\a", "na\"me", "-lead"]) {
+      expect(contractGate.test(agentName)).toBe(false);
+      expect(ps1Gate.test(agentName)).toBe(false);
+    }
     // The old allow-everything-but-separators check let '#' and newlines through into the YAML.
     expect(ps1Text).not.toContain("$agentName -match '[/\\\\:]'");
   });
@@ -115,6 +134,10 @@ describe("agyia.cmd and agyia.ps1 (static, any platform)", () => {
     // '%%' is only collapsed to '%' inside a batch file, not on a cmd command line, so a
     // literal percent must be passed through unchanged rather than doubled.
     expect(ps1Text).not.toContain("$Value.Replace('%', '%%')");
+    // A value carrying '%' is still quoted: cmd.exe expands %VAR% even inside quotes, and an
+    // unquoted expansion whose path contains spaces would split into several arguments before
+    // the harness parses argv. Quoting keeps whatever the expansion produces a single argument.
+    expect(ps1Text).toContain("$Value -notmatch '[\\s&|<>()^%]'");
     // A quoted argument ending in '\' would otherwise put that backslash in front of the
     // closing quote, which the program the harness forwards to reads as an escaped quote.
     expect(ps1Text).toContain("$trailingBackslashes = 0");
@@ -303,6 +326,25 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
     }
   });
 
+  test("a value carrying %VAR% stays one argument when cmd expands it to a path with spaces", () => {
+    const idDir = temp();
+    const identity = join(idDir, "CORE_IDENTITY.md");
+    writeFileSync(identity, "# Identity of lena\n", "utf8");
+
+    // cmd.exe expands %TEMP% before the harness parses argv; TEMP is passed through in the
+    // child environment. Unquoted, an expansion containing a space would arrive as several
+    // arguments, so the launcher quotes any value carrying '%'.
+    const spacedTemp = join(idDir, "temp dir");
+    mkdirSync(spacedTemp, { recursive: true });
+    const run = runAgyia({
+      env: { AGENT_NAME: "lena", AGENT_IDENTITY_FILE: identity, TEMP: spacedTemp, TMP: spacedTemp },
+      args: ["-p", "%TEMP%\\out.txt"],
+    });
+    expect(run.result.status).toBe(9);
+    const seen = readFileSync(run.outArgs, "utf8").trim().split(/\r?\n/);
+    expect(seen).toEqual(["--agent", "lena", "-p", join(spacedTemp, "out.txt")]);
+  });
+
   test("a literal lone percent sign reaches a .cmd harness intact", () => {
     const idDir = temp();
     const identity = join(idDir, "CORE_IDENTITY.md");
@@ -351,12 +393,21 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
       "utf8",
     );
     expect(content.startsWith("---\nname: lena\n")).toBe(true);
-    // The generated frontmatter closes before the identity body, so the injected document
-    // is body text rather than frontmatter.
+    // The generated frontmatter closes before the identity body, so the injected keys are
+    // body text rather than frontmatter. Everything up to the closing delimiter is the block
+    // written by the launcher; the body starts after it.
+    const closing = content.indexOf("\n---\n", "---\n".length);
+    expect(closing).toBeGreaterThan(-1);
+    const frontmatter = content.slice(0, closing);
+    expect(frontmatter).toContain("name: lena");
+    expect(frontmatter).toContain("mainAgent: true");
+    expect(frontmatter).not.toContain("name: evil");
+    expect(frontmatter).not.toContain("mainAgent: false");
+    // The identity's own document marker is indented, so it cannot start a second YAML
+    // document; it stays in the body and is still readable as a markdown thematic break.
     expect(content).toContain("---\n\n# Identity of lena\n\n ---\nname: evil\nmainAgent: false\n");
     expect(content.match(/^name: lena$/gm)?.length).toBe(1);
     expect(content.match(/^mainAgent: true$/gm)?.length).toBe(1);
-    expect(content).not.toContain("\nmainAgent: false");
   });
 
   test("does not duplicate --agent when --agent or --agent=... appears before --, but still prepends when --agent is after --", () => {
