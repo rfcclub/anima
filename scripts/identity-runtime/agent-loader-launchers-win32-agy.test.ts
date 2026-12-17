@@ -80,8 +80,11 @@ describe("agyia.cmd and agyia.ps1 (static, any platform)", () => {
     expect(ps1Text).toContain("model: inherit");
   });
 
-  test("AGENT_NAME is validated as a tenant id so it cannot break or extend the YAML frontmatter", () => {
-    expect(ps1Text).toContain("$agentName -cnotmatch '^[a-z0-9][a-z0-9-]*\\z'");
+  test("AGENT_NAME is validated as an agent id so it cannot break or extend the YAML frontmatter", () => {
+    // Same shape as AGENT_ID_PATTERN (src/identity-runtime/contract/agent-identity.ts) and
+    // kiroia.ts: lowercase letters, digits, inner hyphens and underscores, at most 64 chars.
+    // A narrower gate drops '_', which is safe in a path segment and a bare YAML scalar.
+    expect(ps1Text).toContain("$agentName -cnotmatch '^[a-z0-9][a-z0-9_-]{0,63}\\z'");
     // The old allow-everything-but-separators check let '#' and newlines through into the YAML.
     expect(ps1Text).not.toContain("$agentName -match '[/\\\\:]'");
   });
@@ -112,6 +115,10 @@ describe("agyia.cmd and agyia.ps1 (static, any platform)", () => {
     // '%%' is only collapsed to '%' inside a batch file, not on a cmd command line, so a
     // literal percent must be passed through unchanged rather than doubled.
     expect(ps1Text).not.toContain("$Value.Replace('%', '%%')");
+    // A quoted argument ending in '\' would otherwise put that backslash in front of the
+    // closing quote, which the program the harness forwards to reads as an escaped quote.
+    expect(ps1Text).toContain("$trailingBackslashes = 0");
+    expect(ps1Text).toContain("('\\' * $trailingBackslashes)");
   });
 
   test("an already named --agent is not prepended a second time", () => {
@@ -235,6 +242,45 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
     expect(withFlags.result.status).toBe(9);
     const seenFlags = readFileSync(withFlags.outArgs, "utf8").trim().split(/\r?\n/);
     expect(seenFlags).toEqual(["--agent", "lena", "-p", "hello world", "", "--effort", "high"]);
+  });
+
+  test("agent ids with underscores and ids at the 64-character limit launch", () => {
+    const idDir = temp();
+    const identity = join(idDir, "CORE_IDENTITY.md");
+    writeFileSync(identity, "# Identity\n", "utf8");
+
+    // AGENT_ID_PATTERN and kiroia.ts allow '_' and up to 64 characters, so this gate must not
+    // be narrower: an id the runtime's own contract accepts is not invalid here.
+    const longName = "a".repeat(64);
+    for (const agentName of ["my_agent", longName]) {
+      const run = runAgyia({
+        env: { AGENT_NAME: agentName, AGENT_IDENTITY_FILE: identity },
+        stubType: "ps1",
+      });
+      expect(run.result.status).toBe(9);
+      expect(readFileSync(run.outArgs, "utf8").trim().split(/\r?\n/)).toEqual(["--agent", agentName]);
+      const agentMd = join(run.baseDir, "agy-home", ".gemini", "config", "agents", agentName, "agent.md");
+      expect(existsSync(agentMd)).toBe(true);
+      expect(readFileSync(agentMd, "utf8")).toContain(`name: ${agentName}\n`);
+    }
+  });
+
+  test("a quoted argument ending in a backslash keeps its closing quote, so the next argument is not swallowed", () => {
+    const idDir = temp();
+    const identity = join(idDir, "CORE_IDENTITY.md");
+    writeFileSync(identity, "# Identity of lena\n", "utf8");
+
+    // cmd.exe forwards the command line unchanged through %*, so the trailing run of
+    // backslashes is doubled to keep it in front of the closing quote, not escaping it. The
+    // stub reads arguments as %~1, which strips the quotes without unescaping, so it sees the
+    // doubled backslashes; a program reached through %* reads the original argument.
+    const run = runAgyia({
+      env: { AGENT_NAME: "lena", AGENT_IDENTITY_FILE: identity },
+      args: ["-p", "C:\\My Dir\\", "tail"],
+    });
+    expect(run.result.status).toBe(9);
+    const seen = readFileSync(run.outArgs, "utf8").trim().split(/\r?\n/);
+    expect(seen).toEqual(["ARG:[--agent]", "ARG:[lena]", "ARG:[-p]", "ARG:[C:\\My Dir\\\\]", "ARG:[tail]"]);
   });
 
   test("an explicit --agent argument is passed through once, not duplicated", () => {
@@ -457,7 +503,7 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
       { AGENT_NAME: "../evil", AGENT_IDENTITY_FILE: identity },
       { AGENT_NAME: "a/b", AGENT_IDENTITY_FILE: identity },
       { AGENT_NAME: "a\\b", AGENT_IDENTITY_FILE: identity },
-      // Anything that is not a tenant id would leak into the YAML frontmatter or a path.
+      // Anything outside the agent-id shape would leak into the YAML frontmatter or a path.
       { AGENT_NAME: "lena: evil", AGENT_IDENTITY_FILE: identity },
       { AGENT_NAME: "lena # evil", AGENT_IDENTITY_FILE: identity },
       { AGENT_NAME: "lena\nmore", AGENT_IDENTITY_FILE: identity },
@@ -465,6 +511,8 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
       { AGENT_NAME: "Lena", AGENT_IDENTITY_FILE: identity },
       { AGENT_NAME: "bad name", AGENT_IDENTITY_FILE: identity },
       { AGENT_NAME: ".hidden", AGENT_IDENTITY_FILE: identity },
+      // One character past the 64-character limit of AGENT_ID_PATTERN.
+      { AGENT_NAME: "a".repeat(65), AGENT_IDENTITY_FILE: identity },
       { AGENT_NAME: "lena" },
       { AGENT_NAME: "lena", AGENT_IDENTITY_FILE: join(idDir, "missing.md") },
       { AGENT_NAME: "lena", AGENT_IDENTITY_FILE: empty },

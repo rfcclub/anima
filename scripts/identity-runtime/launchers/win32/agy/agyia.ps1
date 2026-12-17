@@ -56,6 +56,14 @@ function Format-WinArg([string]$Value) {
 # command line built here, so doubling would corrupt the argument. A '%VAR%' reference in an
 # argument is still expanded by cmd.exe and cannot be escaped from this side; that is a
 # cmd.exe limitation, not something this quoting can prevent.
+# A quoted argument that ends in backslashes needs its trailing run doubled: cmd.exe forwards
+# the command line unchanged through %*, and the program that parses it (the C runtime or
+# CommandLineToArgvW) reads the '\' before the closing quote as an escape, which would lose the
+# closing quote and swallow the next argument. Doubling the run makes that reader produce the
+# original backslashes with the quote still a delimiter; cmd.exe itself never reinterprets '\'.
+# A harness that reads a parameter as %~1 instead sees the doubled backslashes, because %~1
+# strips the quotes before any such reader runs; forwarding %* to the real program is what this
+# quoting targets.
 function Format-CmdArg([string]$Value) {
     if ([string]::IsNullOrEmpty($Value)) {
         return '""'
@@ -66,22 +74,32 @@ function Format-CmdArg([string]$Value) {
     if ($Value -notmatch '[\s&|<>()^]') {
         return $Value
     }
+    $trailingBackslashes = 0
+    for ($i = $Value.Length - 1; $i -ge 0 -and $Value[$i] -eq '\'; $i--) {
+        $trailingBackslashes++
+    }
+    if ($trailingBackslashes -gt 0) {
+        return '"' + $Value + ('\' * $trailingBackslashes) + '"'
+    }
     return '"' + $Value + '"'
 }
 
 # Capture all arguments verbatim without PowerShell parameter binding.
 $hostArgs = @($args)
 
-# 1. Validate AGENT_NAME. It must be a tenant id, the same shape agent-loader accepts:
-# lowercase letters, digits and inner hyphens. That keeps it a single path segment for the
-# per-agent directories and a plain YAML scalar below, so it can carry no newline, '#',
-# quote, ':' or separator that would break or extend the frontmatter. The pattern ends with
-# \z rather than $ so a trailing newline cannot slip through either.
+# 1. Validate AGENT_NAME. It must be an agent id in the shape AGENT_ID_PATTERN
+# (src/identity-runtime/contract/agent-identity.ts) and kiroia.ts accept: lowercase letters,
+# digits, inner hyphens and underscores, at most 64 characters. agent-loader's own roster gate
+# is narrower (no '_'), so this accepts the wider contract shape rather than rejecting an id a
+# direct caller may legitimately pass. The shape keeps the name a single path segment for the
+# per-agent directories and a plain YAML scalar below (an underscore is safe in both), so it
+# can carry no newline, '#', quote, ':' or separator that would break or extend the
+# frontmatter. The pattern ends with \z rather than $ so a trailing newline cannot slip through.
 $agentName = [Environment]::GetEnvironmentVariable('AGENT_NAME')
 if ([string]::IsNullOrWhiteSpace($agentName)) {
     Fail 'AGENT_NAME is not set, start through agent-loader'
 }
-if ($agentName -cnotmatch '^[a-z0-9][a-z0-9-]*\z') {
+if ($agentName -cnotmatch '^[a-z0-9][a-z0-9_-]{0,63}\z') {
     Fail "invalid AGENT_NAME: $agentName"
 }
 
@@ -161,8 +179,8 @@ function Protect-YamlBody([string]$Text) {
     return [regex]::Replace($Text, '(?m)^(---(?=\s|$))', ' $1')
 }
 
-# 5. Write agent.md atomically as UTF-8 without BOM. AGENT_NAME has the tenant-id shape
-# above, so it is a bare YAML scalar in name and description. The closing delimiter is
+# 5. Write agent.md atomically as UTF-8 without BOM. AGENT_NAME has the safe-id shape above,
+# so it is a bare YAML scalar in name and description. The closing delimiter is
 # written before the identity body, and the body's own document separators are indented,
 # so nothing in the identity can add to or override the frontmatter.
 $frontmatter = @(
