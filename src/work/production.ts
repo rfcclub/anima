@@ -49,7 +49,7 @@ import { defaultDenyReadRoots } from "./sandbox";
 import { createHostCheckpoint } from "./publish-checkpoint-host";
 import { createHostTestRunner } from "./publish-test-runner";
 import { spawnRun } from "./publish-tests";
-import { publishCommittedWork, type PublishFallbackInput } from "./publish-fallback";
+import { publishCommittedWork, type PublishFallbackInput, type PublishFallbackResult } from "./publish-fallback";
 import { meshRereviewNotify } from "./rereview-notify";
 import { buildWorkRuntime, reviewFeedback, type WorkRuntime } from "./runtime";
 import { WorkStore, createWorkOpaqueId } from "./store";
@@ -456,6 +456,45 @@ export function orderConcurrencyFromEnv(env: Record<string, string | undefined> 
   return Number.isSafeInteger(n) && n >= 1 ? n : DEFAULT_ORDER_CONCURRENCY;
 }
 
+export function kiroOrderPublishBase(
+  repoBases: Record<string, string> | undefined,
+  fallbackBase: string,
+  repo: string,
+): string {
+  const base = baseForRepo(repoBases, fallbackBase, repo);
+  return base.startsWith("origin/") ? base : `origin/${base}`;
+}
+
+export async function publishKiroOrderWork(
+  deps: {
+    work: WorkRecord;
+    kind: "start-work" | "revise";
+    repoBases?: Record<string, string>;
+    base: string;
+    publish: Publisher;
+    findPullRequest: (repo: string, branch: string) => Promise<{ number: number } | null>;
+    issue: (repo: string, number: number) => Promise<{ title: string; body: string }>;
+    git: (cwd: string, args: string[]) => string;
+  },
+  publishFallback: typeof publishCommittedWork = publishCommittedWork,
+): Promise<PublishFallbackResult> {
+  return publishFallback(
+    {
+      publish: deps.publish,
+      findPullRequest: deps.findPullRequest,
+      issue: deps.issue,
+      // Order workspaces only carry remote-tracking refs (refs/remotes/origin/*), not a local base branch.
+      base: kiroOrderPublishBase(deps.repoBases, deps.base, deps.work.repo),
+      git: deps.git,
+    },
+    {
+      work: deps.work,
+      kind: deps.kind,
+      stopCause: "done",
+    },
+  );
+}
+
 /**
  * Starts the pull-based work order consumer loop (`orderMode === "active"`) wired to live
  * GitHub/worktree/provider dependencies (#917), returning an async stop callback.
@@ -689,21 +728,16 @@ export async function createProductionOrderWorker(input: {
         if (res.stopCause === "done") {
           let prHead: string | undefined;
           try {
-            const fallback = await publishCommittedWork(
-              {
-                publish: publisher,
-                findPullRequest: (repo, branch) => workGithub.findPullRequest(repo, branch),
-                issue: (repo, number) => github.issue(repo, number),
-                base: config.base,
-                ...(config.repoBases ? { repoBases: config.repoBases } : {}),
-                git: gitInTree,
-              },
-              {
-                work: kiroEnvelope,
-                kind: order.kind === "resolve-review" ? "revise" : "start-work",
-                stopCause: "done",
-              },
-            );
+            const fallback = await publishKiroOrderWork({
+              work: kiroEnvelope,
+              kind: order.kind === "resolve-review" ? "revise" : "start-work",
+              ...(config.repoBases ? { repoBases: config.repoBases } : {}),
+              base: config.base,
+              publish: publisher,
+              findPullRequest: (repo, branch) => workGithub.findPullRequest(repo, branch),
+              issue: (repo, number) => github.issue(repo, number),
+              git: gitInTree,
+            });
             if (fallback.published && fallback.pushedSha) prHead = fallback.pushedSha;
           } catch (error) {
             log("error", "kiro publish fallback failed", {
