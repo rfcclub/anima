@@ -186,7 +186,7 @@ describe.skipIf(process.platform !== "win32")("kiroia.cmd (runs on Windows with 
       encoding: "utf8",
     });
     expect(result.status).toBe(7);
-    const seen = readFileSync(out, "utf8");
+    const seen = readFileSync(out, "utf8").replace(/"/g, "");
     expect(seen).toContain("--agent anima-lena");
     expect(seen).toContain("--resume");
     expect(JSON.parse(readFileSync(join(agentsDir, "anima-lena.json"), "utf8")).prompt).toContain("Line two");
