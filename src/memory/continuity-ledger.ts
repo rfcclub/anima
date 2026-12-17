@@ -423,7 +423,7 @@ export class ContinuityLedger {
     const row = this.db
       .query(`SELECT ${COLUMNS} FROM continuity_records WHERE record_key = ? AND ${this.scopePredicate(query)}`)
       .get(recordKey, ...this.scopeParams(query)) as RecordRow | undefined;
-    return row ? scopedRecord(row, query, (k, q) => this.rawRecordByKey(k)) : undefined;
+    return row ? scopedRecord(row, query, (k, q) => this.recordByKey(k, q)) : undefined;
   }
 
   /** Internal read for transaction bodies and tests: no access decision is made here. */

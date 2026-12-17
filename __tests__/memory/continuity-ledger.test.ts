@@ -606,6 +606,12 @@ describe("continuity ledger review regressions", () => {
     expect(sharedRead.map((r) => r.content)).toEqual(["Shared deploy window."]);
     expect(sharedRead[0]!.supersededBy).toBeUndefined();
 
+    // Reading the same row by key must apply the same rule as the bulk read:
+    // the successor's key is not readable, so the pointer is not published.
+    const sharedByKey = ledger.recordByKey(shared.record.recordKey, { identity: "other-agent", visibility: ["shared"] });
+    expect(sharedByKey?.content).toBe("Shared deploy window.");
+    expect(sharedByKey?.supersededBy).toBeUndefined();
+
     // The owner can still see the supersededBy pointer.
     expect(ledger.recordByKey(shared.record.recordKey, reader())?.supersededBy).toBe(secret.record.recordKey);
     ledger.close();
