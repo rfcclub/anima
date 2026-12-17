@@ -454,6 +454,29 @@ describe("check-consistency.sh", () => {
     }
   });
 
+  test("a first run cannot create a report inside a read-only directory", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    const dir = join(blade, "readonly");
+    mkdirSync(dir, { recursive: true });
+    const destination = join(dir, "report.md");
+
+    chmodSync(dir, 0o555);
+    try {
+      const result = run({ REPORT_FILE: destination });
+
+      // The truncation fallback only helps an existing report: a read-only
+      // directory forbids creating the entry, so a first run fails loudly
+      // instead of reporting success for a file it never wrote.
+      expect(result.code).toBe(2);
+      expect(result.err).toContain("cannot write report");
+      expect(existsSync(destination)).toBe(false);
+      expect(readdirSync(dir)).toEqual([]);
+    } finally {
+      chmodSync(dir, 0o755);
+    }
+  });
+
   test("a failing run clears a writable report inside a read-only directory", () => {
     writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
     writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");

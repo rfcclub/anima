@@ -396,6 +396,11 @@ else
   # A read-only directory cannot hold a new entry, so the temp-and-rename is
   # impossible; truncating the report file in place still writes it whenever the
   # file itself is writable, which is the configuration a plain ">" supported.
+  # This only helps an existing report: a file that does not exist yet cannot be
+  # created in a directory that forbids new entries, so a first run writes
+  # nothing and exits 2. That asymmetry is deliberate — the read-only directory
+  # is an operator's choice about the directory, not a promise that a report can
+  # be created there.
   report_body > "$report_canon" || die "cannot write report: $REPORT_FILE"
 fi
 
