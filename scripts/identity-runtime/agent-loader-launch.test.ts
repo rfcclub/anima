@@ -131,6 +131,7 @@ function childEnv(env: HarnessEnv, origin: string, extra: Record<string, string 
     ...process.env,
     AGENT_LOADER_MESH: "0",
     HOME: env.home,
+    USERPROFILE: env.home,
     AGENT_LOADER_LAUNCH_DIR: env.launchDir,
     IDENTITY_RUNTIME_URL: origin,
     PATH: `${env.binDir}:${dirname(process.execPath)}:/usr/bin:/bin`,
