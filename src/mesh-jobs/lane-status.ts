@@ -367,7 +367,9 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
       } } } };
       const refs = parsed.data?.repository?.issue?.closedByPullRequestsReferences;
       if (!parsed.errors && Array.isArray(refs?.nodes) && refs.pageInfo?.hasNextPage === false) {
-        // The dispatcher's predicate, not "some node merged": a node with a missing `merged` refuses the step.
+        // The dispatcher's predicate, not "some node merged": a node with a missing `merged` refuses the step. It also
+        // answers nothing, so it is reported as `unknown` rather than `closed` — the step is refused, and the lane is
+        // never called idle on an answer nobody read (rfcclub/anima#801 review).
         state = refs.nodes.some((entry) => entry?.merged === true) ? "closed" : refs.nodes.every((entry) => entry?.merged === false) ? "open" : "unknown";
       }
     } catch {
