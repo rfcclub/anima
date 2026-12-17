@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { RecallResult } from "../identity-runtime/host-session";
 import type { SensitiveGuard } from "./sensitive-terms";
 import { acquireRecallGuard } from "./recall-guard";
+import { ORIENTATION_BUDGET_CHARS } from "./orientation";
 
 export type DuplicateFilter = (candidates: string[], recent: string[], signal?: AbortSignal) => Promise<boolean[]>;
 export interface DedupOptions {
@@ -17,7 +18,7 @@ interface SeenState { version: 1; updatedAt: number; hashes: string[]; recent: A
 /** One orientation head: its text plus the stable key that identifies it across turns. */
 export interface OrientationEntry { key: string; text: string }
 interface Item { kind: "runtime" | "hindsight" | "local" | "orientation"; body: string; heading: string; original: string; hash: string; normalized: string }
-export interface RecallSources { runtime: RecallResult[]; hindsight: string[]; local: string[]; orientation?: OrientationEntry[]; hindsightLabel?: string }
+export interface RecallSources { runtime: RecallResult[]; hindsight: string[]; local: string[]; orientation?: OrientationEntry[]; orientationBudgetChars?: number; hindsightLabel?: string }
 const TTL = 2 * 86400000;
 const HASH = /^[a-f0-9]{64}$/;
 const SESSION = /^[A-Za-z0-9_-]{1,128}$/;
@@ -68,9 +69,16 @@ function candidates(sources: RecallSources): Item[] {
   for (const entry of sources.orientation ?? []) out.push(orientationItem(entry));
   return out.filter((entry): entry is Item => !!entry);
 }
-function render(items: Item[], label?: string): { parts: string[]; emitted: Item[] } {
+function render(items: Item[], label?: string, orientationBudgetChars = ORIENTATION_BUDGET_CHARS): { parts: string[]; emitted: Item[] } {
   const parts: string[] = [], emitted: Item[] = [];
-  const orientation = items.filter(i => i.kind === "orientation");
+  const orientation: Item[] = [];
+  let remaining = orientationBudgetChars;
+  for (const entry of items.filter(i => i.kind === "orientation")) {
+    const cost = entry.body.length + (orientation.length > 0 ? 2 : 0);
+    if (cost > remaining) continue;
+    orientation.push(entry);
+    remaining -= cost;
+  }
   if (orientation.length) {
     parts.push(`PROJECT ORIENTATION (first turn naming this project; check the source before relying on it):\n${orientation.map(i => i.body).join("\n\n")}`);
     emitted.push(...orientation);
@@ -156,7 +164,7 @@ export async function deduplicateRecall(sessionId: unknown, sources: RecallSourc
       finally { clearTimeout(timer); }
     }
     const dropped = new Set(remote.filter((_, i) => duplicates[i]).map(i => i.hash));
-    const rendered = render(unseen.filter(i => !dropped.has(i.hash)), sources.hindsightLabel);
+    const rendered = render(unseen.filter(i => !dropped.has(i.hash)), sources.hindsightLabel, sources.orientationBudgetChars);
     for (const entry of rendered.emitted) {
       state.hashes.push(entry.hash);
       if (shortPublicItem(entry)) state.recent.push({ hash: entry.hash, text: entry.normalized });
