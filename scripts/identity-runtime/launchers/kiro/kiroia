@@ -1,0 +1,17 @@
+#!/bin/sh
+# kiroia (main host): start Kiro CLI as a roster agent. Called by agent-loader, which exports
+# AGENT_NAME and AGENT_IDENTITY_FILE. All logic lives in kiroia.ts (identity validation, the Kiro
+# agent file, the launch); this wrapper only finds it, following symlinks so it also works when
+# installed as a link in the loader's launch directory.
+set -eu
+
+src=$0
+while [ -h "$src" ]; do
+  link=$(readlink "$src")
+  case $link in
+    /*) src=$link ;;
+    *) src=$(dirname "$src")/$link ;;
+  esac
+done
+here=$(CDPATH= cd -- "$(dirname -- "$src")" && pwd -P)
+exec bun "$here/../../kiroia.ts" "$@"
