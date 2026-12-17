@@ -205,10 +205,17 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
         'set "OUT=%~dp0"',
         'type nul > "%OUT%args.txt"',
         ":loop",
-        'if "%~1"=="" if "%1"=="" goto :done',
+        'if "%~1"=="" goto :maybe_done',
+        ":emit",
         'echo ARG:[%~1]>> "%OUT%args.txt"',
         "shift",
         "goto :loop",
+        ":maybe_done",
+        // Do not interpolate %1 inside quotes ("if \"%1\"==\"\""): a quoted argument with spaces
+        // (such as "C:\My Dir\\" or "100% done") becomes ""C:\My Dir\\"" and aborts cmd.exe with 255.
+        "set RAW=%1",
+        "if not defined RAW goto :done",
+        "goto :emit",
         ":done",
         'cd > "%OUT%cwd.txt"',
         'set > "%OUT%env.txt"',
@@ -339,7 +346,7 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
     });
     expect(run.result.status).toBe(9);
     const seen = readFileSync(run.outArgs, "utf8").trim().split(/\r?\n/);
-    expect(seen).toEqual(["--agent", "lena", "-p", "100% done", "--rate=5%"]);
+    expect(seen).toEqual(["ARG:[--agent]", "ARG:[lena]", "ARG:[-p]", "ARG:[100% done]", "ARG:[--rate=5%]"]);
   });
 
   test("subcommand passthrough does not prepend --agent when first arg does not start with '-'", () => {
