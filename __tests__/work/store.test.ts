@@ -555,6 +555,28 @@ describe("review claims (rfcclub/anima#823)", () => {
     expect(s.openReviewCountForReviewer("cleo@anima")).toBe(0);
   });
 
+  /**
+   * rfcclub/anima#1029: the bounded per-claim state read of an assignee-mode poll has to advance, so the store keeps
+   * the last number read per repository and hands it back to the next poll. A repository no poll has read yet has no
+   * cursor, and repositories never read each other's.
+   */
+  test("the last number an assignee poll read is kept per repository", () => {
+    const s = open();
+    expect(s.reviewClaimReadCursor("rfcclub/anima")).toBeNull();
+    s.recordReviewClaimRead({ repo: "rfcclub/anima", number: 309 });
+    expect(s.reviewClaimReadCursor("rfcclub/anima")).toBe(309);
+    // A later poll moves the same row forward instead of adding a second one.
+    s.recordReviewClaimRead({ repo: "rfcclub/anima", number: 319 });
+    expect(s.reviewClaimReadCursor("rfcclub/anima")).toBe(319);
+    // The repository name is matched case-insensitively, as every other claim read is.
+    expect(s.reviewClaimReadCursor("RFCClub/Anima")).toBe(319);
+    // Another repository has its own cursor, unset until it is read.
+    expect(s.reviewClaimReadCursor("rfcclub/orca")).toBeNull();
+    s.recordReviewClaimRead({ repo: "rfcclub/orca", number: 5 });
+    expect(s.reviewClaimReadCursor("rfcclub/anima")).toBe(319);
+    expect(s.reviewClaimReadCursor("rfcclub/orca")).toBe(5);
+  });
+
   test("a claim ID held by another claim is a conflict, so no review runs under the wrong row", () => {
     const s = open();
     expect(reserved(s, { claimId: "c1", reviewerMeshId: "cleo@anima" })).toBe(true);

@@ -332,7 +332,7 @@ function labelledFirst<T>(items: T[], labelsOf: (item: T) => Array<{ name?: stri
 export interface IssueDispatchDeps {
   config: PipelineConfig;
   work: MeshJobsWorkConfig;
-  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "appendEvent" | "setState" | "latestEndedSession" | "getStop" | "listSessions" | "continueAfterLimit" | "requestNoProgressRetry" | "completeNoProgressRetry" | "agentBudget" | "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent" | "rereviewNoticeLogins" | "reviewClaimNumbers" | "finishReviewClaims" | "appendLaneEvent" | "listLaneEvents" | "latestLaneEvent">>;
+  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "appendEvent" | "setState" | "latestEndedSession" | "getStop" | "listSessions" | "continueAfterLimit" | "requestNoProgressRetry" | "completeNoProgressRetry" | "agentBudget" | "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent" | "rereviewNoticeLogins" | "reviewClaimNumbers" | "finishReviewClaims" | "reviewClaimReadCursor" | "recordReviewClaimRead" | "appendLaneEvent" | "listLaneEvents" | "latestLaneEvent">>;
   /**
    * Read-only git in a work tree, used to verify a checkpoint before an automatic transfer (rfcclub/anima#801).
    * Absent means a transfer cannot be verified, so the work stays blocked for a person.
@@ -1242,9 +1242,24 @@ const POLL_LIMIT = 100;
 /**
  * How many claimed pull requests one assignee-mode poll reads one by one for their state (rfcclub/anima#823): the
  * filtered list is not the open set, so closure has to be read per pull request, and the reads are bounded so one
- * poll never becomes a scan. Claims beyond the bound are read on the following polls, in the store's stable order.
+ * poll never becomes a scan. The bound alone is not enough: the window has to advance, or the same first ten claims
+ * are read on every poll and a closed one past them never frees its reviewer (rfcclub/anima#1029). Each poll starts
+ * after the last number it read and wraps, so every claim is read on some poll.
  */
 const ASSIGNEE_CLAIM_READS = 10;
+
+/**
+ * The bounded slice of claimed pull request numbers one assignee-mode poll reads, starting just after the number the
+ * previous poll read and wrapping around (rfcclub/anima#1029). Numbers are in the store's stable ascending order, so a
+ * cursor past the end starts over at the lowest one. A cursor naming a number no longer claimed (its pull request
+ * closed, so its claim was freed) still anchors the window: the first claim above it is read next, and the rest follow.
+ */
+function claimReadWindow(claimed: number[], cursor: number | null): number[] {
+  if (claimed.length <= ASSIGNEE_CLAIM_READS) return claimed;
+  const next = cursor === null ? 0 : claimed.findIndex((number) => number > cursor);
+  const start = next === -1 ? 0 : next;
+  return [...claimed.slice(start), ...claimed.slice(0, start)].slice(0, ASSIGNEE_CLAIM_READS);
+}
 
 /**
  * One poll for open pull requests outside the work loop whose head moved on: a reviewer with a standing review
@@ -1447,17 +1462,32 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
       // (rfcclub/anima#823 review). An unreadable one frees nothing (fail closed).
       const open = new Set(listed.map((entry) => entry?.number).filter((n): n is number => Number.isInteger(n)));
       const claimed = deps.store.reviewClaimNumbers(repo).filter((number) => !open.has(number));
+      // The bound keeps one poll from becoming a scan, but the window must also move: starting after the last
+      // number the previous poll read (wrapping) reads every claim on some poll, so a closed one past the bound
+      // still frees its reviewer (rfcclub/anima#1029). A store without a cursor reads from the start, as before.
+      const window = claimReadWindow(claimed, deps.store.reviewClaimReadCursor?.(repo) ?? null);
       if (claimed.length > ASSIGNEE_CLAIM_READS) {
         log("info", "PR review dispatch reads a bounded number of claimed pull requests", {
-          repo, claimed: claimed.length, read: ASSIGNEE_CLAIM_READS,
+          repo, claimed: claimed.length, read: window.length,
         });
       }
-      for (const number of claimed.slice(0, ASSIGNEE_CLAIM_READS)) {
+      for (const number of window) {
         try {
           const pull = await github.pullRequest(repo, number);
           if (pull.state !== "open") deps.store.finishReviewClaims({ repo, number });
         } catch (error) {
           log("error", "PR review dispatch could not read a claimed pull request", { repo, pr: number, error: errorText(error) });
+        }
+      }
+      // The cursor advances past every number this poll attempted, including an unreadable one: a state read that
+      // keeps failing must not pin the window on itself the way a closed claim past the bound used to (#1029). A
+      // store that cannot take the write leaves the cursor where it was; the poll itself must not fail over it.
+      const lastRead = window[window.length - 1];
+      if (lastRead !== undefined) {
+        try {
+          deps.store.recordReviewClaimRead?.({ repo, number: lastRead });
+        } catch (error) {
+          log("error", "PR review dispatch could not record the claim read cursor", { repo, error: errorText(error) });
         }
       }
     }
