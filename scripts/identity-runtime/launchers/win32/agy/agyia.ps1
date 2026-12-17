@@ -61,7 +61,7 @@ $agentName = [Environment]::GetEnvironmentVariable('AGENT_NAME')
 if ([string]::IsNullOrWhiteSpace($agentName)) {
     Fail 'AGENT_NAME is not set, start through agent-loader'
 }
-if ($agentName -match '[/\\:]' -or $agentName -eq '.' -or $agentName -eq '..' -or $agentName.Contains('..')) {
+if ($agentName -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]*$') {
     Fail "invalid AGENT_NAME: $agentName"
 }
 
@@ -168,8 +168,18 @@ try {
     Fail "failed to write agent definition: $agentMdPath"
 }
 
-# 6. Apply subcommand rule: prepend --agent <AGENT_NAME> unless args[0] is a subcommand.
-if ($hostArgs.Count -eq 0 -or $hostArgs[0].StartsWith('-')) {
+# 6. Apply subcommand rule: prepend --agent <AGENT_NAME> unless args[0] is a subcommand or --agent is already set.
+$hasAgentFlag = $false
+foreach ($arg in $hostArgs) {
+    if ($arg -eq '--') {
+        break
+    }
+    if ($arg -ceq '--agent' -or $arg -clike '--agent=*') {
+        $hasAgentFlag = $true
+        break
+    }
+}
+if (-not $hasAgentFlag -and ($hostArgs.Count -eq 0 -or $hostArgs[0].StartsWith('-'))) {
     $childArgs = @('--agent', $agentName) + $hostArgs
 } else {
     $childArgs = @($hostArgs)

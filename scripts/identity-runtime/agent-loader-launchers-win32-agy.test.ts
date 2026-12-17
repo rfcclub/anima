@@ -65,6 +65,7 @@ describe("agyia.cmd and agyia.ps1 (static, any platform)", () => {
 
   test("agyia.ps1 fails closed, writes agent.md atomically, isolates child env, and wraps interpreters", () => {
     expect(ps1Text).toContain("AGENT_NAME");
+    expect(ps1Text).toContain("^[A-Za-z0-9][A-Za-z0-9_-]*$");
     expect(ps1Text).toContain("AGENT_IDENTITY_FILE");
     expect(ps1Text).toContain("ReadAllBytes");
     expect(ps1Text).toContain("AGYIA_BIN");
@@ -73,6 +74,8 @@ describe("agyia.cmd and agyia.ps1 (static, any platform)", () => {
     expect(ps1Text).toContain("UseShellExecute = $false");
     expect(ps1Text).toContain("EnvironmentVariables.Clear()");
     expect(ps1Text).toContain("--agent");
+    expect(ps1Text).toContain("--agent=*");
+    expect(ps1Text).toContain("$hasAgentFlag");
     expect(ps1Text).toContain("MESH_SIDECAR_RUN_DIR");
     expect(ps1Text).toContain("/d /c");
     expect(ps1Text).toContain("mainAgent: true");
@@ -211,6 +214,51 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
     expect(seen).toEqual(["models", "list"]);
   });
 
+  test("does not duplicate --agent when --agent or --agent=... appears before --, but still prepends when --agent is after --", () => {
+    const idDir = temp();
+    const identity = join(idDir, "CORE_IDENTITY.md");
+    writeFileSync(identity, "# Identity of lena\n", "utf8");
+
+    const separateFlag = runAgyia({
+      env: { AGENT_NAME: "lena", AGENT_IDENTITY_FILE: identity },
+      args: ["--agent", "custom", "-p", "hello"],
+      stubType: "ps1",
+    });
+    expect(separateFlag.result.status).toBe(9);
+    expect(readFileSync(separateFlag.outArgs, "utf8").trim().split(/\r?\n/)).toEqual([
+      "--agent",
+      "custom",
+      "-p",
+      "hello",
+    ]);
+
+    const equalsFlag = runAgyia({
+      env: { AGENT_NAME: "lena", AGENT_IDENTITY_FILE: identity },
+      args: ["-p", "hello", "--agent=custom"],
+      stubType: "ps1",
+    });
+    expect(equalsFlag.result.status).toBe(9);
+    expect(readFileSync(equalsFlag.outArgs, "utf8").trim().split(/\r?\n/)).toEqual([
+      "-p",
+      "hello",
+      "--agent=custom",
+    ]);
+
+    const afterDoubleDash = runAgyia({
+      env: { AGENT_NAME: "lena", AGENT_IDENTITY_FILE: identity },
+      args: ["--", "--agent", "literal"],
+      stubType: "ps1",
+    });
+    expect(afterDoubleDash.result.status).toBe(9);
+    expect(readFileSync(afterDoubleDash.outArgs, "utf8").trim().split(/\r?\n/)).toEqual([
+      "--agent",
+      "lena",
+      "--",
+      "--agent",
+      "literal",
+    ]);
+  });
+
   test("writes agent.md atomically as UTF-8 without BOM and selects work vs anima directory", () => {
     const idDir = temp();
     const identity = join(idDir, "CORE_IDENTITY.md");
@@ -310,6 +358,11 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
       { AGENT_NAME: "../evil", AGENT_IDENTITY_FILE: identity },
       { AGENT_NAME: "a/b", AGENT_IDENTITY_FILE: identity },
       { AGENT_NAME: "a\\b", AGENT_IDENTITY_FILE: identity },
+      { AGENT_NAME: "bad#name", AGENT_IDENTITY_FILE: identity },
+      { AGENT_NAME: "bad\nname", AGENT_IDENTITY_FILE: identity },
+      { AGENT_NAME: "bad name", AGENT_IDENTITY_FILE: identity },
+      { AGENT_NAME: "bad:name", AGENT_IDENTITY_FILE: identity },
+      { AGENT_NAME: ".hidden", AGENT_IDENTITY_FILE: identity },
       { AGENT_NAME: "lena" },
       { AGENT_NAME: "lena", AGENT_IDENTITY_FILE: join(idDir, "missing.md") },
       { AGENT_NAME: "lena", AGENT_IDENTITY_FILE: empty },
