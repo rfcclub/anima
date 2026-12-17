@@ -332,7 +332,7 @@ function labelledFirst<T>(items: T[], labelsOf: (item: T) => Array<{ name?: stri
 export interface IssueDispatchDeps {
   config: PipelineConfig;
   work: MeshJobsWorkConfig;
-  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "appendEvent" | "setState" | "latestEndedSession" | "getStop" | "listSessions" | "continueAfterLimit" | "requestNoProgressRetry" | "completeNoProgressRetry" | "agentBudget" | "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent" | "rereviewNoticeLogins" | "reviewClaimNumbers" | "finishReviewClaims" | "appendLaneEvent" | "listLaneEvents" | "latestLaneEvent">>;
+  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "appendEvent" | "setState" | "latestEndedSession" | "getStop" | "listSessions" | "continueAfterLimit" | "requestNoProgressRetry" | "completeNoProgressRetry" | "agentBudget" | "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent" | "rereviewNoticeLogins" | "reviewClaimNumbers" | "finishReviewClaims" | "reviewClaimReadCursor" | "recordReviewClaimRead" | "reviewClaimReadFailures" | "recordReviewClaimReadFailures" | "appendLaneEvent" | "listLaneEvents" | "latestLaneEvent">>;
   /**
    * Read-only git in a work tree, used to verify a checkpoint before an automatic transfer (rfcclub/anima#801).
    * Absent means a transfer cannot be verified, so the work stays blocked for a person.
@@ -1242,9 +1242,59 @@ const POLL_LIMIT = 100;
 /**
  * How many claimed pull requests one assignee-mode poll reads one by one for their state (rfcclub/anima#823): the
  * filtered list is not the open set, so closure has to be read per pull request, and the reads are bounded so one
- * poll never becomes a scan. Claims beyond the bound are read on the following polls, in the store's stable order.
+ * poll never becomes a scan. The bound alone is not enough: the window has to advance, or the same first ten claims
+ * are read on every poll and a closed one past them never frees its reviewer (rfcclub/anima#1029). Each poll starts
+ * after the last number it read and wraps, so every claim is read on some poll.
  */
 const ASSIGNEE_CLAIM_READS = 10;
+
+/**
+ * How many of one poll's reads may go to claims whose previous state read failed (rfcclub/anima#1029 review). Those
+ * are retried on a later poll instead of being abandoned for a whole cycle of the window, but they never take more
+ * than half the window, so a set of claims that keeps failing cannot stall the forward progress the cursor buys.
+ */
+const ASSIGNEE_CLAIM_RETRIES = 5;
+
+/**
+ * The bounded slice of claimed pull request numbers one assignee-mode poll reads, and the number whose read it made
+ * the furthest progress past (rfcclub/anima#1029).
+ *
+ * The window starts just after `cursor` and wraps around, so it advances poll after poll; numbers are in the store's
+ * stable ascending order, so a cursor past the end starts over at the lowest one. A cursor naming a number no longer
+ * claimed (its pull request closed, so its claim was freed) still anchors the window: the first claim above it is
+ * read next, and the rest follow.
+ *
+ * The numbers whose previous read failed come first (up to `ASSIGNEE_CLAIM_RETRIES`), so an unreadable claim is
+ * retried on the next poll rather than once the window has travelled all the way round. The forward window then
+ * fills the rest of the bound, skipping the retries already in it.
+ *
+ * `lastRead` is the number the forward window reached furthest past, or null when the retries filled the bound and
+ * the forward window made no progress at all: then the cursor is left where it was.
+ */
+function claimReadWindow(
+  claimed: number[], cursor: number | null, retry: readonly number[] = [],
+): { window: number[]; lastRead: number | null } {
+  const window: number[] = [];
+  const present = new Set(claimed);
+  let retried = 0;
+  for (const number of retry) {
+    if (retried >= ASSIGNEE_CLAIM_RETRIES || !present.has(number) || window.includes(number)) continue;
+    window.push(number);
+    retried += 1;
+  }
+  // The forward window, starting just after the number the previous poll read and wrapping at the end of the list.
+  const next = cursor === null ? 0 : claimed.findIndex((number) => number > cursor);
+  const start = next === -1 ? 0 : next;
+  const ordered = [...claimed.slice(start), ...claimed.slice(0, start)];
+  let lastRead: number | null = null;
+  for (const number of ordered) {
+    if (window.length >= ASSIGNEE_CLAIM_READS) break;
+    if (window.includes(number)) continue;
+    window.push(number);
+    lastRead = number;
+  }
+  return { window: window.slice(0, ASSIGNEE_CLAIM_READS), lastRead };
+}
 
 /**
  * One poll for open pull requests outside the work loop whose head moved on: a reviewer with a standing review
@@ -1447,18 +1497,54 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
       // (rfcclub/anima#823 review). An unreadable one frees nothing (fail closed).
       const open = new Set(listed.map((entry) => entry?.number).filter((n): n is number => Number.isInteger(n)));
       const claimed = deps.store.reviewClaimNumbers(repo).filter((number) => !open.has(number));
+      // The bound keeps one poll from becoming a scan, but the window must also move: starting after the last
+      // number the previous poll read (wrapping) reads every claim on some poll, so a closed one past the bound
+      // still frees its reviewer (rfcclub/anima#1029). A store without a cursor reads from the start, as before.
+      const priorFailures = deps.store.reviewClaimReadFailures?.(repo) ?? [];
+      const { window, lastRead } = claimReadWindow(
+        claimed, deps.store.reviewClaimReadCursor?.(repo) ?? null, priorFailures,
+      );
       if (claimed.length > ASSIGNEE_CLAIM_READS) {
         log("info", "PR review dispatch reads a bounded number of claimed pull requests", {
-          repo, claimed: claimed.length, read: ASSIGNEE_CLAIM_READS,
+          repo, claimed: claimed.length, read: window.length,
         });
       }
-      for (const number of claimed.slice(0, ASSIGNEE_CLAIM_READS)) {
+      const failed: number[] = [];
+      for (const number of window) {
         try {
           const pull = await github.pullRequest(repo, number);
           if (pull.state !== "open") deps.store.finishReviewClaims({ repo, number });
         } catch (error) {
+          // An unreadable claim frees nothing, but it is remembered: the next poll reads it first, so a transient
+          // failure is retried after one poll instead of once the window has travelled all the way round (#1029
+          // review). Any other claim in the window keeps the forward progress the cursor buys.
+          failed.push(number);
           log("error", "PR review dispatch could not read a claimed pull request", { repo, pr: number, error: errorText(error) });
         }
+      }
+      // The cursor advances past every number the forward window reached, including an unreadable one: a state read
+      // that keeps failing must not pin the window on itself the way a closed claim past the bound used to (#1029).
+      // It is left where it was only when retries filled the bound and the forward window made no progress. Each
+      // write is guarded on its own, so a store that cannot take one still takes the other and the poll never fails
+      // over its bookkeeping.
+      if (lastRead !== null) {
+        try {
+          deps.store.recordReviewClaimRead?.({ repo, number: lastRead });
+        } catch (error) {
+          log("error", "PR review dispatch could not record the claim read cursor", { repo, error: errorText(error) });
+        }
+      }
+      // Only the claims that failed this poll and are still claimed are kept: a claim whose read succeeded, or
+      // which left the store, is forgotten. More than the retry bound may fail at once; the extra ones are not
+      // remembered here, but they are never abandoned either — the forward window reads every claim on some poll,
+      // and remembering only a bounded set keeps the same few failures from filling every retry slot forever.
+      const present = new Set(claimed);
+      try {
+        deps.store.recordReviewClaimReadFailures?.({
+          repo, numbers: failed.filter((number) => present.has(number)).sort((a, b) => a - b).slice(0, ASSIGNEE_CLAIM_RETRIES),
+        });
+      } catch (error) {
+        log("error", "PR review dispatch could not record the failed claim reads", { repo, error: errorText(error) });
       }
     }
     for (const pr of prs) polled.push({ repo, pr });
