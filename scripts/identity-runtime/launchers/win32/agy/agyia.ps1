@@ -188,14 +188,19 @@ try {
 
 # 6. Apply subcommand rule: prepend --agent <AGENT_NAME> when there are no arguments or the
 # first one is an option, but never when the caller already names the agent, which would
-# otherwise reach agy as a duplicated --agent.
-$firstArg = if ($hostArgs.Count -gt 0) { [string]$hostArgs[0] } else { $null }
-$namesAgent = $null -ne $firstArg -and ($firstArg -ceq '--agent' -or $firstArg.StartsWith('--agent='))
-if ($hostArgs.Count -eq 0) {
-    $childArgs = @('--agent', $agentName)
-} elseif ($namesAgent) {
-    $childArgs = @($hostArgs)
-} elseif ($firstArg.StartsWith('-')) {
+# otherwise reach agy as a duplicated --agent. A '--agent' after '--' is a literal argument,
+# not an option, so the scan stops there.
+$hasAgentFlag = $false
+foreach ($arg in $hostArgs) {
+    if ($arg -ceq '--') {
+        break
+    }
+    if ($arg -ceq '--agent' -or $arg.StartsWith('--agent=')) {
+        $hasAgentFlag = $true
+        break
+    }
+}
+if (-not $hasAgentFlag -and ($hostArgs.Count -eq 0 -or ([string]$hostArgs[0]).StartsWith('-'))) {
     $childArgs = @('--agent', $agentName) + $hostArgs
 } else {
     $childArgs = @($hostArgs)
