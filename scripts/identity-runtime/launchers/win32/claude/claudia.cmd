@@ -6,6 +6,8 @@ setlocal
 if "%AGENT_NAME%"=="" goto :noname
 if "%AGENT_IDENTITY_FILE%"=="" goto :noidentity
 if not exist "%AGENT_IDENTITY_FILE%" goto :unreadable
+type "%AGENT_IDENTITY_FILE%" >nul 2>&1
+if errorlevel 1 goto :unreadable
 for %%I in ("%AGENT_IDENTITY_FILE%") do if %%~zI==0 goto :empty
 if "%CLAUDIA_BIN%"=="" set "CLAUDIA_BIN=claude"
 "%CLAUDIA_BIN%" --append-system-prompt-file "%AGENT_IDENTITY_FILE%" %*

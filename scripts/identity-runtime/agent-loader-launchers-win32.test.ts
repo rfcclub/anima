@@ -61,6 +61,8 @@ describe("claudia.cmd (static, any platform)", () => {
     expect(text).toContain("AGENT_IDENTITY_FILE");
     expect((text.match(/exit \/b 1/g) ?? []).length).toBeGreaterThanOrEqual(4);
     expect(text).toContain("--append-system-prompt-file");
+    // Existence alone is not readability: the identity must actually be read before the harness starts.
+    expect(text).toMatch(/type "%AGENT_IDENTITY_FILE%" >nul 2>&1\r\nif errorlevel 1 goto :unreadable/);
   });
 
   test("it contains no key, token, endpoint or absolute user path", () => {
