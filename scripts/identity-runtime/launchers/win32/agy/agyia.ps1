@@ -43,25 +43,64 @@ function Format-WinArg([string]$Value) {
     return $sb.ToString()
 }
 
+# A .cmd/.bat harness is started as `cmd /d /c "<harness> <args>"`, so its arguments are
+# parsed by cmd.exe rather than the C runtime, and Format-WinArg's backslash escaping is
+# wrong there: cmd.exe does not treat '\' as an escape, so an escaped quote would still
+# toggle its quote state and expose the following '&', '|' or '>' to cmd. Two forms cannot
+# be encoded safely, so they are rejected instead of quoted:
+#   - '"', because no escaping form is read back as one literal quote by both cmd's batch
+#     tokenizer and the program the harness forwards to;
+#   - CR/LF, because cmd.exe ends the command line at a newline even inside quotes.
+# Every other argument is quoted, which makes cmd's metacharacters literal and keeps the result
+# of a '%VAR%' expansion a single argument: unquoted, an expanded path with spaces would split
+# into several arguments before the harness parses argv, so a value carrying a '%' is quoted
+# too. The expansion itself cannot be prevented from this side and the '%' is not doubled --
+# cmd.exe only collapses '%%' back to '%' inside a batch file, not on the command line built
+# here -- so a literal '%' is passed through unchanged and a '%VAR%' reference still expands.
+# A quoted argument that ends in backslashes needs its trailing run doubled: cmd.exe forwards
+# the command line unchanged through %*, and the program that parses it (the C runtime or
+# CommandLineToArgvW) reads the '\' before the closing quote as an escape, which would lose the
+# closing quote and swallow the next argument. Doubling the run makes that reader produce the
+# original backslashes with the quote still a delimiter; cmd.exe itself never reinterprets '\'.
+# A harness that reads a parameter as %~1 instead sees the doubled backslashes, because %~1
+# strips the quotes before any such reader runs; forwarding %* to the real program is what this
+# quoting targets.
 function Format-CmdArg([string]$Value) {
     if ([string]::IsNullOrEmpty($Value)) {
         return '""'
     }
-    if ($Value -notmatch '[\s"&|<>()^]') {
+    if ($Value -match '["\r\n]') {
+        Fail "unsupported .cmd/.bat harness argument (quote or newline): $Value"
+    }
+    if ($Value -notmatch '[\s&|<>()^%]') {
         return $Value
     }
-    return Format-WinArg $Value
+    $trailingBackslashes = 0
+    for ($i = $Value.Length - 1; $i -ge 0 -and $Value[$i] -eq '\'; $i--) {
+        $trailingBackslashes++
+    }
+    if ($trailingBackslashes -gt 0) {
+        return '"' + $Value + ('\' * $trailingBackslashes) + '"'
+    }
+    return '"' + $Value + '"'
 }
 
 # Capture all arguments verbatim without PowerShell parameter binding.
 $hostArgs = @($args)
 
-# 1. Validate AGENT_NAME (non-empty, safe single path segment).
+# 1. Validate AGENT_NAME. It must be an agent id in the shape AGENT_ID_PATTERN
+# (src/identity-runtime/contract/agent-identity.ts) and kiroia.ts accept: lowercase letters,
+# digits, inner hyphens and underscores, at most 64 characters. agent-loader's own roster gate
+# is narrower (no '_'), so this accepts the wider contract shape rather than rejecting an id a
+# direct caller may legitimately pass. The shape keeps the name a single path segment for the
+# per-agent directories and a plain YAML scalar below (an underscore is safe in both), so it
+# can carry no newline, '#', quote, ':' or separator that would break or extend the
+# frontmatter. The pattern ends with \z rather than $ so a trailing newline cannot slip through.
 $agentName = [Environment]::GetEnvironmentVariable('AGENT_NAME')
 if ([string]::IsNullOrWhiteSpace($agentName)) {
     Fail 'AGENT_NAME is not set, start through agent-loader'
 }
-if ($agentName -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]*$') {
+if ($agentName -cnotmatch '^[a-z0-9][a-z0-9_-]{0,63}\z') {
     Fail "invalid AGENT_NAME: $agentName"
 }
 
@@ -133,7 +172,18 @@ foreach ($dir in @($agentHome, $agentDir, $appDataRoaming, $appDataLocal, $workD
     [void][System.IO.Directory]::CreateDirectory($dir)
 }
 
-# 5. Write agent.md atomically as UTF-8 without BOM.
+# The identity projection separates its sections with '---' lines. A YAML reader that scans
+# past the closing delimiter could take one as a new document, so indent it by one space: it
+# still renders as a markdown thematic break (CommonMark allows up to three) but is no longer
+# a document marker. Every other line of the identity is written unchanged.
+function Protect-YamlBody([string]$Text) {
+    return [regex]::Replace($Text, '(?m)^(---(?=\s|$))', ' $1')
+}
+
+# 5. Write agent.md atomically as UTF-8 without BOM. AGENT_NAME has the safe-id shape above,
+# so it is a bare YAML scalar in name and description. The closing delimiter is
+# written before the identity body, and the body's own document separators are indented,
+# so nothing in the identity can add to or override the frontmatter.
 $frontmatter = @(
     '---'
     "name: $agentName"
@@ -154,7 +204,7 @@ $frontmatter = @(
     '---'
     ''
 ) -join "`n"
-$agentMdContent = $frontmatter + "`n" + $identityText
+$agentMdContent = $frontmatter + "`n" + (Protect-YamlBody $identityText)
 $agentMdPath = Join-Path $agentDir 'agent.md'
 $tmpPath = Join-Path $agentDir (".agent.md.tmp.$PID." + [Guid]::NewGuid().ToString('N'))
 
@@ -168,18 +218,21 @@ try {
     Fail "failed to write agent definition: $agentMdPath"
 }
 
-# 6. Apply subcommand rule: prepend --agent <AGENT_NAME> unless args[0] is a subcommand or --agent is already set.
+# 6. Apply subcommand rule: prepend --agent <AGENT_NAME> when there are no arguments or the
+# first one is an option, but never when the caller already names the agent, which would
+# otherwise reach agy as a duplicated --agent. A '--agent' after '--' is a literal argument,
+# not an option, so the scan stops there.
 $hasAgentFlag = $false
 foreach ($arg in $hostArgs) {
-    if ($arg -eq '--') {
+    if ($arg -ceq '--') {
         break
     }
-    if ($arg -ceq '--agent' -or $arg -clike '--agent=*') {
+    if ($arg -ceq '--agent' -or $arg.StartsWith('--agent=')) {
         $hasAgentFlag = $true
         break
     }
 }
-if (-not $hasAgentFlag -and ($hostArgs.Count -eq 0 -or $hostArgs[0].StartsWith('-'))) {
+if (-not $hasAgentFlag -and ($hostArgs.Count -eq 0 -or ([string]$hostArgs[0]).StartsWith('-'))) {
     $childArgs = @('--agent', $agentName) + $hostArgs
 } else {
     $childArgs = @($hostArgs)
