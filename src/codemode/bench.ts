@@ -18,7 +18,8 @@
 
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, resolve, isAbsolute, sep } from "node:path";
+import { randomBytes } from "node:crypto";
+import { dirname, join, relative, resolve, isAbsolute, sep } from "node:path";
 
 export type Arm = "direct-tools" | "program-tool" | "assistant-code-mode";
 
@@ -76,23 +77,77 @@ function runInTree(tree: string, argv: string[], timeoutMs = 15_000): { ok: bool
   return { ok: proc.exitCode === 0, out };
 }
 
-function runScriptInTree(tree: string, script: string, timeoutMs = 15_000): { ok: boolean; out: string } {
+/** Sandbox profile (macOS): no network, writes only inside the tree, no reads of the home directory or /etc outside the tree and the runtime. */
+function sandboxProfile(tree: string): string {
+  const q = (p: string) => JSON.stringify(p);
+  const home = process.env.HOME ?? "/Users";
+  return [
+    "(version 1)",
+    "(allow default)",
+    "(deny network*)",
+    "(deny file-write*)",
+    `(allow file-write* (subpath ${q(tree)}))`,
+    '(allow file-write* (literal "/dev/null"))',
+    `(deny file-read-data (subpath ${q(home)}) (subpath "/etc") (subpath "/private/etc"))`,
+    `(allow file-read* (subpath ${q(tree)}) (subpath ${q(dirname(process.execPath))}))`,
+  ].join("\n");
+}
+
+let sandboxProbe: boolean | undefined;
+/** True when sandbox-exec exists and can apply a profile here (it cannot nest inside another sandbox). */
+function sandboxAvailable(): boolean {
+  if (sandboxProbe === undefined) {
+    sandboxProbe = false;
+    if (process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec")) {
+      const probe = Bun.spawnSync(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"], { stdout: "pipe", stderr: "pipe" });
+      sandboxProbe = probe.exitCode === 0;
+    }
+  }
+  return sandboxProbe;
+}
+
+/**
+ * Runs a check expression in a confined child and returns its JSON result, or `undefined` on failure.
+ * The expression comes from planner-written code, so the child is confined (sandbox-exec where present, a
+ * trimmed environment, the tree as cwd) and the result is read out of band: the wrapper captures the real
+ * `JSON.stringify` and stdout write before the guest module loads, and prints the result behind a random
+ * nonce that is sent over stdin and never touches the tree, argv or env. A guest that overrides `JSON` or
+ * `console` cannot forge a line it cannot sign.
+ */
+function evaluate(tree: string, expr: string): string | undefined {
+  const nonce = randomBytes(16).toString("hex");
+  const script = `const __stringify = JSON.stringify.bind(JSON);
+const __fs = process.getBuiltinModule("node:fs");
+const __write = __fs.writeSync.bind(__fs);
+const __exit = process.exit.bind(process);
+const __nonce = __fs.readFileSync(0, "utf-8").trim();
+try {
+  const out = await (async () => { ${expr} })();
+  __write(1, "\\n" + __nonce + ":" + __stringify(out) + "\\n");
+  __exit(0);
+} catch (e) { __exit(1); }
+`;
   const scriptPath = join(tree, "__check.js");
   writeFileSync(scriptPath, script);
   try {
-    return runInTree(tree, [scriptPath], timeoutMs);
+    const sandboxed = sandboxAvailable();
+    const argv = [process.execPath, scriptPath];
+    const cmd = sandboxed ? ["/usr/bin/sandbox-exec", "-p", sandboxProfile(tree), ...argv] : argv;
+    const proc = Bun.spawnSync(cmd, {
+      cwd: tree,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tree, TMPDIR: tree },
+      stdin: Buffer.from(`${nonce}\n`),
+      timeout: 15_000,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (proc.exitCode !== 0) return undefined;
+    const prefix = `${nonce}:`;
+    const line = proc.stdout.toString().split("\n").find((l) => l.startsWith(prefix));
+    return line === undefined ? undefined : line.slice(prefix.length);
   } finally {
     rmSync(scriptPath, { force: true });
   }
-}
-
-/** Runs a script in the tree and returns the last line of its output, or `undefined` when it failed. */
-function evaluate(tree: string, expr: string): string | undefined {
-  const script = `try { const out = await (async () => { ${expr} })(); console.log(JSON.stringify(out)); } catch (e) { console.error(e); process.exit(1); }`;
-  const result = runScriptInTree(tree, script);
-  if (!result.ok) return undefined;
-  const line = result.out.trim().split("\n").filter(Boolean).at(-1);
-  return line;
 }
 
 /**
@@ -318,7 +373,20 @@ async function runTask(
   try {
     while (rounds < options.maxRounds && options.now() - started < options.deadlineMs) {
       rounds += 1;
-      const round = await planner.next({ task, round: rounds, observations: [...observations] });
+      const remaining = options.deadlineMs - (options.now() - started);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timedOut = Symbol("timeout");
+      const raced = await Promise.race([
+        planner.next({ task, round: rounds, observations: [...observations] }),
+        new Promise<typeof timedOut>((resolveTimeout) => {
+          timer = setTimeout(() => resolveTimeout(timedOut), Math.max(0, remaining));
+        }),
+      ]).finally(() => clearTimeout(timer));
+      if (raced === timedOut) {
+        transcript.push(`round ${rounds} planner exceeded the task deadline`);
+        break;
+      }
+      const round = raced;
       if (round.tokens) {
         tokens = { input: (tokens?.input ?? 0) + round.tokens.input, output: (tokens?.output ?? 0) + round.tokens.output };
       }

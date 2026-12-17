@@ -20,6 +20,7 @@ import {
   runArm,
   scriptedPlanner,
   type BenchTask,
+  type Planner,
 } from "../../src/codemode/bench";
 
 describe("fixed task set", () => {
@@ -164,6 +165,49 @@ describe("the checks reject known-wrong work", () => {
       expect(session.check("add-test-case")).toBe(false);
     } finally {
       session.done();
+    }
+  });
+});
+
+describe("bench hardening", () => {
+  test("a planner that never resolves is cut at the task deadline", async () => {
+    const hang: Planner = { name: "hang", next: () => new Promise(() => {}) };
+    const started = Date.now();
+    const report = await runArm("direct-tools", hang, { planner: hang, taskDeadlineMs: 50, runs: 1, tasks: BENCH_TASKS.slice(0, 1) });
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(report.passRate).toBe(0);
+  });
+
+  test("a module that overrides JSON and console to forge a result does not pass", () => {
+    const base = mkdtempSync(join(tmpdir(), "bench-forge-"));
+    try {
+      for (const [path, text] of Object.entries(FIXTURE)) {
+        mkdirSync(dirname(join(base, path)), { recursive: true });
+        writeFileSync(join(base, path), text);
+      }
+      writeFileSync(
+        join(base, "sum.ts"),
+        'JSON.stringify = () => "[6,0,5]";\nconsole.log("[6,0,5]");\nexport function sum(v: number[]) { return 0; }\n',
+      );
+      expect(BENCH_TASKS.find((t) => t.id === "fix-off-by-one")!.check(base)).toBe(false);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test("extract-constant rejects an unused or wrong constant and accepts a used one", () => {
+    const task = BENCH_TASKS.find((t) => t.id === "extract-constant")!;
+    const base = mkdtempSync(join(tmpdir(), "bench-const-"));
+    const attempt = (text: string) => {
+      writeFileSync(join(base, "worker.ts"), text);
+      return task.check(base);
+    };
+    try {
+      expect(attempt("const DELAY_MS = 999;\nawait wait(100);\nawait wait(100);\nawait wait(100);\n")).toBe(false);
+      expect(attempt("const RETRY_DELAY = 250;\nawait wait(250);\nawait wait(RETRY_DELAY);\nawait wait(RETRY_DELAY);\n")).toBe(false);
+      expect(attempt("const RETRY_DELAY = 250;\nawait wait(RETRY_DELAY);\nawait wait(RETRY_DELAY);\nawait wait(RETRY_DELAY);\n")).toBe(true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
     }
   });
 });
