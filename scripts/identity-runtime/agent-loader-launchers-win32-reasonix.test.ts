@@ -128,7 +128,7 @@ describe.skipIf(process.platform !== "win32")("reasonix-patched.cmd (runs on Win
         'echo name=%AGENT_NAME%> "%STUB_OUT%"',
         'echo appendix=%REASONIX_APPENDIX_FILE%>> "%STUB_OUT%"',
         ":loop",
-        'if "%~1"=="" if "%1"=="" goto :done',
+        'if [%1]==[] goto :done',
         'echo ARG:[%~1]>> "%STUB_OUT%"',
         "shift",
         "goto :loop",

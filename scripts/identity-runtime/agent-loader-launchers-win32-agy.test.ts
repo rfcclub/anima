@@ -137,7 +137,7 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
         'set "OUT=%~dp0"',
         'type nul > "%OUT%args.txt"',
         ":loop",
-        'if "%~1"=="" if "%1"=="" goto :done',
+        'if [%1]==[] goto :done',
         'echo ARG:[%~1]>> "%OUT%args.txt"',
         "shift",
         "goto :loop",
