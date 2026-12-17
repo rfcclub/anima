@@ -702,7 +702,7 @@ describe("a candidate says who can act, from the dispatcher's own bounded-step c
     // predicate (rfcclub/anima#801 review).
     const workId = stalled("execution time limit reached", 8);
     mkdirSync(store.getWork(workId)!.root, { recursive: true });
-    for (const nodes of [[{}], [{ merged: null }]] as unknown[][]) {
+    for (const nodes of [[{}], [{ merged: null }], [null]] as unknown[][]) {
       const gh = async (args: string[]) => {
         if (args[0] === "api" && args[1] === "graphql") {
           return JSON.stringify({ data: { repository: { issue: {
@@ -712,6 +712,8 @@ describe("a candidate says who can act, from the dispatcher's own bounded-step c
       };
       const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
       expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[8, "owner"]]);
+      expect(status.idle).toBe(false);
+      expect(store.listLaneEvents()).toHaveLength(0);
     }
   });
 
