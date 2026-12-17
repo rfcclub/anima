@@ -10,7 +10,7 @@
  */
 
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WorkerAdapter, WorkerAdapterInput, WorkerAdapterResult } from "./adapter";
 import { completeWork, type TreeGit } from "./complete";
@@ -203,7 +203,7 @@ export function buildKiroOrderPrompt(input: {
   return lines.join("\n");
 }
 
-function buildSanitizedChildEnv(
+export function buildSanitizedChildEnv(
   parentEnv: Readonly<Record<string, string | undefined>>,
   workspace: { home: string; tmp: string },
   extraEnv?: Readonly<Record<string, string | undefined>>,
@@ -215,6 +215,14 @@ function buildSanitizedChildEnv(
   }
   env.HOME = workspace.home;
   env.TMPDIR = workspace.tmp;
+  // Preserve kirocrew's gateway data home before isolating HOME to the order workspace.
+  const explicitKiroCrewHome = parentEnv.KIROCREW_HOME?.trim();
+  if (explicitKiroCrewHome) {
+    env.KIROCREW_HOME = explicitKiroCrewHome;
+  } else {
+    const parentHome = parentEnv.HOME?.trim() || parentEnv.USERPROFILE?.trim() || homedir();
+    if (parentHome) env.KIROCREW_HOME = join(parentHome, ".kiro", "crew");
+  }
   if (extraEnv) {
     for (const [k, v] of Object.entries(extraEnv)) {
       if (v !== undefined) env[k] = v;
