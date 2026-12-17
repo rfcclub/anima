@@ -1809,17 +1809,27 @@ describe("pull request review dispatch", () => {
     expect(finished).toEqual([{ repo: "rfcclub/anima", number: closed }]);
   });
 
-  test("assignee mode advances past a claim whose state read failed, so it cannot pin the window (rfcclub/anima#1029)", async () => {
+  /**
+   * rfcclub/anima#1029 review: an unreadable claim frees nothing, but advancing past it for good would abandon it —
+   * a closed claim that keeps failing to read would never free its reviewer. It is retried first on the next poll
+   * while the rest of the window keeps moving forward, so a transient failure costs one poll, not a whole cycle.
+   */
+  test("assignee mode retries a claim whose state read failed on the next poll (rfcclub/anima#1029 review)", async () => {
     const claims = Array.from({ length: 25 }, (_, i) => 300 + i);
     let cursor: number | null = null;
-    const read: number[] = [];
-    for (let i = 0; i < 2; i += 1) {
+    let failures: number[] = [];
+    let unreadable: number | null = 300;
+    const polls: number[][] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const read: number[] = [];
       await dispatchPrReviews({
         config: assigneeConfig, work: WORK,
         store: {
           listWorks: () => [], reviewClaimNumbers: () => claims, finishReviewClaims: () => {},
           reviewClaimReadCursor: () => cursor,
           recordReviewClaimRead: (input) => { cursor = input.number; },
+          reviewClaimReadFailures: () => failures,
+          recordReviewClaimReadFailures: (input) => { failures = input.numbers; },
         },
         mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
         gh: async (args: string[]) => {
@@ -1828,14 +1838,114 @@ describe("pull request review dispatch", () => {
           if (!pull) return "";
           const number = Number(pull[1]);
           read.push(number);
-          if (number === 300) throw new Error("gh api failed");
+          if (number === unreadable) throw new Error("gh api failed");
           return JSON.stringify({ number, state: "open" });
         },
         log: () => {},
       });
+      polls.push(read);
+      // The failure was transient: it clears for the third poll, which must still move forward.
+      if (i === 1) unreadable = null;
     }
-    // The unreadable claim frees nothing but does not hold the window: the next poll reads the following ten.
-    expect(read).toEqual([...claims.slice(0, 10), ...claims.slice(10, 20)]);
+    // The failed claim is read again first, and the forward window still covers the next numbers.
+    expect(polls[0]).toEqual(claims.slice(0, 10));
+    expect(polls[1]).toEqual([300, ...claims.slice(10, 19)]);
+    // The second poll's forward window ended at 318, so this one wraps: 300 is retried first, then the last claims
+    // are read and the window continues from the bottom of the list.
+    expect(polls[2]).toEqual([300, ...claims.slice(19, 25), ...claims.slice(1, 4)]);
+    // Only the retried claim is remembered as failed; the poll that read it successfully forgets it.
+    expect(failures).toEqual([]);
+  });
+
+  /**
+   * rfcclub/anima#1029 review: a claim whose state read keeps failing must stay in the retry set and be read again,
+   * not be abandoned after one failure. A closed claim that keeps throwing would otherwise never free its reviewer.
+   */
+  test("assignee mode keeps retrying a claim that keeps failing until it reads (rfcclub/anima#1029 review)", async () => {
+    const claims = Array.from({ length: 25 }, (_, i) => 300 + i);
+    const closed = 324;
+    let cursor: number | null = null;
+    let failures: number[] = [];
+    let live = [...claims];
+    const finished: Array<{ repo: string; number: number }> = [];
+    const read: number[] = [];
+    // 324 fails to read twice in a row; only then does its state come back, and it is closed.
+    let failLeft = 2;
+    for (let i = 0; i < 5; i += 1) {
+      await dispatchPrReviews({
+        config: assigneeConfig, work: WORK,
+        store: {
+          listWorks: () => [], reviewClaimNumbers: () => live,
+          finishReviewClaims: (input) => {
+            finished.push(input);
+            live = live.filter((number) => number !== input.number);
+          },
+          reviewClaimReadCursor: () => cursor,
+          recordReviewClaimRead: (input) => { cursor = input.number; },
+          reviewClaimReadFailures: () => failures,
+          recordReviewClaimReadFailures: (input) => { failures = input.numbers; },
+        },
+        mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+        gh: async (args: string[]) => {
+          if (args[0] !== "api") return JSON.stringify([pr(230)]);
+          const pull = /\/pulls\/(\d+)$/.exec(args[1]!);
+          if (!pull) return "";
+          const number = Number(pull[1]);
+          read.push(number);
+          if (number === closed && failLeft > 0) {
+            failLeft -= 1;
+            throw new Error("gh api failed");
+          }
+          return JSON.stringify({ number, state: number === closed ? "closed" : "open" });
+        },
+        log: () => {},
+      });
+    }
+    // Two failures cost two polls; the third read succeeds, so the reviewer is freed rather than left waiting: the
+    // claim was remembered and retried on the next polls, never skipped for good.
+    expect(read.filter((number) => number === closed)).toHaveLength(3);
+    expect(finished).toEqual([{ repo: "rfcclub/anima", number: closed }]);
+    // Once the read succeeds, nothing is remembered as failed any more.
+    expect(failures).toEqual([]);
+  });
+
+  /**
+   * rfcclub/anima#1029 review: the retry set is an accelerator, not the only way a claim is ever read again. More
+   * claims can fail at once than one poll retries, so only a bounded set is remembered — otherwise the same few
+   * permanent failures would fill every retry slot forever and the fast retry would stop helping anybody. The rest
+   * are not abandoned: the forward window reads every claim on some poll.
+   */
+  test("assignee mode remembers only a bounded retry set, since the forward window still reads the rest", async () => {
+    const claims = Array.from({ length: 25 }, (_, i) => 300 + i);
+    // More failures than ASSIGNEE_CLAIM_RETRIES (5), all permanent.
+    const unreadable = new Set([300, 301, 302, 303, 304, 305, 306]);
+    let cursor: number | null = null;
+    let failures: number[] = [];
+    let recorded: number[] = [];
+    await dispatchPrReviews({
+      config: assigneeConfig, work: WORK,
+      store: {
+        listWorks: () => [], reviewClaimNumbers: () => claims, finishReviewClaims: () => {},
+        reviewClaimReadCursor: () => cursor,
+        recordReviewClaimRead: (input) => { cursor = input.number; },
+        reviewClaimReadFailures: () => failures,
+        recordReviewClaimReadFailures: (input) => { recorded = input.numbers; failures = input.numbers; },
+      },
+      mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+      gh: async (args: string[]) => {
+        if (args[0] !== "api") return JSON.stringify([pr(230)]);
+        const pull = /\/pulls\/(\d+)$/.exec(args[1]!);
+        if (!pull) return "";
+        const number = Number(pull[1]);
+        if (unreadable.has(number)) throw new Error("gh api failed");
+        return JSON.stringify({ number, state: "open" });
+      },
+      log: () => {},
+    });
+    // Seven claims failed, but only the first five are remembered for a fast retry; the rest rely on the forward
+    // window, which the poll advanced (cursor past 309), so none of them stops being read.
+    expect(recorded).toEqual([300, 301, 302, 303, 304]);
+    expect(cursor).toBe(309);
   });
 
   test("a store that cannot record the cursor still frees claims instead of failing the poll (rfcclub/anima#1029)", async () => {

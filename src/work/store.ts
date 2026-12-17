@@ -727,6 +727,16 @@ export class WorkStore {
         last_number INTEGER NOT NULL
       )
     `);
+    // The claim numbers whose state read failed on the latest assignee-mode poll of each repository
+    // (rfcclub/anima#1029 review): the next poll reads them first, so a transient read failure costs one poll instead
+    // of a whole cycle of the bounded window. Rewritten per poll, so a claim read successfully is forgotten.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS review_claim_read_failures (
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        PRIMARY KEY (repo, number)
+      )
+    `);
     // Budget is granted to an agent, not to a work (rfcclub/anima#776).
     this.db.run(`
       CREATE TABLE IF NOT EXISTS agent_budgets (
@@ -2726,6 +2736,35 @@ export class WorkStore {
       "INSERT INTO review_claim_read_cursors (repo, last_number) VALUES (?, ?) ON CONFLICT(repo) DO UPDATE SET last_number = excluded.last_number",
       [input.repo.toLowerCase(), input.number],
     );
+  }
+
+  /**
+   * Replaces the set of claim numbers whose state read failed on the latest assignee-mode poll of one repository
+   * (rfcclub/anima#1029 review): the next poll reads them first, so a failed read is retried on a later poll instead
+   * of being skipped for a whole cycle of the window. The whole set is rewritten, so a claim whose read succeeded (or
+   * which left the store) is forgotten.
+   */
+  recordReviewClaimReadFailures(input: { repo: string; numbers: number[] }): void {
+    const repo = input.repo.toLowerCase();
+    this.db.transaction(() => {
+      this.db.run("DELETE FROM review_claim_read_failures WHERE repo = ?", [repo]);
+      for (const number of input.numbers) {
+        this.db.run(
+          "INSERT INTO review_claim_read_failures (repo, number) VALUES (?, ?) ON CONFLICT(repo, number) DO NOTHING",
+          [repo, number],
+        );
+      }
+    })();
+  }
+
+  /**
+   * The claim numbers whose state read failed on the latest assignee-mode poll of one repository, ascending; empty
+   * when that poll read every claim it attempted (rfcclub/anima#1029 review).
+   */
+  reviewClaimReadFailures(repo: string): number[] {
+    return (this.db.query(
+      "SELECT number FROM review_claim_read_failures WHERE repo = ? ORDER BY number",
+    ).all(repo.toLowerCase()) as Array<{ number: number }>).map((row) => row.number);
   }
 
   /**
