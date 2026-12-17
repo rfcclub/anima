@@ -253,15 +253,23 @@ export async function prepareIdentity(options: PrepareOptions): Promise<string> 
   return target;
 }
 
+/** A flag value must be a real value: present and not the next flag. Fail closed otherwise. */
+function readFlag(argv: string[], name: string, usage: string): string | undefined {
+  const i = argv.indexOf(`--${name}`);
+  if (i === -1) return undefined;
+  const value = argv[i + 1];
+  if (value === undefined || value.startsWith("-")) {
+    throw new LoaderError(EXIT_USAGE, `agent-loader: --${name} requires a value\n${usage}`);
+  }
+  return value;
+}
+
 export function parsePrepareArgs(argv: string[]): { agent: string; harness: string; force: boolean } {
-  if (argv[0] !== "prepare") throw new LoaderError(EXIT_USAGE, "usage: agent-loader.ts prepare --agent <id> --harness <name> [--force]");
-  const flag = (name: string): string | undefined => {
-    const i = argv.indexOf(`--${name}`);
-    return i === -1 ? undefined : argv[i + 1];
-  };
-  const agent = flag("agent");
-  const harness = flag("harness");
-  if (!agent || !harness) throw new LoaderError(EXIT_USAGE, "agent-loader: --agent and --harness are required");
+  const usage = "usage: agent-loader.ts prepare --agent <id> --harness <name> [--force]";
+  if (argv[0] !== "prepare") throw new LoaderError(EXIT_USAGE, usage);
+  const agent = readFlag(argv, "agent", usage);
+  const harness = readFlag(argv, "harness", usage);
+  if (!agent || !harness) throw new LoaderError(EXIT_USAGE, `agent-loader: --agent and --harness are required\n${usage}`);
   return { agent, harness, force: argv.includes("--force") };
 }
 
@@ -277,12 +285,15 @@ export function parseLaunchArgs(argv: string[]): { agent: string; harness: strin
   if (argv.length - i < 2) {
     throw new LoaderError(EXIT_USAGE, usage);
   }
-  return {
-    agent: argv[i]!,
-    harness: argv[i + 1]!,
-    force,
-    hostArgs: argv.slice(i + 2),
-  };
+  const [agent, harness] = [argv[i]!, argv[i + 1]!];
+  // Positionals are a tenant id and a harness name; a flag shape here means the caller
+  // forgot the value, so reject it instead of launching a harness named "--harness".
+  for (const [name, value] of [["agent", agent], ["harness", harness]] as const) {
+    if (value.startsWith("-")) {
+      throw new LoaderError(EXIT_USAGE, `agent-loader: ${name} requires a value, got '${value}'\n${usage}`);
+    }
+  }
+  return { agent, harness, force, hostArgs: argv.slice(i + 2) };
 }
 
 /** Resolves the platform-specific launcher executable or script for a harness. */
