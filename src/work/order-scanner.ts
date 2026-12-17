@@ -63,6 +63,8 @@ export interface PrFeedbackSummary {
    * covers a clean pull request and one whose mergeability is not computed yet: neither is a reason to act.
    */
   conflicting?: boolean;
+  /** Unique names of checks currently failing on the pull request head; absent or empty means none failed. */
+  failingChecks?: string[];
   /** When the newest change request or open-thread comment not written by the author was posted. */
   newestFeedbackAt?: string;
   /** Deterministic counter distinguishing separate review rounds on the same head. */
@@ -291,9 +293,15 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           continue;
         }
         if (feedback.state !== "open" || feedback.merged) continue;
+        const failingChecks = feedback.failingChecks ?? [];
         // A pull request that cannot merge needs its author as much as one with a review to answer: without this,
-        // an approved pull request that conflicts with its base would sit with no order for ever.
-        if (feedback.changeRequests <= 0 && feedback.unresolvedComments <= 0 && feedback.conflicting !== true) continue;
+        // an approved pull request that conflicts with its base or has a failing check would sit with no order forever.
+        if (
+          feedback.changeRequests <= 0
+          && feedback.unresolvedComments <= 0
+          && feedback.conflicting !== true
+          && failingChecks.length === 0
+        ) continue;
 
         const assignee = actorMap.get(feedback.authorLogin.toLowerCase()) ?? null;
         if (!assignee || !knownAgents.has(assignee.toLowerCase())) continue;
@@ -309,11 +317,12 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         }
 
         // An order is a working prompt, and a pull request gets at most MAX_RESOLVE_ROUNDS of them. After one has
-        // ended, only something new earns the next: feedback written since, or a conflict with the base. Feedback
-        // without a timestamp counts as old.
-        const rounds = deps.queue.resolveReviewRounds({ repo, prNumber: pr.number });
-        const somethingNew = feedback.conflicting === true
-          || Date.parse(feedback.newestFeedbackAt ?? "") > Date.parse(rounds.latestAt ?? "");
+        // ended, only something new earns the next: feedback written since, or a conflict or failing check on a head
+        // that has not already exhausted an order. Feedback without a timestamp counts as old.
+        const rounds = deps.queue.resolveReviewRounds({ repo, prNumber: pr.number, prHead: feedback.headSha });
+        const hasNewWrittenFeedback = Date.parse(feedback.newestFeedbackAt ?? "") > Date.parse(rounds.latestAt ?? "");
+        const somethingNew = hasNewWrittenFeedback
+          || (!rounds.droppedOnHead && (feedback.conflicting === true || failingChecks.length > 0));
         if (rounds.count >= MAX_RESOLVE_ROUNDS || (rounds.count > 0 && !somethingNew)) {
           blocked.push({ repo, prNumber: pr.number, headSha: feedback.headSha });
           continue;

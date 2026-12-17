@@ -309,6 +309,9 @@ describe("scanWorkOrders (#917)", () => {
       if (args[0] === "api" && args[1] === "graphql") {
         return JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: false }] } } } } });
       }
+      if (args[0] === "pr" && args[1] === "view") {
+        return JSON.stringify({ statusCheckRollup: [] });
+      }
       throw new Error(`unexpected gh args: ${args.join(" ")}`);
     }, { reviewerLogins: ["cleo-bot"] });
 

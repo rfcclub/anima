@@ -452,16 +452,32 @@ export class WorkOrderQueue {
 
   /**
    * The resolve-review attempts on this pull request that are over: orders that finished, and continuation chains
-   * that ran out. `latestAt` is when the last of them ended.
+   * that ran out. `latestAt` is when the last of them ended, and `droppedOnHead` reports whether a continuation-capped
+   * order already ended on `target.prHead`.
    */
-  resolveReviewRounds(target: { repo: string; prNumber: number }): { count: number; latestAt: string | null } {
-    if (typeof target.repo !== "string" || !REPO_RE.test(target.repo)) return { count: 0, latestAt: null };
+  resolveReviewRounds(target: { repo: string; prNumber: number; prHead?: string | null }): {
+    count: number;
+    latestAt: string | null;
+    droppedOnHead: boolean;
+  } {
+    if (typeof target.repo !== "string" || !REPO_RE.test(target.repo)) {
+      return { count: 0, latestAt: null, droppedOnHead: false };
+    }
     const row = this.db.query(
       `SELECT COUNT(*) AS count, MAX(COALESCE(done_at, updated_at)) AS at FROM work_orders
        WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ?
          AND (state = 'done' OR (state = 'dropped' AND handoff_note LIKE 'dropped: handoff depth cap%'))`,
     ).get(target.repo, target.prNumber) as { count: number; at: string | null };
-    return { count: row.count, latestAt: row.at };
+    const head = normalizeOptionalHead(target.prHead);
+    const droppedRow = head === null
+      ? null
+      : this.db.query(
+          `SELECT 1 FROM work_orders
+           WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ? AND lower(pr_head) = ?
+             AND state = 'dropped' AND handoff_note LIKE 'dropped: handoff depth cap%'
+           LIMIT 1`,
+        ).get(target.repo, target.prNumber, head);
+    return { count: row.count, latestAt: row.at, droppedOnHead: droppedRow !== null };
   }
 
   list(filter: ListWorkOrdersFilter = {}): WorkOrder[] {

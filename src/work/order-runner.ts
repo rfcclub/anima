@@ -37,6 +37,8 @@ export interface OrderExecutionContext {
   head?: string;
   /** GitHub reported that the pull request conflicts with its base. */
   conflicting?: boolean;
+  /** Check names currently failing on the pull request head. */
+  failingChecks?: string[];
 }
 
 export type OrderSessionOutcome =

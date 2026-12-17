@@ -15,6 +15,7 @@ import { join } from "node:path";
 import type { WorkerAdapter, WorkerAdapterInput, WorkerAdapterResult } from "./adapter";
 import { completeWork, type TreeGit } from "./complete";
 import type { StopCause } from "./consumer";
+import { formatFailingChecksLine } from "./evidence";
 import { isKiroRepoAllowed } from "./lane-providers";
 import type { WorkOrderCredits } from "./order-queue";
 import { redactSecrets } from "./publish-secrets";
@@ -159,6 +160,7 @@ export function buildKiroOrderPrompt(input: {
   body?: string;
   feedback?: string;
   conflicting?: boolean;
+  failingChecks?: string[];
   base?: string;
   handoffNote?: string | null;
 }): string {
@@ -194,6 +196,8 @@ export function buildKiroOrderPrompt(input: {
       `This pull request conflicts with ${base}; merge origin/${base} and resolve conflicts cleanly.`,
     );
   }
+  const failingLine = isRevise ? formatFailingChecksLine(input.failingChecks) : null;
+  if (failingLine) lines.push(failingLine);
   if (input.handoffNote && input.handoffNote.length <= HANDOFF_MAX_CHARS) {
     const safe = JSON.stringify({ text: input.handoffNote, trust: "untrusted" })
       .replace(/</g, "\\u003c")

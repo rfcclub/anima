@@ -6,7 +6,7 @@
 
 import type { GhRunner } from "../mesh-jobs/github";
 import type { UnresolvedThread } from "./order-threads";
-import { readReviews, type PullRequestInfo, type ReviewCommentInfo, type ReviewInfo, type WorkGitHub } from "./evidence";
+import { failingCheckNames, readReviews, type PullRequestInfo, type ReviewCommentInfo, type ReviewInfo, type WorkGitHub } from "./evidence";
 import type { OrderMigrationGitHub } from "./order-migration";
 import type { ApprovedIssueCandidate, OpenPrCandidate, OrderScannerGitHub, PrFeedbackSummary } from "./order-scanner";
 
@@ -116,7 +116,7 @@ export function ghWorkGitHub(run: GhRunner): WorkGitHub {
       const list = Array.isArray(parsed.statusCheckRollup) ? parsed.statusCheckRollup : [];
       return list.map((entry) => ({
         name: String(entry.name ?? entry.context ?? entry.workflow ?? "check"),
-        state: String(entry.conclusion ?? entry.state ?? entry.status ?? "UNKNOWN"),
+        state: String(entry.conclusion || entry.state || entry.status || "UNKNOWN"),
       }));
     },
 
@@ -262,10 +262,11 @@ export function ghOrderScannerGitHub(
   async function readPrFeedback(repo: string, number: number): Promise<PrFeedbackSummary> {
     checkRepo(repo);
     if (!Number.isInteger(number) || number <= 0) throw new RangeError(`not a pull request number: ${number}`);
-    const [pr, reviews, unresolvedComments] = await Promise.all([
+    const [pr, reviews, unresolvedComments, checks] = await Promise.all([
       workGh.pullRequest(repo, number),
       workGh.reviews(repo, number),
       workGh.unresolvedThreads!(repo, number),
+      workGh.checks!(repo, number),
     ]);
     const headLower = pr.headSha.toLowerCase();
     const changeRequests = countIndependentStandingChanges(
@@ -279,7 +280,10 @@ export function ghOrderScannerGitHub(
     ).length;
     // Only an explicit `false` is a conflict: `null` means GitHub has not computed it yet.
     const conflicting = pr.mergeable === false;
-    const reviewRound = changesOnHead > 0 ? changesOnHead : unresolvedComments > 0 || conflicting ? 1 : 0;
+    const failingChecks = failingCheckNames(checks);
+    const reviewRound = changesOnHead > 0
+      ? changesOnHead
+      : unresolvedComments > 0 || conflicting || failingChecks.length > 0 ? 1 : 0;
     const actor = (login: string): string => login.toLowerCase().replace(/\[bot\]$/, "");
     const threads = unresolvedComments > 0 ? await workGh.unresolvedThreadTexts!(repo, number) : [];
     const written = [
@@ -295,6 +299,7 @@ export function ghOrderScannerGitHub(
       changeRequests,
       unresolvedComments,
       ...(conflicting ? { conflicting: true } : {}),
+      ...(failingChecks.length > 0 ? { failingChecks } : {}),
       reviewRound,
     };
   }
