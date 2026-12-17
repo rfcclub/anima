@@ -485,7 +485,7 @@ describe("cross-session-memory — end handler is exactly-once end to end", () =
       remember: async (entry: { tags?: string[] }) => {
         // Slower than the stale window: without a live heartbeat a peer could take the claim over
         // while this write is still in flight and persist the same summary a second time.
-        await new Promise((r) => setTimeout(r, 250));
+        await new Promise((r) => setTimeout(r, 900));
         written.push(entry);
         return { id: String(written.length), createdAt: new Date().toISOString(), ...entry } as any;
       },
@@ -501,12 +501,12 @@ describe("cross-session-memory — end handler is exactly-once end to end", () =
     } as any;
 
     const owner = writeSessionSummary(gated, provider, session.id, turns, undefined, first, {
-      claimStaleMs: 90,
+      claimStaleMs: 300,
       claimWaitMs: 5000,
     });
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 450));
     const other = writeSessionSummary(memoryStore, provider, session.id, turns, undefined, second, {
-      claimStaleMs: 90,
+      claimStaleMs: 300,
       claimWaitMs: 5000,
     });
     const [owners, others] = await Promise.all([owner, other]);
