@@ -1,0 +1,66 @@
+#!/bin/sh
+# kiroia — start Kiro CLI as a roster agent. Called by agent-loader, which sets
+# AGENT_NAME and AGENT_IDENTITY_FILE.
+#
+# Kiro takes a named agent from ~/.kiro/agents/<name>.json, whose `prompt` field may be a
+# file:// URI. The launcher writes that agent file from the identity the loader prepared
+# (rewritten on every launch, written atomically), then starts kiro-cli with that agent and
+# passes the remaining arguments through.
+#
+# Fails closed: nothing is written and Kiro is not started unless AGENT_NAME is a safe file
+# stem and AGENT_IDENTITY_FILE is readable and non-empty.
+#
+# Kiro keeps its own login and settings: this launcher reads and prints no credential.
+# KIROIA_BIN overrides the kiro-cli binary; KIROIA_AGENTS_DIR overrides the agent directory.
+set -eu
+
+fail() {
+  echo "kiroia: $1" >&2
+  exit 1
+}
+
+name=${AGENT_NAME:-}
+[ -n "$name" ] || fail "AGENT_NAME is not set, start through agent-loader"
+
+# The name becomes a file name in the agent directory, so only a plain lowercase id
+# qualifies: the same rule the loader applies before it gets here.
+case $name in
+  [!a-z0-9]* | *[!a-z0-9-]*) fail "invalid AGENT_NAME: $name" ;;
+esac
+
+identity=${AGENT_IDENTITY_FILE:-}
+[ -n "$identity" ] || fail "AGENT_IDENTITY_FILE is not set"
+[ -f "$identity" ] && [ -r "$identity" ] || fail "unreadable identity: $identity"
+[ -s "$identity" ] || fail "identity file is empty: $identity"
+case $identity in
+  /*) ;;
+  *) identity=$PWD/$identity ;;
+esac
+
+bin=${KIROIA_BIN:-}
+if [ -z "$bin" ]; then
+  bin=$(command -v kiro-cli 2>/dev/null) || fail "kiro-cli binary not found on PATH"
+fi
+
+agents_dir=${KIROIA_AGENTS_DIR:-${HOME:?HOME is not set}/.kiro/agents}
+mkdir -p "$agents_dir" || fail "cannot create $agents_dir"
+target=$agents_dir/$name.json
+
+# JSON string escape for the two values written: the name is a restricted id, the URI is a path.
+json_escape() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+tmp=$(mktemp "$agents_dir/.$name.XXXXXX") || fail "cannot write in $agents_dir"
+trap 'rm -f "$tmp"' EXIT HUP INT TERM
+{
+  printf '{\n'
+  printf '  "name": "%s",\n' "$(json_escape "$name")"
+  printf '  "prompt": "file://%s"\n' "$(json_escape "$identity")"
+  printf '}\n'
+} >"$tmp" || fail "cannot write $tmp"
+chmod 0644 "$tmp" 2>/dev/null || true
+mv -f "$tmp" "$target" || fail "cannot replace $target"
+trap - EXIT HUP INT TERM
+
+exec "$bin" --agent "$name" "$@"

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -35,4 +35,28 @@ test("refuses to overwrite a regular file and leaves it untouched", async () => 
   expect(result.stderr).toContain("not a symlink");
   expect(lstatSync(join(dir, "agent-loader")).isSymbolicLink()).toBe(false);
   expect(readFileSync(join(dir, "agent-loader"), "utf8")).toBe("MINE");
+});
+
+test("links the in-repo main-host launchers where the loader looks for them", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "install-"));
+  expect((await install(dir)).code).toBe(0);
+  const kiro = join(dir, "kiro", "kiroia");
+  expect(lstatSync(kiro).isSymbolicLink()).toBe(true);
+  expect(readlinkSync(kiro)).toBe(join(import.meta.dir, "launchers", "kiro", "kiroia"));
+  // Windows launchers only run on Windows.
+  expect(existsSync(join(dir, "win32"))).toBe(false);
+});
+
+test("is idempotent for launchers and never replaces a real launcher file", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "install-"));
+  expect((await install(dir)).code).toBe(0);
+  expect((await install(dir)).code).toBe(0);
+
+  rmSync(join(dir, "kiro", "kiroia"));
+  mkdirSync(join(dir, "kiro"), { recursive: true });
+  writeFileSync(join(dir, "kiro", "kiroia"), "MINE");
+  const result = await install(dir);
+  expect(result.code).toBe(0);
+  expect(result.stderr).toContain("leaving it");
+  expect(readFileSync(join(dir, "kiro", "kiroia"), "utf8")).toBe("MINE");
 });

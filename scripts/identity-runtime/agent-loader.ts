@@ -44,6 +44,7 @@ export const SURFACES: Record<string, Surface> = {
   omp: { clientId: "omp", surfaceId: (agent) => `${agent}-omp` },
   reasonix: { clientId: "reasonix", surfaceId: (agent) => `reasonix-${agent}` },
   agy: { clientId: "agy", surfaceId: (agent) => `agy-${agent}` },
+  kiro: { clientId: "kiro", surfaceId: (agent) => `kiro-${agent}` },
 };
 
 export type LauncherPlatform = "posix" | "win32";
@@ -65,6 +66,7 @@ export const LAUNCHERS: Record<LauncherPlatform, Record<string, LauncherSpec>> =
     omp: { kind: "path", segments: ["omp", "omp-agent"], extensions: [""] },
     reasonix: { kind: "command", command: "reasonix-patched", extensions: [""] },
     agy: { kind: "path", segments: ["agy", "agyia"], extensions: [""] },
+    kiro: { kind: "path", segments: ["kiro", "kiroia"], extensions: [""] },
   },
   win32: {
     claude: { kind: "path", segments: ["claude", "claudia"], extensions: WIN32_SCRIPT_EXTS },
@@ -72,6 +74,7 @@ export const LAUNCHERS: Record<LauncherPlatform, Record<string, LauncherSpec>> =
     omp: { kind: "path", segments: ["omp", "omp-agent"], extensions: WIN32_SCRIPT_EXTS },
     reasonix: { kind: "command", command: "reasonix-patched", extensions: WIN32_COMMAND_EXTS },
     agy: { kind: "path", segments: ["agy", "agyia"], extensions: WIN32_SCRIPT_EXTS },
+    kiro: { kind: "path", segments: ["kiro", "kiroia"], extensions: WIN32_SCRIPT_EXTS },
   },
 };
 

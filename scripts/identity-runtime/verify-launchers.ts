@@ -99,6 +99,47 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
   }
 }
 
+// kiro — kiroia writes the agent file for AGENT_NAME, then starts kiro-cli --agent <name>
+{
+  const kiroOut = join(root, "kiro-bin");
+  const kiroStub = stub(join(kiroOut, "kiro-cli"));
+  const agentsDir = join(root, "kiro-agents");
+  const kiroEmpty = join(root, "kiro-empty.md");
+  writeFileSync(kiroEmpty, "");
+  const result = launch([join(launchDir, "kiro", "kiroia"), "-p", "hello world", "--model", "x"], {
+    AGENT_NAME: "lena",
+    AGENT_IDENTITY_FILE: identity,
+    KIROIA_BIN: kiroStub,
+    KIROIA_AGENTS_DIR: agentsDir,
+  });
+  const agentPath = join(agentsDir, "lena.json");
+  let agentFile: { name?: string; prompt?: string } = {};
+  try {
+    agentFile = JSON.parse(readFileSync(agentPath, "utf8")) as { name?: string; prompt?: string };
+  } catch {
+    agentFile = {};
+  }
+  check(
+    "kiroia starts kiro-cli --agent <agent> with the host arguments and writes the agent file",
+    result.code === 0 && same(result.argv, ["--agent", "lena", "-p", "hello world", "--model", "x"]),
+    JSON.stringify(result),
+  );
+  check(
+    "kiroia writes name and a file:// prompt pointing at the identity file",
+    agentFile.name === "lena" && agentFile.prompt === `file://${identity}`,
+    JSON.stringify(agentFile),
+  );
+  const kiroRefusals: Array<[string, Record<string, string>]> = [
+    ["unset", { KIROIA_BIN: kiroStub, KIROIA_AGENTS_DIR: agentsDir }],
+    ["empty", { AGENT_IDENTITY_FILE: kiroEmpty, KIROIA_BIN: kiroStub, KIROIA_AGENTS_DIR: agentsDir }],
+    ["missing", { AGENT_IDENTITY_FILE: join(root, "nope.md"), KIROIA_BIN: kiroStub, KIROIA_AGENTS_DIR: agentsDir }],
+  ];
+  for (const [label, extra] of kiroRefusals) {
+    const refused = launch([join(launchDir, "kiro", "kiroia")], { AGENT_NAME: "lena", ...extra });
+    check(`kiroia refuses to start when the identity file is ${label}`, refused.code === 1 && refused.argv === undefined, JSON.stringify(refused));
+  }
+}
+
 if (failures.length > 0) {
   console.error(`\n${failures.length} launcher check(s) failed`);
   process.exit(1);
