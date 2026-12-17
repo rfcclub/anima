@@ -463,8 +463,37 @@ describe("review claims (rfcclub/anima#823)", () => {
       admit: (counts) => { seen = counts; return true; },
     });
     expect(admitted.kind).toBe("reserved");
-    expect(seen).toEqual({ otherOpenReviews: 0, otherReviewersOnHead: 0, holdsTarget: true });
+    // The pull request is held, so the open cap is exempt; the claimed head is not, so the head cap is not.
+    expect(seen).toEqual({ otherOpenReviews: 0, otherReviewersOnHead: 0, holdsTarget: true, holdsHeadTarget: false });
     expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: "b".repeat(40) })).toBe(1);
+  });
+
+  /**
+   * rfcclub/anima#1028: the reviewers-per-pr exemption must be head-scoped, like the cap it bypasses. A reviewer that
+   * posted on an earlier head of a pull request is a *new* reviewer on its current head: admitting it there pushes the
+   * head past the cap, so the store reports the head evidence the decision needs separately from the pull-request one.
+   */
+  test("a returning reviewer from an earlier head does not push the claimed head over its cap", () => {
+    const s = open();
+    const HEAD_B = "b".repeat(40);
+    const maxReviewersPerPr = 2;
+    // Reviewer 1 reviews head A and posts it: it now holds the pull request, but only on head A.
+    expect(reserved(s, { claimId: "cleo-a", reviewerMeshId: "cleo@anima", head: HEAD })).toBe(true);
+    s.completeReviewClaim("cleo-a");
+    // Two other pool reviewers fill head B to the cap.
+    expect(reserved(s, { claimId: "jade-b", reviewerMeshId: "jade@anima", head: HEAD_B })).toBe(true);
+    expect(reserved(s, { claimId: "nash-b", reviewerMeshId: "nash@anima", head: HEAD_B })).toBe(true);
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: HEAD_B })).toBe(maxReviewersPerPr);
+    // The returning reviewer is refused by the head cap, exactly as any third reviewer on that head is.
+    const returning = (reviewerMeshId: string) => s.reserveReviewClaim({
+      claimId: `return-${reviewerMeshId}`, reviewerMeshId, repo: "rfcclub/anima", number: 7, head: HEAD_B,
+      admit: (counts) => counts.otherReviewersOnHead < maxReviewersPerPr || counts.holdsHeadTarget === true,
+    });
+    expect(returning("cleo@anima").kind).toBe("refused");
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: HEAD_B })).toBeLessThanOrEqual(maxReviewersPerPr);
+    // A second look at the head it does hold adds no reviewer, so that is still admitted.
+    expect(returning("jade@anima").kind).toBe("reserved");
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: HEAD_B })).toBe(maxReviewersPerPr);
   });
 
   test("a refused claim writes nothing, so the next attempt sees the same load", () => {

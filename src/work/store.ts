@@ -2577,8 +2577,11 @@ export class WorkStore {
    * Counts the load the other claims hold and records this claim in one transaction (rfcclub/anima#823 review). The
    * caller decides inside `admit` from those counts: true admits the claim and records it, false refuses it and writes
    * nothing, so a refused claim never leaves a row behind and the decision can never disagree with the reservation.
-   * The claimed pull request and the claiming reviewer are excluded from both counts, so re-reviewing a pull request a
-   * reviewer already holds adds nothing to either cap.
+   * The claimed pull request and the claiming reviewer are excluded from both counts, so a re-review is never refused by
+   * a cap it is not adding to. The two pieces of holding evidence are reported separately, because each cap is exempt
+   * on its own scope: holding the pull request exempts the open-review cap, while the head cap is exempted only by
+   * holding the claimed head itself — a reviewer returning from an earlier head is a new reviewer on this one and does
+   * add to it (rfcclub/anima#1028).
    *
    * The transaction is taken with `BEGIN IMMEDIATE`, so the write lock is held before the counts are read: two claims
    * on separate connections cannot both read an available slot and then both insert (rfcclub/anima#823 review). The
@@ -2624,12 +2627,17 @@ export class WorkStore {
         const otherReviewersOnHead = (this.db.query(
           "SELECT COUNT(DISTINCT reviewer_mesh_id) AS n FROM review_claims WHERE repo = ? AND number = ? AND head = ? AND reviewer_mesh_id <> ?",
         ).get(repo, input.number, head, reviewer) as { n: number }).n;
-        // Whether this reviewer already holds this very pull request: then this claim adds no open pull request, so no
-        // cap it is not adding to may refuse it — not even one the reviewer is already above (rfcclub/anima#823 review).
+        // Whether this reviewer already holds this very pull request: then this claim adds no open pull request, so the
+        // open cap never refuses it — not even one the reviewer is already above (rfcclub/anima#823 review).
         const holdsTarget = (this.db.query(
           "SELECT EXISTS(SELECT 1 FROM review_claims WHERE reviewer_mesh_id = ? AND repo = ? AND number = ?) AS held",
         ).get(reviewer, repo, input.number) as { held: number }).held === 1;
-        if (!input.admit({ otherOpenReviews, otherReviewersOnHead, holdsTarget })) return { kind: "refused" };
+        // The head cap is per head, so its exemption needs head evidence: a reviewer returning from an earlier head is
+        // a new reviewer on this one and does add to it (rfcclub/anima#1028).
+        const holdsHeadTarget = (this.db.query(
+          "SELECT EXISTS(SELECT 1 FROM review_claims WHERE reviewer_mesh_id = ? AND repo = ? AND number = ? AND head = ?) AS held",
+        ).get(reviewer, repo, input.number, head) as { held: number }).held === 1;
+        if (!input.admit({ otherOpenReviews, otherReviewersOnHead, holdsTarget, holdsHeadTarget })) return { kind: "refused" };
         const written = this.db.run(
           "INSERT OR IGNORE INTO review_claims (claim_id, reviewer_mesh_id, repo, number, head, state, created_at, updated_at, lease_expires_at) VALUES (?, ?, ?, ?, ?, 'claimed', ?, ?, ?)",
           [input.claimId, reviewer, repo, input.number, head, this.stamp(), this.stamp(), input.leaseExpiresAt ?? null],
