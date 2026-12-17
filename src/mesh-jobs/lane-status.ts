@@ -230,6 +230,9 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
   const approved: Array<{ repo: string; issue: NonNullable<ReturnType<typeof toIssue>> }> = [];
   const intents: Array<{ repo: string; issue: NonNullable<ReturnType<typeof toIssue>> }> = [];
   let polled = true;
+  // A closing-pull-request probe that could not be read says nothing about whether the issue still needs work, so it
+  // is kept apart from `polled` and only stops the read from claiming the lane idle (rfcclub/anima#801 review).
+  let probeUnreadable = false;
   for (const repo of repos) {
     for (const [label, into] of [[issueLabel, approved], [intentLabel, intents]] as const) {
       let raw: string;
@@ -335,21 +338,28 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
     if (!record) continue;
     blockedByIssue.set(`${work.repo.toLowerCase()}#${work.issue}#${work.approvedDigest.toLowerCase().slice(0, 12)}`, { work, record });
   }
-  /** One remote answer per issue: whether a merged pull request already closes it, and `true` when it cannot be read. */
-  const mergedCloser = new Map<string, boolean>();
   /**
-   * Whether a merged pull request already closes this issue. `issueStillNeedsWork` refuses such an issue, so the
-   * dispatcher takes no continuation step for it. This is the one gate the poll cannot answer, so it costs one
-   * GraphQL read per retry-eligible blocked work; an unreadable answer blocks the step, the same way the dispatcher
-   * fails closed (rfcclub/anima#801 review).
+   * The three answers the closing-pull-request probe can give: `open` when the dispatcher's own predicate holds (every
+   * closing reference is unmerged), `closed` when it refuses the issue, and `unknown` when the answer cannot be read.
+   * Keeping `unknown` apart from `closed` is what stops an unreadable probe from being reported as an idle lane
+   * (rfcclub/anima#801 review).
    */
-  const closingPullRequestMerged = async (repo: string, issue: number): Promise<boolean> => {
+  const mergedCloser = new Map<string, "open" | "closed" | "unknown">();
+  /**
+   * Whether a merged pull request already closes this issue. `issueStillNeedsWork` allows only when
+   * `nodes.every((entry) => entry.merged === false)`, so the probe reads that same predicate: any node whose `merged`
+   * is missing or null is refused by the dispatcher, and refused here too (rfcclub/anima#801 review). This is the one
+   * gate the poll cannot answer, so it costs one GraphQL read per retry-eligible blocked work; an unreadable answer
+   * blocks the step the same way the dispatcher fails closed, and is reported as `unknown` so it never becomes an idle
+   * claim about the lane (rfcclub/anima#801 review).
+   */
+  const closingPullRequestState = async (repo: string, issue: number): Promise<"open" | "closed" | "unknown"> => {
     const key = `${repo.toLowerCase()}#${issue}`;
     const cached = mergedCloser.get(key);
     if (cached !== undefined) return cached;
     const [owner, name] = repo.split("/");
     const query = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){closedByPullRequestsReferences(first:100,includeClosedPrs:true){nodes{merged} pageInfo{hasNextPage}}}}}`;
-    let merged = true;
+    let state: "open" | "closed" | "unknown" = "unknown";
     try {
       const raw = await gh(["api", "graphql", "-f", `query=${query}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${issue}`]);
       const parsed = JSON.parse(raw) as { errors?: unknown; data?: { repository?: { issue?: {
@@ -357,13 +367,16 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
       } } } };
       const refs = parsed.data?.repository?.issue?.closedByPullRequestsReferences;
       if (!parsed.errors && Array.isArray(refs?.nodes) && refs.pageInfo?.hasNextPage === false) {
-        merged = refs.nodes.some((entry) => entry?.merged === true);
+        // The dispatcher's predicate, not "some node merged": a node with a missing `merged` refuses the step. It also
+        // answers nothing, so it is reported as `unknown` rather than `closed` — the step is refused, and the lane is
+        // never called idle on an answer nobody read (rfcclub/anima#801 review).
+        state = refs.nodes.some((entry) => entry?.merged === true) ? "closed" : refs.nodes.every((entry) => entry?.merged === false) ? "open" : "unknown";
       }
     } catch {
-      merged = true;
+      state = "unknown";
     }
-    mergedCloser.set(key, merged);
-    return merged;
+    mergedCloser.set(key, state);
+    return state;
   };
 
   /**
@@ -417,8 +430,15 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
       // before it enqueues — the poll filters and `issueStillNeedsWork` (labels, claim, cutoff, assignee mode) and its
       // merged-closing-PR check, the one gate that costs a remote read (rfcclub/anima#801 review).
       const step = boundedStep(stepDeps, entry.record);
-      const action: CandidateAction = step && issueGatesOpen(repo, issue, entry.record.author) &&
-        !(await closingPullRequestMerged(repo, issue.number)) ? "lane" : "owner";
+      // The remote probe is read only once every cheaper gate has passed, so a block the step decision already refuses
+      // costs no remote call. An unreadable answer is not an idle lane: like an unreadable poll it says nothing about
+      // what waits, so the read stops short of claiming the lane is idle (rfcclub/anima#801 review).
+      let action: CandidateAction = "owner";
+      if (step && issueGatesOpen(repo, issue, entry.record.author)) {
+        const closers = await closingPullRequestState(repo, issue.number);
+        if (closers === "unknown") probeUnreadable = true;
+        if (closers === "open") action = "lane";
+      }
       approvedCandidates.push({ kind: "approved", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt,
         reason: entry.work.reasonClass, action });
       blockedByIssue.delete(key);
@@ -444,8 +464,12 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
   // would refuse (or one behind a still-open work) is the owner's, so it never keeps the lane from being called idle
   // (rfcclub/anima#801 review). A blocked work whose candidate action is `lane` is such a start too — a bounded step
   // the dispatcher takes on its own — so it keeps the lane busy just as an unattempted start does.
+  //
+  // An unreadable closing-pull-request probe is neither: it proves nothing about the work behind the block, so the
+  // read makes no idle claim and writes no `idle` event — the same refusal an unreadable poll makes
+  // (rfcclub/anima#801 review).
   const offersStart = candidates.some((candidate) => candidate.action === "lane");
-  const idle = polled && slots === 0 && !offersStart;
+  const idle = polled && !probeUnreadable && slots === 0 && !offersStart;
 
   // An idle *stretch* is what is recorded, not the last fingerprint: the stretch ends when the lane stops being idle,
   // and the next idle poll — even with the same candidates — starts a new one (rfcclub/anima#801 review).
@@ -456,9 +480,10 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
     // field read from GitHub can shape the persisted detail (rfcclub/anima#801 review).
     const latestKey = latest?.kind === "idle" ? latest.detail : undefined;
     if (latestKey !== fingerprint) store.appendLaneEvent("idle", fingerprint);
-  } else if (polled && latest?.kind === "idle") {
+  } else if (polled && !probeUnreadable && latest?.kind === "idle") {
     // The lane left the idle stretch it had recorded. The exit carries that stretch's own fingerprint, so a later
     // idle poll with the same candidate set is a new stretch and is recorded, instead of matching a stale fingerprint.
+    // An unreadable probe does not end the stretch either: nothing was proven about the work behind the block.
     store.appendLaneEvent("idle-end", latest.detail);
   }
 

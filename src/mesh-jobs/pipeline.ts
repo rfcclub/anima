@@ -937,6 +937,26 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
           });
           continue;
         }
+        // The transfer is a replacement enqueue like the checkpoint recovery above, so it re-reads the issue first:
+        // the poll's labels are a snapshot, and a `claimed:<agent>` or a merged closing pull request taken since must
+        // stop the session the read would otherwise promise as the lane's own step (rfcclub/anima#801 review).
+        if (!(await issueStillNeedsWork(deps.gh, repo, issue.number, digest, config.issueLabel, config.laneLabel,
+          claimLabelFor(latest.author), { ...(assigneeMode ? { assigneeMode: { laneAssignee: config.laneAssignee! } } : {}),
+            parkedLabel: config.parkedLabel ?? PARKED_LABEL }))) {
+          log("info", "no-progress retry skipped: the issue no longer needs work", {
+            repo, issue: issue.number, workId: latest.workId, block,
+          });
+          continue;
+        }
+        if (assigneeMode) {
+          const verified = await verifyAssigneeDispatch(gh, repo, "issue", issue.number, config.laneAssignee!, config.allowedAssigners!);
+          if (!verified.ok) {
+            log("info", "no-progress retry skipped: invalid or disallowed assignee", {
+              repo, issue: issue.number, workId: latest.workId, ...(verified.actor ? { actor: verified.actor } : {}), reason: verified.reason,
+            });
+            continue;
+          }
+        }
         // Durable before anything moves: a failed enqueue leaves the work blocked with the request on record, so the
         // next poll resumes the same transfer under the same distinct key instead of stranding the work as queued.
         const requested = store.requestNoProgressRetry({ workId: latest.workId, reason, author: retryAuthor, block, digest });
