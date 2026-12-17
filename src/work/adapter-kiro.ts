@@ -781,7 +781,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): WorkerAdapter {
           blockedReason = summarizeAsks(parsed?.asks ?? parsed?.reason, secretValues);
         } else if (status === "timeout") {
           stopCause = "deadline";
-        } else if (status === "budget_exceeded" || status === "max_reached") {
+        } else if (reportedExit === 5 || raceOutcome.exitCode === 5 || status === "budget_exceeded" || status === "max_reached") {
           stopCause = "max_reached";
         } else if (raceOutcome.exitCode === 0 && (parsed?.completed === true || status === "completed")) {
           stopCause = "done";
