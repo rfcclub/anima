@@ -346,6 +346,7 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
     expect(envMap.has("AGENT_IDENTITY_FILE")).toBe(false);
   });
 
+  // 13 sequential PowerShell spawns on Windows exceed Bun's 5000 ms default timeout.
   test("fails closed with exit 1 on missing/unsafe AGENT_NAME, missing/empty identity, or missing binary", () => {
     const idDir = temp();
     const identity = join(idDir, "CORE_IDENTITY.md");
@@ -375,5 +376,5 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
       expect(run.result.stderr.trim().length).toBeGreaterThan(0);
       expect(existsSync(run.outArgs)).toBe(false);
     }
-  });
+  }, 30_000);
 });
