@@ -164,6 +164,17 @@ describe.skipIf(process.platform !== "win32")("reasonix-patched.cmd (runs on Win
     expect(existsSync(out)).toBe(false);
   });
 
+  test("WHEN AGENT_NAME is not a safe name THEN it exits 1 and the harness is not started", () => {
+    const dir = temp();
+    const identity = join(dir, "CORE_IDENTITY.md");
+    writeFileSync(identity, "# identity\n");
+    for (const name of ["a&calc", "-lead", "has space", "x|y"]) {
+      const { result, out } = run({ AGENT_NAME: name, AGENT_IDENTITY_FILE: identity });
+      expect(result.status).toBe(1);
+      expect(existsSync(out)).toBe(false);
+    }
+  });
+
   test("WHEN the identity file is missing or empty THEN it exits 1 and the harness is not started", () => {
     const dir = temp();
     const empty = join(dir, "empty.md");
