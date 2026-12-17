@@ -291,6 +291,43 @@ describe("MeshJobConsumer: review lifecycle failure reasons", () => {
   });
 });
 
+describe("MeshJobConsumer: session profile (#280)", () => {
+  test("a review claim records its profile and the GitHub actions it grants", async () => {
+    const { c, lines } = consumer(new FakeJobs(), github([review()]), turn());
+    await c.tick();
+    const record = lines.find((line) => line.includes("mesh job profile"))!;
+    expect(JSON.parse(record.slice(record.indexOf("{")))).toMatchObject({
+      agent: "jade", jobId: "job-1", profile: "review", githubActions: ["review", "review_threads"],
+    });
+  });
+
+  test("an intent-review claim records the narrow allowlist its job runs under", async () => {
+    const jobs = new FakeJobs();
+    jobs.jobResult = job({ type: "review-intent", target: { repo: "rfcclub/anima", kind: "issue", number: 7 } });
+    const gh: GitHubReader = {
+      async pullRequest() { throw new Error("not used"); },
+      async diff() { return ""; },
+      async issue() { return { title: "Intent", body: "INTENT" }; },
+      async reviews() { return []; },
+      async issueState() {
+        return {
+          title: "Intent", body: "INTENT", labels: ["orca:intent"], authorLogin: "rfcclub",
+          comments: [{
+            id: 1, author: "github-actions[bot]", url: "https://github.com/rfcclub/anima/issues/7#issuecomment-1",
+            body: "<!-- orca-approve -->\n- [x] Approve", updatedAt: "2026-10-14T01:03:00Z",
+          }],
+        };
+      },
+    };
+    const { c, lines } = consumer(jobs, gh, turn(), { intentReviewers: [{ agent: "jade", login: "jade-gotako[bot]" }] });
+    await c.tick();
+    const record = lines.find((line) => line.includes("mesh job profile"))!;
+    expect(JSON.parse(record.slice(record.indexOf("{")))).toMatchObject({
+      profile: "intent-review", githubActions: ["issue_comment", "approve_intent"],
+    });
+  });
+});
+
 describe("MeshJobConsumer: evidence", () => {
   test("PR review jobs choose the headless review profile and retain the repository target", async () => {
     const jobs = new FakeJobs();
