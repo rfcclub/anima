@@ -218,6 +218,8 @@ export interface StartWorkOrderWorkerTickOptions {
   /** How long a claim of another lane process may go unrenewed before it is taken back. Default 90 s (three heartbeats). */
   orphanClaimMs?: number;
   runOnStart?: boolean;
+  /** Optional external cancellation signal forwarded to running order sessions. */
+  signal?: AbortSignal;
   resolveContext?: RunNextWorkOrderDeps["resolveContext"];
   runSession: (input: Parameters<RunNextWorkOrderDeps["runSession"]>[0] & { lane?: LaneProvider }) => ReturnType<RunNextWorkOrderDeps["runSession"]>;
   verifyDone?: RunNextWorkOrderDeps["verifyDone"];
@@ -236,8 +238,10 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
   const agents = [...new Set(options.agents.map((a) => a.trim()).filter(Boolean))];
   const requested = Math.floor(Number(options.concurrency ?? 1));
   const lanes = options.lanes?.length ? options.lanes : undefined;
+  const isSlotEligible = (lane: LaneProvider): boolean =>
+    lane.kind !== "kiro" || (lane.repos?.length ?? 0) > 0;
   const concurrency = lanes
-    ? lanes.reduce((sum, lane) => sum + lane.slots, 0)
+    ? lanes.reduce((sum, lane) => sum + (isSlotEligible(lane) ? lane.slots : 0), 0)
     : Number.isFinite(requested) && requested >= 1 ? requested : 1;
   const busy = lanes?.map(() => 0) ?? [];
   const running = new Map<string, Promise<void>>();
@@ -245,42 +249,88 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
   let stopped = false;
   let cursor = 0;
 
+  const hasKiroCandidate = (agent: string, repos: readonly string[]): boolean => {
+    if (repos.length === 0) return false;
+    const allowed = new Set(repos.map((r) => r.trim().toLowerCase()).filter(Boolean));
+    if (allowed.size === 0) return false;
+    const agentLower = agent.toLowerCase();
+    return options.queue
+      .list({ state: "open", lane: "work" })
+      .some(
+        (o) =>
+          allowed.has(o.repo.toLowerCase()) &&
+          (o.assignee === null || o.assignee.toLowerCase() === agentLower),
+      );
+  };
+
+  const findEligibleSlot = (agent: string, exclude: ReadonlySet<number>, skipProvider: boolean): number => {
+    if (!lanes) return -1;
+    return lanes.findIndex((lane, i) => {
+      if (exclude.has(i) || busy[i]! >= lane.slots) return false;
+      if (!isSlotEligible(lane)) return false;
+      if (lane.kind === "kiro") return hasKiroCandidate(agent, lane.repos ?? []);
+      return !skipProvider;
+    });
+  };
+
   // `tried` holds the agents that had nothing to pull in this pass, so the slot goes to the next one at once instead
   // of waiting a tick for each; the pass ends when every agent has been asked.
   const startAgent = (agent: string, tried: Set<string>): void => {
-    // There is always a free entry here: an order only starts while fewer orders run than there are slots.
-    const slot = lanes ? lanes.findIndex((lane, i) => busy[i]! < lane.slots) : -1;
-    const lane = lanes?.[slot];
-    if (lane) busy[slot]! += 1;
+    const firstSlot = lanes ? findEligibleSlot(agent, new Set(), false) : -1;
+    if (lanes && firstSlot < 0) return;
+    if (firstSlot >= 0) busy[firstSlot]! += 1;
     const run = (async (): Promise<boolean> => {
-      try {
-        const res = await runNextWorkOrder({
-          agent,
-          claimSource: laneId,
-          queue: options.queue,
-          workRootBase: options.workRootBase,
-          resolveRepoSource: options.resolveRepoSource,
-          ...(options.baseBranch !== undefined ? { baseBranch: options.baseBranch } : {}),
-          ...(options.maxHandoffDepth !== undefined ? { maxHandoffDepth: options.maxHandoffDepth } : {}),
-          ...(options.resolveContext ? { resolveContext: options.resolveContext } : {}),
-          runSession: (input) => options.runSession({ ...input, ...(lane ? { lane } : {}) }),
-          ...(options.verifyDone ? { verifyDone: options.verifyDone } : {}),
-          ...(options.checkpointCommit ? { checkpointCommit: options.checkpointCommit } : {}),
-          ...(options.log ? { log: options.log } : {}),
-        });
-        return res.status !== "empty";
-      } catch (error) {
-        if (!stopped) {
-          options.log?.("error", "work order worker tick failed", {
+      let currentSlot = firstSlot;
+      let triedProvider = false;
+      const triedSlots = new Set<number>();
+      while (true) {
+        const lane = currentSlot >= 0 ? lanes![currentSlot]! : undefined;
+        if (currentSlot >= 0) triedSlots.add(currentSlot);
+        let resStatus: string = "error";
+        try {
+          const res = await runNextWorkOrder({
             agent,
-            error: error instanceof Error ? error.message : String(error),
+            claimSource: laneId,
+            queue: options.queue,
+            workRootBase: options.workRootBase,
+            resolveRepoSource: options.resolveRepoSource,
+            ...(options.baseBranch !== undefined ? { baseBranch: options.baseBranch } : {}),
+            ...(options.maxHandoffDepth !== undefined ? { maxHandoffDepth: options.maxHandoffDepth } : {}),
+            ...(options.resolveContext ? { resolveContext: options.resolveContext } : {}),
+            ...(lane?.kind === "kiro" ? { allowedRepos: lane.repos ?? [] } : {}),
+            ...(options.signal ? { signal: options.signal } : {}),
+            runSession: (input) => options.runSession({ ...input, ...(lane ? { lane } : {}) }),
+            ...(options.verifyDone ? { verifyDone: options.verifyDone } : {}),
+            ...(options.checkpointCommit ? { checkpointCommit: options.checkpointCommit } : {}),
+            ...(options.log ? { log: options.log } : {}),
           });
+          resStatus = res.status;
+        } catch (error) {
+          if (!stopped) {
+            options.log?.("error", "work order worker tick failed", {
+              agent,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+          return true;
+        } finally {
+          if (currentSlot >= 0) busy[currentSlot]! -= 1;
         }
-        return true;
+
+        if (resStatus !== "empty") return true;
+        if (!lanes || !lane) return false;
+        if (lane.kind !== "kiro") {
+          triedProvider = true;
+          return false;
+        }
+
+        const nextSlot = findEligibleSlot(agent, triedSlots, triedProvider);
+        if (nextSlot < 0) return false;
+        busy[nextSlot]! += 1;
+        currentSlot = nextSlot;
       }
     })().then((didWork) => {
       running.delete(agent);
-      if (lane) busy[slot]! -= 1;
       if (stopped) return;
       // An agent that found nothing is not asked again in this pass, so the queue is never polled in a tight loop.
       if (didWork) fill();
