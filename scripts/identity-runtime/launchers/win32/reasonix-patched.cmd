@@ -9,11 +9,7 @@ if "%AGENT_NAME%"=="" goto :noname
 rem The name must be a safe roster name. set | findstr reads it through a pipe, so nothing in the value is parsed as a command.
 set AGENT_NAME 2>nul | findstr /r /c:"^AGENT_NAME=[A-Za-z0-9][A-Za-z0-9_-]*$" >nul
 if errorlevel 1 goto :badname
-if "%AGENT_IDENTITY_FILE%"=="" goto :badname
-echo reasonix-patched: AGENT_NAME is not a safe agent name 1>&2
-exit /b 1
-
-:noidentity
+if "%AGENT_IDENTITY_FILE%"=="" goto :noidentity
 if not exist "%AGENT_IDENTITY_FILE%" goto :unreadable
 type "%AGENT_IDENTITY_FILE%" >nul 2>&1
 if errorlevel 1 goto :unreadable
@@ -25,6 +21,10 @@ exit /b %ERRORLEVEL%
 
 :noname
 echo reasonix-patched: AGENT_NAME is not set, start through agent-loader 1>&2
+exit /b 1
+
+:badname
+echo reasonix-patched: AGENT_NAME is not a safe agent name 1>&2
 exit /b 1
 
 :noidentity

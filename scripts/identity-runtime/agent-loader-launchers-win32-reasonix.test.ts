@@ -22,6 +22,15 @@ function temp(prefix = "launcher-win32-reasonix-"): string {
 describe("reasonix-patched.cmd (static, any platform)", () => {
   const text = readFileSync(REASONIX_CMD, "utf8");
 
+  test("every goto target is a label that exists, and every label is reached", () => {
+    const lines = text.split(/\r?\n/);
+    const labels = new Set(lines.filter((l) => /^:[A-Za-z]/.test(l)).map((l) => l.trim().slice(1).toLowerCase()));
+    const targets = [...text.matchAll(/goto :([A-Za-z]+)/gi)].map((m) => m[1]!.toLowerCase());
+    expect(targets.length).toBeGreaterThan(0);
+    for (const target of targets) expect(labels.has(target)).toBe(true);
+    for (const label of labels) expect(targets).toContain(label);
+  });
+
   test("it exists and the loader finds it without a PATH hit", () => {
     expect(existsSync(REASONIX_CMD)).toBe(true);
 
