@@ -481,11 +481,24 @@ describe("cross-session-memory — end handler is exactly-once end to end", () =
     const { first, second, session, written, memoryStore, cleanup } = setup();
     const turns = first.getTurns(session.id);
     let providerCalls = 0;
+    const staleMs = 300;
+    // The owner's write is held open by a gate, not a guessed delay: it is released only after the
+    // heartbeat has provably kept the claim fresh past the stale window and the peer has polled.
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
+    let writeStarted!: () => void;
+    const writeEntered = new Promise<void>((resolve) => { writeStarted = resolve; });
+    let renewals = 0;
+    const realRenew = first.renewSummaryWrite.bind(first);
+    first.renewSummaryWrite = ((...args: Parameters<typeof realRenew>) => {
+      const ok = realRenew(...args);
+      if (ok) renewals++;
+      return ok;
+    }) as typeof first.renewSummaryWrite;
     const gated = {
       remember: async (entry: { tags?: string[] }) => {
-        // Slower than the stale window: without a live heartbeat a peer could take the claim over
-        // while this write is still in flight and persist the same summary a second time.
-        await new Promise((r) => setTimeout(r, 900));
+        writeStarted();
+        await writeGate;
         written.push(entry);
         return { id: String(written.length), createdAt: new Date().toISOString(), ...entry } as any;
       },
@@ -500,15 +513,32 @@ describe("cross-session-memory — end handler is exactly-once end to end", () =
       },
     } as any;
 
+    const claimedAt = Date.now();
     const owner = writeSessionSummary(gated, provider, session.id, turns, undefined, first, {
-      claimStaleMs: 300,
-      claimWaitMs: 5000,
+      claimStaleMs: staleMs,
+      claimWaitMs: 10000,
     });
-    await new Promise((r) => setTimeout(r, 450));
+    await writeEntered;
+    // Without a heartbeat the claim would be stale after staleMs; wait until that has passed and the
+    // heartbeat has renewed, so a takeover could only happen if renewal did not work.
+    while (Date.now() - claimedAt < staleMs * 1.5 || renewals < 2) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    let peerPolls = 0;
+    let peerPolled!: () => void;
+    const polled = new Promise<void>((resolve) => { peerPolled = resolve; });
     const other = writeSessionSummary(memoryStore, provider, session.id, turns, undefined, second, {
-      claimStaleMs: 300,
-      claimWaitMs: 5000,
+      claimStaleMs: staleMs,
+      claimWaitMs: 10000,
+      sleep: async (ms) => {
+        peerPolls++;
+        peerPolled();
+        await new Promise((r) => setTimeout(r, ms));
+      },
     });
+    await polled;
+    expect(peerPolls).toBeGreaterThan(0);
+    releaseWrite();
     const [owners, others] = await Promise.all([owner, other]);
 
     expect(owners).toBe("wrote");
