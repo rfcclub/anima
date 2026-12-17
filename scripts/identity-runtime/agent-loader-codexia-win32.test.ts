@@ -337,6 +337,14 @@ describe("codexia.cmd (static, any platform)", () => {
     // The probe has its own label: a missing file and an unreadable one are different refusals.
     expect(text).toMatch(/type "%AGENT_IDENTITY_FILE%" >nul 2>&1\r\nif errorlevel 1 goto :unreadable/);
     expect(text).toMatch(/if not exist "%AGENT_IDENTITY_FILE%" goto :missing/);
+    const echoLinesWithVar = text
+      .split(/\r?\n/)
+      .filter((line) => /^\s*echo\b/i.test(line) && line.includes("%AGENT_IDENTITY_FILE%"));
+    expect(echoLinesWithVar).toHaveLength(3);
+    for (const line of echoLinesWithVar) {
+      expect(line).toContain('"%AGENT_IDENTITY_FILE%"');
+      expect(line.replaceAll('"%AGENT_IDENTITY_FILE%"', "")).not.toContain("%AGENT_IDENTITY_FILE%");
+    }
   });
 
   test("only the identity path travels on the cmd.exe command line, never the projection", () => {
