@@ -34,6 +34,21 @@ const LOADER_TS = join(import.meta.dir, "agent-loader.ts");
 const CMD_SHIM = join(import.meta.dir, "agent-loader.cmd");
 const PS1_SHIM = join(import.meta.dir, "agent-loader.ps1");
 
+const IS_WINDOWS = process.platform === "win32";
+const PATH_SEP = IS_WINDOWS ? ";" : ":";
+const POSIX_SKIP_REASON =
+  "POSIX-only integration case: fake launchers are /bin/sh scripts and PATH uses ':' separators";
+
+// Bun does not print skip reasons, so follow the repository pattern (see
+// __tests__/work/sandbox.test.ts): announce the skip, then register the cases as skipped.
+const posixIntegrationTest = test.skipIf(IS_WINDOWS);
+if (IS_WINDOWS) {
+  console.warn(
+    `${POSIX_SKIP_REASON}; the 11 launcher-spawning integration cases are skipped. ` +
+      "Windows-native .cmd launcher coverage runs in the win32 integration suite.",
+  );
+}
+
 const runtimes: FakeRuntime[] = [];
 const tempDirs: string[] = [];
 
@@ -75,6 +90,38 @@ function writeStub(path: string, mode = 0o755): void {
   chmodSync(path, mode);
 }
 
+/**
+ * Windows-native equivalent of STUB_SCRIPT. A batch file is used because the Windows
+ * loader resolves .cmd launchers through cmd.exe. Records the same env/argv payload
+ * as the POSIX stub, so the launch assertions are shared.
+ */
+function writeWindowsStub(path: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const lines = [
+    "@echo off",
+    "setlocal EnableExtensions DisableDelayedExpansion",
+    'if not defined STUB_OUT exit /b 0',
+    '> "%STUB_OUT%" echo AGENT_NAME=%AGENT_NAME%',
+    '>> "%STUB_OUT%" echo AGENT_IDENTITY_FILE=%AGENT_IDENTITY_FILE%',
+    '>> "%STUB_OUT%" echo REASONIX_APPENDIX_FILE=%REASONIX_APPENDIX_FILE%',
+    ":args",
+    'if "%~1"=="" goto done',
+    '>> "%STUB_OUT%" echo ARG=%~1',
+    "shift",
+    "goto args",
+    ":done",
+    "if not defined STUB_EXIT_CODE exit /b 0",
+    "exit /b %STUB_EXIT_CODE%",
+    "",
+  ];
+  writeFileSync(path, lines.join("\r\n"));
+}
+
+function writeLauncherStub(path: string): void {
+  if (IS_WINDOWS) writeWindowsStub(`${path}.cmd`);
+  else writeStub(path);
+}
+
 interface HarnessEnv {
   root: string;
   home: string;
@@ -102,7 +149,7 @@ function setup(options: { without?: string[]; agents?: string[] } = {}): Harness
     reasonix: join(binDir, "reasonix-patched"),
   };
   for (const [harness, path] of Object.entries(stubs)) {
-    if (!options.without?.includes(harness)) writeStub(path);
+    if (!options.without?.includes(harness)) writeLauncherStub(path);
   }
   return { root, home, launchDir, binDir, colonyPath, out: join(root, "stub.out") };
 }
@@ -121,6 +168,15 @@ function writeCache(home: string, agent: string, content: string, ageMinutes = 0
 }
 
 function recorded(outPath: string): { env: string[]; argv: string[] } {
+  if (IS_WINDOWS) {
+    const lines = readFileSync(outPath, "utf8").split(/\r?\n/);
+    const env = lines.slice(0, 3).map((line) => line.trimEnd());
+    const argv = lines
+      .slice(3)
+      .filter((line) => line.startsWith("ARG="))
+      .map((line) => line.slice(4).trimEnd());
+    return { env, argv };
+  }
   const parts = readFileSync(outPath, "utf8").split("\0");
   parts.pop();
   return { env: parts.slice(0, 3), argv: parts.slice(3) };
@@ -131,9 +187,19 @@ function childEnv(env: HarnessEnv, origin: string, extra: Record<string, string 
     ...process.env,
     AGENT_LOADER_MESH: "0",
     HOME: env.home,
+    // os.homedir() reads USERPROFILE on Windows; without this the loader under test
+    // reads the developer's real roster and cache.
+    USERPROFILE: env.home,
     AGENT_LOADER_LAUNCH_DIR: env.launchDir,
     IDENTITY_RUNTIME_URL: origin,
-    PATH: `${env.binDir}:${dirname(process.execPath)}:/usr/bin:/bin`,
+    PATH: IS_WINDOWS
+      ? [
+          env.binDir,
+          dirname(process.execPath),
+          // Keep cmd.exe resolvable when ComSpec is absent from the child env.
+          ...(process.env.SystemRoot ? [join(process.env.SystemRoot, "System32")] : []),
+        ].join(PATH_SEP)
+      : [env.binDir, dirname(process.execPath), "/usr/bin", "/bin"].join(PATH_SEP),
     STUB_OUT: env.out,
   };
   for (const [key, value] of Object.entries(extra)) {
@@ -319,7 +385,7 @@ describe("launch() and CLI fake-launcher integration", () => {
     expect(fake.requests).toEqual([]);
   });
 
-  test("unreachable runtime with no cache exits 69 and launches nothing", async () => {
+  posixIntegrationTest("unreachable runtime with no cache exits 69 and launches nothing", async () => {
     const env = setup();
     const cli = await runCli(env, "http://127.0.0.1:1", ["launch", "lena", "claude"]);
     expect(cli.code).toBe(EXIT_FETCH);
@@ -328,7 +394,7 @@ describe("launch() and CLI fake-launcher integration", () => {
     expect(existsSync(cachePath(env.home, "lena"))).toBe(false);
   });
 
-  test("non-2xx runtime with stale cache exits 69, launches nothing, and preserves stale cache", async () => {
+  posixIntegrationTest("non-2xx runtime with stale cache exits 69, launches nothing, and preserves stale cache", async () => {
     const fake = runtime(() => Response.json({ error: "unavailable" }, { status: 503 }));
     const env = setup();
     const cached = writeCache(env.home, "lena", "OLD_PROJECTION", 45);
@@ -355,7 +421,7 @@ describe("launch() and CLI fake-launcher integration", () => {
     expect(readFileSync(cached, "utf8")).toBe("OLD_PROJECTION");
   });
 
-  test("unwritable cache path exits 73 and launches nothing", async () => {
+  posixIntegrationTest("unwritable cache path exits 73 and launches nothing", async () => {
     const fake = runtime();
     const env = setup();
     // Place a regular file where ~/.agent-runtime directory must be created.
@@ -367,7 +433,7 @@ describe("launch() and CLI fake-launcher integration", () => {
     expect(existsSync(env.out)).toBe(false);
   });
 
-  test("fresh cache (<30m) makes zero network calls and launches with AGENT_NAME and AGENT_IDENTITY_FILE", async () => {
+  posixIntegrationTest("fresh cache (<30m) makes zero network calls and launches with AGENT_NAME and AGENT_IDENTITY_FILE", async () => {
     const fake = runtime();
     const env = setup();
     const cached = writeCache(env.home, "lena", "CACHED_IDENTITY", 10);
@@ -382,7 +448,7 @@ describe("launch() and CLI fake-launcher integration", () => {
     expect(readFileSync(cached, "utf8")).toBe("CACHED_IDENTITY");
   });
 
-  test("leading --force refreshes fresh cache; --force after harness is passed through in hostArgs", async () => {
+  posixIntegrationTest("leading --force refreshes fresh cache; --force after harness is passed through in hostArgs", async () => {
     const fake = runtime();
     const env = setup();
     const cached = writeCache(env.home, "lena", "FRESH_CACHE", 2);
@@ -400,7 +466,7 @@ describe("launch() and CLI fake-launcher integration", () => {
     expect(readFileSync(cached, "utf8")).toBe("# identity of lena\n");
   });
 
-  test("harness contract: codex receives identity path as first arg followed by hostArgs", async () => {
+  posixIntegrationTest("harness contract: codex receives identity path as first arg followed by hostArgs", async () => {
     const fake = runtime();
     const env = setup();
     const cli = await runCli(env, fake.url, ["launch", "lena", "codex", "--model", "gpt", "exec", "hi there"]);
@@ -413,7 +479,7 @@ describe("launch() and CLI fake-launcher integration", () => {
     expect(fake.bodies[0]).toMatchObject({ clientId: "codex", surfaceId: "codex-lena" });
   });
 
-  test("harness contract: reasonix resolves via PATH and receives REASONIX_APPENDIX_FILE", async () => {
+  posixIntegrationTest("harness contract: reasonix resolves via PATH and receives REASONIX_APPENDIX_FILE", async () => {
     const fake = runtime();
     const env = setup();
     const cli = await runCli(env, fake.url, ["launch", "lena", "reasonix", "-p", "hello world"]);
@@ -429,7 +495,7 @@ describe("launch() and CLI fake-launcher integration", () => {
     expect(fake.bodies[0]).toMatchObject({ clientId: "reasonix", surfaceId: "reasonix-lena" });
   });
 
-  test("harness contracts: claude, omp, and agy pass hostArgs untouched", async () => {
+  posixIntegrationTest("harness contracts: claude, omp, and agy pass hostArgs untouched", async () => {
     const fake = runtime();
     const cases: Array<{ agent: string; harness: string; args: string[]; surfaceId: string }> = [
       { agent: "pia", harness: "claude", args: ["new", "", "a b", "--", "'quoted'"], surfaceId: "claudia-pia" },
@@ -450,7 +516,7 @@ describe("launch() and CLI fake-launcher integration", () => {
     }
   });
 
-  test("non-zero exit code from fake launcher is propagated by launch() and CLI", async () => {
+  posixIntegrationTest("non-zero exit code from fake launcher is propagated by launch() and CLI", async () => {
     const fake = runtime();
     const env = setup();
 
@@ -472,7 +538,7 @@ describe("launch() and CLI fake-launcher integration", () => {
     expect(cli.code).toBe(42);
   });
 
-  test("Colony Mesh sidecar receives --agent, --harness, --parent, --cwd for omp and codex -C", async () => {
+  posixIntegrationTest("Colony Mesh sidecar receives --agent, --harness, --parent, --cwd for omp and codex -C", async () => {
     const fake = runtime();
     const projects = makeTempDir("agent-loader-projects-");
     const projectA = join(projects, "project-a");
@@ -554,7 +620,7 @@ describe("launch() and CLI fake-launcher integration", () => {
     }
   });
 
-  test("Colony Mesh sidecar is fail-open when disabled (AGENT_LOADER_MESH=0) or missing", async () => {
+  posixIntegrationTest("Colony Mesh sidecar is fail-open when disabled (AGENT_LOADER_MESH=0) or missing", async () => {
     const fake = runtime();
     const modes: Array<Record<string, string | undefined>> = [
       { AGENT_LOADER_MESH: "0" },
@@ -800,5 +866,90 @@ describe("Windows (win32) and path-separator unit tests", () => {
         expect(source).not.toMatch(new RegExp(`\\b${harness}\\b`, "i"));
       }
     }
+  });
+});
+
+describe.skipIf(process.platform !== "win32")("launch() with native Windows .cmd fake launchers", () => {
+  test("identity env and host args are exported to the .cmd launcher", async () => {
+    const fake = runtime();
+    const env = setup();
+    const cli = await runCli(env, fake.url, ["launch", "lena", "claude", "--resume", "a b"]);
+    expect(cli.code).toBe(0);
+    const idFile = cachePath(env.home, "lena");
+    const rec = recorded(env.out);
+    expect(rec.env).toEqual(["AGENT_NAME=lena", `AGENT_IDENTITY_FILE=${idFile}`, "REASONIX_APPENDIX_FILE="]);
+    expect(rec.argv).toEqual(["--resume", "a b"]);
+    expect(fake.bodies[0]).toMatchObject({ clientId: "claude", surfaceId: "claudia-lena" });
+  });
+
+  test("exit code from the .cmd launcher is propagated by launch() and the CLI", async () => {
+    const fake = runtime();
+    const env = setup();
+
+    const directCode = await launch({
+      agent: "lena",
+      harness: "claude",
+      force: false,
+      hostArgs: [],
+      origin: fake.url,
+      home: env.home,
+      launchDir: env.launchDir,
+      rosterCandidates: [env.colonyPath],
+      repoRoot: env.root,
+      env: childEnv(env, fake.url, { STUB_EXIT_CODE: "42" }),
+    });
+    expect(directCode).toBe(42);
+
+    const cli = await runCli(env, fake.url, ["launch", "lena", "claude"], { STUB_EXIT_CODE: "42" });
+    expect(cli.code).toBe(42);
+  });
+
+  test("usage errors exit 64 before network", async () => {
+    const fake = runtime();
+    const env = setup();
+    for (const args of [[], ["bogus"], ["launch"], ["launch", "lena"]]) {
+      const cli = await runCli(env, fake.url, args);
+      expect(cli.code).toBe(EXIT_USAGE);
+      expect(cli.stderr).toContain("usage");
+    }
+    expect(existsSync(env.out)).toBe(false);
+    expect(fake.requests).toEqual([]);
+  });
+
+  test("unknown agent and unsupported harness exit 64 before network", async () => {
+    const fake = runtime();
+    const env = setup();
+
+    const unknown = await runCli(env, fake.url, ["launch", "nobody", "claude"]);
+    expect(unknown.code).toBe(EXIT_USAGE);
+    expect(unknown.stderr).toContain("nobody");
+
+    for (const harness of ["vim", "crush"]) {
+      const unsupported = await runCli(env, fake.url, ["launch", "lena", harness]);
+      expect(unsupported.code).toBe(EXIT_USAGE);
+      expect(unsupported.stderr).toContain(`'${harness}'`);
+    }
+    expect(existsSync(env.out)).toBe(false);
+    expect(fake.requests).toEqual([]);
+  });
+
+  test("unreachable runtime with no cache exits 69 and launches nothing", async () => {
+    const env = setup();
+    const cli = await runCli(env, "http://127.0.0.1:1", ["launch", "lena", "claude"]);
+    expect(cli.code).toBe(EXIT_FETCH);
+    expect(cli.stderr).toContain("lena");
+    expect(existsSync(env.out)).toBe(false);
+    expect(existsSync(cachePath(env.home, "lena"))).toBe(false);
+  });
+
+  test("unwritable cache path exits 73 and launches nothing", async () => {
+    const fake = runtime();
+    const env = setup();
+    writeFileSync(join(env.home, ".agent-runtime"), "blocking file");
+
+    const cli = await runCli(env, fake.url, ["launch", "lena", "claude"]);
+    expect(cli.code).toBe(EXIT_WRITE);
+    expect(cli.stderr).toContain("lena");
+    expect(existsSync(env.out)).toBe(false);
   });
 });
