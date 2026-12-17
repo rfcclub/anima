@@ -4,6 +4,7 @@ import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob, typ
 import { buildIntentReviewMessage, buildReviewMessage } from "./review-message";
 import { parseReviewText, reviewConclusion, type ReviewEvent } from "./review-text";
 import type { ReviewLoadGuard } from "./review-limits";
+import { githubActionsFor } from "../tools/github-actions";
 
 /** The `/jobs` calls one worker makes; `MeshJobsClient` implements it. */
 export interface JobsPort {
@@ -407,6 +408,14 @@ export class MeshJobConsumer {
           await this.handBack(worker, claim);
           return false;
         }
+      }
+      if (job.type === "review-intent" || job.type === "review") {
+        // The session profile and the GitHub actions it grants are part of the job's own record (#280): a reviewer
+        // that was refused an action can be told apart from one that never asked.
+        const profile = job.type === "review-intent" ? "intent-review" : "review";
+        this.log("info", "mesh job profile", {
+          agent: worker.agent, claimId: claim.id, jobId: claim.jobId, profile, githubActions: githubActionsFor(profile),
+        });
       }
       const outcome = job.type === "review-intent"
         ? await this.runIntentReview(worker, claim, job, claimedAt)

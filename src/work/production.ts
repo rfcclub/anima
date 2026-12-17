@@ -12,6 +12,7 @@ import { AgentLoader } from "../agents/loader";
 import { runLoopMode, type LoopHostTools } from "../agents/loop";
 import { resolveSkillSessionFromConfig } from "../agents/skill-tool";
 import { buildHeadlessPromptParts } from "../cartridge/headless-profile";
+import { applySessionProfile } from "../tools/github-actions";
 import type { MeshJobsWorkConfig } from "../mesh-jobs/config";
 import { MeshJobsClient, MeshJobsOfflineError } from "../mesh-jobs/client";
 import type { ConsumerLog } from "../mesh-jobs/consumer";
@@ -617,7 +618,11 @@ export async function createProductionOrderWorker(input: {
       const agent = headlessAgent(identity, {
         identity,
         provider: { type: use.provider, model: use.model },
-        policy: { allowedRoots: [workspace.root], readOnlyRoots: [], allowedTools: ["bash", "read", "write", "edit", "publish"] },
+        // A work session publishes through the `publish` tool and never gets `anima_github` (#280).
+        policy: applySessionProfile(
+          { allowedRoots: [workspace.root], readOnlyRoots: [], allowedTools: ["bash", "read", "write", "edit", "publish"] },
+          order.kind === "resolve-review" ? "revise" : "work",
+        ),
         session: { defaultMode: "auto", autoModeOptIn: true, compactThreshold: 60_000 },
         boot: { gene: "", sessionContext: [] },
       }, workspace.tree);

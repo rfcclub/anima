@@ -5,6 +5,7 @@ import { loadMeshJobsConfig, type MeshJobsWorkConfig } from "./config";
 import { MeshJobConsumer, type ConsumerLog, type TurnRunner, type WorkJobHandler } from "./consumer";
 import { ghReader, spawnGh } from "./github";
 import { formatIntentTarget, INTENT_REVIEW_ENV, type IntentTarget } from "../tools/review-budget";
+import { GITHUB_PROFILE_ENV } from "../tools/github-actions";
 import { createReviewerImpact, reviewPoster, reviewTreePreparer } from "./review-tree";
 import { formatReviewHead, REVIEW_HEAD_ENV } from "../tools/review-head";
 import { reviewStdoutText } from "./review-text";
@@ -62,11 +63,18 @@ export function issueDispatchOptions(work: MeshJobsWorkConfig): { issueDispatch:
   return { issueDispatch: work.orderMode !== "active", reviseStallMs: work.reviseStallMs };
 }
 
-/** The child's environment: ours, with the intent-review target and the reviewed head set per turn, never inherited. */
+/** The child's environment: ours, with the intent-review target, its session profile and the reviewed head set per
+ *  turn, never inherited. */
 export function intentReviewEnv(intent?: IntentTarget, head?: { repo: string; pr: number; headSha: string }): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env };
-  if (intent) env[INTENT_REVIEW_ENV] = formatIntentTarget(intent);
-  else delete env[INTENT_REVIEW_ENV];
+  if (intent) {
+    env[INTENT_REVIEW_ENV] = formatIntentTarget(intent);
+    // The child is where the GitHub tool runs, so it is told which profile's action allowlist applies (#280).
+    env[GITHUB_PROFILE_ENV] = "intent-review";
+  } else {
+    delete env[INTENT_REVIEW_ENV];
+    delete env[GITHUB_PROFILE_ENV];
+  }
   // A review's GitHub tool binds its POST to this exact revision, so a verdict on the old checkout cannot land on
   // a newer head (#725).
   if (head && /^[0-9a-f]{40}$/i.test(head.headSha)) env[REVIEW_HEAD_ENV] = formatReviewHead(head);

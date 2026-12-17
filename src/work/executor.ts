@@ -13,6 +13,7 @@ import { resolveSkillSessionFromConfig } from "../agents/skill-tool";
 import { headlessAgent } from "../agents/headless";
 import type { SkillsConfig } from "../skills";
 import { buildHeadlessPromptParts } from "../cartridge/headless-profile";
+import { applySessionProfile } from "../tools/github-actions";
 import type { SessionStore } from "../memory/session-store";
 import type { SessionManager } from "../session/manager";
 import type { Provider, ProviderToolCall, ProviderToolDefinition } from "../providers/interface";
@@ -384,7 +385,8 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         const agent = headlessAgent(identity, {
           identity,
           provider: { type: work.provider, model: work.model },
-          policy: {
+          // A work session publishes through the `publish` tool and never gets `anima_github` (#280).
+          policy: applySessionProfile({
             allowedRoots: [ws.root],
             readOnlyRoots: [],
             allowedTools: [
@@ -392,7 +394,7 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
               ...(deps.codeMap?.enabled ? ["code_map"] : []),
               ...(initialPhase === "walker" ? ["record_plan"] : []),
             ],
-          },
+          }, input.kind === "revise" ? "revise" : "work"),
           session: { defaultMode: "auto", autoModeOptIn: true, compactThreshold: 60_000 },
           boot: { gene: "", sessionContext: [] },
         }, ws.tree);
