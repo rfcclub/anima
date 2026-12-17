@@ -235,6 +235,19 @@ export function parseContinuityEnvelope(raw: unknown): ContinuityEnvelopeV1 {
   const source = requireSourceRef(input.source);
   const visibility = requireOneOf(input.visibility, CONTINUITY_VISIBILITIES, "visibility");
   const epistemic = requireOneOf(input.epistemic, CONTINUITY_EPISTEMIC_STATUSES, "epistemic");
+
+  // `verified_outcome` is the only kind that may carry `verified` epistemic
+  // status, and it must always be `verified`. Reject inconsistent pairs so a
+  // caller cannot manufacture "supported" lessons from arbitrary verified
+  // claims or mark an outcome as unverified.
+  if (epistemic === "verified") {
+    if (kind !== "verified_outcome") {
+      throw new ContinuityEnvelopeError("verified epistemic requires kind verified_outcome");
+    }
+  } else if (kind === "verified_outcome") {
+    throw new ContinuityEnvelopeError("verified_outcome kind requires verified epistemic");
+  }
+
   const scope = requireOneOf(input.scope, MEMORY_SCOPES, "scope");
   const origin = requireOneOf(input.origin ?? "native", CONTINUITY_ORIGINS, "origin");
 
@@ -470,8 +483,7 @@ export function assessLesson(records: ContinuityEnvelopeV1[]): LessonAssessment 
   const verified = records.some(
     (record) =>
       record.epistemic === "verified" &&
-      record.kind !== "reflection" &&
-      record.kind !== CONTINUITY_AUDIT_KIND,
+      record.kind === "verified_outcome",
   );
   return {
     status: verified && independentSources >= 2 ? "supported" : "provisional",

@@ -323,4 +323,20 @@ describe("continuity envelope", () => {
     expect(parsed.parentRunId).toBe("run-1");
     expect(parsed.actor).toBe("subagent:researcher");
   });
+
+  test("verified_outcome must carry verified epistemic, and only verified_outcome may be verified", () => {
+    expect(() => parseContinuityEnvelope(envelope({ kind: "verified_outcome", epistemic: "asserted" }))).toThrow(
+      ContinuityEnvelopeError,
+    );
+    expect(() => parseContinuityEnvelope(envelope({ kind: "claim", epistemic: "verified" }))).toThrow(
+      ContinuityEnvelopeError,
+    );
+    expect(() => parseContinuityEnvelope(envelope({ kind: "observation", epistemic: "verified" }))).toThrow(
+      ContinuityEnvelopeError,
+    );
+
+    const parsed = parseContinuityEnvelope(envelope({ kind: "verified_outcome", epistemic: "verified" }));
+    expect(parsed.kind).toBe("verified_outcome");
+    expect(parsed.epistemic).toBe("verified");
+  });
 });

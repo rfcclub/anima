@@ -581,6 +581,36 @@ describe("continuity ledger review regressions", () => {
     ledger.close();
   });
 
+  test("a superseded shared row does not leak the successor's key to a shared reader when the successor is self-only", () => {
+    const ledger = new ContinuityLedger(dbPath());
+    const shared = ledger.commit(
+      envelope({
+        content: "Shared deploy window.",
+        visibility: "shared",
+        source: { kind: "session-turn", id: "sess-1:turn-8", version: "1" },
+      }),
+    );
+    const secret = ledger.commit(
+      envelope({
+        content: "Secret deploy window.",
+        visibility: "self",
+        source: { kind: "session-turn", id: "sess-1:turn-9", version: "1" },
+        eventTime: "2026-07-02T10:00:00.000Z",
+      }),
+    );
+    ledger.supersede(shared.record.recordKey, secret.record.recordKey, "replaced");
+
+    // A shared reader still sees the old row, because it is a shared row of
+    // current context, but it must not see the self-only successor's key.
+    const sharedRead = ledger.records({ identity: "other-agent", visibility: ["shared"] });
+    expect(sharedRead.map((r) => r.content)).toEqual(["Shared deploy window."]);
+    expect(sharedRead[0]!.supersededBy).toBeUndefined();
+
+    // The owner can still see the supersededBy pointer.
+    expect(ledger.recordByKey(shared.record.recordKey, reader())?.supersededBy).toBe(secret.record.recordKey);
+    ledger.close();
+  });
+
   test("the audit row inherits the narrower visibility, so a self key is never published as shared", () => {
     const ledger = new ContinuityLedger(dbPath());
     const sharedOld = ledger.commit(
