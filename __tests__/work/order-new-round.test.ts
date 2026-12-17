@@ -145,6 +145,9 @@ describe("gh adapter feedback", () => {
       const page = args.some((a) => a.startsWith("cursor=")) ? 1 : 0;
       return JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: page + 1 < pages.length, endCursor: "c1" }, nodes: pages[page] } } } } });
     }
+    if (args[0] === "pr" && args[1] === "view") {
+      return JSON.stringify({ statusCheckRollup: [] });
+    }
     throw new Error("unexpected gh args: " + args.join(" "));
   };
 

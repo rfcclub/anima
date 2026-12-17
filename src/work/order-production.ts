@@ -15,6 +15,7 @@ import {
   type RunNextWorkOrderDeps,
 } from "./order-runner";
 import type { LaneProvider } from "./lane-providers";
+import { formatFailingChecksLine } from "./evidence";
 import type { OpenPrCandidate, PrFeedbackSummary } from "./order-scanner";
 import type { OrderWorkspace } from "./order-workspace";
 import { defaultDenyReadRoots, WORK_COMMIT_IDENTITY } from "./sandbox";
@@ -146,6 +147,12 @@ export function createOrderDoneVerifier(deps: {
       if (fb.conflicting === true) {
         return { ok: false, reason: `PR #${order.prNumber} still conflicts with its base; merge or rebase the base and push` };
       }
+      if ((fb.failingChecks?.length ?? 0) > 0) {
+        return {
+          ok: false,
+          reason: `PR #${order.prNumber} still has failing check(s): ${fb.failingChecks!.join(", ")}`,
+        };
+      }
       return { ok: true, prNumber: order.prNumber, prHead: fb.headSha };
     }
 
@@ -186,6 +193,8 @@ export function buildPullOrderPrompt(
         `This pull request currently conflicts with ${base}. \`origin/${base}\` in this tree was refreshed for this order: run \`git merge origin/${base}\`, resolve every conflict, commit and push. The order is not done while the conflict remains.`,
       );
     }
+    const failingLine = formatFailingChecksLine(context.failingChecks);
+    if (failingLine) lines.push(failingLine);
   }
   if (order.handoffNote && order.handoffNote.length <= HANDOFF_MAX_CHARS) {
     const safe = JSON.stringify({ text: order.handoffNote, trust: "untrusted" })
