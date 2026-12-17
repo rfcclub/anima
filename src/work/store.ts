@@ -718,6 +718,25 @@ export class WorkStore {
     if (!claimColumns.includes("lease_expires_at")) this.db.run("ALTER TABLE review_claims ADD COLUMN lease_expires_at INTEGER");
     this.db.run("CREATE INDEX IF NOT EXISTS idx_review_claims_reviewer ON review_claims(reviewer_mesh_id)");
     this.db.run("CREATE INDEX IF NOT EXISTS idx_review_claims_pr ON review_claims(repo, number, head)");
+    // Where the bounded per-claim state read of an assignee-mode poll stopped (rfcclub/anima#1029): the next poll
+    // starts after the last number read and wraps, so every claim is read on some poll instead of the same first
+    // few being read on every poll.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS review_claim_read_cursors (
+        repo TEXT PRIMARY KEY,
+        last_number INTEGER NOT NULL
+      )
+    `);
+    // The claim numbers whose state read failed on the latest assignee-mode poll of each repository
+    // (rfcclub/anima#1029 review): the next poll reads them first, so a transient read failure costs one poll instead
+    // of a whole cycle of the bounded window. Rewritten per poll, so a claim read successfully is forgotten.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS review_claim_read_failures (
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        PRIMARY KEY (repo, number)
+      )
+    `);
     // Budget is granted to an agent, not to a work (rfcclub/anima#776).
     this.db.run(`
       CREATE TABLE IF NOT EXISTS agent_budgets (
@@ -2700,6 +2719,59 @@ export class WorkStore {
   reviewClaimNumbers(repo: string): number[] {
     return (this.db.query(
       "SELECT DISTINCT number FROM review_claims WHERE repo = ? ORDER BY number",
+    ).all(repo.toLowerCase()) as Array<{ number: number }>).map((row) => row.number);
+  }
+
+  /**
+   * The last pull request number an assignee-mode poll read for its state in one repository, or null when no poll has
+   * read one yet (rfcclub/anima#1029). The next poll starts after it and wraps, so the bounded per-poll read advances
+   * instead of re-reading the same first numbers forever.
+   */
+  reviewClaimReadCursor(repo: string): number | null {
+    const row = this.db.query(
+      "SELECT last_number FROM review_claim_read_cursors WHERE repo = ?",
+    ).get(repo.toLowerCase()) as { last_number: number } | null;
+    return row ? row.last_number : null;
+  }
+
+  /**
+   * Records where the bounded per-claim state read of an assignee-mode poll stopped, so the next poll of that
+   * repository starts after it (rfcclub/anima#1029). One row per repository: a poll that read nothing leaves the
+   * cursor where it was.
+   */
+  recordReviewClaimRead(input: { repo: string; number: number }): void {
+    this.db.run(
+      "INSERT INTO review_claim_read_cursors (repo, last_number) VALUES (?, ?) ON CONFLICT(repo) DO UPDATE SET last_number = excluded.last_number",
+      [input.repo.toLowerCase(), input.number],
+    );
+  }
+
+  /**
+   * Replaces the set of claim numbers whose state read failed on the latest assignee-mode poll of one repository
+   * (rfcclub/anima#1029 review): the next poll reads them first, so a failed read is retried on a later poll instead
+   * of being skipped for a whole cycle of the window. The whole set is rewritten, so a claim whose read succeeded (or
+   * which left the store) is forgotten.
+   */
+  recordReviewClaimReadFailures(input: { repo: string; numbers: number[] }): void {
+    const repo = input.repo.toLowerCase();
+    this.db.transaction(() => {
+      this.db.run("DELETE FROM review_claim_read_failures WHERE repo = ?", [repo]);
+      for (const number of input.numbers) {
+        this.db.run(
+          "INSERT INTO review_claim_read_failures (repo, number) VALUES (?, ?) ON CONFLICT(repo, number) DO NOTHING",
+          [repo, number],
+        );
+      }
+    })();
+  }
+
+  /**
+   * The claim numbers whose state read failed on the latest assignee-mode poll of one repository, ascending; empty
+   * when that poll read every claim it attempted (rfcclub/anima#1029 review).
+   */
+  reviewClaimReadFailures(repo: string): number[] {
+    return (this.db.query(
+      "SELECT number FROM review_claim_read_failures WHERE repo = ? ORDER BY number",
     ).all(repo.toLowerCase()) as Array<{ number: number }>).map((row) => row.number);
   }
 

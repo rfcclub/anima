@@ -584,6 +584,56 @@ describe("review claims (rfcclub/anima#823)", () => {
     expect(s.openReviewCountForReviewer("cleo@anima")).toBe(0);
   });
 
+  /**
+   * rfcclub/anima#1029: the bounded per-claim state read of an assignee-mode poll has to advance, so the store keeps
+   * the last number read per repository and hands it back to the next poll. A repository no poll has read yet has no
+   * cursor, and repositories never read each other's.
+   */
+  test("the last number an assignee poll read is kept per repository", () => {
+    const s = open();
+    expect(s.reviewClaimReadCursor("rfcclub/anima")).toBeNull();
+    s.recordReviewClaimRead({ repo: "rfcclub/anima", number: 309 });
+    expect(s.reviewClaimReadCursor("rfcclub/anima")).toBe(309);
+    // A later poll moves the same row forward instead of adding a second one.
+    s.recordReviewClaimRead({ repo: "rfcclub/anima", number: 319 });
+    expect(s.reviewClaimReadCursor("rfcclub/anima")).toBe(319);
+    // The repository name is matched case-insensitively, as every other claim read is.
+    expect(s.reviewClaimReadCursor("RFCClub/Anima")).toBe(319);
+    // Another repository has its own cursor, unset until it is read.
+    expect(s.reviewClaimReadCursor("rfcclub/orca")).toBeNull();
+    s.recordReviewClaimRead({ repo: "rfcclub/orca", number: 5 });
+    expect(s.reviewClaimReadCursor("rfcclub/anima")).toBe(319);
+    expect(s.reviewClaimReadCursor("rfcclub/orca")).toBe(5);
+  });
+
+  /**
+   * rfcclub/anima#1029 review: a claim whose state read failed must not be abandoned, so the store keeps the numbers
+   * that failed on the latest poll of each repository and hands them back for the next poll to try first. The set is
+   * replaced per poll, so a claim read successfully is forgotten, and repositories keep their own.
+   */
+  test("the numbers whose claim read failed are kept per repository and replaced per poll", () => {
+    const s = open();
+    expect(s.reviewClaimReadFailures("rfcclub/anima")).toEqual([]);
+    s.recordReviewClaimReadFailures({ repo: "rfcclub/anima", numbers: [309, 300] });
+    // Handed back in ascending order, so the retry order is stable.
+    expect(s.reviewClaimReadFailures("rfcclub/anima")).toEqual([300, 309]);
+    expect(s.reviewClaimReadFailures("RFCClub/Anima")).toEqual([300, 309]);
+    // The whole set is rewritten: a claim that read cleanly this time is no longer remembered.
+    s.recordReviewClaimReadFailures({ repo: "rfcclub/anima", numbers: [309] });
+    expect(s.reviewClaimReadFailures("rfcclub/anima")).toEqual([309]);
+    // An empty set clears the repository, as a poll that read everything it attempted does.
+    s.recordReviewClaimReadFailures({ repo: "rfcclub/anima", numbers: [] });
+    expect(s.reviewClaimReadFailures("rfcclub/anima")).toEqual([]);
+    // Another repository keeps its own failures.
+    s.recordReviewClaimReadFailures({ repo: "rfcclub/anima", numbers: [301] });
+    s.recordReviewClaimReadFailures({ repo: "rfcclub/orca", numbers: [5] });
+    expect(s.reviewClaimReadFailures("rfcclub/anima")).toEqual([301]);
+    expect(s.reviewClaimReadFailures("rfcclub/orca")).toEqual([5]);
+    // The same number recorded twice in one set is one row.
+    s.recordReviewClaimReadFailures({ repo: "rfcclub/orca", numbers: [5, 5, 6] });
+    expect(s.reviewClaimReadFailures("rfcclub/orca")).toEqual([5, 6]);
+  });
+
   test("a claim ID held by another claim is a conflict, so no review runs under the wrong row", () => {
     const s = open();
     expect(reserved(s, { claimId: "c1", reviewerMeshId: "cleo@anima" })).toBe(true);
