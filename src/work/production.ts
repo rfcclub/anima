@@ -32,6 +32,7 @@ import { workAuthorIdentity } from "./author-identity";
 import { createContainerRunner } from "./container-runner";
 import { laneAgents } from "./lane-agents";
 import { ghOrderScannerGitHub, ghWorkGitHub } from "./gh-adapter";
+import { failingCheckNames } from "./evidence";
 import { createGhIssueClaimPort } from "./issue-claims";
 import {
   buildPullOrderPrompt,
@@ -620,10 +621,21 @@ export async function createProductionOrderWorker(input: {
           });
         }
         const feedback = [standing, threadText].filter((part) => part.trim()).join("\n\n");
-        // Only a hint for the prompt: a failed read must not fail the order.
-        const conflicting = await workGithub.pullRequest(order.repo, order.prNumber)
-          .then((open) => open.mergeable === false, () => false);
-        return { ...(branch ? { branch } : {}), head: pr.headSha, feedback, base, ...(conflicting ? { conflicting } : {}) };
+        // Only hints for the prompt: a failed read must not fail the order.
+        const [conflicting, failingChecks] = await Promise.all([
+          workGithub.pullRequest(order.repo, order.prNumber).then((open) => open.mergeable === false, () => false),
+          workGithub.checks
+            ? workGithub.checks(order.repo, order.prNumber).then(failingCheckNames, () => [] as string[])
+            : Promise.resolve([] as string[]),
+        ]);
+        return {
+          ...(branch ? { branch } : {}),
+          head: pr.headSha,
+          feedback,
+          base,
+          ...(conflicting ? { conflicting } : {}),
+          ...(failingChecks.length > 0 ? { failingChecks } : {}),
+        };
       }
       return { base };
     },
@@ -689,6 +701,7 @@ export async function createProductionOrderWorker(input: {
               body: context.body,
               feedback: context.feedback,
               conflicting: context.conflicting,
+              failingChecks: context.failingChecks,
               base: context.base,
               handoffNote: order.handoffNote,
             }),
