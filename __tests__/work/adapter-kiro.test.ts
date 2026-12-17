@@ -19,6 +19,8 @@ import { parseWorkOrdersArgs, runWorkOrdersCommand } from "../../src/work/order-
 import { createOrderGitCheckpointCommit, startWorkOrderWorkerTick } from "../../src/work/order-production";
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import { runNextWorkOrder } from "../../src/work/order-runner";
+import { kiroOrderPublishBase, publishKiroOrderWork } from "../../src/work/production";
+import { publishCommittedWork, type PublishFallbackDeps } from "../../src/work/publish-fallback";
 import { SANDBOX_BINARY } from "../../src/work/sandbox";
 import type { SessionRecord, WorkRecord } from "../../src/work/store";
 
@@ -1090,5 +1092,105 @@ describe("createKiroAdapter (#1051)", () => {
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;
     }
+  });
+
+  test("passes origin-prefixed base to publishCommittedWork for Kiro orders (#1062)", async () => {
+    expect(kiroOrderPublishBase(undefined, "master", "acme/public-app")).toBe("origin/master");
+    expect(kiroOrderPublishBase({ "acme/public-app": "main" }, "master", "acme/public-app")).toBe("origin/main");
+    expect(kiroOrderPublishBase(undefined, "origin/develop", "acme/public-app")).toBe("origin/develop");
+
+    const seenDeps: PublishFallbackDeps[] = [];
+    const fakeWork = makeAdapterInput({ root: "/tmp/unused", tree: "/tmp/unused/tree", tmp: "/tmp/unused/tmp", home: "/tmp/unused/home" }).work;
+    const noopPublish = (async () => JSON.stringify({ status: "ok" })) as unknown as PublishFallbackDeps["publish"];
+
+    await publishKiroOrderWork(
+      {
+        work: fakeWork,
+        kind: "start-work",
+        repoBases: { "acme/public-app": "main" },
+        base: "master",
+        publish: noopPublish,
+        findPullRequest: async () => null,
+        issue: async () => ({ title: "Fix widget", body: "" }),
+        git: () => "",
+      },
+      async (deps) => {
+        seenDeps.push(deps);
+        return { published: true, pushedSha: "a".repeat(40) };
+      },
+    );
+
+    expect(seenDeps).toHaveLength(1);
+    expect(seenDeps[0]!.base).toBe("origin/main");
+    expect(seenDeps[0]!.repoBases).toBeUndefined();
+
+    // End-to-end git reproduction on a remote-tracking-only order tree (no local 'master' branch).
+    const dir = makeTempDir("anima-kiro-publish-base-");
+    const remote = join(dir, "remote.git");
+    const seed = join(dir, "seed");
+    const orderRoot = join(dir, "order");
+    const tree = join(orderRoot, "tree");
+    Bun.spawnSync(["mkdir", "-p", seed, orderRoot]);
+    runGit(dir, ["init", "--bare", "-b", "master", remote]);
+    runGit(seed, ["init", "-b", "master"]);
+    runGit(seed, ["config", "user.name", "Seed Bot"]);
+    runGit(seed, ["config", "user.email", "seed@example.invalid"]);
+    writeFileSync(join(seed, "README.md"), "seed\n");
+    runGit(seed, ["add", "README.md"]);
+    runGit(seed, ["commit", "-m", "initial"]);
+    runGit(seed, ["remote", "add", "origin", remote]);
+    runGit(seed, ["push", "-u", "origin", "master"]);
+
+    runGit(orderRoot, ["clone", "--no-checkout", remote, tree]);
+    runGit(tree, ["fetch", "--prune", "--no-tags", remote, "+refs/heads/*:refs/remotes/origin/*"]);
+    runGit(tree, ["checkout", "-B", "worker-a/42-ord_1", "refs/remotes/origin/master"]);
+    // Remove any local master ref so only refs/remotes/origin/master exists (matching createOrderTree).
+    Bun.spawnSync(["git", "-C", tree, "branch", "-D", "master"]);
+    runGit(tree, ["config", "user.name", "Worker A"]);
+    runGit(tree, ["config", "user.email", "worker-a@users.noreply.github.com"]);
+    writeFileSync(join(tree, "KIRO.txt"), "committed change\n");
+    runGit(tree, ["add", "KIRO.txt"]);
+    runGit(tree, ["commit", "-m", "kiro work"]);
+    const committedSha = runGit(tree, ["rev-parse", "HEAD"]).trim();
+
+    const orderWork = makeAdapterInput({
+      root: orderRoot,
+      tree,
+      tmp: orderRoot,
+      home: orderRoot,
+      work: { repo: "acme/public-app", branch: "worker-a/42-ord_1", root: orderRoot } as WorkRecord,
+    }).work;
+    const actions: Array<Record<string, unknown>> = [];
+    const fakePublisher = (async (_work: WorkRecord, req: Record<string, unknown>) => {
+      actions.push(req);
+      return JSON.stringify({ status: "ok" });
+    }) as unknown as PublishFallbackDeps["publish"];
+
+    // Unprefixed base ("master") fails on a remote-tracking-only order tree.
+    await expect(
+      publishCommittedWork(
+        {
+          publish: fakePublisher,
+          findPullRequest: async () => null,
+          issue: async () => ({ title: "Fix widget", body: "" }),
+          base: "master",
+          git: runGit,
+        },
+        { work: orderWork, kind: "start-work", stopCause: "done" },
+      ),
+    ).rejects.toThrow();
+
+    // publishKiroOrderWork uses origin/master and publishes cleanly.
+    const published = await publishKiroOrderWork({
+      work: orderWork,
+      kind: "start-work",
+      base: "master",
+      publish: fakePublisher,
+      findPullRequest: async () => null,
+      issue: async () => ({ title: "Fix widget", body: "" }),
+      git: runGit,
+    });
+    expect(published).toEqual({ published: true, pushedSha: committedSha });
+    expect(actions.map((a) => a.action)).toEqual(["push", "open_pr"]);
   });
 });
