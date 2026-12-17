@@ -7,7 +7,10 @@ import {
   buildKiroOrderPrompt,
   createKiroAdapter,
   extractKiroCredits,
+  findWindowsTreeDescendants,
+  isWindowsProcessTreeAlive,
   parseKiroJsonResult,
+  parseWindowsProcessList,
   scrubKiroText,
 } from "../../src/work/adapter-kiro";
 import type { LaneProvider } from "../../src/work/lane-providers";
@@ -763,5 +766,133 @@ describe("createKiroAdapter (#1051)", () => {
     } finally {
       queue.close();
     }
+  });
+
+  test("returns worker_error result instead of rejecting when buildTask throws or rejects", async () => {
+    const dir = makeTempDir("anima-kiro-buildtask-err-");
+    const tree = join(dir, "tree");
+    const tmp = join(dir, "tmp");
+    const home = join(dir, "home");
+    Bun.spawnSync(["mkdir", "-p", tree, tmp, home]);
+
+    const secret = makeHighEntropySample();
+    const logs: string[] = [];
+
+    const asyncRejectAdapter = createKiroAdapter({
+      allowedRepos: ["acme/public-app"],
+      secretValues: [secret],
+      log: (msg) => logs.push(msg),
+      buildTask: async () => {
+        throw new Error(`prompt build failed Bearer ${secret}`);
+      },
+      spawnProcess: () => {
+        throw new Error("should not spawn");
+      },
+    });
+    const asyncRes = await asyncRejectAdapter.run(makeAdapterInput({ root: dir, tree, tmp, home }));
+    expect(asyncRes.stopCause).toBe("worker_error");
+    expect(asyncRes.cessation).toBe("proven");
+    expect(asyncRes.credits).toBe("unreported");
+    expect(asyncRes.iterations).toBe(0);
+    expect(asyncRes.blockedReason).toContain("prompt build failed");
+    expect(asyncRes.blockedReason).not.toContain(secret);
+    expect(logs.join("\n")).not.toContain(secret);
+
+    const syncThrowAdapter = createKiroAdapter({
+      allowedRepos: ["acme/public-app"],
+      buildTask: () => {
+        throw new Error("sync buildTask failure");
+      },
+    });
+    const syncRes = await syncThrowAdapter.run(makeAdapterInput({ root: dir, tree, tmp, home }));
+    expect(syncRes).toEqual({
+      stopCause: "worker_error",
+      blockedReason: "sync buildTask failure",
+      iterations: 0,
+      cessation: "proven",
+      credits: "unreported",
+    });
+  });
+
+  test("Windows process-tree liveness checks descendants even after root PID exits", () => {
+    const psOut = [
+      "ProcessId=100 ParentProcessId=10",
+      "ProcessId=200 ParentProcessId=100",
+      "ProcessId=300 ParentProcessId=200",
+      "ProcessId=400 ParentProcessId=99",
+    ].join("\n");
+    const parsedPs = parseWindowsProcessList(psOut);
+    expect(parsedPs).toEqual([
+      { pid: 100, ppid: 10 },
+      { pid: 200, ppid: 100 },
+      { pid: 300, ppid: 200 },
+      { pid: 400, ppid: 99 },
+    ]);
+
+    const wmicOut = [
+      "",
+      "ParentProcessId=10",
+      "ProcessId=100",
+      "",
+      "ParentProcessId=100",
+      "ProcessId=200",
+      "",
+    ].join("\r\n");
+    expect(parseWindowsProcessList(wmicOut)).toEqual([
+      { pid: 100, ppid: 10 },
+      { pid: 200, ppid: 100 },
+    ]);
+
+    expect(findWindowsTreeDescendants(100, parsedPs)).toEqual([200, 300]);
+
+    // Root PID 100 exited, but direct child 200 (ppid=100) and grandchild 300 remain alive.
+    expect(
+      isWindowsProcessTreeAlive(100, {
+        isPidAlive: () => false,
+        listProcesses: () => [
+          { pid: 200, ppid: 100 },
+          { pid: 300, ppid: 200 },
+          { pid: 400, ppid: 99 },
+        ],
+      }),
+    ).toBe(true);
+
+    // Multi-hop: tracked tree sees 200 and 300 while 100 is alive; then 100 and 200 exit leaving 300.
+    const knownTree = new Set<number>([100]);
+    expect(
+      isWindowsProcessTreeAlive(100, {
+        isPidAlive: (p) => p === 100,
+        listProcesses: () => parsedPs,
+        knownTreePids: knownTree,
+      }),
+    ).toBe(true);
+    expect(knownTree.has(300)).toBe(true);
+    expect(
+      isWindowsProcessTreeAlive(100, {
+        isPidAlive: () => false,
+        listProcesses: () => [
+          { pid: 300, ppid: 200 },
+          { pid: 400, ppid: 99 },
+        ],
+        knownTreePids: knownTree,
+      }),
+    ).toBe(true);
+
+    // All descendants gone -> false.
+    expect(
+      isWindowsProcessTreeAlive(100, {
+        isPidAlive: () => false,
+        listProcesses: () => [{ pid: 400, ppid: 99 }],
+        knownTreePids: knownTree,
+      }),
+    ).toBe(false);
+
+    // Enumeration failure fails closed (reports alive).
+    expect(
+      isWindowsProcessTreeAlive(100, {
+        isPidAlive: () => false,
+        listProcesses: () => null,
+      }),
+    ).toBe(true);
   });
 });

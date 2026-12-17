@@ -245,15 +245,186 @@ function defaultSpawnProcess(opts: {
   };
 }
 
+export interface WindowsProcessEntry {
+  pid: number;
+  ppid: number;
+}
+
+/**
+ * Parses Windows process table output in `ProcessId=<n> ParentProcessId=<m>` or `wmic /FORMAT:LIST` stanzas.
+ */
+export function parseWindowsProcessList(output: string): WindowsProcessEntry[] {
+  const entries: WindowsProcessEntry[] = [];
+  let pendingPid: number | null = null;
+  let pendingPpid: number | null = null;
+
+  const flush = (): void => {
+    if (pendingPid !== null && pendingPpid !== null && pendingPid > 0 && pendingPpid >= 0) {
+      entries.push({ pid: pendingPid, ppid: pendingPpid });
+    }
+    pendingPid = null;
+    pendingPpid = null;
+  };
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      flush();
+      continue;
+    }
+    const pidMatch = /\bProcessId=(\d+)\b/i.exec(line);
+    const ppidMatch = /\bParentProcessId=(\d+)\b/i.exec(line);
+    if (pidMatch && ppidMatch) {
+      flush();
+      const pid = Number(pidMatch[1]);
+      const ppid = Number(ppidMatch[1]);
+      if (Number.isInteger(pid) && pid > 0 && Number.isInteger(ppid) && ppid >= 0) {
+        entries.push({ pid, ppid });
+      }
+      continue;
+    }
+    if (pidMatch) {
+      if (pendingPid !== null) flush();
+      pendingPid = Number(pidMatch[1]);
+      continue;
+    }
+    if (ppidMatch) {
+      if (pendingPpid !== null) flush();
+      pendingPpid = Number(ppidMatch[1]);
+    }
+  }
+  flush();
+  return entries;
+}
+
+/**
+ * Returns live descendant PIDs rooted at `rootPids` from a Windows process snapshot.
+ */
+export function findWindowsTreeDescendants(
+  rootPids: number | readonly number[],
+  entries: readonly WindowsProcessEntry[],
+): number[] {
+  const roots = Array.isArray(rootPids) ? rootPids : [rootPids];
+  const rootSet = new Set(roots.filter((p) => Number.isInteger(p) && p > 0));
+  if (rootSet.size === 0) return [];
+
+  const childrenByParent = new Map<number, number[]>();
+  for (const entry of entries) {
+    if (!Number.isInteger(entry.pid) || entry.pid <= 0 || entry.pid === entry.ppid) continue;
+    const list = childrenByParent.get(entry.ppid);
+    if (list) list.push(entry.pid);
+    else childrenByParent.set(entry.ppid, [entry.pid]);
+  }
+
+  const visited = new Set<number>(rootSet);
+  const queue = [...rootSet];
+  const descendants: number[] = [];
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const children = childrenByParent.get(current);
+    if (!children) continue;
+    for (const childPid of children) {
+      if (visited.has(childPid)) continue;
+      visited.add(childPid);
+      descendants.push(childPid);
+      queue.push(childPid);
+    }
+  }
+
+  return descendants;
+}
+
+function listWindowsProcesses(): WindowsProcessEntry[] | null {
+  const systemRoot = process.env.SystemRoot || "C:\\Windows";
+  const psCandidates = [
+    "powershell.exe",
+    join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+  ];
+  const psScript =
+    'Get-CimInstance Win32_Process | ForEach-Object { "ProcessId=$($_.ProcessId) ParentProcessId=$($_.ParentProcessId)" }';
+
+  for (const psBin of psCandidates) {
+    try {
+      const res = Bun.spawnSync([psBin, "-NoProfile", "-NonInteractive", "-Command", psScript], {
+        stdout: "pipe",
+        stderr: "ignore",
+      });
+      if (res.exitCode === 0) {
+        return parseWindowsProcessList(res.stdout.toString());
+      }
+    } catch {
+      // Try next candidate or wmic fallback.
+    }
+  }
+
+  try {
+    const res = Bun.spawnSync(["wmic", "process", "get", "ProcessId,ParentProcessId", "/FORMAT:LIST"], {
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    if (res.exitCode === 0) {
+      return parseWindowsProcessList(res.stdout.toString());
+    }
+  } catch {
+    // Fall through to fail-closed null.
+  }
+
+  return null;
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isWindowsProcessTreeAlive(
+  pid: number,
+  deps?: {
+    isPidAlive?: (pid: number) => boolean;
+    listProcesses?: () => WindowsProcessEntry[] | null;
+    knownTreePids?: Set<number>;
+  },
+): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  const checkPid = deps?.isPidAlive ?? isPidAlive;
+  if (checkPid(pid)) {
+    if (deps?.knownTreePids) {
+      const entries = (deps?.listProcesses ?? listWindowsProcesses)();
+      if (entries) {
+        for (const desc of findWindowsTreeDescendants([pid, ...deps.knownTreePids], entries)) {
+          deps.knownTreePids.add(desc);
+        }
+      }
+    }
+    return true;
+  }
+
+  const entries = (deps?.listProcesses ?? listWindowsProcesses)();
+  // Fail closed if process enumeration is unavailable on Windows so orphaned trees are never marked proven dead.
+  if (entries === null) return true;
+
+  const known = deps?.knownTreePids;
+  const roots = known ? [pid, ...known] : [pid];
+  const descendants = findWindowsTreeDescendants(roots, entries);
+  if (known) {
+    for (const desc of descendants) known.add(desc);
+    const livePids = new Set(entries.map((e) => e.pid));
+    for (const trackedPid of known) {
+      if (trackedPid !== pid && livePids.has(trackedPid)) return true;
+    }
+  }
+  return descendants.length > 0;
+}
+
 function defaultIsProcessGroupAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   if (process.platform === "win32") {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch {
-      return false;
-    }
+    return isWindowsProcessTreeAlive(pid);
   }
   try {
     process.kill(-pid, 0);
@@ -358,16 +529,37 @@ async function ensureProcessTreeDead(
   forceKillFirst: boolean,
 ): Promise<boolean> {
   const pid = child.pid;
+  const winKnownTree = process.platform === "win32" && isAlive === defaultIsProcessGroupAlive ? new Set<number>([pid]) : undefined;
+  const checkTreeAlive = (): boolean =>
+    winKnownTree ? isWindowsProcessTreeAlive(pid, { knownTreePids: winKnownTree }) : isAlive(pid);
+
   const sendSignal = (sig: NodeJS.Signals): void => {
     if (process.platform === "win32") {
+      if (winKnownTree) checkTreeAlive();
+      const targetPids = winKnownTree ? [...winKnownTree] : [pid];
       if (sig === "SIGKILL") {
-        try {
-          Bun.spawnSync(["taskkill", "/PID", String(pid), "/T", "/F"], { stdout: "ignore", stderr: "ignore" });
-        } catch {
-          try { child.kill("SIGKILL"); } catch { /* ignore */ }
+        for (const targetPid of targetPids) {
+          try {
+            Bun.spawnSync(["taskkill", "/PID", String(targetPid), "/T", "/F"], { stdout: "ignore", stderr: "ignore" });
+          } catch {
+            if (targetPid === pid) {
+              try { child.kill("SIGKILL"); } catch { /* ignore */ }
+            }
+          }
         }
       } else {
-        try { child.kill(sig); } catch { /* ignore */ }
+        let signalled = false;
+        for (const targetPid of targetPids) {
+          try {
+            const res = Bun.spawnSync(["taskkill", "/PID", String(targetPid), "/T"], { stdout: "ignore", stderr: "ignore" });
+            if (res.exitCode === 0) signalled = true;
+          } catch {
+            // Fall back to child.kill below if taskkill failed.
+          }
+        }
+        if (!signalled) {
+          try { child.kill(sig); } catch { /* ignore */ }
+        }
       }
       return;
     }
@@ -378,7 +570,7 @@ async function ensureProcessTreeDead(
     }
   };
 
-  if (forceKillFirst || isAlive(pid)) {
+  if (forceKillFirst || checkTreeAlive()) {
     sendSignal("SIGTERM");
     await Promise.race([
       child.exited.catch(() => -1),
@@ -388,23 +580,23 @@ async function ensureProcessTreeDead(
 
   // Poll briefly after SIGTERM or normal exit in case group teardown lags by a few ms.
   const deadline = Date.now() + 250;
-  while (isAlive(pid) && Date.now() < deadline) {
+  while (checkTreeAlive() && Date.now() < deadline) {
     await new Promise<void>((r) => setTimeout(r, 20));
   }
 
-  if (isAlive(pid)) {
+  if (checkTreeAlive()) {
     sendSignal("SIGKILL");
     await Promise.race([
       child.exited.catch(() => -1),
       new Promise<void>((r) => setTimeout(r, Math.max(100, Math.min(1000, killGraceMs)))),
     ]);
     const killDeadline = Date.now() + 300;
-    while (isAlive(pid) && Date.now() < killDeadline) {
+    while (checkTreeAlive() && Date.now() < killDeadline) {
       await new Promise<void>((r) => setTimeout(r, 20));
     }
   }
 
-  return !isAlive(pid);
+  return !checkTreeAlive();
 }
 
 /**
@@ -465,13 +657,29 @@ export function createKiroAdapter(deps: KiroAdapterDeps): WorkerAdapter {
       let child: KiroChildProcess | undefined;
       try {
         const prompt = await Promise.race([
-          Promise.resolve(deps.buildTask(input)).then((text) => ({ text }) as const),
-          stop.then((cause) => ({ cause }) as const),
+          Promise.resolve()
+            .then(() => deps.buildTask(input))
+            .then(
+              (text) => ({ kind: "text" as const, text }),
+              (error) => ({ kind: "error" as const, error }),
+            ),
+          stop.then((cause) => ({ kind: "cause" as const, cause })),
         ]);
-        if ("cause" in prompt) {
+        if (prompt.kind === "cause") {
           return {
             stopCause: prompt.cause,
             ...(prompt.cause === "interrupted" ? { interruptionSource: "abort" as const } : {}),
+            iterations: 0,
+            cessation: "proven",
+            credits: "unreported",
+          };
+        }
+        if (prompt.kind === "error") {
+          const msg = prompt.error instanceof Error ? prompt.error.message : String(prompt.error);
+          logSafe(`kiro buildTask failed: ${msg}`);
+          return {
+            stopCause: "worker_error",
+            blockedReason: scrubKiroText(msg, secretValues),
             iterations: 0,
             cessation: "proven",
             credits: "unreported",
