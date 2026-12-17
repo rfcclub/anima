@@ -4,7 +4,15 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LAUNCHERS, SURFACES } from "./agent-loader.ts";
-import { KiroiaError, buildAgentFile, buildKiroArgs, kiroAgentName, runKiroia } from "./kiroia.ts";
+import {
+  KiroiaError,
+  buildAgentFile,
+  buildKiroArgs,
+  isWindowsBatch,
+  kiroAgentName,
+  runKiroia,
+  windowsBatchCommandLine,
+} from "./kiroia.ts";
 
 const KIROIA_TS = join(import.meta.dir, "kiroia.ts");
 const KIROIA_CMD = join(import.meta.dir, "launchers", "win32", "kiro", "kiroia.cmd");
@@ -51,6 +59,21 @@ describe("agent file and arguments", () => {
     expect(buildKiroArgs("lena", ["--resume", "a b", ""])).toEqual(["--agent", "anima-lena", "--resume", "a b", ""]);
     expect(buildKiroArgs("lena", ["settings", "list"])).toEqual(["settings", "list"]);
     expect(kiroAgentName("lena")).toBe("anima-lena");
+  });
+});
+
+describe("Windows batch launch", () => {
+  test("only .cmd and .bat on win32 go through cmd.exe", () => {
+    expect(isWindowsBatch("C:\\x\\kiro.cmd", "win32")).toBe(true);
+    expect(isWindowsBatch("C:\\x\\kiro.BAT", "win32")).toBe(true);
+    expect(isWindowsBatch("C:\\x\\kiro-cli.exe", "win32")).toBe(false);
+    expect(isWindowsBatch("/x/kiro.cmd", "linux")).toBe(false);
+  });
+
+  test("the command line quotes every part and doubles embedded quotes", () => {
+    expect(windowsBatchCommandLine("C:\\p q\\k.cmd", ["--agent", "anima-lena", "a b", 'say "hi"', ""])).toBe(
+      '"' + '"C:\\p q\\k.cmd" "--agent" "anima-lena" "a b" "say ""hi""" ""' + '"',
+    );
   });
 });
 

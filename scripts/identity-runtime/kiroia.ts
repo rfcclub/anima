@@ -55,9 +55,26 @@ export interface KiroiaOptions {
   spawn?: (command: string, args: string[], env: Record<string, string | undefined>) => Promise<number>;
 }
 
+/** A Windows batch file cannot be started directly (EINVAL); it must go through cmd.exe. */
+export function isWindowsBatch(command: string, platform: string = process.platform): boolean {
+  return platform === "win32" && /\.(cmd|bat)$/i.test(command);
+}
+
+export function windowsBatchCommandLine(command: string, args: readonly string[]): string {
+  const quote = (value: string) => `"${value.replace(/"/g, '""')}"`;
+  return `"${[command, ...args].map(quote).join(" ")}"`;
+}
+
 function defaultSpawn(command: string, args: string[], env: Record<string, string | undefined>): Promise<number> {
   return new Promise((resolve, reject) => {
-    const child = nodeSpawn(command, args, { stdio: "inherit", env: env as NodeJS.ProcessEnv, windowsHide: false });
+    const batch = isWindowsBatch(command);
+    const child = batch
+      ? nodeSpawn("cmd.exe", ["/d", "/s", "/c", windowsBatchCommandLine(command, args)], {
+          stdio: "inherit",
+          env: env as NodeJS.ProcessEnv,
+          windowsVerbatimArguments: true,
+        })
+      : nodeSpawn(command, args, { stdio: "inherit", env: env as NodeJS.ProcessEnv });
     child.once("error", reject);
     child.once("close", (code) => resolve(code ?? EXIT_FAIL));
   });
