@@ -18,7 +18,11 @@ import { parseWorkOrdersArgs, runWorkOrdersCommand } from "../../src/work/order-
 import { createOrderGitCheckpointCommit, startWorkOrderWorkerTick } from "../../src/work/order-production";
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import { runNextWorkOrder } from "../../src/work/order-runner";
+import { SANDBOX_BINARY } from "../../src/work/sandbox";
 import type { SessionRecord, WorkRecord } from "../../src/work/store";
+
+// Host order workspace commit/cleanup runs git inside the write sandbox (`sandbox-exec` on macOS).
+const hostTest = test.skipIf(!existsSync(SANDBOX_BINARY));
 
 const tempDirs: string[] = [];
 
@@ -368,7 +372,7 @@ describe("createKiroAdapter (#1051)", () => {
     expect(logs.join("\n")).not.toContain(highEntropy);
   });
 
-  test("timeout kills child process tree (including grandchild) and reports cessation 'proven' with commit-at-limit", async () => {
+  hostTest("timeout kills child process tree (including grandchild) and reports cessation 'proven' with commit-at-limit", async () => {
     const dir = makeTempDir("anima-kiro-timeout-");
     const origin = createBareOrigin(dir);
     const workRootBase = join(dir, "work");
@@ -420,7 +424,7 @@ describe("createKiroAdapter (#1051)", () => {
               tree: workspace.tree,
               tmp: workspace.tmp,
               home: workspace.home,
-              deadlineMs: 250,
+              deadlineMs: 1500,
               signal,
               work: {
                 workId: order.orderId,
@@ -434,7 +438,7 @@ describe("createKiroAdapter (#1051)", () => {
                 generation: 1,
                 branch: workspace.branch,
                 root: workspace.root,
-                caps: { maxStalledRounds: 3, maxIterationsPerSession: 1, sessionWallMs: 250 },
+                caps: { maxStalledRounds: 3, maxIterationsPerSession: 1, sessionWallMs: 1500 },
                 sessionsUsed: 0,
                 iterationsUsed: 0,
                 execMsUsed: 0,
@@ -514,22 +518,33 @@ describe("createKiroAdapter (#1051)", () => {
     });
   });
 
-  test("external AbortSignal and queue.drop cancel in-flight kiro child without checkpoint commit or handoff", async () => {
+  hostTest("external AbortSignal and queue.drop cancel in-flight kiro child without checkpoint commit or handoff", async () => {
     const dir = makeTempDir("anima-kiro-cancel-");
     const origin = createBareOrigin(dir);
     const workRootBase = join(dir, "work");
     const queue = WorkOrderQueue.open(":memory:");
     let checkpointCalled = false;
 
+    const readyFile = join(dir, "child.ready");
     const bin = createFakeKiroBinary(
       dir,
-      `await new Promise((r) => setTimeout(r, 30000));`,
+      `
+      import { writeFileSync } from "node:fs";
+      writeFileSync(${JSON.stringify(readyFile)}, "ready");
+      await new Promise((r) => setTimeout(r, 30000));
+      `,
     );
 
     try {
       const enq = queue.enqueue({ kind: "implement", repo: "acme/public-app", issue: 16, assignee: "worker-a" });
       const ac = new AbortController();
-      setTimeout(() => ac.abort(), 100);
+      const abortWhenReady = (async () => {
+        const deadline = Date.now() + 5000;
+        while (!existsSync(readyFile) && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        ac.abort();
+      })();
 
       const res = await runNextWorkOrder({
         agent: "worker-a",
@@ -568,6 +583,7 @@ describe("createKiroAdapter (#1051)", () => {
           };
         },
       });
+      await abortWhenReady;
 
       expect(checkpointCalled).toBe(false);
       expect(res.status).toBe("dropped");
@@ -812,6 +828,90 @@ describe("createKiroAdapter (#1051)", () => {
       cessation: "proven",
       credits: "unreported",
     });
+  });
+
+  test("timeout and AbortSignal kill child process tree (including grandchild) with cessation 'proven'", async () => {
+    const dir = makeTempDir("anima-kiro-killtree-");
+    const tree = join(dir, "tree");
+    const tmp = join(dir, "tmp");
+    const home = join(dir, "home");
+    Bun.spawnSync(["mkdir", "-p", tree, tmp, home]);
+
+    const grandchildPidFile = join(dir, "grandchild.pid");
+    const bin = createFakeKiroBinary(
+      dir,
+      `
+      import { writeFileSync } from "node:fs";
+      const sub = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
+      writeFileSync(${JSON.stringify(grandchildPidFile)}, String(sub.pid));
+      await new Promise((r) => setTimeout(r, 30000));
+      `,
+    );
+
+    const adapter = createKiroAdapter({
+      binary: bin,
+      allowedRepos: ["acme/public-app"],
+      buildTask: () => "Task",
+    });
+
+    const timeoutRes = await adapter.run(makeAdapterInput({ root: dir, tree, tmp, home, deadlineMs: 1500 }));
+    expect(timeoutRes.stopCause).toBe("deadline");
+    expect(timeoutRes.cessation).toBe("proven");
+    expect(existsSync(grandchildPidFile)).toBe(true);
+    const timeoutGrandchildPid = Number(readFileSync(grandchildPidFile, "utf8").trim());
+    expect(() => process.kill(timeoutGrandchildPid, 0)).toThrow();
+
+    rmSync(grandchildPidFile, { force: true });
+    const ac = new AbortController();
+    const abortWhenReady = (async () => {
+      const deadline = Date.now() + 5000;
+      while (!existsSync(grandchildPidFile) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      ac.abort();
+    })();
+    const abortRes = await adapter.run(
+      makeAdapterInput({ root: dir, tree, tmp, home, deadlineMs: 10_000, signal: ac.signal }),
+    );
+    await abortWhenReady;
+    expect(abortRes.stopCause).toBe("interrupted");
+    expect(abortRes.interruptionSource).toBe("abort");
+    expect(abortRes.cessation).toBe("proven");
+    expect(existsSync(grandchildPidFile)).toBe(true);
+    const abortGrandchildPid = Number(readFileSync(grandchildPidFile, "utf8").trim());
+    expect(() => process.kill(abortGrandchildPid, 0)).toThrow();
+
+    // Deterministic injected-fault timeout reproduction (zero real process timing sensitivity).
+    let alive = true;
+    const signals: string[] = [];
+    let resolveExited!: (code: number) => void;
+    const detAdapter = createKiroAdapter({
+      allowedRepos: ["acme/public-app"],
+      killGraceMs: 25,
+      buildTask: () => "Task",
+      spawnProcess: () => ({
+        pid: 424242,
+        exited: new Promise<number>((r) => {
+          resolveExited = r;
+        }),
+        stdout: null,
+        stderr: null,
+        kill: (sig) => {
+          signals.push(String(sig));
+          alive = false;
+          resolveExited(137);
+        },
+      }),
+      isProcessGroupAlive: () => alive,
+    });
+    const detRes = await detAdapter.run(makeAdapterInput({ root: dir, tree, tmp, home, deadlineMs: 20 }));
+    expect(detRes).toEqual({
+      stopCause: "deadline",
+      iterations: 1,
+      cessation: "proven",
+      credits: "unreported",
+    });
+    expect(signals.length).toBeGreaterThanOrEqual(1);
   });
 
   test("Windows process-tree liveness checks descendants even after root PID exits", () => {
