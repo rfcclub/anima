@@ -124,10 +124,14 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
     result.code === 0 && same(result.argv, ["--agent", "anima-lena", "--resume"]) && readPrompt() === identityText,
     JSON.stringify({ ...result, prompt: readPrompt() }),
   );
+  // Contract: a known Kiro management subcommand passes through verbatim, so the argv is exactly
+  // the caller's — no `--agent` is prepended on this path (only sessions get the agent).
   const passthrough = launch([join(launchDir, "kiro", "kiroia"), "settings", "list"], kiroEnv);
   check(
     "kiro kiroia passes a Kiro subcommand through without the agent",
-    passthrough.code === 0 && same(passthrough.argv, ["settings", "list"]),
+    passthrough.code === 0 &&
+      same(passthrough.argv, ["settings", "list"]) &&
+      !(passthrough.argv ?? []).includes("--agent"),
     JSON.stringify(passthrough),
   );
   const empty = join(root, "empty.md");

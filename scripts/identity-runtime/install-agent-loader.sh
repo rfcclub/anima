@@ -9,6 +9,8 @@ dest_dir=${AGENT_LOADER_INSTALL_DIR:-$HOME/scripts}
 mkdir -p "$dest_dir"
 
 # link <target> <dest>: point dest at target, refusing to replace anything that is not a symlink.
+# A dangling symlink is refreshed, not refused: a link left over from a moved or deleted checkout
+# is exactly what a re-install must repair, and it is still a link we own rather than user data.
 link() {
   target=$1
   dest=$2

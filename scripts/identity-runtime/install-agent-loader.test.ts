@@ -44,6 +44,14 @@ test("links the kiro launcher in the layout the loader resolves", async () => {
   expect(readlinkSync(join(dir, "kiro", "kiroia"))).toBe(KIROIA);
 });
 
+test("refreshes a dangling kiro launcher symlink instead of refusing it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "install-"));
+  mkdirSync(join(dir, "kiro"), { recursive: true });
+  symlinkSync("/nonexistent/old-checkout/kiroia", join(dir, "kiro", "kiroia"));
+  expect((await install(dir)).code).toBe(0);
+  expect(readlinkSync(join(dir, "kiro", "kiroia"))).toBe(KIROIA);
+});
+
 test("refuses to overwrite a regular kiro launcher and leaves it untouched", async () => {
   const dir = mkdtempSync(join(tmpdir(), "install-"));
   mkdirSync(join(dir, "kiro"), { recursive: true });
