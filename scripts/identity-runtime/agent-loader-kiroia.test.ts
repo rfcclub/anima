@@ -228,9 +228,10 @@ describe.skipIf(process.platform !== "win32")("kiroia.cmd (runs on Windows with 
       stub,
       ["@echo off", 'bun "%~dp0stub-argv.ts" %*', "exit /b %ERRORLEVEL%", ""].join("\r\n"),
     );
-    const result = spawnSync("cmd.exe", ["/d", "/c", KIROIA_CMD, "", "a b"], {
+    const result = spawnSync("cmd.exe", ["/d", "/s", "/c", windowsBatchCommandLine(KIROIA_CMD, ["", "a b"])], {
       env: { ...process.env, ...env, KIROIA_BIN: stub, STUB_OUT: out } as NodeJS.ProcessEnv,
       encoding: "utf8",
+      windowsVerbatimArguments: true,
     });
     expect(result.status).toBe(7);
     expect(JSON.parse(readFileSync(out, "utf8"))).toEqual(["--agent", "anima-lena", "", "a b"]);
