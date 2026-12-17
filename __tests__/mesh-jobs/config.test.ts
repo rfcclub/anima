@@ -465,4 +465,31 @@ describe("loadMeshJobsConfig", () => {
       }
     });
   });
+
+  describe("work reviewers outside the pool (rfcclub/anima#823)", () => {
+    const work = (extra: Record<string, unknown> = {}) => valid({
+      workers: [{ agent: "finn" }],
+      work: {
+        enabled: true, author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima", enqueuer: "finn",
+        base: "master", reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }], ...extra,
+      },
+    });
+
+    test("a reviewer declared outside the pool keeps that flag, and the default keeps no flag", () => {
+      write(work({ reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]", pool: false }] }));
+      expect(loadMeshJobsConfig(path)!.work!.reviewers).toEqual([
+        { agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]", pool: false },
+      ]);
+      write(work());
+      expect(Object.keys(loadMeshJobsConfig(path)!.work!.reviewers[0]!)).not.toContain("pool");
+    });
+
+    test.each([
+      ["a string", "false"],
+      ["a number", 0],
+    ])("%s is rejected", (_name, pool) => {
+      write(work({ reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]", pool }] }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.reviewers/);
+    });
+  });
 });

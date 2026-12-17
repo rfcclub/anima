@@ -43,17 +43,30 @@ function Format-WinArg([string]$Value) {
     return $sb.ToString()
 }
 
-# A .cmd/.bat harness receives its arguments as batch text, and cmd.exe expands variable
-# references in that text again, so a literal '%' must be doubled to survive the round trip.
+# A .cmd/.bat harness is started as `cmd /d /c "<harness> <args>"`, so its arguments are
+# parsed by cmd.exe rather than the C runtime, and Format-WinArg's backslash escaping is
+# wrong there: cmd.exe does not treat '\' as an escape, so an escaped quote would still
+# toggle its quote state and expose the following '&', '|' or '>' to cmd. Two forms cannot
+# be encoded safely, so they are rejected instead of quoted:
+#   - '"', because no escaping form is read back as one literal quote by both cmd's batch
+#     tokenizer and the program the harness forwards to;
+#   - CR/LF, because cmd.exe ends the command line at a newline even inside quotes.
+# Every other argument is quoted, which makes cmd's metacharacters literal. A '%' is passed
+# through unchanged: cmd.exe only collapses '%%' back to '%' inside a batch file, not on the
+# command line built here, so doubling would corrupt the argument. A '%VAR%' reference in an
+# argument is still expanded by cmd.exe and cannot be escaped from this side; that is a
+# cmd.exe limitation, not something this quoting can prevent.
 function Format-CmdArg([string]$Value) {
     if ([string]::IsNullOrEmpty($Value)) {
         return '""'
     }
-    $escaped = $Value.Replace('%', '%%')
-    if ($escaped -notmatch '[\s"&|<>()^]') {
-        return $escaped
+    if ($Value -match '["\r\n]') {
+        Fail "unsupported .cmd/.bat harness argument (quote or newline): $Value"
     }
-    return Format-WinArg $escaped
+    if ($Value -notmatch '[\s&|<>()^]') {
+        return $Value
+    }
+    return '"' + $Value + '"'
 }
 
 # Capture all arguments verbatim without PowerShell parameter binding.

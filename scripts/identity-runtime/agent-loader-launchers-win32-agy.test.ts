@@ -102,8 +102,16 @@ describe("agyia.cmd and agyia.ps1 (static, any platform)", () => {
     expect(ps1Text).toContain("'(?m)^(---(?=\\s|$))'");
   });
 
-  test("a .cmd/.bat harness gets every literal percent doubled for the inner cmd.exe", () => {
-    expect(ps1Text).toContain("$Value.Replace('%', '%%')");
+  test("a .cmd/.bat harness is quoted for cmd, and quotes/newlines are rejected rather than escaped", () => {
+    // cmd.exe does not treat '\\' as an escape, so Format-WinArg's backslash escaping would
+    // leave the following metacharacters unquoted. Reject the two forms that cannot be encoded
+    // safely (a quote and a newline) and quote everything else.
+    expect(ps1Text).toContain('$Value -match \'["\\r\\n]\'');
+    expect(ps1Text).toContain('Fail "unsupported .cmd/.bat harness argument');
+    expect(ps1Text).not.toContain("return Format-WinArg $escaped");
+    // '%%' is only collapsed to '%' inside a batch file, not on a cmd command line, so a
+    // literal percent must be passed through unchanged rather than doubled.
+    expect(ps1Text).not.toContain("$Value.Replace('%', '%%')");
   });
 
   test("an already named --agent is not prepended a second time", () => {
@@ -249,18 +257,20 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
     }
   });
 
-  test("a literal percent sign reaches a .cmd harness intact instead of being expanded by cmd.exe", () => {
+  test("a literal lone percent sign reaches a .cmd harness intact", () => {
     const idDir = temp();
     const identity = join(idDir, "CORE_IDENTITY.md");
     writeFileSync(identity, "# Identity of lena\n", "utf8");
 
+    // A '%' that does not open a %VAR% reference is passed through as written; the launcher
+    // does not double it, since cmd.exe only collapses '%%' inside a batch file.
     const run = runAgyia({
       env: { AGENT_NAME: "lena", AGENT_IDENTITY_FILE: identity },
-      args: ["-p", "100% done", "--percent=%PATH%"],
+      args: ["-p", "100% done", "--rate=5%"],
     });
     expect(run.result.status).toBe(9);
     const seen = readFileSync(run.outArgs, "utf8").trim().split(/\r?\n/);
-    expect(seen).toEqual(["--agent", "lena", "-p", "100% done", "--percent=%PATH%"]);
+    expect(seen).toEqual(["--agent", "lena", "-p", "100% done", "--rate=5%"]);
   });
 
   test("subcommand passthrough does not prepend --agent when first arg does not start with '-'", () => {
