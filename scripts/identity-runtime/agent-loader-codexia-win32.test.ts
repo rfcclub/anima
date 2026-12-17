@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, win32 as win32Path } from "node:path";
 import {
   LauncherError,
+  assertIdentityPathMatchesEnv,
   assertNoProfileOverride,
   buildCodexArgs,
   profileName,
@@ -179,9 +180,25 @@ describe("assertNoProfileOverride", () => {
   });
 
   test("WHEN the arguments select another profile THEN it fails closed rather than silently replacing the identity", () => {
-    for (const args of [["-p", "work"], ["--profile", "work"], ["--profile=work"]]) {
+    for (const args of [
+      ["-p", "work"],
+      ["--profile", "work"],
+      ["--profile=work"],
+      ["-pwork"],
+      ["-p=work"],
+      ["-c", "profile=work"],
+      ["--config", 'profile="work"'],
+      ["--config=profile=work"],
+      ["-cprofile=work"],
+    ]) {
       expect(() => assertNoProfileOverride(args)).toThrow(/already select a profile/);
     }
+  });
+
+  test("WHEN a config override sets something other than the profile THEN it passes", () => {
+    expect(() => assertNoProfileOverride(["-c", "model=x"])).not.toThrow();
+    expect(() => assertNoProfileOverride(["--config", 'sandbox_mode="read-only"'])).not.toThrow();
+    expect(() => assertNoProfileOverride(["--config=model_provider=x"])).not.toThrow();
   });
 
   test("WHEN the profile flag sits after -- THEN it is a harness argument and passes", () => {
@@ -444,3 +461,30 @@ function mkdirAt(path: string): void {
   const { mkdirSync } = require("node:fs") as typeof import("node:fs");
   mkdirSync(path);
 }
+
+describe("validateContext: characters a TOML literal string cannot hold", () => {
+  const path = "D:\\identity.md";
+  test("WHEN the identity has a NUL, ESC, DEL or a lone CR THEN it fails closed", () => {
+    for (const bad of ["a\u0000b", "a\u001bb", "a\u007fb", "a\rb"]) {
+      expect(() => validateContext(bad, path)).toThrow(/cannot hold/);
+    }
+  });
+
+  test("WHEN the identity has tabs, newlines, CRLF, backticks, quotes, backslashes and unicode THEN it passes and the profile parses back to it", () => {
+    const context = "# Aria\n\tindented `code` and \"quotes\" and 'single' and C:\\path\\x and \u00e9 \u2726\r\nline\n";
+    expect(() => validateContext(context, path)).not.toThrow();
+    const parsed = Bun.TOML.parse(renderProfile(context)) as { developer_instructions: string };
+    expect(parsed.developer_instructions.replace(/\r\n/g, "\n")).toBe(context.replace(/\r\n/g, "\n"));
+  });
+});
+
+describe("assertIdentityPathMatchesEnv", () => {
+  test("WHEN the argument and AGENT_IDENTITY_FILE name the same file (case, separators) THEN it passes", () => {
+    expect(() => assertIdentityPathMatchesEnv("D:\\a\\Core.md", "d:/a/core.md")).not.toThrow();
+    expect(() => assertIdentityPathMatchesEnv("D:\\a\\core.md", undefined)).not.toThrow();
+  });
+
+  test("WHEN they differ THEN it fails closed", () => {
+    expect(() => assertIdentityPathMatchesEnv("D:\\a\\core.md", "D:\\b\\core.md")).toThrow(/not AGENT_IDENTITY_FILE/);
+  });
+});

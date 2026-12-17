@@ -57,6 +57,7 @@ export const DEFAULT_CODEX_HOME = ".codex";
 
 /** Flags that would select another profile, which would silently replace the identity. */
 const PROFILE_FLAGS = ["-p", "--profile"];
+const CONFIG_FLAGS = ["-c", "--config"];
 
 /**
  * Refuse a projection past this size. Not a Windows limit — the projection is a file here and
@@ -126,6 +127,17 @@ export function validateContext(context: string, path: string): void {
   if (context.includes("'''")) {
     throw new LauncherError(EXIT_FAIL, "codexia: context contains TOML literal delimiter (''')");
   }
+  // A TOML multiline literal string forbids control characters other than tab and newline (a CR
+  // is only allowed as part of CRLF). Such a profile would not parse, and Codex starts without
+  // an identity and without an error when the profile is unusable.
+  // eslint-disable-next-line no-control-regex
+  const bad = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]|\r(?!\n)/.exec(context);
+  if (bad) {
+    throw new LauncherError(
+      EXIT_FAIL,
+      `codexia: identity contains a character a TOML literal string cannot hold (U+${bad[0].charCodeAt(0).toString(16).padStart(4, "0")}): ${path}`,
+    );
+  }
 }
 
 /**
@@ -193,7 +205,18 @@ export function assertNoProfileOverride(hostArgs: string[]): void {
         `codexia: the arguments already select a profile (${arg}); the identity profile cannot also apply`,
       );
     }
-    if (arg.startsWith("--profile=")) {
+    // Attached short form (-pfoo, -p=foo) and the long form with a value.
+    if (arg.startsWith("--profile=") || /^-p./.test(arg)) {
+      throw new LauncherError(
+        EXIT_FAIL,
+        `codexia: the arguments already select a profile (${arg}); the identity profile cannot also apply`,
+      );
+    }
+    // A config override can select a profile too: `-c profile=x`, `--config profile=x`,
+    // `--config=profile=x`, `-cprofile=x`.
+    const attached = /^(?:--config=|-c)(.+)$/.exec(arg)?.[1];
+    const value = CONFIG_FLAGS.includes(arg) ? hostArgs[index + 1] : attached;
+    if (value !== undefined && /^\s*profile\s*=/.test(value)) {
       throw new LauncherError(
         EXIT_FAIL,
         `codexia: the arguments already select a profile (${arg}); the identity profile cannot also apply`,
@@ -273,6 +296,21 @@ export function resolveCodexBinary(
   );
 }
 
+/**
+ * The `.cmd` shim checks AGENT_IDENTITY_FILE while this script reads its first argument. The loader
+ * passes the same path in both, so a difference means the checked file is not the file used.
+ */
+export function assertIdentityPathMatchesEnv(argPath: string, envPath: string | undefined): void {
+  if (envPath === undefined || envPath === "") return;
+  const norm = (p: string) => win32Path.normalize(p).toLowerCase();
+  if (norm(argPath) !== norm(envPath)) {
+    throw new LauncherError(
+      EXIT_FAIL,
+      "codexia: the identity argument is not AGENT_IDENTITY_FILE; refusing to read a file that was not checked",
+    );
+  }
+}
+
 function isFile(candidate: string): boolean {
   try {
     return statSync(candidate).isFile();
@@ -289,6 +327,7 @@ if (import.meta.main) {
     }
     const [contextPath, ...hostArgs] = argv as [string, ...string[]];
     const env = process.env;
+    assertIdentityPathMatchesEnv(contextPath, env.AGENT_IDENTITY_FILE);
     const profile = profileName(env.AGENT_NAME ?? "");
     assertNoProfileOverride(hostArgs);
     const binary = resolveCodexBinary(env, env.PATH ?? env.Path ?? "", isFile);
