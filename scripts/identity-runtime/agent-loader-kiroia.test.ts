@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { chmodSync, statSync, symlinkSync } from "node:fs";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +16,7 @@ import {
 } from "./kiroia.ts";
 
 const KIROIA_TS = join(import.meta.dir, "kiroia.ts");
+const KIROIA_SH = join(import.meta.dir, "launchers", "kiro", "kiroia");
 const KIROIA_CMD = join(import.meta.dir, "launchers", "win32", "kiro", "kiroia.cmd");
 
 const tempDirs: string[] = [];
@@ -198,6 +200,46 @@ describe.skipIf(process.platform !== "win32")("kiroia.cmd (runs on Windows with 
     const stub = join(dir, "stub-kiro.cmd");
     writeFileSync(stub, ["@echo off", 'echo ran > "%STUB_OUT%"', "exit /b 7", ""].join("\r\n"));
     const result = spawnSync("cmd.exe", ["/d", "/c", KIROIA_CMD], {
+      env: { ...process.env, ...env, AGENT_NAME: "", KIROIA_BIN: stub, STUB_OUT: out } as NodeJS.ProcessEnv,
+      encoding: "utf8",
+    });
+    expect(result.status).toBe(1);
+    expect(existsSync(out)).toBe(false);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("kiroia (main-host wrapper)", () => {
+  test("the wrapper exists and is executable", () => {
+    expect(readFileSync(KIROIA_SH, "utf8").startsWith("#!/bin/sh")).toBe(true);
+    expect(statSync(KIROIA_SH).mode & 0o111).not.toBe(0);
+  });
+
+  test("WHEN started directly or through a symlink THEN the stub gets --agent and its exit code passes through", () => {
+    const { dir, env, agentsDir } = setup();
+    const stub = join(dir, "stub-kiro");
+    const out = join(dir, "stub-out.txt");
+    writeFileSync(stub, '#!/bin/sh\nprintf "%s\\n" "$@" > "$STUB_OUT"\nexit 7\n');
+    chmodSync(stub, 0o755);
+    const link = join(dir, "kiroia-link");
+    symlinkSync(KIROIA_SH, link);
+    for (const launcher of [KIROIA_SH, link]) {
+      const result = spawnSync(launcher, ["--resume"], {
+        env: { ...process.env, ...env, KIROIA_BIN: stub, STUB_OUT: out } as NodeJS.ProcessEnv,
+        encoding: "utf8",
+      });
+      expect(result.status).toBe(7);
+      expect(readFileSync(out, "utf8").split("\n").filter(Boolean)).toEqual(["--agent", "anima-lena", "--resume"]);
+      expect(JSON.parse(readFileSync(join(agentsDir, "anima-lena.json"), "utf8")).prompt).toContain("Line two");
+    }
+  });
+
+  test("WHEN AGENT_NAME is unset THEN it exits 1 and the stub does not run", () => {
+    const { dir, env } = setup();
+    const stub = join(dir, "stub-kiro");
+    const out = join(dir, "ran.txt");
+    writeFileSync(stub, '#!/bin/sh\necho ran > "$STUB_OUT"\n');
+    chmodSync(stub, 0o755);
+    const result = spawnSync(KIROIA_SH, [], {
       env: { ...process.env, ...env, AGENT_NAME: "", KIROIA_BIN: stub, STUB_OUT: out } as NodeJS.ProcessEnv,
       encoding: "utf8",
     });
