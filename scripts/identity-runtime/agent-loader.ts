@@ -158,9 +158,17 @@ const LAUNCHER_MAP: Record<string, Record<string, string>> = {
   },
 };
 
+/**
+ * LAUNCHER_MAP knows two families: Windows and everything else. `process.platform` reports
+ * `linux`/`darwin` on POSIX hosts, so callers normalise through here before looking up the map.
+ */
+export function normalizePlatform(platform: string): string {
+  return platform === "win32" ? "win32" : "posix";
+}
+
 export function resolveLauncher(harness: string, platform: string, launchDir: string, binDir: string): string {
-  const map = LAUNCHER_MAP[platform];
-  if (!map) throw new LoaderError(EXIT_USAGE, `agent-loader: unsupported platform '${platform}'`);
+  const family = normalizePlatform(platform);
+  const map = LAUNCHER_MAP[family]!;
   const template = map[harness];
   if (!template) {
     throw new LoaderError(
@@ -169,7 +177,7 @@ export function resolveLauncher(harness: string, platform: string, launchDir: st
     );
   }
   const resolved = template.replaceAll("{launchDir}", launchDir).replaceAll("{binDir}", binDir);
-  return platform === "win32" ? pathWin32.normalize(resolved) : pathPosix.resolve(resolved);
+  return family === "win32" ? pathWin32.normalize(resolved) : pathPosix.resolve(resolved);
 }
 
 function sidecarCommand(sidecarPath: string, agent: string, harness: string, parentPid: string, cwd: string): string[] {
@@ -192,7 +200,7 @@ async function startSidecar(options: {
 }): Promise<ReturnType<typeof Bun.spawn> | null> {
   const { sidecarPath, agent, harness, cwd, env } = options;
   if (!existsSync(sidecarPath)) return null;
-  const child = Bun.spawn(sidecarCommand(sidecarPath, agent, harness, String(Bun.pid()), cwd), {
+  const child = Bun.spawn(sidecarCommand(sidecarPath, agent, harness, String(process.pid), cwd), {
     cwd,
     env: { ...process.env, ...env },
     stdout: "ignore",
@@ -253,10 +261,13 @@ export async function launchIdentity(options: LaunchOptions): Promise<number> {
       argv = [launcher, ...hostArgs];
   }
 
-  // 4. Start the Mesh sidecar best-effort (fail open).
-  let sidecar: ReturnType<typeof Bun.spawn> | null = null;
+  // 4. Start the Mesh sidecar best-effort (fail open): a sidecar problem must never block the launch.
   if (sidecarPath && process.env.AGENT_LOADER_MESH !== "0") {
-    sidecar = await startSidecar({ sidecarPath, agent, harness, cwd, env: sidecarEnv });
+    try {
+      await startSidecar({ sidecarPath, agent, harness, cwd, env: sidecarEnv });
+    } catch {
+      // Ignored on purpose; the harness launch goes ahead without Mesh registration.
+    }
   }
 
   // 5. Spawn the launcher with inherited stdio and wait for it.
