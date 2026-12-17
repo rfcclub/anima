@@ -130,16 +130,17 @@ describe.skipIf(process.platform !== "win32")("agyia.cmd / agyia.ps1 (runs on Wi
       stubPath = join(stubDir, "stub-agy.cmd");
       const cmdStub = [
         "@echo off",
-        "setlocal enabledelayedexpansion",
-        'type nul > "%~dp0args.txt"',
+        "setlocal",
+        'set "OUT=%~dp0"',
+        'type nul > "%OUT%args.txt"',
         ":loop",
         'if "%~1"=="" if "%1"=="" goto :done',
-        'echo ARG:[%~1]>> "%~dp0args.txt"',
+        'echo ARG:[%~1]>> "%OUT%args.txt"',
         "shift",
         "goto :loop",
         ":done",
-        'cd > "%~dp0cwd.txt"',
-        'set > "%~dp0env.txt"',
+        'cd > "%OUT%cwd.txt"',
+        'set > "%OUT%env.txt"',
         "exit /b 9",
       ].join("\r\n") + "\r\n";
       writeFileSync(stubPath, cmdStub, "utf8");
