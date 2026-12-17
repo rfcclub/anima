@@ -71,6 +71,21 @@ describe("codexia.cmd and codexia.ps1 (static, any platform)", () => {
     expect((ps1Text.match(/Fail "/g) ?? []).length).toBeGreaterThanOrEqual(3);
   });
 
+  test("a .cmd/.bat shim gets the identity out of band, never on the cmd.exe command line", () => {
+    // cmd.exe ends a command at the first LF, expands %VAR%, treats ^ & | < > specially and
+    // caps the line at 8191 chars, so the multi-line identity cannot ride on that line.
+    expect(ps1Text).toContain("Get-CodexHome");
+    expect(ps1Text).toContain("Write-CodexProfile");
+    expect(ps1Text).toContain("Assert-NoProfileOverride");
+    expect(ps1Text).toContain('$childArgs = @(\'-p\', $profileName)');
+    // The .cmd branch is the one that writes the profile and selects it by name.
+    const cmdBranch = ps1Text.slice(ps1Text.indexOf("if ($ext -eq '.cmd' -or $ext -eq '.bat') {"));
+    expect(cmdBranch).toContain("Write-CodexProfile");
+    expect(cmdBranch).toContain('$childArgs = @(\'-p\', $profileName)');
+    // The direct .exe/.ps1 branch keeps the original -c transport.
+    expect(ps1Text).toContain('$childArgs = @(\'-c\', "developer_instructions =');
+  });
+
   test("neither file contains keys, tokens, URLs, user paths, or a hard-coded binary path", () => {
     for (const text of [cmdText, ps1Text]) {
       expect(text).not.toMatch(/(sk-|ghp_|github_pat_|xpl_|tp-|cb_)[A-Za-z0-9]/);
@@ -161,5 +176,76 @@ describe.skipIf(process.platform !== "win32")("codexia.cmd (runs on Windows with
       expect(result.stderr.trim().length).toBeGreaterThan(0);
       expect(existsSync(out)).toBe(false);
     }
+  });
+
+  /**
+   * Runs the launcher with a real .cmd shim as CODEXIA_BIN. The shim records each argument on its
+   * own line, because a batch file can only receive single-line arguments. CODEX_HOME is redirected
+   * so the identity profile is written next to the stub output instead of the user's own .codex.
+   */
+  function runWithCmdShim(
+    env: Record<string, string | undefined>,
+    args: string[],
+    identityText: string,
+  ) {
+    const dir = temp();
+    const identity = join(dir, "CORE_IDENTITY.md");
+    writeFileSync(identity, identityText);
+    const out = join(dir, "stub-out.txt");
+    const stub = join(dir, "stub-codex.cmd");
+    writeFileSync(
+      stub,
+      [
+        "@echo off",
+        ":next",
+        'if "%~1"=="" goto :done',
+        '>>"%STUB_OUT%" echo(%~1',
+        "shift",
+        "goto :next",
+        ":done",
+        "exit /b 7",
+      ].join("\r\n") + "\r\n",
+    );
+    const base: Record<string, string | undefined> = {
+      ...process.env,
+      CODEXIA_BIN: stub,
+      CODEX_HOME: dir,
+      STUB_OUT: out,
+      AGENT_NAME: undefined,
+      AGENT_IDENTITY_FILE: undefined,
+    };
+    const result = spawnSync("cmd.exe", ["/d", "/c", CODEXIA_CMD, identity, ...args], {
+      env: { ...base, AGENT_NAME: "lena", AGENT_IDENTITY_FILE: identity, ...env } as NodeJS.ProcessEnv,
+      encoding: "utf8",
+    });
+    const seen = existsSync(out) ? readFileSync(out, "utf8").split(/\r?\n/).filter(Boolean) : undefined;
+    const profile = join(dir, "codexia-lena.config.toml");
+    const profileText = existsSync(profile) ? readFileSync(profile, "utf8") : undefined;
+    return { result, seen, out, profileText };
+  }
+
+  test("a .cmd shim gets a multi-line identity with cmd metacharacters through the profile, not the command line", () => {
+    const identityText = "# identity of lena\n100% & ^ | <tag> \"quoted\"\nline three\n";
+    const { result, seen, profileText } = runWithCmdShim({}, ["--model", "gpt", "exec", "hi there"], identityText);
+    expect(result.status).toBe(7);
+    // Only the profile selector and host arguments travel through cmd.exe; the identity does not.
+    expect(seen).toEqual(["-p", "codexia-lena", "--model", "gpt", "exec", "hi there"]);
+    expect(profileText).toBe("developer_instructions = '''" + identityText + "'''\n");
+  });
+
+  test("a .cmd shim can carry an identity longer than cmd.exe's 8191-character line limit", () => {
+    const identityText = "x".repeat(20_000) + "\nsecond line\n";
+    const { result, seen, profileText } = runWithCmdShim({}, [], identityText);
+    expect(result.status).toBe(7);
+    expect(seen).toEqual(["-p", "codexia-lena"]);
+    expect(profileText).toContain("x".repeat(20_000));
+  });
+
+  test("a host argument that selects another profile fails closed before a .cmd shim starts", () => {
+    const identityText = "# identity\n";
+    const { result, out } = runWithCmdShim({}, ["--profile", "other"], identityText);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("already select a profile");
+    expect(existsSync(out)).toBe(false);
   });
 });

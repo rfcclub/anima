@@ -55,6 +55,66 @@ function Format-CmdArg([string]$Value) {
     return Format-WinArg $Value
 }
 
+# Resolve the directory Codex reads its profile layers from. CODEX_HOME wins, then the
+# platform user profile, exactly as Codex itself resolves it.
+function Get-CodexHome() {
+    $configured = [Environment]::GetEnvironmentVariable('CODEX_HOME')
+    if (-not [string]::IsNullOrWhiteSpace($configured)) {
+        return $configured
+    }
+    $homeDir = [Environment]::GetEnvironmentVariable('USERPROFILE')
+    if ([string]::IsNullOrWhiteSpace($homeDir)) {
+        $homeDir = [Environment]::GetEnvironmentVariable('HOME')
+    }
+    if ([string]::IsNullOrWhiteSpace($homeDir)) {
+        $homeDir = [Environment]::GetFolderPath('UserProfile')
+    }
+    if ([string]::IsNullOrWhiteSpace($homeDir)) {
+        Fail 'cannot locate a home directory for the Codex profile (set CODEX_HOME)'
+    }
+    return (Join-Path $homeDir '.codex')
+}
+
+# Write the profile next to its final name and rename it into place, then read it back. Codex
+# starts normally with no identity when the selected profile is missing, so a write that landed
+# anywhere else would start the harness identity-less and silently. The read-back is the only
+# place this launcher can catch that.
+function Write-CodexProfile([string]$Path, [string]$Content) {
+    $directory = [System.IO.Path]::GetDirectoryName($Path)
+    $tempPath = Join-Path $directory ('.' + [System.IO.Path]::GetFileName($Path) + ".$PID." + [Guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [void][System.IO.Directory]::CreateDirectory($directory)
+        [System.IO.File]::WriteAllText($tempPath, $Content, $utf8NoBom)
+        Move-Item -LiteralPath $tempPath -Destination $Path -Force
+    } catch {
+        if (Test-Path -LiteralPath $tempPath) {
+            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        }
+        Fail "failed to write Codex profile: $Path"
+    }
+    try {
+        $readBack = [System.IO.File]::ReadAllText($Path, $utf8NoBom)
+    } catch {
+        Fail "failed to read back Codex profile: $Path"
+    }
+    if (-not [string]::Equals($readBack, $Content, [System.StringComparison]::Ordinal)) {
+        Fail "Codex profile read-back mismatch: $Path"
+    }
+}
+
+# A host argument selecting its own profile would replace the identity profile, and Codex rejects
+# a repeated -p. Refuse rather than silently starting with the wrong identity.
+function Assert-NoProfileOverride([string[]]$Arguments) {
+    foreach ($argument in $Arguments) {
+        if ($argument -eq '--') {
+            break
+        }
+        if ($argument -eq '-p' -or $argument -eq '--profile' -or $argument.StartsWith('--profile=')) {
+            Fail "arguments already select a profile ($argument); the identity profile cannot also apply"
+        }
+    }
+}
+
 # Capture all arguments verbatim without PowerShell parameter binding.
 $hostArgs = @($args)
 
@@ -125,11 +185,24 @@ if (-not [string]::IsNullOrWhiteSpace($codexBinOverride)) {
 }
 
 # 5. Start codex with the identity as developer context, passing the remaining arguments through.
-$childArgs = @('-c', "developer_instructions = '''$identityText'''") + $codexArgs
+# A .cmd/.bat shim is started through cmd.exe, which ends the command line at the first LF, expands
+# %VAR%, treats ^, &, |, < and > specially, and caps the line at 8191 characters. The identity is
+# multi-line, several KB, and may contain any of those, so it must never be placed on that line.
+# Instead the cmd branch writes Codex's own profile layer and only the profile name travels on argv.
+# A direct .exe or a .ps1 is started without cmd.exe, so it keeps the original -c transport.
+$ext = [System.IO.Path]::GetExtension($codexBin).ToLowerInvariant()
+if ($ext -eq '.cmd' -or $ext -eq '.bat') {
+    Assert-NoProfileOverride $codexArgs
+    $profileName = "codexia-$agentName"
+    $profilePath = Join-Path (Get-CodexHome) "$profileName.config.toml"
+    Write-CodexProfile $profilePath "developer_instructions = '''$identityText'''`n"
+    $childArgs = @('-p', $profileName) + $codexArgs
+} else {
+    $childArgs = @('-c', "developer_instructions = '''$identityText'''") + $codexArgs
+}
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.UseShellExecute = $false
-$ext = [System.IO.Path]::GetExtension($codexBin).ToLowerInvariant()
 if ($ext -eq '.cmd' -or $ext -eq '.bat') {
     $comspec = [Environment]::GetEnvironmentVariable('ComSpec')
     if ([string]::IsNullOrWhiteSpace($comspec)) {
