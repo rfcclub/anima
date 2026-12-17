@@ -22,6 +22,15 @@ function temp(prefix = "launcher-win32-reasonix-"): string {
 describe("reasonix-patched.cmd (static, any platform)", () => {
   const text = readFileSync(REASONIX_CMD, "utf8");
 
+  test("every goto target is a label that exists, and every label is reached", () => {
+    const lines = text.split(/\r?\n/);
+    const labels = new Set(lines.filter((l) => /^:[A-Za-z]/.test(l)).map((l) => l.trim().slice(1).toLowerCase()));
+    const targets = [...text.matchAll(/goto :([A-Za-z]+)/gi)].map((m) => m[1]!.toLowerCase());
+    expect(targets.length).toBeGreaterThan(0);
+    for (const target of targets) expect(labels.has(target)).toBe(true);
+    for (const label of labels) expect(targets).toContain(label);
+  });
+
   test("it exists and the loader finds it without a PATH hit", () => {
     expect(existsSync(REASONIX_CMD)).toBe(true);
 
@@ -135,8 +144,12 @@ describe.skipIf(process.platform !== "win32")("reasonix-patched.cmd (runs on Win
       AGENT_IDENTITY_FILE: undefined,
       REASONIX_APPENDIX_FILE: undefined,
     };
+    // Remove undefined entries outright so a variable is really unset, whatever the runtime does with undefined.
+    const childEnv = Object.fromEntries(
+      Object.entries({ ...base, ...env }).filter(([, value]) => value !== undefined),
+    ) as NodeJS.ProcessEnv;
     const result = spawnSync("cmd.exe", ["/d", "/c", REASONIX_CMD, ...args], {
-      env: { ...base, ...env } as NodeJS.ProcessEnv,
+      env: childEnv,
       encoding: "utf8",
     });
     return { result, out, dir };
@@ -162,6 +175,17 @@ describe.skipIf(process.platform !== "win32")("reasonix-patched.cmd (runs on Win
     const { result, out } = run({ AGENT_IDENTITY_FILE: identity });
     expect(result.status).toBe(1);
     expect(existsSync(out)).toBe(false);
+  });
+
+  test("WHEN AGENT_NAME is not a safe name THEN it exits 1 and the harness is not started", () => {
+    const dir = temp();
+    const identity = join(dir, "CORE_IDENTITY.md");
+    writeFileSync(identity, "# identity\n");
+    for (const name of ["a&calc", "-lead", "has space", "x|y"]) {
+      const { result, out } = run({ AGENT_NAME: name, AGENT_IDENTITY_FILE: identity });
+      expect(result.status).toBe(1);
+      expect(existsSync(out)).toBe(false);
+    }
   });
 
   test("WHEN the identity file is missing or empty THEN it exits 1 and the harness is not started", () => {
