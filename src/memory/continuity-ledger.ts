@@ -186,6 +186,15 @@ function toRecord(row: RecordRow): ContinuityRecord {
   };
 }
 
+/** scopedRecord is like toRecord, but omits supersededBy when the successor is not readable by the same query. */
+function scopedRecord(row: RecordRow, query: ContinuityReadQuery, recordByKey: (key: string, q: ContinuityReadQuery) => ContinuityRecord | undefined): ContinuityRecord {
+  const record = toRecord(row);
+  if (row.superseded_by && !recordByKey(row.superseded_by, query)) {
+    return { ...record, supersededBy: undefined };
+  }
+  return record;
+}
+
 function toDelivery(row: DeliveryRow): DeliveryState {
   return {
     documentId: row.document_id,
@@ -414,7 +423,7 @@ export class ContinuityLedger {
     const row = this.db
       .query(`SELECT ${COLUMNS} FROM continuity_records WHERE record_key = ? AND ${this.scopePredicate(query)}`)
       .get(recordKey, ...this.scopeParams(query)) as RecordRow | undefined;
-    return row ? toRecord(row) : undefined;
+    return row ? scopedRecord(row, query, (k, q) => this.rawRecordByKey(k)) : undefined;
   }
 
   /** Internal read for transaction bodies and tests: no access decision is made here. */
@@ -465,13 +474,14 @@ export class ContinuityLedger {
    */
   records(query: ContinuityReadQuery): ContinuityRecord[] {
     if (query.visibility.length === 0) return [];
-    return (this.db
+    const rows = this.db
       .query(
         `SELECT ${COLUMNS} FROM continuity_records
          WHERE ${this.scopePredicate(query)}
          ORDER BY ingested_at, record_key`,
       )
-      .all(...this.scopeParams(query)) as RecordRow[]).map(toRecord);
+      .all(...this.scopeParams(query)) as RecordRow[];
+    return rows.map((row) => scopedRecord(row, query, this.recordByKey.bind(this)));
   }
 
   /**
@@ -580,14 +590,14 @@ export class ContinuityLedger {
     );
     if (live.length === 0) return [];
     const newest = Math.max(...live.map((row) => Date.parse(row.event_time)));
-    return live.filter((row) => Date.parse(row.event_time) === newest).map(toRecord);
+    return live.filter((row) => Date.parse(row.event_time) === newest).map((row) => scopedRecord(row, options, (key, q) => this.recordByKey(key, q)));
   }
 
   /** Every record ever stored for a subject, including superseded and expired ones. */
   history(subject: string, options: SubjectQuery): ContinuityRecord[] {
     return this.subjectRows(subject, options)
       .sort((a, b) => Date.parse(a.event_time) - Date.parse(b.event_time))
-      .map(toRecord);
+      .map((row) => scopedRecord(row, options, (key, q) => this.recordByKey(key, q)));
   }
 
   /**
