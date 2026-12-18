@@ -126,7 +126,7 @@ describe("scanWorkOrders (#917)", () => {
     expect(second.skippedDuplicates).toBeGreaterThanOrEqual(2);
   });
 
-  test("blocks the pull request instead of creating a second order when the first order finished and the review still asks for changes", async () => {
+  test("waits for a re-review, without a second order or a flag, when the first order finished and nothing new was written", async () => {
     gh.prs.set("org/anima", [
       { repo: "org/anima", number: 205, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false },
     ]);
@@ -172,9 +172,9 @@ describe("scanWorkOrders (#917)", () => {
       knownAgents: new Set(["finn"]),
       actorToAgent: { "finn-bot": "finn" },
     });
-    // The finished order did not fix the pull request: flag it for a person, create no second order.
+    // The feedback has no timestamp, so it counts as old: the pull request waits for its re-review.
     expect(round2.created).toHaveLength(0);
-    expect(round2.blocked.map((b) => ({ pr: b.prNumber, head: b.headSha }))).toEqual([{ pr: 205, head: HEAD2 }]);
+    expect(round2.blocked).toEqual([]);
   });
 
   test("drops orders when issue closed, PR closed, or assignee removed; leaves orders untouched on read error", async () => {

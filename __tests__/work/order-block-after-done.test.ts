@@ -11,9 +11,9 @@ import {
   type PrFeedbackSummary,
 } from "../../src/work/order-scanner";
 
-// An order is a working prompt for one agent. When the agent finished it (pushed a new head) and the pull request is
-// still being asked to change on that new head, the attempt failed: the lane flags the pull request and blocks it
-// for a person. It does not hand the pull request to another order with a fresh allowance.
+// An order is a working prompt for one agent. When the agent finished it (pushed a new head) and the reviewer has not yet
+// written anything new on that head, the pull request waits for its re-review: no second order and no flag for a person.
+// Once the reviewer writes again it earns the next round (see order-reassign.test.ts for the cap and the handover).
 
 const OLD = "a".repeat(40);
 const NEW = "b".repeat(40);
@@ -60,13 +60,13 @@ afterEach(() => {
 });
 
 describe("a finished order that did not fix the pull request", () => {
-  test("a still-failing new head gets no second order and is reported as blocked", async () => {
+  test("a new head with no new feedback gets no second order and is not flagged", async () => {
     await finishFirstOrder(5);
     gh.prs = [pr(5, NEW)];
     gh.feedback.set(5, fb(NEW)); // the reviewer asks again on the new head
     const res = await scan();
     expect(res.created).toEqual([]);
-    expect(res.blocked.map((b) => ({ repo: b.repo, pr: b.prNumber }))).toEqual([{ repo: "org/anima", pr: 5 }]);
+    expect(res.blocked).toEqual([]);
     expect(queue.list({ state: ["open", "claimed"] })).toEqual([]);
   });
 
@@ -79,13 +79,13 @@ describe("a finished order that did not fix the pull request", () => {
     expect(res.blocked).toEqual([]);
   });
 
-  test("another pull request is unaffected by a blocked one", async () => {
+  test("another pull request is unaffected by one that is waiting", async () => {
     await finishFirstOrder(7);
     gh.prs = [pr(7, NEW), pr(8, OLD)];
     gh.feedback.set(7, fb(NEW));
     gh.feedback.set(8, fb(OLD));
     const res = await scan();
     expect(res.created.map((o) => o.prNumber)).toEqual([8]);
-    expect(res.blocked.map((b) => b.prNumber)).toEqual([7]);
+    expect(res.blocked).toEqual([]);
   });
 });
