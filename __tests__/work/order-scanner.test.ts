@@ -599,4 +599,31 @@ describe("scanWorkOrders (#917)", () => {
       order: expect.objectContaining({ orderId: samusOrder.orderId }),
     });
   });
+
+  test("replaces a finished general slot when a COMMENTED review counted, and excludes that reviewer (#935)", async () => {
+    gh.prs.set("org/anima", [
+      { repo: "org/anima", number: 603, headSha: HEAD2, authorLogin: "finn-bot", state: "open", merged: false, labels: [] },
+    ]);
+    gh.feedback.set("org/anima#603", { headSha: HEAD2, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+    gh.reviews.set("org/anima#603", [
+      { id: 1, state: "COMMENTED", commitId: HEAD2, authorLogin: "carin-bot", authorType: "Bot", url: "", submittedAt: "2026-12-18T00:00:00Z", body: "note" },
+    ]);
+    const deps = {
+      queue,
+      github: gh,
+      repos: ["org/anima"],
+      knownAgents: new Set(["finn"]),
+      actorToAgent: { "finn-bot": "finn", "carin-bot": "carin", "samus-bot": "samus" },
+      reviewers: [
+        { agent: "carin", login: "carin-bot" },
+        { agent: "samus", login: "samus-bot" },
+      ],
+      requiredReviews: 2,
+    } as never;
+    await scanWorkOrders(deps);
+    const open = queue.list({ kind: "review", state: "open" }).filter((o) => o.prNumber === 603);
+    expect(open).toHaveLength(1);
+    expect(open[0]!.assignee).toBeNull();
+    expect(open[0]!.excludedAgents).toContain("carin");
+  });
 });
