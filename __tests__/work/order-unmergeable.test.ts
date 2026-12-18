@@ -87,6 +87,9 @@ describe("orders for a pull request that cannot merge", () => {
       if (args[0] === "api" && args[1] === "graphql") {
         return JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } } });
       }
+      if (args[0] === "pr" && args[1] === "view") {
+        return JSON.stringify({ statusCheckRollup: [] });
+      }
       throw new Error("unexpected gh args: " + args.join(" "));
     }).readPrFeedback("org/anima", 9);
     const conflicting = await run(false);

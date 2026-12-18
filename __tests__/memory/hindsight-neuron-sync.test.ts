@@ -187,6 +187,9 @@ describe("AnimaEntityStore sync helpers", () => {
     expect(store.sourceIndex("hindsight:").get("hindsight:h9")).toBe(id);
     const n = store.getNeuron(id);
     expect(n?.type).toBe("hindsight-sync");
+    // Both columns are bound separately: type must never receive scope.
+    const [entry] = await store.bootstrap();
+    expect(entry?.scope).toBe("cleo");
     store.close();
   });
 

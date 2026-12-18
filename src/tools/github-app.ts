@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { ToolPolicy } from "../config/types";
 import registry from "../../data/github-apps.json";
 import { canonicalize, isPathInside } from "./policy-enforcer";
+import { deniedGithubAction } from "./github-actions";
 import { reviewBudgets, type RefusalReason, type ReviewBudgets } from "./review-budget";
 import { parseReviewHead, REVIEW_HEAD_ENV } from "./review-head";
 
@@ -128,7 +129,7 @@ function signAppJwt(appId: number, pem: string, nowMs: number): string {
   return `${payload}.${b64url(signature)}`;
 }
 
-type AuditReason = RefusalReason | "duplicate" | "unverifiable";
+type AuditReason = RefusalReason | "duplicate" | "unverifiable" | "action-not-allowed";
 
 /** A refusal or API error. `message` is safe to show to the agent; `reason` is written to the audit line. */
 class ToolError extends Error {
@@ -211,6 +212,15 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
     const app = ctx.agentName ? APPS[ctx.agentName] : undefined;
     if (!app) throw new ToolError("Error: unknown agent identity");
     if (!ctx.policy?.allowedTools?.includes(TOOL)) throw new ToolError(`Error: ${TOOL} not in allowedTools for this agent`);
+    // The session profile's action allowlist (#280): a denied action fails closed here, in the tool, so a hostile
+    // diff or description cannot steer a review turn into a write the prompt merely discourages.
+    if (deniedGithubAction(ctx.policy, action)) {
+      const allowed = ctx.policy?.allowedGithubActions ?? [];
+      throw new ToolError(
+        `Error: action "${action}" is not allowed in this session (allowed: ${allowed.length > 0 ? allowed.join(", ") : "none"}).`,
+        "action-not-allowed",
+      );
+    }
     if (!repo) throw new ToolError("Error: repo not allowed (rfcclub/<name> only)");
     if (args.force || args.force_with_lease) throw new ToolError("Error: force not allowed");
     if (args.url !== undefined) {
