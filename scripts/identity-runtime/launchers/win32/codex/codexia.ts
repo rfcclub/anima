@@ -243,17 +243,6 @@ const NPM_SHIMS = ["codex.cmd", "codex.ps1"] as const;
 /** The vendor packages name one triple each; probe every triple directory that exists. */
 const VENDOR_TRIPLES = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] as const;
 
-/**
- * Finds the codex binary.
- *
- * `CODEXIA_BIN` wins and is trusted as given: the operator states which binary to run.
- *
- * Otherwise only a **native** `.exe` is acceptable. A `.cmd`/`.bat`/`.ps1` shim is never
- * returned, because spawning one puts the whole command line back through cmd.exe (8191
- * characters, plus its own quote and `%` re-parsing) — exactly the transport this launcher
- * exists to avoid. On the Windows host `codex` on PATH *is* such a shim, so the search also
- * looks for the vendored PE next to it before failing closed.
- */
 /** Splits Windows `PATH` on `;` outside double quotes and removes wrapping quotes. */
 export function splitWindowsPath(pathEnv: string): string[] {
   const dirs: string[] = [];
@@ -275,6 +264,17 @@ export function splitWindowsPath(pathEnv: string): string[] {
   return dirs;
 }
 
+/**
+ * Finds the codex binary.
+ *
+ * `CODEXIA_BIN` wins and is trusted as given: the operator states which binary to run.
+ *
+ * Otherwise only a **native** `.exe` is acceptable. A `.cmd`/`.bat`/`.ps1` shim is never
+ * returned, because spawning one puts the whole command line back through cmd.exe (8191
+ * characters, plus its own quote and `%` re-parsing) — exactly the transport this launcher
+ * exists to avoid. On the Windows host `codex` on PATH *is* such a shim, so the search also
+ * looks for the vendored PE next to it before failing closed.
+ */
 export function resolveCodexBinary(
   env: Record<string, string | undefined>,
   pathEnv: string,
