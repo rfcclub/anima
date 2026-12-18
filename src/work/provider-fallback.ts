@@ -16,7 +16,17 @@ const FALLBACK_CODES = new Set(["RATE_LIMITED", "QUOTA_EXHAUSTED", "SERVER_ERROR
  */
 export function providerErrorText(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error);
-  return redactSecrets(text.replace(/\s+/g, " ").replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")).slice(0, 300);
+  return redactSecrets(redactEndpoints(text.replace(/\s+/g, " "))).slice(0, 300);
+}
+
+/** Replaces URLs, IP literals, host:port tokens and the host named by a network error code or host= field. */
+function redactEndpoints(text: string): string {
+  return text
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")
+    .replace(/\[[0-9a-f:.]*:[0-9a-f:.]*\](?::\d{1,5})?/gi, "<host>")
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?![\w.])/g, "<host>")
+    .replace(/\b(ENOTFOUND|EAI_AGAIN|getaddrinfo\s+\w+|host(?:name)?\s*[=:])\s*[^\s,;)"']+/gi, "$1 <host>")
+    .replace(/\b(?:[a-z0-9-]+\.)*[a-z0-9-]+:\d{2,5}\b/gi, "<host>");
 }
 
 export interface FallbackTarget {

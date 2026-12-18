@@ -207,6 +207,22 @@ describe("providerErrorText", () => {
     expect(text).not.toContain("a1B2c3D4");
   });
 
+  test("replaces bare addresses and host names", () => {
+    const cases = [
+      "connect ECONNREFUSED 192.0.2.10:8080",
+      "getaddrinfo ENOTFOUND gateway.internal.example",
+      "host=192.0.2.10:8080 refused",
+      "connect ECONNREFUSED [2001:db8::1]:443",
+      "dial gateway.internal.example:8443 failed",
+    ];
+    for (const m of cases) {
+      const text = providerErrorText(new Error(m));
+      expect(text).not.toMatch(/192\.0\.2|internal\.example|2001:db8/);
+    }
+    expect(providerErrorText(new Error("connect ECONNREFUSED 192.0.2.10:8080"))).toContain("ECONNREFUSED");
+    expect(providerErrorText(new Error("429 too many requests"))).toBe("429 too many requests");
+  });
+
   test("is one bounded line", () => {
     const text = providerErrorText(new Error("upstream failed\n" + "x".repeat(2000)));
 
