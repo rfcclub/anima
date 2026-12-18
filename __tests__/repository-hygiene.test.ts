@@ -237,7 +237,13 @@ test("RH-12: the packed staging payloads install together with no registry conta
     }
     const consumer = join(scratch, "consumer");
     mkdirSync(consumer, { recursive: true });
-    writeFileSync(join(consumer, "package.json"), JSON.stringify({ name: "consumer", private: true }));
+    writeFileSync(join(consumer, "package.json"), JSON.stringify({
+      name: "consumer",
+      private: true,
+      // Bun 1.4.4 refuses the adapter's dangling `file:../context-engine`
+      // specifier unless the consumer maps it to the sibling tarball.
+      overrides: { "@anima/context-engine": tarballs[0] },
+    }));
     const added = Bun.spawnSync(["bun", "add", ...tarballs], {
       cwd: consumer,
       env: { ...process.env, BUN_INSTALL_CACHE_DIR: join(scratch, ".cache") },

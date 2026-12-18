@@ -52,6 +52,8 @@ matching `.bun-version`) and npm credentials for the `@anima` scope
 
 The adapter's sibling dependency is `file:../context-engine`, so the two
 staging folders travel together: `install.sh` copies both, and installing the
-two packed tarballs side by side resolves the dependency without a registry
-(RH-12 in `__tests__/repository-hygiene.test.ts` packs and installs both to
+two packed tarballs side by side resolves the dependency without a registry,
+provided the consumer's `package.json` carries
+`overrides: { "@anima/context-engine": "<context-engine tarball path>" }`
+(Bun 1.4.4 refuses the dangling `file:` specifier without it) (RH-12 in `__tests__/repository-hygiene.test.ts` packs and installs both to
 keep that true).
