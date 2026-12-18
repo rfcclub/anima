@@ -233,6 +233,7 @@ describe("providerErrorText", () => {
     expect(providerErrorText(new Error("connect ECONNREFUSED 192.0.2.10:8080"))).toContain("ECONNREFUSED");
     expect(providerErrorText(new Error("429 too many requests"))).toBe("429 too many requests");
     expect(providerErrorText(new Error("server error at 12:30:45"))).toBe("server error at 12:30:45");
+    expect(providerErrorText(new Error("fetch failed: api.example.com"))).toBe("fetch failed: <host>");
   });
 
   test("is one bounded line", () => {
