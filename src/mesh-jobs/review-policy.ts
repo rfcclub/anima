@@ -8,6 +8,7 @@ import { realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { headlessReviewTools } from "../cartridge/headless-profile";
 import type { ToolPolicy } from "../config/types";
+import { applySessionProfile } from "../tools/github-actions";
 
 /** The read-only checkout of the reviewed head a review turn reads (#725): an absolute, existing directory, else
  *  nothing. The job consumer chooses it; anything else — a relative path, `..`, a backslash, a file — grants no
@@ -34,7 +35,7 @@ export function readReviewTree(value: string | boolean | undefined): string | un
  */
 export function reviewTurnPolicy(policy: ToolPolicy, reviewTree: string | undefined): ToolPolicy {
   const tools = headlessReviewTools(policy.allowedTools ?? []);
-  return {
+  return applySessionProfile({
     ...policy,
     // With a checkout, `bash` is withheld outright: a shell can reach the tree through any allowed root that contains
     // it (or a `cd`), and pattern checks are not a sandbox. Reads go through read/grep/glob (rfcclub/anima#729 review).
@@ -43,5 +44,5 @@ export function reviewTurnPolicy(policy: ToolPolicy, reviewTree: string | undefi
       readOnlyRoots: [...(policy.readOnlyRoots ?? []), reviewTree],
       enforce: "block" as const,
     } : {}),
-  };
+  }, "review");
 }

@@ -41,6 +41,8 @@ export interface DefaultTenantDefinitionsOptions {
    * Their identity is compiled from their substrate map by ANIMA, memory stays in ANIMA.
    */
   agentIds?: readonly string[];
+  /** ANIMA's `ANIMA_API_TOKEN`, when the core listener requires one for continuity. */
+  animaApiToken?: string;
   /** Platform reported for those agents in the mesh. */
   agentPlatform?: string;
   /**
@@ -64,7 +66,7 @@ export function createDefaultTenantDefinitions(
     [
       "eli",
       {
-        continuity: new HttpAnimaTenantContinuityClient(options.animaOrigin, "eli", fetcher),
+        continuity: new HttpAnimaTenantContinuityClient(options.animaOrigin, "eli", fetcher, options.animaApiToken),
         mesh: options.mesh,
         platform: options.eliPlatform,
       },
@@ -72,7 +74,7 @@ export function createDefaultTenantDefinitions(
     [
       "bruno",
       {
-        continuity: new HttpAnimaTenantContinuityClient(options.animaOrigin, "bruno", fetcher),
+        continuity: new HttpAnimaTenantContinuityClient(options.animaOrigin, "bruno", fetcher, options.animaApiToken),
         mesh: options.mesh,
         platform: options.brunoPlatform,
         recallPolicy: createDirectRecallPolicy({
@@ -92,7 +94,7 @@ export function createDefaultTenantDefinitions(
       .map((agentId): [string, TenantRuntimeTenant] => [
         agentId,
         {
-          continuity: new HttpAnimaTenantContinuityClient(options.animaOrigin, agentId, fetcher),
+          continuity: new HttpAnimaTenantContinuityClient(options.animaOrigin, agentId, fetcher, options.animaApiToken),
           mesh: options.mesh,
           platform: options.agentPlatform,
         },

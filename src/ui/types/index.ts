@@ -43,6 +43,8 @@ export interface UIServerDeps {
   meetingRoom?: MeetingRoom;
   /** Origin guard config (default: loopback origins of ANIMA_UI_PORT plus ANIMA_UI_ALLOWED_ORIGINS) */
   guard?: GuardConfig;
+  /** True when the server requires ANIMA_API_TOKEN: `/api/health` reports it so the SPA prompts for login. */
+  apiAuthRequired?: boolean;
 }
 
 export interface ModelOption {

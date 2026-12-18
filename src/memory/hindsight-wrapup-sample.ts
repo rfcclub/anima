@@ -378,4 +378,3 @@ export function formatRetentionDecision(input: RetentionDecisionInput): string {
     "  - The change is reversible: setting `retainSessions` back on restores transcript retention.",
   ].join("\n");
 }
-

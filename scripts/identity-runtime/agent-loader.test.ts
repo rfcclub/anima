@@ -266,9 +266,32 @@ test("parsePrepareArgs requires the prepare subcommand, --agent and --harness", 
   });
 });
 
+test("parsePrepareArgs fails closed on a missing or flag-shaped flag value", () => {
+  for (const argv of [
+    ["prepare", "--agent", "--harness", "claude"],
+    ["prepare", "--harness", "--agent", "lena"],
+    ["prepare", "--agent", "lena", "--harness", "--force"],
+    ["prepare", "--agent", "lena", "--harness"],
+    ["prepare", "--agent", "--harness"],
+  ]) {
+    let thrown: unknown;
+    try {
+      parsePrepareArgs(argv);
+    } catch (error) {
+      thrown = error;
+    }
+    expect({ argv, error: thrown }).toEqual({
+      argv,
+      error: expect.objectContaining({ code: EXIT_USAGE }),
+    });
+  }
+});
+
 async function runCli(args: string[], env: Record<string, string>) {
-  const proc = Bun.spawn(["bun", join(import.meta.dir, "agent-loader.ts"), ...args], {
-    env: { ...process.env, ...env },
+  // os.homedir() reads USERPROFILE on Windows; mirror HOME so CLI tests stay isolated.
+  const isolatedEnv = env.HOME ? { USERPROFILE: env.HOME, ...env } : env;
+  const proc = Bun.spawn([process.execPath, join(import.meta.dir, "agent-loader.ts"), ...args], {
+    env: { ...process.env, ...isolatedEnv },
     stdout: "pipe",
     stderr: "pipe",
   });
