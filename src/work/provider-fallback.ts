@@ -19,14 +19,15 @@ export function providerErrorText(error: unknown): string {
   return redactSecrets(redactEndpoints(text.replace(/\s+/g, " "))).slice(0, 300);
 }
 
-/** Replaces URLs, IP literals, host:port tokens and the host named by a network error code or host= field. */
+/** Replaces URLs, IP literals (bare IPv6 only in its "::" or full eight-group form, so clock times survive), host:port tokens and the host named by a network error code or host= field. */
 function redactEndpoints(text: string): string {
   return text
     .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")
+    .replace(/(?<![\w:.])[0-9a-f:]*:[0-9a-f:]*(?![\w:])/gi, (m) => (m.includes("::") || m.split(":").length === 8 ? "<host>" : m))
     .replace(/\[[0-9a-f:.]*:[0-9a-f:.]*\](?::\d{1,5})?/gi, "<host>")
     .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?![\w.])/g, "<host>")
     .replace(/\b(ENOTFOUND|EAI_AGAIN|getaddrinfo\s+\w+|host(?:name)?\s*[=:])\s*[^\s,;)"']+/gi, "$1 <host>")
-    .replace(/\b(?:[a-z0-9-]+\.)*[a-z0-9-]+:\d{2,5}\b/gi, "<host>");
+    .replace(/\b(?:(?:[a-z0-9-]+\.)+[a-z0-9-]+|localhost):\d{2,5}\b/gi, "<host>");
 }
 
 export interface FallbackTarget {

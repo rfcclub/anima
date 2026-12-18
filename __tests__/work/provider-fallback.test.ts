@@ -214,13 +214,18 @@ describe("providerErrorText", () => {
       "host=192.0.2.10:8080 refused",
       "connect ECONNREFUSED [2001:db8::1]:443",
       "dial gateway.internal.example:8443 failed",
+      "connect ECONNREFUSED 2001:db8::1",
+      "connect ETIMEDOUT 2001:db8::1:443",
+      "connect ECONNREFUSED ::1:8080",
+      "connect ECONNREFUSED 2001:db8:0:0:0:0:0:1",
     ];
     for (const m of cases) {
       const text = providerErrorText(new Error(m));
-      expect(text).not.toMatch(/192\.0\.2|internal\.example|2001:db8/);
+      expect(text).not.toMatch(/192\.0\.2|internal\.example|2001:db8|::1|8080/);
     }
     expect(providerErrorText(new Error("connect ECONNREFUSED 192.0.2.10:8080"))).toContain("ECONNREFUSED");
     expect(providerErrorText(new Error("429 too many requests"))).toBe("429 too many requests");
+    expect(providerErrorText(new Error("server error at 12:30:45"))).toBe("server error at 12:30:45");
   });
 
   test("is one bounded line", () => {
