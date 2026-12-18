@@ -210,6 +210,7 @@ if (site.startsWith("proxy-")) {
     LucidDream: class {
       async run(options: { provider: Provider }) { return options.provider.query(request); }
     },
+    reflectionConclusion: (text: string) => text,
   }));
   const { handleRequest } = await import("../../../src/server");
   const response = await handleRequest(new Request("http://127.0.0.1:3700/dream", {
