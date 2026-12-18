@@ -7,6 +7,7 @@ import { test, expect, describe, afterEach } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Database } from "bun:sqlite";
 import { WorkStore, resolveWorkDbPath } from "../../src/work/store";
 import { loadWorkConfig } from "../../src/work/config";
 
@@ -358,6 +359,35 @@ describe("fallback head recovery (rfcclub/anima#726)", () => {
   });
 });
 
+describe("outbox enqueue and retirement (rfcclub/anima#646)", () => {
+  const review = (s: WorkStore, workId: string, head: string) => s.enqueueOutbox({
+    key: `review:${workId}:12@${head}`, workId, purpose: "review",
+    payload: { repo: "rfcclub/anima", number: 12, head },
+  });
+
+  test("a head that comes back revives exactly the operation retired for it", () => {
+    const s = open();
+    const w = create(s).work;
+    const a = "a".repeat(40);
+    expect(review(s, w.workId, a)).toBe(true);
+    s.supersedeOutbox(`review:${w.workId}:12@${a}`);
+    expect(review(s, w.workId, a)).toBe(true);
+    expect(s.listOutbox(w.workId).map((e) => [e.key, e.status]))
+      .toEqual([[`review:${w.workId}:12@${a}`, "pending"]]);
+  });
+
+  test("a done or pending operation stays idempotent", () => {
+    const s = open();
+    const w = create(s).work;
+    const a = "a".repeat(40);
+    review(s, w.workId, a);
+    expect(review(s, w.workId, a)).toBe(false);
+    s.completeOutbox(`review:${w.workId}:12@${a}`);
+    expect(review(s, w.workId, a)).toBe(false);
+    expect(s.listOutbox(w.workId).map((e) => e.status)).toEqual(["done"]);
+  });
+});
+
 describe("database path", () => {
   test("ANIMA_WORK_DB wins", () => {
     expect(resolveWorkDbPath({ ANIMA_WORK_DB: "/x/y.db", NODE_ENV: "test" })).toBe("/x/y.db");
@@ -369,5 +399,311 @@ describe("database path", () => {
 
   test("otherwise it is work.db under the ANIMA home", () => {
     expect(resolveWorkDbPath({ HOME: "/home/user" })).toBe("/home/user/.anima/work.db");
+  });
+});
+
+describe("review claims (rfcclub/anima#823)", () => {
+  const HEAD = "a".repeat(40);
+  /** Reserves a claim, admitting it unconditionally (the decision itself is tested in review-limits.test.ts). */
+  const claim = (s: WorkStore, over: Partial<{ claimId: string; reviewerMeshId: string; repo: string; number: number; head: string }> = {}) =>
+    s.reserveReviewClaim({
+      claimId: "c1", reviewerMeshId: "cleo@anima", repo: "rfcclub/anima", number: 7, head: HEAD, ...over,
+      admit: () => true,
+    });
+  /** The claim was written by this call: the only outcome that means a review may run under a fresh row. */
+  const reserved = (s: WorkStore, over: Parameters<typeof claim>[1] = {}) => claim(s, over).kind === "reserved";
+
+  test("a reviewer's open count is its distinct pull requests, whatever the head", () => {
+    const s = open();
+    expect(reserved(s)).toBe(true);
+    expect(reserved(s, { claimId: "c2", head: "b".repeat(40) })).toBe(true);
+    // The same pull request on a second claim is one open review, not two.
+    claim(s, { claimId: "c3", head: "b".repeat(40) });
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(1);
+    expect(s.openReviewCountForReviewer("CLEO@anima")).toBe(1);
+    expect(s.openReviewCountForReviewer("jade@anima")).toBe(0);
+  });
+
+  test("a posted review keeps counting until the pull request closes", () => {
+    const s = open();
+    claim(s);
+    s.completeReviewClaim("c1");
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(1);
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: HEAD })).toBe(1);
+    s.finishReviewClaims({ repo: "rfcclub/anima", number: 7 });
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(0);
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: HEAD })).toBe(0);
+  });
+
+  test("a dropped claim frees the slot at once and the head counts one reviewer fewer", () => {
+    const s = open();
+    claim(s, { claimId: "c1", reviewerMeshId: "cleo@anima" });
+    claim(s, { claimId: "c2", reviewerMeshId: "jade@anima" });
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: HEAD })).toBe(2);
+    s.dropReviewClaim("c1");
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: HEAD })).toBe(1);
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(0);
+  });
+
+  test("the head count is per revision: a moved head carries no reviewers yet", () => {
+    const s = open();
+    claim(s);
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: "b".repeat(40) })).toBe(0);
+  });
+
+  test("the counts exclude the pull request and the reviewer being claimed", () => {
+    const s = open();
+    claim(s, { claimId: "c1", reviewerMeshId: "cleo@anima", number: 7 });
+    claim(s, { claimId: "c2", reviewerMeshId: "jade@anima", number: 8 });
+    // Re-reviewing #7 on a new head sees no other pull request of cleo's, and cleo is excluded from the head count
+    // even though the row for #7 is its own.
+    let seen: { otherOpenReviews: number; otherReviewersOnHead: number } | null = null;
+    const admitted = s.reserveReviewClaim({
+      claimId: "c3", reviewerMeshId: "cleo@anima", repo: "rfcclub/anima", number: 7, head: "b".repeat(40),
+      admit: (counts) => { seen = counts; return true; },
+    });
+    expect(admitted.kind).toBe("reserved");
+    // The pull request is held, so the open cap is exempt; the claimed head is not, so the head cap is not.
+    expect(seen).toEqual({ otherOpenReviews: 0, otherReviewersOnHead: 0, holdsTarget: true, holdsHeadTarget: false });
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: "b".repeat(40) })).toBe(1);
+  });
+
+  /**
+   * rfcclub/anima#1028: the reviewers-per-pr exemption must be head-scoped, like the cap it bypasses. A reviewer that
+   * posted on an earlier head of a pull request is a *new* reviewer on its current head: admitting it there pushes the
+   * head past the cap, so the store reports the head evidence the decision needs separately from the pull-request one.
+   */
+  test("a returning reviewer from an earlier head does not push the claimed head over its cap", () => {
+    const s = open();
+    const HEAD_B = "b".repeat(40);
+    const maxReviewersPerPr = 2;
+    // Reviewer 1 reviews head A and posts it: it now holds the pull request, but only on head A.
+    expect(reserved(s, { claimId: "cleo-a", reviewerMeshId: "cleo@anima", head: HEAD })).toBe(true);
+    s.completeReviewClaim("cleo-a");
+    // Two other pool reviewers fill head B to the cap.
+    expect(reserved(s, { claimId: "jade-b", reviewerMeshId: "jade@anima", head: HEAD_B })).toBe(true);
+    expect(reserved(s, { claimId: "nash-b", reviewerMeshId: "nash@anima", head: HEAD_B })).toBe(true);
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: HEAD_B })).toBe(maxReviewersPerPr);
+    // The returning reviewer is refused by the head cap, exactly as any third reviewer on that head is.
+    const returning = (reviewerMeshId: string) => s.reserveReviewClaim({
+      claimId: `return-${reviewerMeshId}`, reviewerMeshId, repo: "rfcclub/anima", number: 7, head: HEAD_B,
+      admit: (counts) => counts.otherReviewersOnHead < maxReviewersPerPr || counts.holdsHeadTarget === true,
+    });
+    expect(returning("cleo@anima").kind).toBe("refused");
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: HEAD_B })).toBeLessThanOrEqual(maxReviewersPerPr);
+    // A second look at the head it does hold adds no reviewer, so that is still admitted.
+    expect(returning("jade@anima").kind).toBe("reserved");
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: HEAD_B })).toBe(maxReviewersPerPr);
+  });
+
+  test("a refused claim writes nothing, so the next attempt sees the same load", () => {
+    const s = open();
+    claim(s);
+    const refused = s.reserveReviewClaim({
+      claimId: "c2", reviewerMeshId: "jade@anima", repo: "rfcclub/anima", number: 8, head: HEAD,
+      admit: () => false,
+    });
+    expect(refused.kind).toBe("refused");
+    expect(s.openReviewCountForReviewer("jade@anima")).toBe(0);
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 8, head: HEAD })).toBe(0);
+  });
+
+  test("the same claim reserved twice is one row", () => {
+    const s = open();
+    expect(reserved(s)).toBe(true);
+    expect(claim(s).kind).toBe("existing");
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(1);
+  });
+
+  test("an unposted claim past its lease stops counting; a posted one never does", () => {
+    let clock = Date.parse("2026-11-01T00:00:00Z");
+    const s = WorkStore.open(":memory:", { now: () => clock });
+    stores.push(s);
+    claim(s, { claimId: "stale", reviewerMeshId: "cleo@anima" });
+    claim(s, { claimId: "posted", reviewerMeshId: "jade@anima", number: 8 });
+    s.completeReviewClaim("posted");
+    clock += 8 * 24 * 3_600_000;
+    claim(s, { claimId: "new", reviewerMeshId: "nash@anima", number: 9 });
+    // The claim a crash left behind is gone; the posted review still holds its open pull request.
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(0);
+    expect(s.openReviewCountForReviewer("jade@anima")).toBe(1);
+    expect(s.openReviewCountForReviewer("nash@anima")).toBe(1);
+  });
+
+  /**
+   * rfcclub/anima#823 review: an unposted claim is expired on the lease the queue confirmed for it, not on the wall
+   * clock. A worker that keeps heartbeating keeps its row; a lease that ran out frees the slot for the next claim.
+   */
+  test("an unposted claim lives on its renewed lease, not on its age", () => {
+    let clock = Date.parse("2026-11-01T00:00:00Z");
+    const s = WorkStore.open(":memory:", { now: () => clock });
+    stores.push(s);
+    // A row written with lease evidence, renewed as if its worker kept heartbeating through a long review.
+    s.reserveReviewClaim({
+      claimId: "live", reviewerMeshId: "cleo@anima", repo: "rfcclub/anima", number: 7, head: HEAD,
+      leaseExpiresAt: clock + 300_000, admit: () => true,
+    });
+    for (let i = 0; i < 5; i += 1) {
+      clock += 8 * 3_600_000; // well past any age bound, but the lease keeps being renewed
+      s.renewReviewClaim({ claimId: "live", leaseExpiresAt: clock + 300_000 });
+      claim(s, { claimId: `other-${i}`, reviewerMeshId: "jade@anima", number: 100 + i });
+      expect(s.openReviewCountForReviewer("cleo@anima")).toBe(1);
+    }
+    // The heartbeats stop: once the last confirmed lease runs out, the row stops counting.
+    clock += 400_000;
+    claim(s, { claimId: "after-loss", reviewerMeshId: "nash@anima", number: 200 });
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(0);
+  });
+
+  test("a claim with no lease evidence still expires by age, so a crash cannot block its reviewer", () => {
+    let clock = Date.parse("2026-11-01T00:00:00Z");
+    const s = WorkStore.open(":memory:", { now: () => clock });
+    stores.push(s);
+    // No lease from the queue (a crash between the claim and its first heartbeat).
+    claim(s, { claimId: "no-evidence", reviewerMeshId: "cleo@anima" });
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(1);
+    clock += 25 * 3_600_000;
+    claim(s, { claimId: "later", reviewerMeshId: "jade@anima", number: 8 });
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(0);
+  });
+
+  test("a posted review is never expired by its lease running out, only by its pull request closing", () => {
+    let clock = Date.parse("2026-11-01T00:00:00Z");
+    const s = WorkStore.open(":memory:", { now: () => clock });
+    stores.push(s);
+    s.reserveReviewClaim({
+      claimId: "posted", reviewerMeshId: "cleo@anima", repo: "rfcclub/anima", number: 7, head: HEAD,
+      leaseExpiresAt: clock + 300_000, admit: () => true,
+    });
+    s.completeReviewClaim("posted");
+    clock += 30 * 24 * 3_600_000;
+    claim(s, { claimId: "unrelated", reviewerMeshId: "jade@anima", number: 8 });
+    // The lease ran out long ago, but the review was posted: the slot is held until the pull request closes.
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(1);
+    s.finishReviewClaims({ repo: "rfcclub/anima", number: 7 });
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(0);
+  });
+
+  /**
+   * rfcclub/anima#1029: the bounded per-claim state read of an assignee-mode poll has to advance, so the store keeps
+   * the last number read per repository and hands it back to the next poll. A repository no poll has read yet has no
+   * cursor, and repositories never read each other's.
+   */
+  test("the last number an assignee poll read is kept per repository", () => {
+    const s = open();
+    expect(s.reviewClaimReadCursor("rfcclub/anima")).toBeNull();
+    s.recordReviewClaimRead({ repo: "rfcclub/anima", number: 309 });
+    expect(s.reviewClaimReadCursor("rfcclub/anima")).toBe(309);
+    // A later poll moves the same row forward instead of adding a second one.
+    s.recordReviewClaimRead({ repo: "rfcclub/anima", number: 319 });
+    expect(s.reviewClaimReadCursor("rfcclub/anima")).toBe(319);
+    // The repository name is matched case-insensitively, as every other claim read is.
+    expect(s.reviewClaimReadCursor("RFCClub/Anima")).toBe(319);
+    // Another repository has its own cursor, unset until it is read.
+    expect(s.reviewClaimReadCursor("rfcclub/orca")).toBeNull();
+    s.recordReviewClaimRead({ repo: "rfcclub/orca", number: 5 });
+    expect(s.reviewClaimReadCursor("rfcclub/anima")).toBe(319);
+    expect(s.reviewClaimReadCursor("rfcclub/orca")).toBe(5);
+  });
+
+  /**
+   * rfcclub/anima#1029 review: a claim whose state read failed must not be abandoned, so the store keeps the numbers
+   * that failed on the latest poll of each repository and hands them back for the next poll to try first. The set is
+   * replaced per poll, so a claim read successfully is forgotten, and repositories keep their own.
+   */
+  test("the numbers whose claim read failed are kept per repository and replaced per poll", () => {
+    const s = open();
+    expect(s.reviewClaimReadFailures("rfcclub/anima")).toEqual([]);
+    s.recordReviewClaimReadFailures({ repo: "rfcclub/anima", numbers: [309, 300] });
+    // Handed back in ascending order, so the retry order is stable.
+    expect(s.reviewClaimReadFailures("rfcclub/anima")).toEqual([300, 309]);
+    expect(s.reviewClaimReadFailures("RFCClub/Anima")).toEqual([300, 309]);
+    // The whole set is rewritten: a claim that read cleanly this time is no longer remembered.
+    s.recordReviewClaimReadFailures({ repo: "rfcclub/anima", numbers: [309] });
+    expect(s.reviewClaimReadFailures("rfcclub/anima")).toEqual([309]);
+    // An empty set clears the repository, as a poll that read everything it attempted does.
+    s.recordReviewClaimReadFailures({ repo: "rfcclub/anima", numbers: [] });
+    expect(s.reviewClaimReadFailures("rfcclub/anima")).toEqual([]);
+    // Another repository keeps its own failures.
+    s.recordReviewClaimReadFailures({ repo: "rfcclub/anima", numbers: [301] });
+    s.recordReviewClaimReadFailures({ repo: "rfcclub/orca", numbers: [5] });
+    expect(s.reviewClaimReadFailures("rfcclub/anima")).toEqual([301]);
+    expect(s.reviewClaimReadFailures("rfcclub/orca")).toEqual([5]);
+    // The same number recorded twice in one set is one row.
+    s.recordReviewClaimReadFailures({ repo: "rfcclub/orca", numbers: [5, 5, 6] });
+    expect(s.reviewClaimReadFailures("rfcclub/orca")).toEqual([5, 6]);
+  });
+
+  test("a claim ID held by another claim is a conflict, so no review runs under the wrong row", () => {
+    const s = open();
+    expect(reserved(s, { claimId: "c1", reviewerMeshId: "cleo@anima" })).toBe(true);
+    const taken = claim(s, { claimId: "c1", reviewerMeshId: "jade@anima", number: 8 });
+    expect(taken.kind).toBe("conflict");
+    // Nothing was written for jade: the row still belongs to cleo on #7.
+    expect(s.openReviewCountForReviewer("jade@anima")).toBe(0);
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 8, head: HEAD })).toBe(0);
+  });
+
+  test("two connections cannot both take the last slot: the count and the insert are one immediate transaction", () => {
+    const path = tempDb();
+    const a = open(path);
+    const b = open(path);
+    // A cap of one open review, decided from the counts the store hands back inside its own transaction.
+    const capped = (s: WorkStore, claimId: string, number: number) => s.reserveReviewClaim({
+      claimId, reviewerMeshId: "cleo@anima", repo: "rfcclub/anima", number, head: HEAD,
+      admit: (counts) => counts.otherOpenReviews < 1,
+    });
+    expect(capped(a, "a1", 1).kind).toBe("reserved");
+    // The second reservation is refused on A, and B sees the same committed load from its own connection.
+    expect(capped(a, "a2", 2).kind).toBe("refused");
+    expect(capped(b, "b1", 3).kind).toBe("refused");
+    expect(b.openReviewCountForReviewer("cleo@anima")).toBe(1);
+    // Once the held pull request closes, B can take the slot: the count is read from the same committed rows.
+    a.finishReviewClaims({ repo: "rfcclub/anima", number: 1 });
+    expect(capped(b, "b1", 3).kind).toBe("reserved");
+  });
+
+  /**
+   * rfcclub/anima#823 review (cutover): a reviewer that already holds more pull requests than the cap — the case just
+   * after the caps are switched on — can still be handed the new head of one it holds, and still cannot take a sixth.
+   */
+  test("a reviewer already above the cap keeps re-reviewing what it holds and takes nothing new", () => {
+    const s = open();
+    for (const number of [1, 2, 3, 4, 5]) {
+      expect(reserved(s, { claimId: `held-${number}`, number })).toBe(true);
+    }
+    const capped = (claimId: string, number: number, head = HEAD) => s.reserveReviewClaim({
+      claimId, reviewerMeshId: "cleo@anima", repo: "rfcclub/anima", number, head,
+      admit: (counts) => counts.holdsTarget === true || counts.otherOpenReviews < 2,
+    });
+    // Five open pull requests are held and the cap is two: a sixth is refused...
+    expect(capped("sixth", 6).kind).toBe("refused");
+    // ...but the new head of one cleo already holds is admitted, and does not become a second review of it.
+    expect(capped("head-b-3", 3, "b".repeat(40)).kind).toBe("reserved");
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(5);
+  });
+
+  /**
+   * rfcclub/anima#823 review: another writer holding the store is a reason to offer the job again, never a failed
+   * review. The reservation reports `busy` instead of throwing `SQLITE_BUSY` out of the immediate transaction.
+   */
+  test("a store another writer holds reports busy instead of throwing", () => {
+    const path = tempDb();
+    const s = open(path);
+    // A second connection on the same file takes the write lock and keeps it, so this reservation cannot get it.
+    const writer = new Database(path);
+    try {
+      writer.run("BEGIN IMMEDIATE");
+      writer.run("CREATE TABLE IF NOT EXISTS lock_probe (n INTEGER)");
+      const outcome = claim(s);
+      expect(outcome.kind).toBe("busy");
+      // Nothing was decided or written: the claim is not recorded and holds no slot.
+      expect(s.openReviewCountForReviewer("cleo@anima")).toBe(0);
+    } finally {
+      writer.run("ROLLBACK");
+      writer.close();
+    }
+    // The lock is gone: the same claim now reserves, so a busy store only deferred the work.
+    expect(claim(s).kind).toBe("reserved");
   });
 });

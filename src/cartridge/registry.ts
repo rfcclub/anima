@@ -89,12 +89,22 @@ export interface CartridgeRegistryOptions {
   globalRoot?: string;
   /** Colony-wide root — defaults to ~/agora */
   colonyRoot?: string;
+  /**
+   * Whether the project root is a workspace the operator trusts. A declared skill
+   * under `<projectRoot>/skills/` is untrusted input: when this is false it is
+   * skipped entirely rather than inlined or offered in the catalog. The global and
+   * colony roots are the operator's own and stay readable either way. Defaults to
+   * true, because the project root is normally the agent's own repository; a
+   * caller that runs in a fresh untrusted checkout passes false.
+   */
+  trustedWorkspace?: boolean;
 }
 
 export class CartridgeRegistry {
   private readonly projectRoot: string;
   private readonly globalRoot: string;
   private readonly colonyRoot: string;
+  private readonly trustedWorkspace: boolean;
 
   constructor(optionsOrRoot: CartridgeRegistryOptions | string) {
     if (typeof optionsOrRoot === "string") {
@@ -106,11 +116,14 @@ export class CartridgeRegistry {
     this.globalRoot = globalRoot ?? join(homedir(), ".anima");
     const colonyRoot = typeof optionsOrRoot === "object" ? optionsOrRoot.colonyRoot : undefined;
     this.colonyRoot = colonyRoot ?? join(homedir(), "agora");
+    const trusted = typeof optionsOrRoot === "object" ? optionsOrRoot.trustedWorkspace : undefined;
+    this.trustedWorkspace = trusted !== false;
   }
 
   // mtime-keyed caches to avoid re-reading disk every turn
   private readonly entryCache = new Map<string, { mtime: number; entry: CartridgeEntry | null }>();
-  private readonly skillCache = new Map<string, { mtime: number; content: string | null }>();
+  /** mtime-keyed copy of a resolved skill file so expand() re-reads only when it changes. */
+  private readonly resolvedSkillCache = new Map<string, { mtime: number; skill: ResolvedSkill }>();
 
   async list(agentName: string, scopes?: CartridgeScope[]): Promise<CartridgeEntry[]> {
     const seen = new Map<string, CartridgeEntry>(); // key = name+category, higher priority wins
@@ -252,21 +265,34 @@ export class CartridgeRegistry {
   }
 
   /**
-   * A skill file's path, description and body, from the same roots `readSkill`
-   * searches. Both forms are recognized: a flat `skills/<name>.md` and an Agent
-   * Skills directory `skills/<name>/SKILL.md`.
+   * A skill file's path, description and body. Every reader goes through here:
+   * `expand` for a guide or rule, `readSkill` for the legacy `skills:` fallback
+   * and the reviewer's QA fallback. Both forms are recognized: a flat
+   * `skills/<name>.md` and an Agent Skills directory `skills/<name>/SKILL.md`.
    */
   private async resolveSkill(name: string): Promise<ResolvedSkill | null> {
     if (!isSafeSkillName(name)) return null;
-    for (const root of [this.projectRoot, this.globalRoot, this.colonyRoot]) {
+    // Roots in documented precedence order. The project root is a workspace the
+    // operator may not trust: a declared skill is untrusted input, so an untrusted
+    // check skips it entirely rather than inlining it or offering it on demand.
+    // The global and colony roots are the operator's own, so they always load.
+    const roots = this.trustedWorkspace
+      ? [this.projectRoot, this.globalRoot, this.colonyRoot]
+      : [this.globalRoot, this.colonyRoot];
+    // Flat file before directory within one root, so a project directory skill
+    // overrides a colony flat file of the same name (documented precedence).
+    for (const root of roots) {
       for (const path of [join(root, "skills", `${name}.md`), join(root, "skills", name, "SKILL.md")]) {
         if (!existsSync(path)) continue;
         try {
+          const mtime = (await stat(path)).mtimeMs;
+          const cached = this.resolvedSkillCache.get(path);
+          if (cached && cached.mtime === mtime) return cached.skill;
           const raw = await readFile(path, "utf8");
           const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
           if (!match) continue;
           const frontmatter = (yaml.load(match[1]) ?? {}) as Record<string, unknown>;
-          return {
+          const skill: ResolvedSkill = {
             path,
             name: typeof frontmatter.name === "string" && frontmatter.name !== ""
               ? frontmatter.name
@@ -274,6 +300,8 @@ export class CartridgeRegistry {
             description: typeof frontmatter.description === "string" ? frontmatter.description : "",
             body: match[2].trim(),
           };
+          this.resolvedSkillCache.set(path, { mtime, skill });
+          return skill;
         } catch { /* try the next candidate */ }
       }
     }
@@ -294,28 +322,15 @@ export class CartridgeRegistry {
     return { over: estimate > budget, estimate, budget };
   }
 
-  /** Read a skill file from the skills/ directories (project, global, colony).
-   *  Returns content after the YAML frontmatter, or null if not found/unreadable. */
+  /** Read a skill body from the skills/ directories (project, global, colony).
+   *  Resolves both forms exactly as `expand` does — flat `skills/<name>.md` and
+   *  directory `skills/<name>/SKILL.md`, flat first within a root, roots in
+   *  project -> global -> colony order, the project root only when trusted — so
+   *  the legacy `skills:` fallback and the reviewer QA fallback see the skill an
+   *  expansion would inline. Returns the body after the YAML frontmatter, or null
+   *  if not found, unsafe, or unreadable. */
   async readSkill(name: string): Promise<string | null> {
-    if (!isSafeSkillName(name)) return null;
-    // Search project first, then global, then colony
-    for (const root of [this.projectRoot, this.globalRoot, this.colonyRoot]) {
-      const path = join(root, "skills", `${name}.md`);
-      if (!existsSync(path)) continue;
-      try {
-        const mtime = (await stat(path)).mtimeMs;
-        const cached = this.skillCache.get(path);
-        if (cached && cached.mtime === mtime) {
-          return cached.content;
-        }
-        const raw = await readFile(path, "utf8");
-        const match = raw.match(/^---\n[\s\S]*?\n---\n([\s\S]*)$/);
-        const content = match ? match[1].trim() : null;
-        this.skillCache.set(path, { mtime, content });
-        return content;
-      } catch { /* ignore */ }
-    }
-    return null;
+    return (await this.resolveSkill(name))?.body ?? null;
   }
 
   private async scanTier(root: string, _agentName: string | null, scopes?: CartridgeScope[]): Promise<CartridgeEntry[]> {

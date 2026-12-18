@@ -176,3 +176,55 @@ describe("parse / serialize round-trip", () => {
     expect(s.theme).toBe("light");
   });
 });
+
+describe("credentials are bound to the profile origin", () => {
+  const apiProfile = (name: string, baseUrl: string, apiToken?: string): Profile => ({
+    name,
+    type: "api",
+    baseUrl,
+    ...(apiToken === undefined ? {} : { apiToken }),
+  });
+
+  const tokenOf = (s: Settings, name: string): string | undefined => {
+    const found = s.profiles.find((p) => p.name === name);
+    return found?.type === "api" ? found.apiToken : undefined;
+  };
+
+  test("a token entered in the same save as a new baseUrl is kept", () => {
+    // Tailscale migration: the operator edits the server URL and pastes that
+    // server's token in one save. The token was entered for the new origin, so
+    // it must survive; only the previous origin's stored credential is stale.
+    const original = upsertProfile(defaultSettings(), apiProfile("default", DEFAULT_SERVER_URL, "token-for-default"));
+    const migrated = upsertProfile(original, apiProfile("default", "https://a.ts.net", "token-for-a"));
+    expect(tokenOf(migrated, "default")).toBe("token-for-a");
+  });
+
+  test("the previous origin's unchanged token does not follow the profile", () => {
+    const original = upsertProfile(defaultSettings(), apiProfile("default", "https://a.ts.net", "token-for-a"));
+    // Same token value still in the form while only the server moved: this is
+    // the old credential, not one entered for the new origin.
+    const moved = upsertProfile(original, apiProfile("default", "https://b.ts.net", "token-for-a"));
+    expect(moved.profiles.find((p) => p.name === "default")?.type).toBe("api");
+    expect(tokenOf(moved, "default")).toBeUndefined();
+  });
+
+  test("editing only the path or scheme-preserving host keeps the token", () => {
+    const s = upsertProfile(defaultSettings(), apiProfile("default", "https://a.ts.net", "tok"));
+    expect(tokenOf(upsertProfile(s, apiProfile("default", "https://a.ts.net/anima", "tok")), "default")).toBe("tok");
+  });
+
+  test("a new profile may carry its own token", () => {
+    const s = upsertProfile(defaultSettings(), apiProfile("other", "https://b.ts.net", "tok-b"));
+    expect(tokenOf(s, "other")).toBe("tok-b");
+  });
+
+  test("clearing the token stays cleared", () => {
+    const s = upsertProfile(defaultSettings(), apiProfile("default", "https://a.ts.net", "tok"));
+    expect(tokenOf(upsertProfile(s, apiProfile("default", "https://a.ts.net")), "default")).toBeUndefined();
+  });
+
+  test("a saved token survives the settings round-trip", () => {
+    const s = upsertProfile(defaultSettings(), apiProfile("default", "https://a.ts.net", "tok"));
+    expect(tokenOf(parseSettings(serializeSettings(s)), "default")).toBe("tok");
+  });
+});
