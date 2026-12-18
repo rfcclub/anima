@@ -227,13 +227,13 @@ const factoryFailure = (fixture: Fixture, reason: string): RunResult => ({
  */
 function runSide(
   suite: FixtureSuite,
-  hooks: HarnessHooks | (() => HarnessHooks),
+  hooks: HarnessHooks | (() => HarnessHooks) | undefined,
   budget: HarnessCandidateManifest["budget"],
 ): RunResult[] {
   return suite.fixtures.map((fixture) => {
     let resolved: unknown;
     try {
-      resolved = hooksFor(hooks);
+      resolved = hooksFor(hooks as HarnessHooks | (() => HarnessHooks));
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       return factoryFailure(fixture, `createHooks threw: ${reason}`);
@@ -247,7 +247,7 @@ function runSide(
 
 const ofSplit = (runs: RunResult[], split: Fixture["split"]) => runs.filter((run) => run.split === split);
 
-function compare(suite: FixtureSuite, hooks: HarnessHooks | (() => HarnessHooks), budget: HarnessCandidateManifest["budget"]) {
+function compare(suite: FixtureSuite, hooks: HarnessHooks | (() => HarnessHooks) | undefined, budget: HarnessCandidateManifest["budget"]) {
   const baselineRuns = runSide(suite, BASELINE_HOOKS, budget);
   const candidateRuns = runSide(suite, hooks, budget);
   return {
@@ -377,7 +377,7 @@ export function evaluateCandidate(input: EvaluationInput): EvaluationBundle {
     });
   }
 
-  const compared = compare(suite, input.hooks ?? {}, manifest.budget);
+  const compared = compare(suite, input.hooks, manifest.budget);
   const baselineCost = searchCostOf(compared.baselineRuns);
   const candidateCost = searchCostOf(compared.candidateRuns);
   const cost: CandidateBudgetForSearch = {

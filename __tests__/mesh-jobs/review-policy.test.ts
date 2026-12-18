@@ -10,7 +10,8 @@ let tree: string;
 let room: string;
 
 beforeAll(() => {
-  root = mkdtempSync(join(tmpdir(), "review-policy-test-"));
+  // Resolved, because the code under test returns the real path and macOS reaches its temp directory through a link.
+  root = realpathSync(mkdtempSync(join(tmpdir(), "review-policy-test-")));
   tree = join(root, "tree");
   room = join(root, "room");
   mkdirSync(join(tree, "src"), { recursive: true });
@@ -85,6 +86,11 @@ describe("reviewTurnPolicy (#725)", () => {
     const plain = reviewTurnPolicy({ allowedRoots: [room], allowedTools: ["anima_github", "read"] }, undefined);
     expect(plain.readOnlyRoots ?? []).toEqual([]);
     expect(plain.allowedTools).toEqual(["anima_github", "read"]);
+  });
+
+  test("the review turn carries the review-only GitHub allowlist (#280)", () => {
+    const plain = reviewTurnPolicy({ allowedRoots: [room], allowedTools: ["anima_github", "read"] }, undefined);
+    expect(plain.allowedGithubActions).toEqual(["review", "review_threads"]);
   });
 });
 

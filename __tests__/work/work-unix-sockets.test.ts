@@ -4,6 +4,7 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as sandbox from "../../src/work/sandbox";
+import * as executor from "../../src/work/executor";
 import { createWorkTools } from "../../src/work/tools";
 
 const sbx = existsSync(sandbox.SANDBOX_BINARY) ? describe : describe.skip;
@@ -221,5 +222,106 @@ describe("Unix socket grant validation", () => {
     writeFileSync(file, "file");
     expect(() => sandbox.buildProfile({ writableRoots: [root], unixSocketRoot: file })).toThrow(RangeError);
     expect(() => sandbox.buildProfile({ ...localProfile(), allowNetwork: true })).toThrow(RangeError);
+  });
+});
+
+describe("Unix socket probe timeout retry (#932)", () => {
+  const TIMEOUT_REASON = "isolation unavailable: Unix socket probe timed out";
+
+  test("retries transient probe timeouts and succeeds when a retry passes", async () => {
+    const checkWorkIsolation = (executor as any).checkWorkIsolation;
+    expect(typeof checkWorkIsolation).toBe("function");
+    if (typeof checkWorkIsolation !== "function") return;
+
+    let calls = 0;
+    const sleeps: number[] = [];
+    const result = await checkWorkIsolation({
+      probeSandbox: () => ({ ok: true }),
+      probeUnixSockets: async () => {
+        calls += 1;
+        return calls <= 2 ? { ok: false, reason: TIMEOUT_REASON } : { ok: true };
+      },
+      sleep: async (ms: number) => { sleeps.push(ms); },
+    });
+    expect(result).toEqual({ ok: true });
+    expect(calls).toBe(3);
+    expect(sleeps.length).toBe(2);
+    expect(sleeps.every((ms) => ms > 0)).toBe(true);
+  });
+
+  test("fails closed once timeout retries are exhausted", async () => {
+    const checkWorkIsolation = (executor as any).checkWorkIsolation;
+    expect(typeof checkWorkIsolation).toBe("function");
+    if (typeof checkWorkIsolation !== "function") return;
+
+    let calls = 0;
+    const sleeps: number[] = [];
+    const result = await checkWorkIsolation({
+      probeSandbox: () => ({ ok: true }),
+      probeUnixSockets: async () => {
+        calls += 1;
+        return { ok: false, reason: TIMEOUT_REASON };
+      },
+      sleep: async (ms: number) => { sleeps.push(ms); },
+    });
+    expect(result).toEqual({ ok: false, reason: TIMEOUT_REASON });
+    expect(calls).toBe(3);
+    expect(sleeps).toHaveLength(2);
+  });
+
+  test("does not retry non-timeout socket failures or boundary violations", async () => {
+    const checkWorkIsolation = (executor as any).checkWorkIsolation;
+    expect(typeof checkWorkIsolation).toBe("function");
+    if (typeof checkWorkIsolation !== "function") return;
+
+    for (const reason of [
+      "isolation unavailable: /usr/bin/sandbox-exec not found",
+      "isolation unavailable: Unix socket boundary: local Unix connect failed",
+      "isolation unavailable: Unix socket probe failed (EPERM)",
+    ]) {
+      let calls = 0;
+      const sleeps: number[] = [];
+      const result = await checkWorkIsolation({
+        probeSandbox: () => ({ ok: true }),
+        probeUnixSockets: async () => {
+          calls += 1;
+          return { ok: false, reason };
+        },
+        sleep: async (ms: number) => { sleeps.push(ms); },
+      });
+      expect(result).toEqual({ ok: false, reason });
+      expect(calls).toBe(1);
+      expect(sleeps).toEqual([]);
+    }
+  });
+
+  test("a rejecting sleep yields a structured failure instead of rejecting", async () => {
+    let calls = 0;
+    const result = await sandbox.probeWorkUnixSocketsWithRetry({
+      probe: async () => { calls += 1; return { ok: false, reason: sandbox.UNIX_SOCKET_PROBE_TIMEOUT_REASON }; },
+      pauseMs: 5,
+      sleep: async () => { throw new Error("sleep broke"); },
+    });
+    expect(result.ok).toBe(false);
+    expect((result as { reason: string }).reason).toContain("retry pause failed (sleep broke)");
+    expect(calls).toBe(1);
+  });
+
+  test("blocks immediately on sandbox boundary failure without invoking the Unix socket probe", async () => {
+    const checkWorkIsolation = (executor as any).checkWorkIsolation;
+    expect(typeof checkWorkIsolation).toBe("function");
+    if (typeof checkWorkIsolation !== "function") return;
+
+    let unixCalls = 0;
+    const boundaryFailure = { ok: false as const, reason: "isolation unavailable: sandbox-exec does not enforce write denial" };
+    const result = await checkWorkIsolation({
+      probeSandbox: () => boundaryFailure,
+      probeUnixSockets: async () => {
+        unixCalls += 1;
+        return { ok: true };
+      },
+    });
+    expect(result).toEqual(boundaryFailure);
+    expect(unixCalls).toBe(0);
   });
 });

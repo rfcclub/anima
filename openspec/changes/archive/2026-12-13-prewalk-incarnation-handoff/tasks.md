@@ -62,3 +62,12 @@ Disable prewalk for new work (omit walker pins; single-model behavior is the def
 Retain plan/swap events; a checkpoint resumes under its trusted single-model fallback without a
 second transcript or budget reset. The evaluation harness is test-only — removing
 prewalk-evaluation files reverts it with no production residue.
+
+## Closeout (2026-12-13, #276)
+
+- [x] Retargeted the capability spec onto the work loop: `openspec/specs/prewalk-incarnation-handoff/spec.md`
+  is now the current truth (mechanism slice 1 #910, evaluation slice 2 #912); the Soffio/Pi
+  code-session scope is dropped.
+- [x] Archived this change folder under `openspec/changes/archive/2026-12-13-prewalk-incarnation-handoff/`.
+- Live-model evaluation remains separately approved (task set, model pair, budget); sandbox-audit
+  receipt (D1), same-batch fencing (D2) and store plan receipts (D3) remain out of scope.
