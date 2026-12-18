@@ -219,11 +219,16 @@ describe("providerErrorText", () => {
       "connect ECONNREFUSED ::1:8080",
       "connect ECONNREFUSED 2001:db8:0:0:0:0:0:1",
       "connect ECONNREFUSED 192.0.2.10.",
+      "connect ECONNREFUSED ::ffff:192.0.2.128",
+      "connect ECONNREFUSED [::ffff:192.0.2.128]:8080",
+      "connect ECONNREFUSED 127.0.0.1.",
+      "dial gateway:8443 failed",
+      "connect ECONNREFUSED redis:6379",
       "dial gateway.internal.example:8 failed",
     ];
     for (const m of cases) {
       const text = providerErrorText(new Error(m));
-      expect(text).not.toMatch(/192\.0\.2|internal\.example:8|2001:db8|::1|8080/);
+      expect(text).not.toMatch(/192\.0\.2|internal\.example:8|2001:db8|::1|8080|127\.0\.0|:8443|:6379/);
     }
     expect(providerErrorText(new Error("connect ECONNREFUSED 192.0.2.10:8080"))).toContain("ECONNREFUSED");
     expect(providerErrorText(new Error("429 too many requests"))).toBe("429 too many requests");
