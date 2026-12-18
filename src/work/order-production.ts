@@ -165,18 +165,20 @@ export function createOrderDoneVerifier(deps: {
       if (order.prHead && fb.headSha.toLowerCase() !== order.prHead.toLowerCase()) {
         return { ok: false, reason: `PR #${order.prNumber} head moved to ${fb.headSha}` };
       }
-      if (deps.readPrReviews && expectedActor && order.prHead) {
-        const reviews = await deps.readPrReviews(order.repo, order.prNumber);
-        const targetHead = order.prHead.toLowerCase();
-        const found = reviews.some(
-          (r) =>
-            r.commitId.toLowerCase() === targetHead &&
-            r.authorLogin.toLowerCase() === expectedActor &&
-            r.state !== "PENDING",
-        );
-        if (!found) {
-          return { ok: false, reason: `no submitted review by ${expectedActor} on PR #${order.prNumber} head ${order.prHead}` };
-        }
+      if (!deps.readPrReviews || !expectedActor || !order.prHead) {
+        return { ok: false, reason: `cannot verify a submitted review on PR #${order.prNumber}: reviewer identity, review reader or order head is missing` };
+      }
+      const reviews = await deps.readPrReviews(order.repo, order.prNumber);
+      const targetHead = order.prHead.toLowerCase();
+      const found = reviews.some(
+        (r) =>
+          r.commitId.toLowerCase() === targetHead &&
+          r.authorLogin.toLowerCase() === expectedActor &&
+          r.state !== "PENDING" &&
+          r.state !== "DISMISSED",
+      );
+      if (!found) {
+        return { ok: false, reason: `no submitted review by ${expectedActor} on PR #${order.prNumber} head ${order.prHead}` };
       }
       return { ok: true, prNumber: order.prNumber, prHead: fb.headSha };
     }

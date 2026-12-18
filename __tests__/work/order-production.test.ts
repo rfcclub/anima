@@ -163,6 +163,21 @@ describe("order-production & cutover config (#917)", () => {
     expect(moved).toEqual({ ok: true, prNumber: 66, prHead: "b".repeat(40) });
   });
 
+  test("review orders fail closed without a review reader or reviewer identity, and ignore dismissed reviews", async () => {
+    const head = "a".repeat(40);
+    const feedback = async () => ({ headSha: head, state: "open" as const, merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 1 });
+    const ws = prepareOrderWorkspace({ workRootBase, orderId: "ord_rv", repo: "org/anima", source: originDir, branch: "b1" });
+    const order = queue.enqueue({ kind: "review", repo: "org/anima", prNumber: 90, prHead: head, assignee: "finn" }).order;
+    const review = (state: string) => async () => [{ commitId: head, authorLogin: "finn-bot", state }];
+    const base = { listOpenPrs: async () => [], readPrFeedback: feedback };
+    const run = (deps: Parameters<typeof createOrderDoneVerifier>[0]) =>
+      createOrderDoneVerifier(deps)({ order, workspace: ws, outcome: { status: "done" } });
+    expect((await run({ ...base, authorActorByAgent: { finn: "finn-bot" } })).ok).toBe(false);
+    expect((await run({ ...base, readPrReviews: review("APPROVED") })).ok).toBe(false);
+    expect((await run({ ...base, authorActorByAgent: { finn: "finn-bot" }, readPrReviews: review("DISMISSED") })).ok).toBe(false);
+    expect((await run({ ...base, authorActorByAgent: { finn: "finn-bot" }, readPrReviews: review("COMMENTED") })).ok).toBe(true);
+  });
+
   test("a free slot is offered past agents that have nothing to pull, in the same pass", async () => {
     const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 19, assignee: "busy" }).order;
     const idle = ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9"];

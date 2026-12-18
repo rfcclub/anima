@@ -589,6 +589,7 @@ export async function createProductionOrderWorker(input: {
     verifyDone: createOrderDoneVerifier({
       listOpenPrs: scannerGh.listOpenPrs,
       readPrFeedback: scannerGh.readPrFeedback,
+      readPrReviews: scannerGh.readPrReviews,
       authorActorByAgent: actors,
     }),
     checkpointCommit: createOrderGitCheckpointCommit(),
