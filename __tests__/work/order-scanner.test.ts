@@ -842,6 +842,23 @@ describe("scanWorkOrders (#917)", () => {
     expect(queue.list({ kind: "review", repo: "org/anima", state: "open" })).toHaveLength(1);
   });
 
+  test("drops review orders for repos outside reviewRepos once their pull request closes (#935)", async () => {
+    gh.prs.set("org/anima", [
+      { repo: "org/anima", number: 801, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false, createdAt: "2026-12-18T01:00:00Z", assignees: [] },
+    ]);
+    gh.feedback.set("org/anima#801", { headSha: HEAD1, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+    const base = {
+      queue, github: gh, repos: ["org/anima"], knownAgents: new Set(["finn"]), actorToAgent: { "finn-bot": "finn" },
+      reviewers: [{ agent: "carin", login: "carin-bot" }], requiredReviews: 1,
+    };
+    await scanWorkOrders(base as never);
+    expect(queue.list({ kind: "review", repo: "org/anima", state: "open" })).toHaveLength(1);
+
+    gh.prs.set("org/anima", []);
+    await scanWorkOrders({ ...base, reviewRepos: ["org/other"] } as never);
+    expect(queue.list({ kind: "review", repo: "org/anima", state: "open" })).toHaveLength(0);
+  });
+
   test("honors reviewNotBefore and reviewAssignee gating and drops out-of-scope open review orders (#935)", async () => {
     const cutoff = Date.parse("2026-12-18T01:00:00Z");
     gh.prs.set("org/anima", [

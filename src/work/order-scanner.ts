@@ -614,6 +614,33 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     }
   }
 
+  // Repos scanned for resolve-review but outside `reviewRepos` get no new review orders, yet orders created while
+  // they were in scope must still be dropped once their pull request closes (#935).
+  const reviewScanned = new Set(reviewReposList);
+  for (const repo of new Set(deps.repos)) {
+    if (reviewScanned.has(repo)) continue;
+    let openPrs = openPrsByRepo.get(repo) ?? null;
+    if (openPrs === null) {
+      try {
+        openPrs = await deps.github.listOpenPrs(repo);
+      } catch (error) {
+        errors.push(`listOpenPrs(${repo}): ${error instanceof Error ? error.message : String(error)}`);
+        continue;
+      }
+    }
+    const openNumbers = new Set(openPrs.filter((pr) => pr.state === "open" && !pr.merged).map((pr) => pr.number));
+    for (const order of deps.queue.list({ state: ["open", "claimed"], kind: "review", repo })) {
+      if (droppedIds.has(order.orderId)) continue;
+      if (order.prNumber === null || !openNumbers.has(order.prNumber)) {
+        const res = deps.queue.drop(order.orderId, "dropped: pull request closed or merged");
+        if (res.ok) {
+          dropped.push(res.order);
+          droppedIds.add(order.orderId);
+        }
+      }
+    }
+  }
+
   return {
     created: created.filter((order) => !droppedIds.has(order.orderId)),
     skippedDuplicates,
