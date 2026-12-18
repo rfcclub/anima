@@ -139,6 +139,9 @@ export interface WorkOrderStats {
   lanes: Record<WorkOrderLane, WorkOrderLaneStats>;
 }
 
+/** `reviewRound` of the one extra resolve-review order a pull request head gets after its rounds are used up. */
+export const REVIVE_REVIEW_ROUND = 1_000_000;
+
 const VALID_KINDS = new Set<WorkOrderKind>(["implement", "resolve-review", "review"]);
 const VALID_STATES = new Set<WorkOrderState>(["open", "claimed", "done", "dropped"]);
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -478,6 +481,18 @@ export class WorkOrderQueue {
            LIMIT 1`,
         ).get(target.repo, target.prNumber, head);
     return { count: row.count, latestAt: row.at, droppedOnHead: droppedRow !== null };
+  }
+
+  /** Revive orders (any state) ever created for this pull request head. */
+  reviveRounds(target: { repo: string; prNumber: number; prHead: string }): number {
+    const head = normalizeOptionalHead(target.prHead);
+    if (head === null || !REPO_RE.test(target.repo)) return 0;
+    const row = this.db.query(
+      `SELECT COUNT(*) AS n FROM work_orders
+       WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ? AND lower(pr_head) = ?
+         AND review_round >= ?`,
+    ).get(target.repo, target.prNumber, head, REVIVE_REVIEW_ROUND) as { n: number };
+    return row.n;
   }
 
   list(filter: ListWorkOrdersFilter = {}): WorkOrder[] {

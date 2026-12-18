@@ -306,6 +306,14 @@ export function ghOrderScannerGitHub(
   }
 
   return {
+    async readHeadCommittedAt(repo: string, headSha: string): Promise<string | null> {
+      checkRepo(repo);
+      if (!/^[0-9a-fA-F]{7,64}$/.test(headSha)) throw new RangeError("not a commit sha");
+      const commit = parseJson(await run(["api", `repos/${repo}/commits/${headSha}`])) as any;
+      const date = commit?.commit?.committer?.date ?? commit?.commit?.author?.date;
+      return typeof date === "string" ? date : null;
+    },
+
     async listApprovedIssues(repo: string): Promise<ApprovedIssueCandidate[]> {
       checkRepo(repo);
       const [rawIssues, rawPrs] = await Promise.all([

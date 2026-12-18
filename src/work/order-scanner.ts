@@ -13,7 +13,7 @@
  *   off claimed orders rather than dropping in-flight work).
  */
 
-import type { WorkOrder, WorkOrderQueue } from "./order-queue";
+import { REVIVE_REVIEW_ROUND, type WorkOrder, type WorkOrderQueue } from "./order-queue";
 
 /** Target cadence (5 minutes) for runtime scheduler wiring in a follow-up slice (#917). */
 export const ORDER_SCAN_INTERVAL_MS = 5 * 60_000;
@@ -51,6 +51,11 @@ export interface OpenPrCandidate {
 /** How many ended resolve-review attempts a pull request can have before it is left for a person. */
 export const MAX_RESOLVE_ROUNDS = 2;
 
+/** How long a pull request head must sit unchanged before an exhausted pull request earns a revive order. */
+export const REVIVE_AFTER_MS = 48 * 60 * 60_000;
+/** Revive orders a single pull request head can receive after its resolve rounds are used up. */
+export const MAX_REVIVE_ROUNDS = 1;
+
 export interface PrFeedbackSummary {
   headSha: string;
   state: "open" | "closed";
@@ -75,6 +80,8 @@ export interface OrderScannerGitHub {
   listApprovedIssues(repo: string): Promise<ApprovedIssueCandidate[]>;
   listOpenPrs(repo: string): Promise<OpenPrCandidate[]>;
   readPrFeedback(repo: string, number: number): Promise<PrFeedbackSummary>;
+  /** Commit date (ISO) of a head commit; read only for pull requests that used up their rounds. */
+  readHeadCommittedAt?(repo: string, headSha: string): Promise<string | null>;
 }
 
 export interface ScanWorkOrdersDeps {
@@ -87,6 +94,10 @@ export interface ScanWorkOrdersDeps {
   labelAgents?: Iterable<string>;
   /** Maps GitHub PR author logins (any case) to internal agent assignees. */
   actorToAgent?: Readonly<Record<string, string>>;
+  /** Agent that receives resolve-review orders for pull requests whose author maps to no agent; none by default. */
+  fallbackAgent?: string;
+  /** Head age that earns an exhausted pull request its revive order; default `REVIVE_AFTER_MS`. */
+  reviveAfterMs?: number;
   /** Fallback priority for normal orders (high-priority label adds +100). */
   defaultPriority?: number;
   /** Optional custom assignee resolver for approved issues without explicit assignee. */
@@ -105,8 +116,33 @@ export interface ScanWorkOrdersResult {
   dropped: WorkOrder[];
   requeued: WorkOrder[];
   /** Pull requests whose finished order did not fix them: flagged for a person, no new order is created. */
-  blocked: Array<{ repo: string; prNumber: number; headSha: string }>;
+  blocked: Array<{
+    repo: string;
+    prNumber: number;
+    headSha: string;
+    /** Milliseconds since the head commit; absent when the commit date could not be read. */
+    ageMs?: number;
+  }>;
   errors: string[];
+}
+
+const headDateCache = new Map<string, string | null>();
+
+async function headCommittedMs(deps: ScanWorkOrdersDeps, repo: string, headSha: string): Promise<number | null> {
+  if (!deps.github.readHeadCommittedAt) return null;
+  const key = `${repo.toLowerCase()}@${headSha.toLowerCase()}`;
+  let iso = headDateCache.get(key);
+  if (iso === undefined) {
+    try {
+      iso = await deps.github.readHeadCommittedAt(repo, headSha);
+    } catch {
+      return null;
+    }
+    // A commit date never changes; a failed or empty read is retried on the next scan.
+    if (iso !== null) headDateCache.set(key, iso);
+  }
+  const ms = Date.parse(iso ?? "");
+  return Number.isFinite(ms) ? ms : null;
 }
 
 function issueAssigneeFromLabels(labels: readonly string[]): string | null {
@@ -303,7 +339,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           && failingChecks.length === 0
         ) continue;
 
-        const assignee = actorMap.get(feedback.authorLogin.toLowerCase()) ?? null;
+        const assignee = actorMap.get(feedback.authorLogin.toLowerCase()) ?? deps.fallbackAgent?.trim() ?? null;
         if (!assignee || !knownAgents.has(assignee.toLowerCase())) continue;
 
         if (deps.queue.hasActiveOrder({
@@ -324,7 +360,31 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         const somethingNew = hasNewWrittenFeedback
           || (!rounds.droppedOnHead && (feedback.conflicting === true || failingChecks.length > 0));
         if (rounds.count >= MAX_RESOLVE_ROUNDS || (rounds.count > 0 && !somethingNew)) {
-          blocked.push({ repo, prNumber: pr.number, headSha: feedback.headSha });
+          // A pull request that used up its rounds and whose head has not moved for a while earns one revive order
+          // per head; after that it stays blocked, with its age, for a person to decide.
+          const committedMs = rounds.count >= MAX_RESOLVE_ROUNDS
+            ? await headCommittedMs(deps, repo, feedback.headSha)
+            : null;
+          const nowMs = (deps.now ?? Date.now)();
+          const ageMs = committedMs === null ? undefined : Math.max(0, nowMs - committedMs);
+          const revivable = ageMs !== undefined
+            && ageMs >= (deps.reviveAfterMs ?? REVIVE_AFTER_MS)
+            && deps.queue.reviveRounds({ repo, prNumber: pr.number, prHead: feedback.headSha }) < MAX_REVIVE_ROUNDS;
+          if (!revivable) {
+            blocked.push({ repo, prNumber: pr.number, headSha: feedback.headSha, ...(ageMs !== undefined ? { ageMs } : {}) });
+            continue;
+          }
+          const revive = deps.queue.enqueue({
+            kind: "resolve-review",
+            repo,
+            prNumber: pr.number,
+            prHead: feedback.headSha,
+            reviewRound: REVIVE_REVIEW_ROUND,
+            assignee,
+            priority: priorityFromLabels(pr.labels, basePriority + 10),
+          });
+          if (revive.created) created.push(revive.order);
+          else skippedDuplicates += 1;
           continue;
         }
 
@@ -398,6 +458,15 @@ export function startWorkOrderScanner(options: StartWorkOrderScannerOptions): ()
           reportedBlocked.add(key);
           options.log?.("error", "work order blocked: a finished order did not fix the pull request, a person must look", {
             repo: item.repo, prNumber: item.prNumber, head: item.headSha,
+            ...(item.ageMs !== undefined ? { ageDays: Math.floor(item.ageMs / 86_400_000) } : {}),
+          });
+        }
+        if (res.blocked.length > 0) {
+          options.log?.("info", "work order scan blocked pull requests", {
+            blocked: res.blocked.map((b) => ({
+              pr: `${b.repo}#${b.prNumber}`,
+              ...(b.ageMs !== undefined ? { ageDays: Math.floor(b.ageMs / 86_400_000) } : {}),
+            })),
           });
         }
         if (res.created.length > 0 || res.dropped.length > 0 || res.requeued.length > 0 || res.skippedLegacy > 0) {
