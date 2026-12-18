@@ -35,7 +35,7 @@ export type OrderGitRunner = (
  * The order's tree and its Git configuration belong to the author, so the host runs git there only inside the same
  * write sandbox as the author's tools (see `treeGit`). The commit identity is the work lane's.
  */
-function defaultGitRunner(cwd: string, home: string, args: string[]): { ok: boolean; out: string; err: string } {
+export function defaultGitRunner(cwd: string, home: string, args: string[]): { ok: boolean; out: string; err: string } {
   return treeGit(dirname(cwd), home, [
     "-c", `user.name=${WORK_COMMIT_IDENTITY.name}`, "-c", `user.email=${WORK_COMMIT_IDENTITY.email}`, ...args,
   ], defaultDenyReadRoots());
@@ -93,7 +93,14 @@ export function createOrderDoneVerifier(deps: {
   readPrFeedback: (repo: string, number: number) => Promise<PrFeedbackSummary>;
   readPrReviews?: (repo: string, number: number) => Promise<Array<{ commitId: string; authorLogin: string; state: string }>>;
   authorActorByAgent?: Readonly<Record<string, string>>;
+  /** Reads the order's own staged HEAD. When set, a pushed commit GitHub has not shown yet is awaited, not judged. */
+  git?: OrderGitRunner;
+  /** Bounded wait for GitHub to show the pushed commit (default 30s, polled every 5s). */
+  headWaitMs?: number;
+  headPollMs?: number;
+  sleep?: (ms: number) => Promise<void>;
 }): NonNullable<RunNextWorkOrderDeps["verifyDone"]> {
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const expectedActorFor = (agent: string | null): string | null => {
     if (!agent || !deps.authorActorByAgent) return null;
     const direct = deps.authorActorByAgent[agent];
@@ -129,7 +136,19 @@ export function createOrderDoneVerifier(deps: {
     }
 
     if (order.kind === "resolve-review" && order.prNumber !== null) {
-      const fb = await deps.readPrFeedback(order.repo, order.prNumber);
+      let fb = await deps.readPrFeedback(order.repo, order.prNumber);
+      if (deps.git && order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
+        const local = deps.git(workspace.tree, workspace.home, ["rev-parse", "--verify", "HEAD^{commit}"]);
+        const staged = local.ok ? local.out.trim().toLowerCase() : "";
+        if (staged && staged !== order.prHead.toLowerCase()) {
+          const pollMs = Math.max(1, deps.headPollMs ?? 5_000);
+          const attempts = Math.floor((deps.headWaitMs ?? 30_000) / pollMs);
+          for (let i = 0; i < attempts && fb.headSha.toLowerCase() !== staged; i++) {
+            await sleep(pollMs);
+            fb = await deps.readPrFeedback(order.repo, order.prNumber);
+          }
+        }
+      }
       if (fb.state !== "open" || fb.merged) {
         return { ok: false, reason: `PR #${order.prNumber} is no longer open` };
       }
