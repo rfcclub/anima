@@ -129,6 +129,8 @@ export async function handleTenantRuntimeRequest(
         sessionToken: stringField(body, "sessionToken"),
         stateHash: stringField(body, "stateHash"),
         query: stringField(body, "query"),
+        ...(body.kind !== undefined ? { kind: optionalLimitField(body, "kind", 128) } : {}),
+        ...(body.since !== undefined ? { since: optionalDayField(body, "since") } : {}),
       }));
     }
     if (url.pathname === "/identity-runtime/shared/commit-room") {

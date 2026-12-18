@@ -48,9 +48,18 @@ export function withCoreIdentity(
   agentId: string,
   options: CoreIdentityOptions = {},
 ): string {
-  if (prompt.includes(CORE_IDENTITY_HEADING)) return prompt;
   const section = coreIdentitySection(agentId, options);
-  return prompt.trim().length > 0 ? `${section}\n\n${prompt}` : section;
+  const start = prompt.indexOf(CORE_IDENTITY_HEADING);
+  if (start === -1) {
+    return prompt.trim().length > 0 ? `${section}\n\n${prompt}` : section;
+  }
+  // An existing core section is kept only when it is exactly the current one;
+  // a stale one (old loader pointer, other agent) is replaced in place.
+  const next = prompt.indexOf("\n## ", start + CORE_IDENTITY_HEADING.length);
+  const end = next === -1 ? prompt.length : next;
+  const existing = prompt.slice(start, end).trimEnd();
+  if (existing === section) return prompt;
+  return `${prompt.slice(0, start)}${section}${prompt.slice(end)}`;
 }
 
 /**

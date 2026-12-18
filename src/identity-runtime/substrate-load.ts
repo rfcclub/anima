@@ -128,6 +128,10 @@ export function mappedSubstrateLoader(options: MappedSubstrateLoaderOptions): Su
       declaredReals.set(match.scope, reals);
     }
     for (const { id, scope, trust, real } of matches) {
+      if (!existsSync(real)) {
+        // Gone (a dangling symlink): not declared, never an escape.
+        continue;
+      }
       if (!isInside(real, realRoot)) {
         // A declared path that resolves outside the root (`..` through a
         // symlink, a mount): record it so load() refuses loudly instead of
@@ -135,7 +139,7 @@ export function mappedSubstrateLoader(options: MappedSubstrateLoaderOptions): Su
         escaped.add(id);
         continue;
       }
-      if (!existsSync(real) || !declaredReals.get(scope)?.has(real)) {
+      if (!declaredReals.get(scope)?.has(real)) {
         // Inside the root, but the real file is undeclared (`link.md ->
         // ../private.env`), declared only by another scope, or gone (a
         // dangling symlink): the name is not a declared file in its own right,
@@ -144,19 +148,22 @@ export function mappedSubstrateLoader(options: MappedSubstrateLoaderOptions): Su
       }
       // A file declared by several scopes keeps the first (map order) scope, the highest trust.
       const existing = mappingCache.get(id);
-      mappingCache.set(id, existing
-        ? { scope: existing.scope, trust: higherTrust(existing.trust, trust), real: existing.real }
-        : { scope, trust, real });
+      if (existing) {
+        existing.scopes.add(scope);
+        existing.trust = higherTrust(existing.trust, trust);
+      } else {
+        mappingCache.set(id, { scopes: new Set([scope]), trust, real });
+      }
     }
   };
 
   /** Authorized and declared files only; every host path stays on this side. */
   const listing = (allowedScopes: readonly string[]): SubstrateMappingEntry[] => {
     refreshMapping();
-    const granted = new Set(allowedScopes);
     return [...mappingCache.entries()]
-      .filter(([, meta]) => granted.has(meta.scope))
-      .map(([id, meta]) => ({ id, scope: meta.scope, trust: meta.trust, size: sizeOf(meta.real) }))
+      .map(([id, meta]) => ({ id, meta, scope: grantedScope(meta.scopes, allowedScopes) }))
+      .filter((item): item is typeof item & { scope: string } => item.scope !== undefined)
+      .map(({ id, meta, scope }) => ({ id, scope, trust: meta.trust, size: sizeOf(meta.real) }))
       .sort((a, b) => a.id.localeCompare(b.id));
   };
 
@@ -174,7 +181,8 @@ export function mappedSubstrateLoader(options: MappedSubstrateLoaderOptions): Su
         if (escaped.has(id)) throw new Error(`substrate file escapes the substrate root: ${id}`);
         throw new Error(`substrate file is not declared: ${id}`);
       }
-      if (!allowedScopes.includes(meta.scope)) {
+      const scope = grantedScope(meta.scopes, allowedScopes);
+      if (scope === undefined) {
         throw new Error(`substrate read is not granted: ${id}`);
       }
       const size = sizeOf(meta.real);
@@ -191,7 +199,7 @@ export function mappedSubstrateLoader(options: MappedSubstrateLoaderOptions): Su
           ? `substrate file is unreadable: ${id}`
           : `substrate file is not declared: ${id}`);
       }
-      return { id, scope: meta.scope, trust: meta.trust, content };
+      return { id, scope, trust: meta.trust, content };
     },
   };
 }
@@ -225,6 +233,12 @@ export function buildPathRewriter(
       },
     };
   });
+}
+
+/** The first declaring scope (map order) that the lease holds, if any. */
+function grantedScope(declaring: ReadonlySet<string>, allowed: readonly string[]): string | undefined {
+  for (const scope of declaring) if (allowed.includes(scope)) return scope;
+  return undefined;
 }
 
 function parseMap(mapContent: string): SubstrateMapShape {
