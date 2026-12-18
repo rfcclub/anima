@@ -63,9 +63,19 @@ describe("AnimaContinuityService", () => {
       identity: "eli",
       surfaceId: "windows-codex",
       message: "Review the runtime.",
+      substrateLoading: true,
     });
 
-    expect(result.projection).toEqual(projection);
+    // Every compile carries the bounded core section, exactly once, ahead of the compiled view.
+    expect(result.projection.prompt.startsWith("## Core Identity")).toBe(true);
+    expect(result.projection.prompt.split("## Core Identity").length - 1).toBe(1);
+    expect(result.projection.prompt).toContain("POST /identity-runtime/substrate-load/eli");
+    expect(result.projection.prompt).toContain("{leaseId, clientId, sessionToken, stateHash, path}");
+    expect(result.projection).toMatchObject({
+      ...projection,
+      prompt: expect.stringContaining(projection.prompt),
+    });
+    expect(result.projection.promptStaticHash).toBe(projection.promptStaticHash);
     expect(result.grant).toMatchObject({
       grantId: "grant-1",
       identity: "eli",
@@ -78,6 +88,20 @@ describe("AnimaContinuityService", () => {
       expiresAt: 2_000,
     });
     expect(grantStore.getActive("grant-1", 1_000)).toEqual(result.grant);
+    grantStore.close();
+  });
+
+  test("does not advertise the loader when the host did not enable it for this join", async () => {
+    const { service, grantStore } = createService();
+
+    const result = await service.compile({
+      identity: "eli",
+      surfaceId: "windows-codex",
+      message: "Review the runtime.",
+    });
+
+    expect(result.projection.prompt.startsWith("## Core Identity")).toBe(true);
+    expect(result.projection.prompt).not.toContain("substrate-load");
     grantStore.close();
   });
 

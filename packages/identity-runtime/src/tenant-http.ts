@@ -5,6 +5,7 @@ import {
   TenantIdentityRuntime,
   RuntimeDrainingError,
   type TenantRecallInput,
+  type TenantSubstrateLoadInput,
   type TenantRememberInput,
 } from "./tenant-runtime.ts";
 import {
@@ -128,6 +129,13 @@ export function tenantIdentityRuntimeFetch(
           ...(from !== undefined ? { from } : {}),
         }));
       }
+      const substrateAgentId = substrateLoadAgentId(url.pathname);
+      if (substrateAgentId) {
+        if (body.agentId !== undefined) {
+          return Response.json({ error: "agentId belongs in the substrate-load path" }, { status: 400 });
+        }
+        return Response.json(await runtime.loadSubstrate(substrateLoadInput(substrateAgentId, body)));
+      }
       if (url.pathname === "/identity-runtime/continuity/remember") {
         if (body.agentId !== undefined) {
           return Response.json({ error: "agentId is not accepted after join" }, { status: 400 });
@@ -217,7 +225,14 @@ function optionalMeshHint(body: Record<string, unknown>): { harness: string; cwd
   return { harness: mesh.harness, cwd: mesh.cwd, machine: mesh.machine, ...(mesh.notAfter !== undefined ? { notAfter: mesh.notAfter as number } : {}) };
 }
 
+/** `POST /identity-runtime/substrate-load/<agent>`: the agent is in the path, never the body. */
+function substrateLoadAgentId(pathname: string): string | undefined {
+  return /^\/identity-runtime\/substrate-load\/([^/]+)$/.exec(pathname)?.[1];
+}
+
 function joinAgentId(pathname: string): string | undefined {
+  // `/identity-runtime/substrate-load/<agent>` is a load route even for an agent named `join`.
+  if (substrateLoadAgentId(pathname) !== undefined) return undefined;
   const match = /^\/identity-runtime\/([^/]+)\/join$/.exec(pathname);
   return match?.[1];
 }
@@ -254,6 +269,17 @@ function memoryScopeField(body: Record<string, unknown>, name: string): AgentMem
     throw new Error(name + " is invalid");
   }
   return value as MemoryScope;
+}
+
+function substrateLoadInput(agentId: string, body: Record<string, unknown>): TenantSubstrateLoadInput {
+  return {
+    agentId,
+    leaseId: stringField(body, "leaseId"),
+    clientId: stringField(body, "clientId"),
+    sessionToken: stringField(body, "sessionToken"),
+    stateHash: stringField(body, "stateHash"),
+    ...(body.path === undefined ? {} : { path: stringField(body, "path") }),
+  };
 }
 
 function recallInput(body: Record<string, unknown>): TenantRecallInput {
@@ -333,6 +359,13 @@ export function statusFor(error: unknown): number {
   if (error.message === "mesh send denied") return 403;
   if (error.message === "mesh is unavailable") return 503;
   if (error.message === "tenant direct recall is unavailable") return 404;
+  if (error.message === "tenant substrate loader is unavailable") return 404;
+  if (error.message === "substrate-load stateHash is stale") return 409;
+  if (error.message.startsWith("substrate file is not declared:")) return 404;
+  if (error.message.startsWith("substrate file is unreadable:")) return 403;
+  if (error.message.startsWith("substrate read is not granted:")) return 403;
+  if (error.message.startsWith("substrate file escapes the substrate root:")) return 403;
+  if (error.message.startsWith("substrate file exceeds ")) return 413;
   if (error.message === "shared room read is unavailable") return 404;
   if (error.message === "shared room read is disabled") return 503;
   if (error.message === "shared room read denied") return 403;
