@@ -112,6 +112,206 @@ describe("work-adapter-scratch entrypoint", () => {
     }
   });
 
+  test("a remote-tracking ref that is only in packed-refs is refused", async () => {
+    const root = fixture();
+    let runs = 0;
+    try {
+      writeFileSync(
+        join(root, "git", "packed-refs"),
+        `# pack-refs with: peeled fully-peeled sorted\n${"a".repeat(40)} refs/remotes/origin/main\n`,
+      );
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => { runs++; return [...passingChecks]; },
+      }));
+      expect(result.outcome).toBe("not run");
+      expect(runs).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a packed-refs file without remote-tracking refs is still admitted", async () => {
+    const root = fixture();
+    try {
+      writeFileSync(
+        join(root, "git", "packed-refs"),
+        `# pack-refs with: peeled fully-peeled sorted\n${"a".repeat(40)} refs/heads/scratch/trial\n`,
+      );
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => [...passingChecks],
+      }));
+      expect(result.outcome).toBe("pass");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("an included config file that is a symlink to a host file is refused instead of read", async () => {
+    const root = fixture();
+    const outside = mkdtempSync(join(tmpdir(), "adapter-scratch-outside-"));
+    let runs = 0;
+    try {
+      writeFileSync(join(outside, "host.conf"), "[remote \"origin\"]\n  url = https://example.invalid/repo.git\n");
+      symlinkSync(join(outside, "host.conf"), join(root, "git", "extra.conf"));
+      writeFileSync(join(root, "git", "config"), "[core]\n  bare = false\n[include]\n  path = extra.conf\n");
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => { runs++; return [...passingChecks]; },
+      }));
+      expect(result.outcome).toBe("not run");
+      expect(runs).toBe(0);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a git/config that is a symlink to a host file is refused instead of read", async () => {
+    const root = fixture();
+    const outside = mkdtempSync(join(tmpdir(), "adapter-scratch-outside-"));
+    let runs = 0;
+    try {
+      writeFileSync(join(outside, "config"), "[core]\n  bare = false\n");
+      rmSync(join(root, "git", "config"));
+      symlinkSync(join(outside, "config"), join(root, "git", "config"));
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => { runs++; return [...passingChecks]; },
+      }));
+      expect(result.outcome).toBe("not run");
+      expect(runs).toBe(0);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a git dir that points at another repository through commondir is refused", async () => {
+    const root = fixture();
+    const other = mkdtempSync(join(tmpdir(), "adapter-scratch-other-"));
+    let runs = 0;
+    try {
+      mkdirSync(join(other, "git"), { recursive: true });
+      writeFileSync(join(other, "git", "config"), "[remote \"origin\"]\n  url = https://example.invalid/other.git\n");
+      writeFileSync(join(root, "git", "commondir"), `${join(other, "git")}\n`);
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => { runs++; return [...passingChecks]; },
+      }));
+      expect(result.outcome).toBe("not run");
+      expect(runs).toBe(0);
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("an include path with a trailing inline comment is read the way Git reads it", async () => {
+    const root = fixture();
+    let runs = 0;
+    try {
+      writeFileSync(join(root, "git", "extra.conf"), "[remote \"origin\"]\n  url = https://example.invalid/repo.git\n");
+      writeFileSync(join(root, "git", "config"), "[core]\n  bare = false\n[include]\n  path = extra.conf # note\n");
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => { runs++; return [...passingChecks]; },
+      }));
+      expect(result.outcome).toBe("not run");
+      expect(runs).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("an include path with a semicolon comment is read the way Git reads it", async () => {
+    const root = fixture();
+    let runs = 0;
+    try {
+      writeFileSync(join(root, "git", "extra.conf"), "[remote \"origin\"]\n  url = https://example.invalid/repo.git\n");
+      writeFileSync(join(root, "git", "config"), "[core]\n  bare = false\n[include]\n  path = extra.conf ; note\n");
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => { runs++; return [...passingChecks]; },
+      }));
+      expect(result.outcome).toBe("not run");
+      expect(runs).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a quoted include path keeps the hash Git keeps", async () => {
+    const root = fixture();
+    let runs = 0;
+    try {
+      writeFileSync(join(root, "git", "ex#tra.conf"), "[remote \"origin\"]\n  url = https://example.invalid/repo.git\n");
+      writeFileSync(join(root, "git", "config"), "[core]\n  bare = false\n[include]\n  path = \"ex#tra.conf\"\n");
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => { runs++; return [...passingChecks]; },
+      }));
+      expect(result.outcome).toBe("not run");
+      expect(runs).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("an include chain as deep as Git's limit is followed, and one level deeper is refused", async () => {
+    const trial = async (levels: number, withRemote: boolean): Promise<string> => {
+      const root = fixture();
+      try {
+        // config -> i1 -> ... -> i<levels>: each level includes the next, and the last carries the payload.
+        for (let level = 1; level <= levels; level += 1) {
+          const previous = level === 1 ? join(root, "git", "config") : join(root, "git", `i${level - 1}.conf`);
+          const next = join(root, "git", `i${level}.conf`);
+          const head = level === 1 ? "[core]\n  bare = false\n" : "";
+          writeFileSync(previous, `${head}[include]\n  path = i${level}.conf\n`);
+          writeFileSync(next, "");
+        }
+        const last = join(root, "git", `i${levels}.conf`);
+        writeFileSync(last, withRemote ? "[remote \"origin\"]\n  url = https://example.invalid/repo.git\n" : "[core]\n  bare = false\n");
+        const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+          root, live: true,
+          execute: async () => [...passingChecks],
+        }));
+        return result.outcome;
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    };
+
+    // Ten include files is the deepest chain Git reads, so a benign chain that deep is still admitted and a
+    // remote that deep is still seen.
+    expect(await trial(10, false)).toBe("pass");
+    expect(await trial(10, true)).toBe("not run");
+    // An eleventh include file sits past Git's limit, so the chain is refused instead of being read partially.
+    expect(await trial(11, false)).toBe("not run");
+    expect(await trial(11, true)).toBe("not run");
+  });
+
+  test("a scratch root under a symlinked temp directory is admitted from its canonical path", async () => {
+    const outer = mkdtempSync(join(tmpdir(), "adapter-scratch-link-"));
+    const link = join(outer, "link");
+    symlinkSync(tmpdir(), link);
+    const root = mkdtempSync(join(link, "adapter-scratch-"));
+    try {
+      for (const dir of ["tree", "git", "tmp", "home"]) mkdirSync(join(root, dir), { recursive: true });
+      writeFileSync(join(root, "tree", ".git"), `gitdir: ${join(root, "git")}\n`);
+      writeFileSync(join(root, "git", "config"), "[core]\n  bare = false\n");
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => [...passingChecks],
+      }));
+      expect(result.outcome).toBe("pass");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outer, { recursive: true, force: true });
+    }
+  });
+
   test("a mocked cleanup failure reports fail", async () => {
     const root = mkdtempSync(join(tmpdir(), "adapter-scratch-cleanup-"));
     try {

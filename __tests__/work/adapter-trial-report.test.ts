@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadWorkConfig } from "../../src/work/config";
@@ -287,6 +287,47 @@ describe("adapter comparison report snapshot integrity (#420)", () => {
       const report = await buildAdapterComparisonReport({ dbPath, github: remotePort() });
       expect(report.sessions).toBe(1);
       expect(report.adapterMetrics.low?.sessions).toBe(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  /** A copied snapshot: the main file (WAL header) plus an empty checkpointed `-wal`, and no `-shm`. */
+  function snapshotCopy(name: string): { root: string; dbPath: string } {
+    const { root: source, dbPath: sourceDb } = sidecarFixtures(name, false);
+    try {
+      const root = mkdtempSync(join(tmpdir(), `adapter-report-${name}-snapshot-`));
+      const dbPath = join(root, "work.db");
+      copyFileSync(sourceDb, dbPath);
+      writeFileSync(`${dbPath}-wal`, Buffer.alloc(0));
+      return { root, dbPath };
+    } finally {
+      rmSync(source, { recursive: true, force: true });
+    }
+  }
+
+  test("opens a WAL snapshot in a read-only directory without a shared-memory sidecar", async () => {
+    const { root, dbPath } = snapshotCopy("readonly");
+    try {
+      // No `-shm` exists and the directory cannot grow one: a plain read-only handle fails to open here.
+      chmodSync(join(root, "work.db"), 0o444);
+      chmodSync(root, 0o555);
+      const report = await buildAdapterComparisonReport({ dbPath, github: remotePort() });
+      expect(report.sessions).toBe(1);
+      expect(report.adapterMetrics.low?.sessions).toBe(1);
+    } finally {
+      chmodSync(root, 0o755);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("leaves a WAL snapshot without creating a shared-memory sidecar", async () => {
+    const { root, dbPath } = snapshotCopy("noshim");
+    try {
+      const before = readdirSync(root).sort();
+      await buildAdapterComparisonReport({ dbPath, github: remotePort() });
+      expect(readdirSync(root).sort()).toEqual(before);
+      expect(existsSync(`${dbPath}-shm`)).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

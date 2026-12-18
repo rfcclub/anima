@@ -10,8 +10,11 @@
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { Database } from "bun:sqlite";
+import { spawnGh } from "../src/mesh-jobs/github";
 import type { WorkGitHub } from "../src/work/evidence";
+import { ghWorkGitHub } from "../src/work/gh-adapter";
 
 /** Read-only remote port: the report never receives a merge, push or review-writing capability. */
 export type AdapterReportGitHub = Pick<WorkGitHub, "pullRequest" | "reviews">;
@@ -74,6 +77,17 @@ function assertCheckpointedSnapshot(path: string): void {
   throw new Error(
     `work db snapshot has ${size} uncheckpointed WAL bytes (${wal}); checkpoint it (e.g. VACUUM INTO) before reporting`,
   );
+}
+
+/**
+ * Open the snapshot without letting SQLite write anything next to it. A plain `readonly` handle on a database
+ * whose header declares WAL mode still wants a shared-memory sidecar: in a writable directory it silently
+ * creates `<db>-shm`, and in a read-only one it fails to open at all, so "never writes to it" would not hold.
+ * Opening the file through an `immutable` URI pins the snapshot as a finished, unchanging database: SQLite
+ * then neither creates nor consults the sidecars, and the report only reads the bytes it hashed.
+ */
+function openSnapshot(path: string): Database {
+  return new Database(`${pathToFileURL(path).href}?immutable=1`, { readonly: true, strict: true });
 }
 
 /** The snapshot digest covers every file the rows can come from: the main database and a checkpointed WAL. */
@@ -175,7 +189,7 @@ export function formatAdapterReport(report: AdapterComparisonReport): string {
 export async function buildAdapterComparisonReport(options: AdapterReportOptions): Promise<AdapterComparisonReport> {
   assertCheckpointedSnapshot(options.dbPath);
   const beforeHash = snapshotHash(options.dbPath);
-  const db = new Database(options.dbPath, { readonly: true, strict: true });
+  const db = openSnapshot(options.dbPath);
   try {
     db.run("PRAGMA query_only = ON");
     const works = db.query("SELECT * FROM works").all() as Array<Record<string, unknown>>;
@@ -248,12 +262,13 @@ if (import.meta.main) {
     console.error("usage: bun scripts/work-adapter-report.ts <work.db>");
     process.exit(2);
   }
+  // The CLI reads PR and review evidence through the same read-only `gh` adapter the reconciler uses, so a
+  // recorded pull request is counted from real evidence instead of always landing in `unknown_evidence`.
+  // Only `pullRequest` and `reviews` are visible here: the report cannot reach a merge or a push.
+  const gh = ghWorkGitHub(spawnGh());
   const report = await buildAdapterComparisonReport({
     dbPath,
-    github: {
-      pullRequest: async () => { throw new Error("no remote reader configured"); },
-      reviews: async () => { throw new Error("no remote reader configured"); },
-    },
+    github: { pullRequest: gh.pullRequest, reviews: gh.reviews },
   });
   process.stdout.write(formatAdapterReport(report));
 }

@@ -112,7 +112,17 @@ function sameRealPath(a: string, b: string): boolean {
   }
 }
 
-const MAX_CONFIG_INCLUDE_DEPTH = 8;
+/**
+ * Git refuses an include chain deeper than ten files (`exceeded maximum include depth (10)`), and it does
+ * not read an include past that point (`git config --get` skips an eleventh). A chain past the limit is
+ * refused rather than skipped: an include the harness cannot inspect might declare the remote Git would use.
+ */
+const MAX_CONFIG_INCLUDE_DEPTH = 10;
+
+/** True when `child` is `parent` itself or lies below it; both sides must already be absolute. */
+function isUnder(parent: string, child: string): boolean {
+  return child === parent || child.startsWith(`${parent}${sep}`);
+}
 
 /**
  * A Git section header. Git accepts both `[remote "origin"]` and the legacy `[remote.origin]` spelling, so
@@ -123,16 +133,75 @@ function configSection(line: string): string | undefined {
   return match ? match[1]!.toLowerCase() : undefined;
 }
 
+/**
+ * A configuration value the way Git reads one: quoted sections keep their spaces and escapes, everything
+ * after an unquoted `#` or `;` is a comment, and unquoted trailing whitespace is dropped. Keeping the
+ * comment in the value (as a naive regex does) turns `path = extra.conf # note` into a filename that does
+ * not exist, so an include Git follows would be missed. Malformed quoting escapes are `undefined`.
+ */
+function configValue(raw: string): string | undefined {
+  let value = "";
+  let pending = "";
+  let quoted = false;
+  for (let index = 0; index < raw.length; index += 1) {
+    const char = raw[index]!;
+    if (char === "\\") {
+      const next = raw[index + 1];
+      if (next === undefined) return undefined;
+      index += 1;
+      if (next === "n") value += `${pending}\n`;
+      else if (next === "t") value += `${pending}\t`;
+      else if (next === "b") value += `${pending}\b`;
+      else if (next === "\\" || next === '"') value += `${pending}${next}`;
+      else return undefined;
+      pending = "";
+      continue;
+    }
+    if (char === '"') {
+      quoted = !quoted;
+      value += pending;
+      pending = "";
+      continue;
+    }
+    if (!quoted && (char === "#" || char === ";")) break;
+    if (!quoted && /\s/.test(char)) {
+      pending += char;
+      continue;
+    }
+    value += pending + char;
+    pending = "";
+  }
+  return quoted ? undefined : value;
+}
+
 function includePath(line: string): string | undefined {
   const match = /^\s*path\s*=\s*(.+?)\s*$/i.exec(line);
   if (!match) return undefined;
-  return match[1]!.replace(/^"(.*)"$/, "$1").replace(/\\\\/g, "\\").replace(/\\"/g, '"');
+  return configValue(match[1]!);
 }
 
 function resolveInclude(baseDir: string, path: string): string | undefined {
   // `~` expansion would read the operator's real config, so a home-relative include is not confined.
   if (path.startsWith("~")) return undefined;
   return isAbsolute(path) ? path : resolve(baseDir, path);
+}
+
+/**
+ * Read a configuration file only when the file itself (not just its directory) resolves inside the scratch
+ * git dir. Resolving the directory alone lets `<gitDir>/extra.conf` be a symbolic link to a host file, and
+ * `readFileSync` would follow it. A missing file is `undefined` because Git also skips a missing include; a
+ * path outside the git dir throws, so admission refuses instead of reading it.
+ */
+function readConfinedConfig(path: string, gitDir: string): { text: string; real: string } | undefined {
+  let real: string;
+  try {
+    real = realpathSync(path);
+  } catch {
+    return undefined;
+  }
+  if (!isUnder(gitDir, real)) throw new Error("scratch config reaches a path outside the scratch git dir");
+  if (!lstatSync(real).isFile()) throw new Error("scratch config reaches something that is not a regular file");
+  return { text: readFileSync(real, "utf8"), real };
 }
 
 /**
@@ -152,27 +221,39 @@ function configDefinesRemote(text: string, baseDir: string, gitDir: string, visi
     }
     if (section !== "include" && !section.startsWith("includeif")) continue;
     const path = includePath(line);
-    if (!path || depth >= MAX_CONFIG_INCLUDE_DEPTH) continue;
+    if (!path) continue;
+    if (depth >= MAX_CONFIG_INCLUDE_DEPTH) {
+      throw new Error("scratch config includes a chain deeper than the harness can inspect");
+    }
     const included = resolveInclude(baseDir, path);
     if (!included) throw new Error("scratch config includes a path outside the scratch git dir");
-    const real = realpathSync(dirname(included));
-    if (real !== gitDir && !real.startsWith(`${gitDir}${sep}`)) {
-      throw new Error("scratch config includes a path outside the scratch git dir");
-    }
-    if (visited.has(included) || !existsSync(included)) continue;
-    visited.add(included);
-    if (configDefinesRemote(readFileSync(included, "utf8"), dirname(included), gitDir, visited, depth + 1)) return true;
+    const file = readConfinedConfig(included, gitDir);
+    if (!file || visited.has(file.real)) continue;
+    visited.add(file.real);
+    if (configDefinesRemote(file.text, dirname(file.real), gitDir, visited, depth + 1)) return true;
   }
   return false;
 }
 
+/** A remote-tracking ref counts whether it is loose or packed (`git pack-refs --all` removes `refs/remotes`). */
+function hasRemoteTrackingRefs(gitDir: string): boolean {
+  if (existsSync(join(gitDir, "refs", "remotes"))) return true;
+  const packed = readConfinedConfig(join(gitDir, "packed-refs"), gitDir);
+  if (!packed) return false;
+  return /^[0-9a-f^][^\s]*\s+refs\/remotes\//m.test(packed.text);
+}
+
 function hasConfiguredRemote(gitDir: string): boolean {
-  const config = join(gitDir, "config");
-  if (existsSync(config) && configDefinesRemote(readFileSync(config, "utf8"), gitDir, gitDir, new Set([config]), 0)) return true;
-  const worktreeConfig = join(gitDir, "config.worktree");
-  if (existsSync(worktreeConfig)
-    && configDefinesRemote(readFileSync(worktreeConfig, "utf8"), gitDir, gitDir, new Set([worktreeConfig]), 0)) return true;
-  return existsSync(join(gitDir, "refs", "remotes"));
+  // A scratch git dir must be self-contained. `commondir` makes Git read another repository's config and
+  // refs, so a fixture carrying one is refused before any of that configuration is read.
+  if (existsSync(join(gitDir, "commondir"))) {
+    throw new Error("scratch git dir points at a common directory outside the scratch root");
+  }
+  for (const name of ["config", "config.worktree"] as const) {
+    const file = readConfinedConfig(join(gitDir, name), gitDir);
+    if (file && configDefinesRemote(file.text, gitDir, gitDir, new Set([file.real]), 0)) return true;
+  }
+  return hasRemoteTrackingRefs(gitDir);
 }
 
 /**
@@ -183,14 +264,17 @@ function freshScratchFixture(root: string): ScratchPaths | undefined {
   if (!isAbsolute(root)) return undefined;
   let canonical: string;
   try {
+    if (lstatSync(root).isSymbolicLink()) return undefined;
     canonical = realpathSync(root);
   } catch {
     return undefined;
   }
-  if (canonical !== root) return undefined;
-  const tree = join(root, "tree");
-  const gitDir = join(root, "git");
-  if (!isDirectory(tree) || !isDirectory(gitDir) || !isDirectory(join(root, "tmp")) || !isDirectory(join(root, "home"))) {
+  // A generated scratch root often traverses links the platform owns (`/var` -> `/private/var` on macOS), so
+  // the root itself must be a real directory while its ancestors may not be. The run then works from the
+  // canonical directory, so mint and cleanup never depend on a link the worker could re-point.
+  const tree = join(canonical, "tree");
+  const gitDir = join(canonical, "git");
+  if (!isDirectory(tree) || !isDirectory(gitDir) || !isDirectory(join(canonical, "tmp")) || !isDirectory(join(canonical, "home"))) {
     return undefined;
   }
   const marker = join(tree, ".git");
@@ -204,7 +288,7 @@ function freshScratchFixture(root: string): ScratchPaths | undefined {
     return undefined;
   }
   if (remote) return undefined;
-  return { root, tree, gitDir, tmp: join(root, "tmp"), home: join(root, "home"), branch: "scratch/trial" };
+  return { root: canonical, tree, gitDir, tmp: join(canonical, "tmp"), home: join(canonical, "home"), branch: "scratch/trial" };
 }
 
 export function inspectScratchPreconditions(options: Pick<ScratchRunOptions, "root" | "live">): { ok: true; fixture: ScratchPaths } | { ok: false; result: "not run"; reason: string } {
