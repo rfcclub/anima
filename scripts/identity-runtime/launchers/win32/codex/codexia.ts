@@ -243,24 +243,40 @@ const NPM_SHIMS = ["codex.cmd", "codex.ps1"] as const;
 /** The vendor packages name one triple each; probe every triple directory that exists. */
 const VENDOR_TRIPLES = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] as const;
 
-/** Splits Windows `PATH` on `;` outside double quotes and removes wrapping quotes. */
+/**
+ * Splits Windows `PATH` on `;` outside double quotes and removes wrapping quotes. A quote with
+ * no closing partner is kept as a literal character, so it cannot merge the rest of PATH.
+ */
 export function splitWindowsPath(pathEnv: string): string[] {
   const dirs: string[] = [];
   let current = "";
-  let inQuotes = false;
+  let quoteStart = -1; // index in `current` of the open quote, or -1
   for (const ch of pathEnv) {
     if (ch === '"') {
-      inQuotes = !inQuotes;
+      if (quoteStart < 0) {
+        quoteStart = current.length;
+        current += ch;
+      } else {
+        current = current.slice(0, quoteStart) + current.slice(quoteStart + 1);
+        quoteStart = -1;
+      }
       continue;
     }
-    if (ch === ";" && !inQuotes) {
+    if (ch === ";" && quoteStart < 0) {
       if (current.length > 0) dirs.push(current);
       current = "";
       continue;
     }
     current += ch;
   }
-  if (current.length > 0) dirs.push(current);
+  if (quoteStart >= 0) {
+    // Unbalanced: the open quote is literal, and the text after it splits normally.
+    const tail = current.slice(quoteStart + 1);
+    const head = current.slice(0, quoteStart + 1);
+    const parts = tail.split(";");
+    parts[0] = head + parts[0];
+    for (const part of parts) if (part.length > 0) dirs.push(part);
+  } else if (current.length > 0) dirs.push(current);
   return dirs;
 }
 
