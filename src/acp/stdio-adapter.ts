@@ -123,15 +123,39 @@ function protectedSegment(path: string): string | undefined {
   return path.split(/[\\/]+/).find((segment) => PROTECTED_SEGMENTS.has(segment.toLowerCase()));
 }
 
+/** The `scheme://` prefix that marks a run as naming a remote resource rather than a local path. */
+const SCHEME_URL = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//;
+
+/**
+ * A run that names a path: a token boundary, then an optional scheme and one or
+ * more slash-prefixed segments. The boundary is a character that cannot end a
+ * path, so a word like "and/or" and a ratio like "3/4" are left alone.
+ */
+const PATH_RUN = /(?<![\w:/.\\])(?:[A-Za-z][A-Za-z0-9+.-]*:)?(?:[\\/][^\s"'`)\]}>,;]+)+/g;
+
 /**
  * Absolute paths never reach the client. A room turn can mention its own room
  * directory or a substrate file in text or a tool title; those runs are
  * replaced with `<path>` rather than forwarded.
+ *
+ * A scheme is part of the run, not a boundary the run steps around. The old
+ * lookbehind stopped the match at `:`, so a path written as
+ * `source:/Users/…` or `at:/etc/passwd` — every scheme-prefixed form a turn can
+ * produce — reached the editor verbatim (rfcclub/anima#1110).
+ *
+ * One form is kept: `scheme://` for a scheme that fetches from elsewhere, where
+ * the run names a remote resource and not a local file, so
+ * `https://example.com/docs` is forwarded unchanged. `file:` is the exception
+ * and is always redacted, in all three of its forms — `file:///Users/…`,
+ * `file://localhost/Users/…` and `file://host/share/…` — because a `file:` URL
+ * names a local file wherever it points.
  */
 function redactPaths(text: string): string {
-  // A path starts at a token boundary: not after a word character, `:`, `/`, `.`
-  // or `\`, so URLs ("https://host/docs") and words like "and/or" are left alone.
-  return text.replace(/(?<![\w:/.\\])(?:[A-Za-z]:)?(?:[\\/][^\s"'`)\]}>,;]+)+/g, "<path>");
+  return text.replace(PATH_RUN, (run) => {
+    const url = SCHEME_URL.exec(run);
+    if (url && url[1].toLowerCase() !== "file") return run;
+    return "<path>";
+  });
 }
 
 /**
