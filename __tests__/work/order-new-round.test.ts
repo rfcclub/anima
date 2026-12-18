@@ -6,6 +6,7 @@ import { ghOrderScannerGitHub } from "../../src/work/gh-adapter";
 import { createOrderDoneVerifier } from "../../src/work/order-production";
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import {
+  MAX_RESOLVE_ROUNDS,
   scanWorkOrders,
   type ApprovedIssueCandidate,
   type OpenPrCandidate,
@@ -65,12 +66,12 @@ describe("a new review round after a finished order", () => {
     expect(res.blocked).toEqual([]);
   });
 
-  test("feedback older than the finished order stays blocked", async () => {
+  test("feedback older than the finished order waits for a re-review and is not flagged", async () => {
     await finishFirstOrder();
     gh.feedback.set(5, fb(NEW, { newestFeedbackAt: "2026-03-01T11:00:00Z" }));
     const res = await scan();
     expect(res.created).toEqual([]);
-    expect(res.blocked.map((b) => b.prNumber)).toEqual([5]);
+    expect(res.blocked).toEqual([]);
   });
 
   test("a conflict with the base gets a new order even with no new feedback", async () => {
@@ -81,17 +82,21 @@ describe("a new review round after a finished order", () => {
   });
 });
 
-describe("a pull request never gets more than two finished rounds", () => {
-  const later = (n: number) => `2026-03-01T1${2 + n}:00:00Z`;
+describe("one agent never gets more than MAX_RESOLVE_ROUNDS finished rounds on a pull request", () => {
+  const later = (n: number) => `2026-03-01T${String(12 + n).padStart(2, "0")}:00:00Z`;
 
-  test("a reviewer asking again on every head is blocked after the second order", async () => {
+  test("a reviewer asking again on every head is given a new order each time, and with no other agent is flagged after the last", async () => {
     await finishFirstOrder();
-    gh.feedback.set(5, fb(NEW, { newestFeedbackAt: later(1) }));
-    await scan();
-    const second = queue.pullAndClaim("finn")!;
-    expect(queue.complete(second.orderId, "finn", { prNumber: 5, prHead: OLD }).ok).toBe(true);
-    gh.prs = [pr(OLD)];
-    gh.feedback.set(5, fb(OLD, { newestFeedbackAt: later(3), reviewRound: 3 }));
+    for (let round = 2; round <= MAX_RESOLVE_ROUNDS; round++) {
+      gh.feedback.set(5, fb(gh.prs[0]!.headSha, { newestFeedbackAt: later(round), reviewRound: round }));
+      const res = await scan();
+      expect(res.created.map((o) => o.prNumber)).toEqual([5]);
+      const claimed = queue.pullAndClaim("finn")!;
+      const head = String(round).repeat(40);
+      expect(queue.complete(claimed.orderId, "finn", { prNumber: 5, prHead: head }).ok).toBe(true);
+      gh.prs = [pr(head)];
+    }
+    gh.feedback.set(5, fb(gh.prs[0]!.headSha, { newestFeedbackAt: later(MAX_RESOLVE_ROUNDS + 1), reviewRound: MAX_RESOLVE_ROUNDS + 1 }));
     const res = await scan();
     expect(res.created).toEqual([]);
     expect(res.blocked.map((b) => b.prNumber)).toEqual([5]);
@@ -100,7 +105,7 @@ describe("a pull request never gets more than two finished rounds", () => {
   test("a conflicting pull request whose orders run out of continuations is not enqueued for ever", async () => {
     gh.prs = [pr(OLD)];
     let made = 0;
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < MAX_RESOLVE_ROUNDS + 2; i++) {
       gh.prs = [pr(String(i).repeat(40))];
       gh.feedback.set(5, fb(String(i).repeat(40), { changeRequests: 0, conflicting: true }));
       const res = await scan();
@@ -111,7 +116,7 @@ describe("a pull request never gets more than two finished rounds", () => {
       const child = queue.pullAndClaim("finn")!;
       expect(queue.handoff(child.orderId, "finn", "no progress", { maxDepth: 1 })).toMatchObject({ ok: false, reason: "depth-cap-reached" });
     }
-    expect(made).toBe(2);
+    expect(made).toBe(MAX_RESOLVE_ROUNDS);
   });
 });
 
@@ -144,6 +149,9 @@ describe("gh adapter feedback", () => {
     if (args[1] === "graphql") {
       const page = args.some((a) => a.startsWith("cursor=")) ? 1 : 0;
       return JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: page + 1 < pages.length, endCursor: "c1" }, nodes: pages[page] } } } } });
+    }
+    if (args[0] === "pr" && args[1] === "view") {
+      return JSON.stringify({ statusCheckRollup: [] });
     }
     throw new Error("unexpected gh args: " + args.join(" "));
   };

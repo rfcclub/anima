@@ -253,7 +253,8 @@ function formatOrder(order: WorkOrder): string {
     ? `${order.repo}#${order.issue}`
     : `${order.repo}#PR-${order.prNumber}@${order.prHead ?? "-"}`;
   const who = order.assignee ?? "unassigned";
-  return `${order.orderId} [${order.state}] ${order.kind} ${target} assignee=${who} priority=${order.priority} round=${order.reviewRound}`;
+  const credits = order.credits !== null ? ` credits=${order.credits}` : "";
+  return `${order.orderId} [${order.state}] ${order.kind} ${target} assignee=${who} priority=${order.priority} round=${order.reviewRound}${credits}`;
 }
 
 /** Execute a parsed `anima work orders` command against `queue` and return printable stdout lines. */
@@ -338,11 +339,9 @@ export function runWorkOrdersCommand(queue: WorkOrderQueue, cmd: WorkOrdersComma
     case "stats": {
       const s = queue.stats();
       if (cmd.json) return JSON.stringify(s, null, 2) + "\n";
-      const laneLine = (name: "work" | "review") => {
-        const l = s.lanes[name];
-        return `  ${name}: total=${l.total} open=${l.counts.open} claimed=${l.counts.claimed} done=${l.counts.done} dropped=${l.counts.dropped} oldestActive=${l.oldestActiveAt ?? "none"}\n`;
-      };
-      return `orders: total=${s.total} open=${s.counts.open} claimed=${s.counts.claimed} done=${s.counts.done} dropped=${s.counts.dropped} reclaims=${s.reclaimsTotal} maxDepth=${s.maxHandoffDepth} oldestActive=${s.oldestActiveAt ?? "none"}\n${laneLine("work")}${laneLine("review")}`;
+      const bucketLine = (name: string, b: { total: number; counts: Record<string, number>; oldestActiveAt: string | null; oldestOpenAt: string | null }) =>
+        `  ${name}: total=${b.total} open=${b.counts.open} claimed=${b.counts.claimed} done=${b.counts.done} dropped=${b.counts.dropped} oldestActive=${b.oldestActiveAt ?? "none"} oldestOpen=${b.oldestOpenAt ?? "none"}\n`;
+      return `orders: total=${s.total} open=${s.counts.open} claimed=${s.counts.claimed} done=${s.counts.done} dropped=${s.counts.dropped} reclaims=${s.reclaimsTotal} maxDepth=${s.maxHandoffDepth} oldestActive=${s.oldestActiveAt ?? "none"}\n${bucketLine("work", s.lanes.work)}${bucketLine("review", s.lanes.review)}${bucketLine("implement", s.kinds.implement)}${bucketLine("resolve-review", s.kinds["resolve-review"])}${bucketLine("kind:review", s.kinds.review)}`;
     }
     case "migrate":
       throw new Error("migrate requires async execution via runWorkOrdersMigrateCommand");

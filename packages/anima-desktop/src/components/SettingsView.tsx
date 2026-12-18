@@ -16,11 +16,12 @@ interface Props {
 }
 
 type Draft = {
-  original?: string; // name of the profile being edited
+  original?: string;
   name: string;
   type: "api" | "ssh";
   baseUrl: string;
   chatUrl: string;
+  apiToken: string;
   host: string;
   port: string;
   user: string;
@@ -38,6 +39,7 @@ function emptyDraft(): Draft {
     type: "api",
     baseUrl: "https://",
     chatUrl: "",
+    apiToken: "",
     host: "",
     port: "22",
     user: "",
@@ -55,6 +57,7 @@ function draftFrom(p: Profile): Draft {
   if (p.type === "api") {
     d.baseUrl = p.baseUrl;
     d.chatUrl = p.chatUrl ?? "";
+    d.apiToken = p.apiToken ?? "";
   } else {
     d.host = p.host;
     d.port = String(p.port);
@@ -73,6 +76,7 @@ function profileFrom(d: Draft): Profile {
   if (d.type === "api") {
     const p: Profile = { name: d.name.trim(), type: "api", baseUrl: d.baseUrl.trim() };
     if (d.chatUrl.trim()) p.chatUrl = d.chatUrl.trim();
+    if (d.apiToken.trim()) p.apiToken = d.apiToken.trim();
     return p;
   }
   return {
@@ -277,6 +281,17 @@ export function SettingsView({ settings, onActivate, onSave, onDelete, onTheme }
                       value={draft.chatUrl}
                       onChange={(e) => set({ chatUrl: e.target.value })}
                       placeholder="https://…"
+                    />
+                  </Field>
+                  <Field label="API token (optional)">
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      className={inputCls}
+                      style={inputStyle}
+                      value={draft.apiToken}
+                      onChange={(e) => set({ apiToken: e.target.value })}
+                      placeholder="Leave empty for a loopback server without ANIMA_API_TOKEN"
                     />
                   </Field>
                 </>

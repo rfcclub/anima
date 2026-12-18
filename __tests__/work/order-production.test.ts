@@ -94,6 +94,21 @@ describe("order-production & cutover config (#917)", () => {
     baseCfg.work.orderMode = "bogus" as unknown as "active";
     writeFileSync(cfgPath, JSON.stringify(baseCfg), "utf-8");
     expect(() => loadMeshJobsConfig(cfgPath)).toThrow(/orderMode/);
+
+    baseCfg.work.orderMode = "active";
+    (baseCfg.work as Record<string, unknown>).reviewOrderMode = "active";
+    writeFileSync(cfgPath, JSON.stringify(baseCfg), "utf-8");
+    const parsedReviewActive = loadMeshJobsConfig(cfgPath);
+    expect(parsedReviewActive?.work?.reviewOrderMode).toBe("active");
+
+    (baseCfg.work as Record<string, unknown>).reviewOrderMode = "shadow";
+    writeFileSync(cfgPath, JSON.stringify(baseCfg), "utf-8");
+    const parsedReviewShadow = loadMeshJobsConfig(cfgPath);
+    expect(parsedReviewShadow?.work?.reviewOrderMode).toBe("shadow");
+
+    (baseCfg.work as Record<string, unknown>).reviewOrderMode = "invalid";
+    writeFileSync(cfgPath, JSON.stringify(baseCfg), "utf-8");
+    expect(() => loadMeshJobsConfig(cfgPath)).toThrow(/reviewOrderMode/);
   });
 
   hostTest("createOrderGitCheckpointCommit commits dirty changes cleanly and reports clean trees", async () => {
@@ -161,6 +176,21 @@ describe("order-production & cutover config (#917)", () => {
     const rrMoved = queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 66, prHead: "a".repeat(40), assignee: "finn" }).order;
     const moved = await verify({ order: rrMoved, workspace: ws, outcome: { status: "done" } });
     expect(moved).toEqual({ ok: true, prNumber: 66, prHead: "b".repeat(40) });
+  });
+
+  test("review orders fail closed without a review reader or reviewer identity, and ignore dismissed reviews", async () => {
+    const head = "a".repeat(40);
+    const feedback = async () => ({ headSha: head, state: "open" as const, merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 1 });
+    const ws = prepareOrderWorkspace({ workRootBase, orderId: "ord_rv", repo: "org/anima", source: originDir, branch: "b1" });
+    const order = queue.enqueue({ kind: "review", repo: "org/anima", prNumber: 90, prHead: head, assignee: "finn" }).order;
+    const review = (state: string) => async () => [{ commitId: head, authorLogin: "finn-bot", state }];
+    const base = { listOpenPrs: async () => [], readPrFeedback: feedback };
+    const run = (deps: Parameters<typeof createOrderDoneVerifier>[0]) =>
+      createOrderDoneVerifier(deps)({ order, workspace: ws, outcome: { status: "done" } });
+    expect((await run({ ...base, authorActorByAgent: { finn: "finn-bot" } })).ok).toBe(false);
+    expect((await run({ ...base, readPrReviews: review("APPROVED") })).ok).toBe(false);
+    expect((await run({ ...base, authorActorByAgent: { finn: "finn-bot" }, readPrReviews: review("DISMISSED") })).ok).toBe(false);
+    expect((await run({ ...base, authorActorByAgent: { finn: "Finn-Bot" }, readPrReviews: review("commented") })).ok).toBe(true);
   });
 
   test("a free slot is offered past agents that have nothing to pull, in the same pass", async () => {
@@ -361,5 +391,54 @@ describe("order-production & cutover config (#917)", () => {
     } finally {
       store.close();
     }
+  });
+
+  test("splitOrderLaneConcurrency keeps total concurrent sessions within budget across lanes and caps review slots by pool size (#935)", async () => {
+    const { splitOrderLaneConcurrency } = await import("../../src/work/production");
+    expect(splitOrderLaneConcurrency(4, false, 3)).toEqual({ work: 4, review: 3 });
+    expect(splitOrderLaneConcurrency(4, false, 6)).toEqual({ work: 4, review: 4 });
+    expect(splitOrderLaneConcurrency(4, true, 5)).toEqual({ work: 2, review: 2 });
+    expect(splitOrderLaneConcurrency(4, true, 1)).toEqual({ work: 3, review: 1 });
+  });
+});
+
+describe("createOrderDoneVerifier head wait", () => {
+  const mk = (heads: string[], staged: string) => {
+    let reads = 0;
+    const sleeps: number[] = [];
+    const verify = createOrderDoneVerifier({
+      listOpenPrs: async () => [],
+      readPrFeedback: async () => ({
+        headSha: heads[Math.min(reads++, heads.length - 1)]!,
+        state: "open", merged: false, authorLogin: "x", changeRequests: 0, unresolvedComments: 0, reviewRound: 1,
+      }),
+      git: () => ({ ok: true, out: staged, err: "" }),
+      headWaitMs: 30_000,
+      headPollMs: 10_000,
+      sleep: async (ms) => { sleeps.push(ms); },
+    });
+    return { verify, sleeps, reads: () => reads };
+  };
+  const order = { kind: "resolve-review", repo: "o/a", prNumber: 1, prHead: "a".repeat(40), assignee: null } as never;
+  const ws = { tree: "/t", home: "/h", branch: "b" } as never;
+
+  test("waits until GitHub shows the staged commit", async () => {
+    const t = mk(["a".repeat(40), "a".repeat(40), "c".repeat(40)], "c".repeat(40));
+    expect(await t.verify({ order, workspace: ws, outcome: { status: "done" } } as never)).toEqual({ ok: true, prNumber: 1, prHead: "c".repeat(40) });
+    expect(t.sleeps).toEqual([10_000, 10_000]);
+  });
+
+  test("a truly empty order is still dropped", async () => {
+    const t = mk(["a".repeat(40)], "a".repeat(40));
+    const r = await t.verify({ order, workspace: ws, outcome: { status: "done" } } as never);
+    expect(r.ok).toBe(false);
+    expect(t.sleeps).toEqual([]);
+  });
+
+  test("gives up after the bounded wait", async () => {
+    const t = mk(["a".repeat(40)], "c".repeat(40));
+    const r = await t.verify({ order, workspace: ws, outcome: { status: "done" } } as never);
+    expect(r.ok).toBe(false);
+    expect(t.sleeps.length).toBe(3);
   });
 });

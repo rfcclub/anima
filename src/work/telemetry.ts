@@ -57,15 +57,13 @@ export function sessionCostReader(
       const parents = db
         .query(
           `SELECT COUNT(*) AS calls, COALESCE(SUM(p.latency_ms), 0) AS modelMs,
-                  COALESCE(SUM(CASE WHEN p.coverage <> 'complete' OR u.call_id IS NULL OR u.missing > 0 THEN 1 ELSE 0 END), 0)
-                    AS incomplete
+                  COALESCE(SUM(CASE WHEN p.coverage <> 'complete'
+                    OR NOT EXISTS (SELECT 1 FROM token_usage u WHERE u.call_id = p.call_id)
+                    OR EXISTS (SELECT 1 FROM token_usage u WHERE u.call_id = p.call_id
+                               AND (u.input_tokens IS NULL OR u.output_tokens IS NULL
+                                    OR u.cache_read_tokens IS NULL OR u.cache_write_tokens IS NULL))
+                    THEN 1 ELSE 0 END), 0) AS incomplete
            FROM provider_calls p
-           LEFT JOIN (
-             SELECT call_id,
-                    SUM(CASE WHEN input_tokens IS NULL OR output_tokens IS NULL
-                              OR cache_read_tokens IS NULL OR cache_write_tokens IS NULL THEN 1 ELSE 0 END) AS missing
-             FROM token_usage GROUP BY call_id
-           ) u ON u.call_id = p.call_id
            WHERE p.work_id = ? AND p.session_no = ?`,
         )
         .get(workId, sessionNo) as { calls: number; modelMs: number; incomplete: number } | null;

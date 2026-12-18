@@ -479,7 +479,7 @@ describe("a work leaves one current outcome record (AC-2)", () => {
     const rows = store.listOutcomeTelemetry();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({
-      workId: WORK, author: "finn", state: "closed", reason: "pull request #12 closed without merge",
+      workId: WORK, author: "finn", state: "closed", reason: "pull request closed without merge",
       sessions: 1, wallMs: 60_000, approvalToMergeMs: null,
     });
     expect(rows[0]!.costUsd).toBeCloseTo(0.5, 6);
@@ -523,6 +523,7 @@ describe("a work leaves one current outcome record (AC-2)", () => {
     expect(reason.length).toBeLessThanOrEqual(60);
     expect(reason).not.toContain("xxx");
     expect(boundedReason("Approval Changed: whatever came after")).toBe("approval changed");
+    expect(boundedReason("a model wrote this free text with sk-secret")).toBeNull();
     expect(boundedReason("")).toBeNull();
     expect(boundedReason(null)).toBeNull();
   });
