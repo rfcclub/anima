@@ -98,7 +98,8 @@ const ENV_ALLOW = ["PATH", "LANG", "LC_ALL", "TERM"];
 /**
  * The identity every commit made inside a work session defaults to. Without it git derives one from the host
  * account (the account's full name and `user@host.local`), which would put a real name and machine name into
- * the history of every work branch. It is neutral and a GitHub noreply address.
+ * the history of every work branch. It is the lane's fallback author identity (also used by `workAuthorIdentity`),
+ * neutral and uses the reserved `.invalid` domain, which no account can claim.
  */
 export const WORK_COMMIT_IDENTITY = { name: "ANIMA work", email: "anima-work@anima.invalid" } as const;
 
