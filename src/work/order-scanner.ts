@@ -405,52 +405,6 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
             }
           }
 
-          const headOrders = deps.queue
-            .list({ kind: "review", repo })
-            .filter(
-              (o) =>
-                o.prNumber === pr.number &&
-                o.prHead?.toLowerCase() === headLower &&
-                o.state !== "dropped",
-            );
-
-          // Pre-assign standing CHANGES_REQUESTED holders on earlier heads before general review slots (#935).
-          const standingCr = standingOnEarlierHeads(reviews, {
-            head: pr.headSha,
-            authorActor: pr.authorLogin,
-            reviewerLogins,
-          }).filter((entry) => entry.state.toUpperCase() === "CHANGES_REQUESTED");
-          const isTargetedOrder = (o: WorkOrder): boolean => o.uniqueKey.includes(":assignee:");
-          const targetedAgents = new Set<string>();
-          for (const o of headOrders) {
-            if (isTargetedOrder(o) && o.assignee !== null) targetedAgents.add(o.assignee.toLowerCase());
-          }
-          for (const cr of standingCr) {
-            const crAgent = reviewerLoginToAgent.get(cr.login.toLowerCase());
-            if (!crAgent || excludedSet.has(crAgent)) continue;
-            if (targetedAgents.has(crAgent.toLowerCase())) {
-              skippedDuplicates += 1;
-              continue;
-            }
-            const enq = deps.queue.enqueue({
-              kind: "review",
-              repo,
-              prNumber: pr.number,
-              prHead: pr.headSha,
-              reviewRound: 0,
-              assignee: crAgent,
-              excludedAgents,
-              priority: REVIEW_CR_PRIORITY,
-            });
-            if (enq.created) {
-              created.push(enq.order);
-              headOrders.push(enq.order);
-              targetedAgents.add(crAgent.toLowerCase());
-            } else {
-              skippedDuplicates += 1;
-            }
-          }
-
           // Reviewers who already submitted a counted review on this head (matches the verifier, which also accepts COMMENTED).
           const reviewedOnHead = new Set<string>();
           for (const rev of reviews) {
@@ -467,32 +421,111 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
             if (agent) reviewedAgents.add(agent.toLowerCase());
           }
 
+          const headOrders = deps.queue
+            .list({ kind: "review", repo })
+            .filter(
+              (o) =>
+                o.prNumber === pr.number &&
+                o.prHead?.toLowerCase() === headLower &&
+                o.state !== "dropped",
+            );
+
+          // Pre-assign standing CHANGES_REQUESTED holders on earlier heads before general review slots (#935).
+          const standingCr = standingOnEarlierHeads(reviews, {
+            head: pr.headSha,
+            authorActor: pr.authorLogin,
+            reviewerLogins,
+          }).filter((entry) => entry.state.toUpperCase() === "CHANGES_REQUESTED");
+          const isTargetedOrder = (o: WorkOrder): boolean => o.uniqueKey.includes(":assignee:");
+          for (const o of headOrders) {
+            if (
+              !droppedIds.has(o.orderId) &&
+              isTargetedOrder(o) &&
+              o.state === "open" &&
+              o.assignee !== null &&
+              reviewedAgents.has(o.assignee.toLowerCase())
+            ) {
+              const res = deps.queue.drop(o.orderId, "dropped: reviewer already reviewed current head");
+              if (res.ok) {
+                dropped.push(res.order);
+                droppedIds.add(o.orderId);
+              }
+            }
+          }
+          const activeHeadOrders = headOrders.filter((o) => !droppedIds.has(o.orderId));
+          const targetedAgents = new Set<string>();
+          for (const o of activeHeadOrders) {
+            if (isTargetedOrder(o) && o.assignee !== null) targetedAgents.add(o.assignee.toLowerCase());
+          }
+          for (const cr of standingCr) {
+            const crAgent = reviewerLoginToAgent.get(cr.login.toLowerCase());
+            if (!crAgent || excludedSet.has(crAgent) || reviewedAgents.has(crAgent.toLowerCase())) continue;
+            if (targetedAgents.has(crAgent.toLowerCase())) {
+              skippedDuplicates += 1;
+              continue;
+            }
+            const enq = deps.queue.enqueue({
+              kind: "review",
+              repo,
+              prNumber: pr.number,
+              prHead: pr.headSha,
+              reviewRound: 0,
+              assignee: crAgent,
+              excludedAgents,
+              priority: REVIEW_CR_PRIORITY,
+            });
+            if (enq.created) {
+              created.push(enq.order);
+              activeHeadOrders.push(enq.order);
+              targetedAgents.add(crAgent.toLowerCase());
+            } else {
+              skippedDuplicates += 1;
+            }
+          }
+
           const targetTotal = Math.min(
             Math.max(0, deps.requiredReviews ?? Math.min(2, eligibleReviewers.length)),
             eligibleReviewers.length,
           );
           // Only unfinished targeted orders count, and never for an agent whose review is already counted.
-          const targetedOnHead = headOrders.filter(
+          const targetedOnHead = activeHeadOrders.filter(
             (o) =>
               isTargetedOrder(o) &&
               o.assignee !== null &&
               (o.state === "open" || o.state === "claimed") &&
               !reviewedAgents.has(o.assignee.toLowerCase()),
           ).length;
-          // Identify general slots by key (`!isTargetedOrder`) so claimed general orders keep their round reserved.
-          const allGeneral = headOrders.filter((o) => !isTargetedOrder(o));
-          const existingGeneral = allGeneral.filter((o) => o.state === "open" || o.state === "claimed");
+          // Identify general slots by key (`!isTargetedOrder`); only open/claimed slots hold active uniqueness.
+          const existingGeneral = activeHeadOrders.filter(
+            (o) => !isTargetedOrder(o) && (o.state === "open" || o.state === "claimed"),
+          );
           const neededGeneral = Math.max(0, targetTotal - reviewedOnHead.size - targetedOnHead);
+          let activeGeneralCount = existingGeneral.length;
+          if (activeGeneralCount > neededGeneral) {
+            const excessOpen = existingGeneral
+              .filter((o) => o.state === "open" && o.assignee === null)
+              .sort((a, b) => b.reviewRound - a.reviewRound);
+            for (const extra of excessOpen) {
+              if (activeGeneralCount <= neededGeneral) break;
+              const res = deps.queue.drop(extra.orderId, "dropped: review slot no longer needed");
+              if (res.ok) {
+                dropped.push(res.order);
+                droppedIds.add(extra.orderId);
+                activeGeneralCount -= 1;
+              }
+            }
+          }
+          const remainingGeneral = existingGeneral.filter((o) => !droppedIds.has(o.orderId));
           const generalExcluded = [...new Set([...excludedAgents, ...reviewedAgents])];
           // Refresh exclusions on still-open general slots so already-counted reviewers cannot claim another slot.
-          for (const openSlot of existingGeneral) {
+          for (const openSlot of remainingGeneral) {
             if (openSlot.state === "open" && openSlot.assignee === null) {
               deps.queue.setExcludedAgents(openSlot.orderId, generalExcluded);
             }
           }
-          const usedGeneralRounds = new Set(allGeneral.map((o) => o.reviewRound));
+          const usedGeneralRounds = new Set(remainingGeneral.map((o) => o.reviewRound));
           let nextSlot = 0;
-          for (let i = existingGeneral.length; i < neededGeneral; i++) {
+          for (let i = remainingGeneral.length; i < neededGeneral; i++) {
             while (usedGeneralRounds.has(nextSlot)) nextSlot += 1;
             usedGeneralRounds.add(nextSlot);
             const enq = deps.queue.enqueue({
@@ -511,8 +544,8 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
               skippedDuplicates += 1;
             }
           }
-          if (existingGeneral.length > 0 && existingGeneral.length >= neededGeneral) {
-            skippedDuplicates += existingGeneral.length;
+          if (neededGeneral > 0 && remainingGeneral.length > 0) {
+            skippedDuplicates += Math.min(remainingGeneral.length, neededGeneral);
           }
         }
       }

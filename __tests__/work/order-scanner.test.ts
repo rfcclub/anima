@@ -632,9 +632,6 @@ describe("scanWorkOrders (#917)", () => {
       { repo: "org/anima", number: 604, headSha: HEAD2, authorLogin: "finn-bot", state: "open", merged: false, labels: [] },
     ]);
     gh.feedback.set("org/anima#604", { headSha: HEAD2, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
-    gh.reviews.set("org/anima#604", [
-      { id: 1, state: "changes_requested", commitId: HEAD1, authorLogin: "miriam-bot", authorType: "Bot", url: "", submittedAt: "2026-12-18T00:00:00Z", body: "fix" },
-    ]);
     const deps = {
       queue,
       github: gh,
@@ -650,12 +647,12 @@ describe("scanWorkOrders (#917)", () => {
     } as never;
 
     await scanWorkOrders(deps);
-    // Targeted CR order for miriam + 2 general slots (rounds 0 and 1). Claim slot 0 by samus.
+    // 3 general slots (rounds 0, 1, 2). Claim slot 0 by samus.
     const claimedSlot0 = queue.pullAndClaim("samus", "review");
     expect(claimedSlot0?.assignee).toBe("samus");
     expect(claimedSlot0?.reviewRound).toBe(0);
 
-    // Suppose only slot 0 existed first and another slot is added after samus claimed slot 0: must use round 1, never collide on 0.
+    // Drop an open slot and rescan while samus holds slot 0: must never collide on round 0.
     const openSlot = queue.list({ kind: "review", state: "open" }).find((o) => o.prNumber === 604 && o.assignee === null)!;
     queue.drop(openSlot.orderId, "dropped: slot test");
     await scanWorkOrders(deps);
@@ -665,12 +662,132 @@ describe("scanWorkOrders (#917)", () => {
 
     // When carin submits a review on HEAD2 externally, the remaining still-open general slot updates its excludedAgents to include carin.
     gh.reviews.set("org/anima#604", [
-      { id: 1, state: "changes_requested", commitId: HEAD1, authorLogin: "miriam-bot", authorType: "Bot", url: "", submittedAt: "2026-12-18T00:00:00Z", body: "fix" },
       { id: 2, state: "APPROVED", commitId: HEAD2, authorLogin: "carin-bot", authorType: "Bot", url: "", submittedAt: "2026-12-18T00:05:00Z", body: "lgtm" },
     ]);
     await scanWorkOrders(deps);
     const stillOpen = queue.list({ kind: "review", state: "open" }).find((o) => o.prNumber === 604 && o.assignee === null)!;
     expect(stillOpen.excludedAgents).toContain("carin");
     expect(queue.pullAndClaim("carin", "review")).toBeNull();
+  });
+
+  test("reuses completed general review slot rounds instead of growing reviewRound monotonically (#935)", async () => {
+    gh.prs.set("org/anima", [
+      { repo: "org/anima", number: 605, headSha: HEAD2, authorLogin: "finn-bot", state: "open", merged: false, labels: [] },
+    ]);
+    gh.feedback.set("org/anima#605", { headSha: HEAD2, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+    const deps = {
+      queue,
+      github: gh,
+      repos: ["org/anima"],
+      knownAgents: new Set(["finn"]),
+      actorToAgent: { "finn-bot": "finn", "carin-bot": "carin", "samus-bot": "samus" },
+      reviewers: [
+        { agent: "carin", login: "carin-bot" },
+        { agent: "samus", login: "samus-bot" },
+      ],
+      requiredReviews: 1,
+    } as never;
+
+    await scanWorkOrders(deps);
+    const firstSlot = queue.pullAndClaim("carin", "review")!;
+    expect(firstSlot.reviewRound).toBe(0);
+    expect(queue.complete(firstSlot.orderId, "carin").ok).toBe(true);
+
+    // Without an active open/claimed slot on HEAD2, a replacement general slot reuses round 0.
+    const second = await scanWorkOrders(deps);
+    expect(second.created).toHaveLength(1);
+    expect(second.created[0]!.reviewRound).toBe(0);
+
+    const secondSlot = queue.pullAndClaim("samus", "review")!;
+    expect(secondSlot.reviewRound).toBe(0);
+    expect(queue.complete(secondSlot.orderId, "samus").ok).toBe(true);
+
+    const third = await scanWorkOrders(deps);
+    expect(third.created).toHaveLength(1);
+    expect(third.created[0]!.reviewRound).toBe(0);
+  });
+
+  test("skips and drops open targeted CR orders once that reviewer already reviewed the current head (#935)", async () => {
+    gh.prs.set("org/anima", [
+      { repo: "org/anima", number: 606, headSha: HEAD2, authorLogin: "finn-bot", state: "open", merged: false, labels: [] },
+    ]);
+    gh.feedback.set("org/anima#606", { headSha: HEAD2, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+    gh.reviews.set("org/anima#606", [
+      { id: 1, state: "CHANGES_REQUESTED", commitId: HEAD1, authorLogin: "miriam-bot", authorType: "Bot", url: "", submittedAt: "2026-12-18T00:00:00Z", body: "fix" },
+    ]);
+    const deps = {
+      queue,
+      github: gh,
+      repos: ["org/anima"],
+      knownAgents: new Set(["finn"]),
+      actorToAgent: { "finn-bot": "finn", "carin-bot": "carin", "samus-bot": "samus", "miriam-bot": "miriam" },
+      reviewers: [
+        { agent: "carin", login: "carin-bot" },
+        { agent: "samus", login: "samus-bot" },
+        { agent: "miriam", login: "miriam-bot" },
+      ],
+      requiredReviews: 2,
+    } as never;
+
+    await scanWorkOrders(deps);
+    const targetedBefore = queue.list({ kind: "review", state: "open" }).find((o) => o.prNumber === 606 && o.assignee === "miriam");
+    expect(targetedBefore).toBeDefined();
+
+    // Once miriam submits a review on HEAD2, her open targeted CR order must be dropped and not recreated.
+    gh.reviews.set("org/anima#606", [
+      { id: 1, state: "CHANGES_REQUESTED", commitId: HEAD1, authorLogin: "miriam-bot", authorType: "Bot", url: "", submittedAt: "2026-12-18T00:00:00Z", body: "fix" },
+      { id: 2, state: "COMMENTED", commitId: HEAD2, authorLogin: "miriam-bot", authorType: "Bot", url: "", submittedAt: "2026-12-18T00:05:00Z", body: "noted" },
+    ]);
+
+    const res = await scanWorkOrders(deps);
+    expect(res.dropped.some((o) => o.orderId === targetedBefore!.orderId)).toBe(true);
+    const activeAfter = queue.list({ kind: "review", state: ["open", "claimed"] }).filter((o) => o.prNumber === 606);
+    expect(activeAfter).toHaveLength(1);
+    expect(activeAfter[0]!.assignee).toBeNull();
+    expect(activeAfter[0]!.excludedAgents).toContain("miriam");
+  });
+
+  test("trims excess open general slots and keeps skippedDuplicates at 0 when neededGeneral is zero (#935)", async () => {
+    gh.prs.set("org/anima", [
+      { repo: "org/anima", number: 607, headSha: HEAD2, authorLogin: "finn-bot", state: "open", merged: false, labels: [] },
+    ]);
+    gh.feedback.set("org/anima#607", { headSha: HEAD2, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+    const deps = {
+      queue,
+      github: gh,
+      repos: ["org/anima"],
+      knownAgents: new Set(["finn"]),
+      actorToAgent: { "finn-bot": "finn", "carin-bot": "carin", "samus-bot": "samus", "miriam-bot": "miriam" },
+      reviewers: [
+        { agent: "carin", login: "carin-bot" },
+        { agent: "samus", login: "samus-bot" },
+        { agent: "miriam", login: "miriam-bot" },
+      ],
+      requiredReviews: 2,
+    } as never;
+
+    await scanWorkOrders(deps);
+    expect(queue.list({ kind: "review", state: "open" }).filter((o) => o.prNumber === 607)).toHaveLength(2);
+
+    // One external review lowers neededGeneral from 2 to 1: trim one excess open slot and count 1 kept slot.
+    gh.reviews.set("org/anima#607", [
+      { id: 1, state: "APPROVED", commitId: HEAD2, authorLogin: "carin-bot", authorType: "Bot", url: "", submittedAt: "2026-12-18T00:05:00Z", body: "lgtm" },
+    ]);
+    const partial = await scanWorkOrders(deps);
+    expect(partial.dropped.filter((o) => o.prNumber === 607)).toHaveLength(1);
+    expect(partial.skippedDuplicates).toBe(1);
+    const remainingOpen = queue.list({ kind: "review", state: "open" }).filter((o) => o.prNumber === 607);
+    expect(remainingOpen).toHaveLength(1);
+    expect(remainingOpen[0]!.reviewRound).toBe(0);
+
+    // Second external review drops neededGeneral to 0: trim remaining open slot and keep skippedDuplicates at 0.
+    gh.reviews.set("org/anima#607", [
+      { id: 1, state: "APPROVED", commitId: HEAD2, authorLogin: "carin-bot", authorType: "Bot", url: "", submittedAt: "2026-12-18T00:05:00Z", body: "lgtm" },
+      { id: 2, state: "COMMENTED", commitId: HEAD2, authorLogin: "samus-bot", authorType: "Bot", url: "", submittedAt: "2026-12-18T00:06:00Z", body: "ok" },
+    ]);
+    const satisfied = await scanWorkOrders(deps);
+    expect(satisfied.dropped.filter((o) => o.prNumber === 607)).toHaveLength(1);
+    expect(satisfied.skippedDuplicates).toBe(0);
+    expect(queue.list({ kind: "review", state: ["open", "claimed"] }).filter((o) => o.prNumber === 607)).toHaveLength(0);
   });
 });
