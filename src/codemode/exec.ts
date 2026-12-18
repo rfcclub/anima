@@ -438,8 +438,10 @@ export async function runExec(options: RunExecOptions): Promise<ExecResult> {
     }
 
     if (overLimit) {
-      await drain();
+      // The guest is blocked on the unanswered call, so reading to the end first would wait for its deadline. Stop it,
+      // then read what it had already sent from the closed channel.
       const proven = await stop();
+      await drain();
       return {
         ...partial(),
         stopped: "error",

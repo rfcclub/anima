@@ -26,6 +26,7 @@ import {
   type ExecConfig,
   type ExecToolGrant,
 } from "../codemode/exec";
+import { PROGRAM_DEFINITION, programRuntimeProblem, runProgram, type ProgramCall, type ProgramConfig } from "../codemode/program";
 
 export interface WorkToolsInput {
   root: string;
@@ -52,10 +53,14 @@ export interface WorkToolsInput {
   plugins?: WorkPluginsConfig;
   /** Optional opt-in `exec` tool (rfcclub/anima#273): one script that calls the tools above. Off by default. */
   exec?: ExecConfig;
-  /** Receives one log line when `exec` is configured but this runtime cannot host it. */
-  logLine?: (line: string) => void;
   /** Receives each inner call of a script, so the caller can record it with its parent script. */
   execStep?: (record: ExecCallRecord) => void;
+  /** Optional opt-in program tool (anima #901): one model-written script, each inner call through the tools above. */
+  program?: ProgramConfig;
+  /** Receives one log line when the program tool is configured but this runtime cannot host it. */
+  logLine?: (line: string) => void;
+  /** Opens a tool step for each inner call of a program; the returned callback closes it. */
+  programStep?: (call: ProgramCall) => (ok: boolean) => void;
 }
 
 export interface WorkToolOutcome {
@@ -111,6 +116,35 @@ const EDIT_SCRIPT = [
   "console.log('OK '+j.old.length)",
   "}catch(e){console.log('ERR '+(e&&e.message?e.message:String(e)));process.exit(3)}",
 ].join("");
+
+/**
+ * The offered tools. `program` is appended only when the operator enabled it and this runtime can host it; when it is
+ * enabled but the Bun release is too old, one log line says why and the list is unchanged.
+ */
+function definitionsFor(
+  input: WorkToolsInput,
+  plugins: readonly ProviderToolDefinition[],
+  execGrants: () => ExecToolGrant[],
+): ProviderToolDefinition[] {
+  const base = [
+    ...DEFINITIONS,
+    ...(input.codeMap?.enabled ? [CODE_MAP_DEFINITION] : []),
+    ...plugins,
+  ];
+  const offered = [...base];
+  if (input.program?.enabled) {
+    const problem = programRuntimeProblem();
+    if (problem !== null) input.logLine?.(`program tool is configured but not offered: ${problem}`);
+    else offered.push(PROGRAM_DEFINITION);
+  }
+  if (input.exec?.enabled) {
+    // `execOffered` also runs the runtime gate, so the answer here and the answer in a direct call are the same one.
+    const problem = execRuntimeProblem();
+    if (problem !== null) input.logLine?.(`exec tool is configured but not offered: ${problem}`);
+    else offered.push(execDefinition(execGrants()));
+  }
+  return offered;
+}
 
 export function createWorkTools(input: WorkToolsInput): WorkTools {
   const binary = input.binary ?? SANDBOX_BINARY;
@@ -317,6 +351,27 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
           if (!execOffered(input.exec)) return { text: `Error: unknown tool ${call.name}`, ok: false };
           return await runExecTool(args, signal);
         }
+        case "program": {
+          const script = str("script");
+          if (script === null) return { text: "Error: program needs a script string", ok: false };
+          if (!input.program?.enabled) return { text: `Error: unknown tool ${call.name}`, ok: false };
+          const text = await runProgram({
+            script,
+            config: input.program,
+            root: input.root, tree: input.tree, tmp: input.tmp, home: input.home,
+            denyReadRoots: input.denyReadRoots, parentEnv: input.parentEnv, sandboxBinary: binary,
+            onHandle: (h) => active.add(h),
+            onHandleDone: (h) => active.delete(h),
+            callTool: async (inner) => {
+              const close = input.programStep?.(inner);
+              const outcome = await executeWithOutcome({ id: `${call.id}:${inner.name}`, name: inner.name, arguments: JSON.stringify(inner.args) }, inner.signal ?? signal);
+              close?.(outcome.ok);
+              return outcome;
+            },
+            ...(signal ? { signal } : {}),
+          });
+          return { text, ok: !text.startsWith("Error:") };
+        }
         default: {
           const pluginEntry = plugins.tools.get(call.name);
           if (pluginEntry && input.plugins) {
@@ -339,30 +394,8 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
   const execute = async (call: ProviderToolCall, signal?: AbortSignal): Promise<string> =>
     (await executeWithOutcome(call, signal)).text;
 
-  /**
-   * The offered tools. `exec` is appended only when the operator enabled it and this runtime can host it; when it is
-   * enabled but the runtime cannot, one log line says why and the list is unchanged.
-   */
-  const definitionsFor = (): ProviderToolDefinition[] => {
-    const base = [
-      ...DEFINITIONS,
-      ...(input.codeMap?.enabled ? [CODE_MAP_DEFINITION] : []),
-      ...plugins.definitions,
-    ];
-    if (!input.exec?.enabled) return base;
-    // `execOffered` also runs the runtime gate, so the answer here and the answer in a direct call are the same one.
-    const problem = execRuntimeProblem();
-    if (problem !== null) {
-      input.logLine?.(`exec tool is configured but not offered: ${problem}`);
-      return base;
-    }
-    // The definition is built from the grants, so the model sees exactly the functions the checker enforces.
-    return [...base, execDefinition(execGrants())];
-  };
-  const definitions = definitionsFor();
-
   return {
-    definitions,
+    definitions: definitionsFor(input, plugins.definitions, execGrants),
     execute,
     executeWithOutcome,
     async stopAll(): Promise<StopResult> {

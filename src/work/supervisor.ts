@@ -302,13 +302,13 @@ export function spawnSession(input: SpawnSessionInput): SessionHandle {
     if (!sink || typeof sink === "number") return;
     try {
       if (typeof sink.write === "function" && typeof sink.flush === "function") {
-        sink.write(`${line}\n`);
+        // A broken pipe rejects asynchronously, so each promise is caught here; the closed channel is reported by `lines()`.
+        void Promise.resolve(sink.write(`${line}\n`)).catch(() => {});
         // An interactive guest waits for the line: without a flush it can sit in the sink's buffer.
-        void sink.flush();
-      } else if (typeof sink.getWriter === "function") {
-        const writer = sink.getWriter();
-        writer.write(`${line}\n`);
-        void writer.releaseLock();
+        void Promise.resolve(sink.flush()).catch(() => {});
+      } else if (typeof (sink as unknown as WritableStream).getWriter === "function") {
+        const writer = (sink as unknown as WritableStream<Uint8Array | string>).getWriter();
+        void writer.write(`${line}\n`).catch(() => {}).finally(() => { try { writer.releaseLock(); } catch { /* already released */ } });
       }
     } catch {
       // The child is gone; `lines()` reports the closed channel and the caller reports the failure.

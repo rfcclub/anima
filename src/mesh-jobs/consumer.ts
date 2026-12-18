@@ -3,6 +3,8 @@ import { intentRevision, type IntentTarget } from "../tools/review-budget";
 import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob, type MeshJobReport } from "./client";
 import { buildIntentReviewMessage, buildReviewMessage } from "./review-message";
 import { parseReviewText, reviewConclusion, type ReviewEvent } from "./review-text";
+import type { ReviewLoadGuard } from "./review-limits";
+import { githubActionsFor } from "../tools/github-actions";
 
 /** The `/jobs` calls one worker makes; `MeshJobsClient` implements it. */
 export interface JobsPort {
@@ -18,7 +20,8 @@ export interface JobsPort {
 /** What a work handler decided about a claimed start-work or revise job. */
 export type WorkOutcome =
   | { kind: "report"; report: MeshJobReport; retryClaim?: boolean }
-  | { kind: "release" }
+  /** Hand the claim back for a later attempt; `reason` says why, and is attached to the confirmed release. */
+  | { kind: "release"; reason?: string }
   | { kind: "lease-lost" };
 
 /** Runs claimed start-work and revise jobs (anima#135). Review jobs never reach it. */
@@ -113,6 +116,13 @@ export interface MeshJobConsumerOptions {
    * tree and must review from the diff alone. The checkout is disposed by the consumer when the turn ends.
    */
   prepareReviewTree?(input: { repo: string; headSha: string; baseRef?: string; signal?: AbortSignal }): Promise<ReviewTreeHandle | null>;
+  /**
+   * Caps review load (rfcclub/anima#823): a pool reviewer at its open-review cap, or a pull request that already
+   * carries its cap of pool reviewers, has the claim handed back and retried instead of running the review. The
+   * check and the reservation share one store transaction, so a refused claim records nothing. Absent keeps the old
+   * behavior exactly.
+   */
+  reviewLoad?: ReviewLoadGuard;
   /**
    * Computes an optional untrusted code-map impact summary for a checked-out review tree (#278).
    * Failure-soft: returning null or throwing omits impact from the prompt without failing the review.
@@ -380,11 +390,51 @@ export class MeshJobConsumer {
       if (job.type === "start-work" || job.type === "revise") {
         return await this.runWorkClaim(worker, claim, job);
       }
+      if (job.type === "review" && this.options.reviewLoad) {
+        // The check and the reservation are one store transaction (rfcclub/anima#823 review): two claims landing
+        // together cannot both pass a cap neither of them alone would fail, and a refusal writes nothing to undo.
+        const refusal = this.options.reviewLoad.reserve({
+          agent: worker.agent, claimId: claim.id, job,
+          // The queue's own lease expiry is the evidence the unposted row lives on: it keeps counting while the
+          // worker heartbeats and is expired only once the lease really stopped being renewed (rfcclub/anima#823).
+          ...(typeof claim.leaseExpiresAt === "number" ? { leaseExpiresAt: claim.leaseExpiresAt } : {}),
+        });
+        if (refusal) {
+          // Fail closed: the claim is handed back, so the job stays on the queue and is offered again on the next poll.
+          this.log("info", "review claim refused: review load limit", {
+            agent: worker.agent, claimId: claim.id, repo: job.target.repo, pr: job.target.number,
+            head: job.target.headSha, limit: refusal.limit, reason: refusal.reason,
+          });
+          await this.handBack(worker, claim);
+          return false;
+        }
+      }
+      if (job.type === "review-intent" || job.type === "review") {
+        // The session profile and the GitHub actions it grants are part of the job's own record (#280): a reviewer
+        // that was refused an action can be told apart from one that never asked.
+        const profile = job.type === "review-intent" ? "intent-review" : "review";
+        this.log("info", "mesh job profile", {
+          agent: worker.agent, claimId: claim.id, jobId: claim.jobId, profile, githubActions: githubActionsFor(profile),
+        });
+      }
       const outcome = job.type === "review-intent"
         ? await this.runIntentReview(worker, claim, job, claimedAt)
         : await this.runReview(worker, claim, job, claimedAt);
-      if (outcome === "lease-lost") return false;
+      if (outcome === "lease-lost") {
+        // The claim is gone from under us, and the review may already be on GitHub (the turn can lose the lease after
+        // posting it). Dropping the row here would free the reviewer's slot without any evidence the pull request
+        // closed, so the row is left for the lease/liveness prune, which only clears an *unposted* claim
+        // (rfcclub/anima#823 review).
+        return false;
+      }
       report = outcome;
+      if (job.type === "review") {
+        if (report.outcome === "done") {
+          this.bookkeeping(worker.agent, claim.id, "complete", () => this.options.reviewLoad?.complete({ claimId: claim.id }));
+        } else {
+          this.bookkeeping(worker.agent, claim.id, "drop", () => this.options.reviewLoad?.drop({ claimId: claim.id }));
+        }
+      }
     } catch (error) {
       if (error instanceof LeaseLostError) {
         this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
@@ -392,6 +442,10 @@ export class MeshJobConsumer {
       }
       this.log("error", "mesh job failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
       report = { outcome: "failed" };
+      // A review that threw posted nothing: its slot is free at once rather than waiting for the pull request to close.
+      if (job.type === "review") {
+        this.bookkeeping(worker.agent, claim.id, "drop", () => this.options.reviewLoad?.drop({ claimId: claim.id }));
+      }
     }
     try {
       await worker.jobs.report(claim.id, report);
@@ -421,7 +475,7 @@ export class MeshJobConsumer {
     }
     if (outcome.kind === "lease-lost") return false;
     if (outcome.kind === "release") {
-      await this.handBack(worker, claim);
+      await this.handBack(worker, claim, outcome.reason ? { reason: outcome.reason } : undefined);
       return false;
     }
     try {
@@ -434,13 +488,39 @@ export class MeshJobConsumer {
     }
   }
 
-  /** Release the claim and stay away from the queue for the backoff. A port without `release` reports failed, as before. */
-  private async handBack(worker: Worker, claim: MeshClaim): Promise<void> {
+  /**
+   * Records the review claim's bookkeeping without ever letting it suppress the report (rfcclub/anima#823 review).
+   * The store is a second connection beside the work lane's, so a write here can hit `SQLITE_BUSY`: a busy store is
+   * a reason to leave the row for the lease prune, never to fail a review that was already posted or to lose the
+   * report the queue needs. The failure is logged and the caller goes on.
+   */
+  private bookkeeping(agent: string, claimId: string, what: "complete" | "drop", write: () => void): void {
+    try {
+      write();
+    } catch (error) {
+      this.log("error", "mesh job review claim bookkeeping failed", { agent, claimId, what, error: errorText(error) });
+    }
+  }
+
+  /**
+   * Release the claim and stay away from the queue for the backoff. A port without `release` reports failed, as before.
+   * The completed release is logged only once the queue confirmed it, and only when a release is what actually happened:
+   * a refused release or a release-less port must not read as a handback that will be retried (#426 review).
+   */
+  private async handBack(worker: Worker, claim: MeshClaim, detail?: Record<string, unknown>): Promise<void> {
     this.cooldownUntil.set(worker.agent, this.now() + (this.options.releaseBackoffMs ?? 30_000));
     try {
-      if (worker.jobs.release) await worker.jobs.release(claim.id);
-      else await worker.jobs.report(claim.id, { outcome: "failed" });
-      this.log("info", "mesh job claim handed back", { agent: worker.agent, claimId: claim.id });
+      if (worker.jobs.release) {
+        await worker.jobs.release(claim.id);
+        this.log("info", "mesh job claim handed back", { agent: worker.agent, claimId: claim.id, ...detail });
+      } else {
+        // No release on this port: the claim is reported failed, which the queue confirms but never retries. Say so
+        // instead of claiming a handback that will not happen.
+        await worker.jobs.report(claim.id, { outcome: "failed" });
+        this.log("info", "mesh job claim reported failed: this port cannot release", {
+          agent: worker.agent, claimId: claim.id, ...detail,
+        });
+      }
     } catch (error) {
       if (error instanceof LeaseLostError) return;
       this.log("error", "mesh job release failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
@@ -470,7 +550,7 @@ export class MeshJobConsumer {
     };
     // One bounded lifecycle covers the checkout, the diff read, the turn, the evidence lookup and the host-side
     // write, so the checkout is disposed on every exit and every failure is logged with its reason (#725).
-    const lease = this.leaseWatch(worker, claim);
+    const lease = this.leaseWatch(worker, claim, this.reviewLeaseEvidence(worker, claim, job));
     let tree: ReviewTreeHandle | null = null;
     let turn: TurnOutcome = { leaseLost: false, timedOut: false, finalText: "" };
     try {
@@ -807,11 +887,32 @@ export class MeshJobConsumer {
   }
 
   /**
+   * The lease evidence a review claim row lives on (rfcclub/anima#823 review): every *confirmed* queue heartbeat
+   * renews the row's lease, so an unposted claim is expired only after its lease really stopped being renewed, never
+   * by the wall clock. A store that cannot record the renewal is logged and skipped: it must never fail a review that
+   * is already running.
+   */
+  private reviewLeaseEvidence(worker: Worker, claim: MeshClaim, job: MeshJob): ((leaseExpiresAt: number) => void) | undefined {
+    const reviewLoad = this.options.reviewLoad;
+    if (!reviewLoad || job.type !== "review") return undefined;
+    return (leaseExpiresAt: number) => {
+      if (typeof leaseExpiresAt !== "number") return;
+      try {
+        reviewLoad.renew({ claimId: claim.id, leaseExpiresAt });
+      } catch (error) {
+        this.log("error", "review claim lease renewal failed", {
+          agent: worker.agent, claimId: claim.id, error: errorText(error),
+        });
+      }
+    };
+  }
+
+  /**
    * Heartbeats and one timeout spanning a whole claim lifecycle: the checkout, the diff read, the turn, the
    * evidence lookup and the host-side write all happen under the same live lease (#725). `alive()` asks GitHub
    * once more before the host writes, so a review is never posted for a claim that was taken over meanwhile.
    */
-  private leaseWatch(worker: Worker, claim: MeshClaim): LeaseWatch {
+  private leaseWatch(worker: Worker, claim: MeshClaim, onLive?: (leaseExpiresAt: number) => void): LeaseWatch {
     const controller = new AbortController();
     const log = this.log.bind(this);
     const watch: LeaseWatch = {
@@ -835,7 +936,8 @@ export class MeshJobConsumer {
       async alive() {
         if (watch.lost) return false;
         try {
-          await worker.jobs.heartbeat(claim.id);
+          const live = await worker.jobs.heartbeat(claim.id);
+          onLive?.(live.leaseExpiresAt);
           return !watch.lost;
         } catch (error) {
           // Fail closed on any unconfirmed lease (409, timeout, 5xx, or transport failure) so postReview
@@ -854,7 +956,7 @@ export class MeshJobConsumer {
       },
     };
     const heartbeat = setInterval(() => {
-      worker.jobs.heartbeat(claim.id).catch((error) => {
+      worker.jobs.heartbeat(claim.id).then((live) => onLive?.(live.leaseExpiresAt)).catch((error) => {
         if (error instanceof LeaseLostError || error instanceof MeshJobsTimeoutError) {
           watch.lost = true;
           controller.abort();
