@@ -92,6 +92,12 @@ export function programRuntimeProblem(version: string = Bun.version): string | n
   if (!atLeast(version)) return `the program tool needs Bun 1.4 or newer (this runtime is ${version})`;
   // The child is a source file next to this module. A bundle without it must not offer a tool that cannot run.
   if (!existsSync(CHILD)) return "the program tool's child entry is missing from this build";
+  // The child imports psychoscript at load; without the package it would crash on every call.
+  try {
+    import.meta.resolve("psychoscript");
+  } catch {
+    return "the program tool needs the psychoscript package, which is not installed";
+  }
   return null;
 }
 
@@ -121,7 +127,9 @@ export function innerCallSignal(programSignal: AbortSignal, exited: Promise<unkn
   };
 }
 
-const bounded = (text: string, cap: number) => (text.length > cap ? `${text.slice(0, cap)}\n…[output truncated]` : text);
+const TRUNCATED = "\n…[output truncated]";
+export const bounded = (text: string, cap: number) =>
+  (text.length > cap ? `${text.slice(0, Math.max(0, cap - TRUNCATED.length))}${TRUNCATED}`.slice(0, cap) : text);
 
 const clamp = (value: number, min: number, max: number) =>
   Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : min;
@@ -146,7 +154,7 @@ function parseRequest(line: string): Request | null {
 }
 
 /** Lines from the child, in order, with a bounded buffer; `next` resolves null once the connection is gone. */
-function makeInbox() {
+export function makeInbox() {
   const decoder = new TextDecoder();
   const lines: string[] = [];
   const waiting: Array<(line: string | null) => void> = [];
@@ -162,7 +170,12 @@ function makeInbox() {
   return {
     feed(chunk: Uint8Array) {
       buffer += decoder.decode(chunk, { stream: true });
-      if (buffer.length > MAX_LINE_CHARS) buffer = buffer.slice(buffer.lastIndexOf("\n") + 1);
+      if (buffer.length > MAX_LINE_CHARS) {
+        // Keep only what follows the last newline; with none, drop it all so the buffer stays bounded.
+        const cut = buffer.lastIndexOf("\n");
+        buffer = cut >= 0 ? buffer.slice(cut + 1) : "";
+        if (buffer.length > MAX_LINE_CHARS) buffer = "";
+      }
       for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
         lines.push(buffer.slice(0, index));
         buffer = buffer.slice(index + 1);

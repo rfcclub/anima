@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PROGRAM_DEFINITION, atLeast, innerCallSignal, programConfigFromEnv, programRuntimeProblem } from "../../src/codemode/program";
+import { PROGRAM_DEFINITION, atLeast, bounded, makeInbox, innerCallSignal, programConfigFromEnv, programRuntimeProblem } from "../../src/codemode/program";
 import { createWorkTools, type WorkTools } from "../../src/work/tools";
 import { SANDBOX_BINARY } from "../../src/work/sandbox";
 
@@ -69,7 +69,9 @@ describe("the switch", () => {
     expect(atLeast("1.4.4")).toBe(true);
     expect(atLeast("1.10.0")).toBe(true);
     expect(atLeast("1.3.14")).toBe(false);
-    expect(programRuntimeProblem("1.4.4")).toBeNull();
+    expect(programRuntimeProblem("1.4.4")).toBe(
+      havePsychoscript ? null : "the program tool needs the psychoscript package, which is not installed",
+    );
     expect(programRuntimeProblem("1.3.14")).toContain("Bun 1.4");
   });
 
@@ -126,10 +128,10 @@ live("with the flag on", () => {
     expect(tools!.definitions.map((d) => d.name)).toEqual(["bash", "read", "write", "edit", "program"]);
     const out = await run("program", {
       script: [
-        "const w = await write('a.txt', 'hello\\n')",
-        "const r = await read('a.txt')",
-        "const e = await edit('a.txt', 'hello', 'bye')",
-        "const b = await bash('cat a.txt')",
+        "const w = await write({ path: 'a.txt', content: 'hello\\n' })",
+        "const r = await read({ path: 'a.txt' })",
+        "const e = await edit({ path: 'a.txt', old_string: 'hello', new_string: 'bye' })",
+        "const b = await bash({ command: 'cat a.txt' })",
         "return { wrote: w.ok, first: r.text, edited: e.ok, seen: b.text }",
       ].join("\n"),
     });
@@ -141,7 +143,7 @@ live("with the flag on", () => {
   test("a write outside the work root is refused exactly as a direct call is", async () => {
     make({ enabled: true });
     const direct = await run("write", { path: join(base, "outside.txt"), content: "x" });
-    const viaProgram = await run("program", { script: "const r = await write('../outside.txt', 'x')\nreturn r.text" });
+    const viaProgram = await run("program", { script: "const r = await write({ path: '../outside.txt', content: 'x' })\nreturn r.text" });
     expect(direct).not.toContain("wrote 1 bytes");
     expect(viaProgram).not.toContain("wrote 1 bytes");
     expect(existsSync(join(base, "outside.txt"))).toBe(false);
@@ -165,4 +167,22 @@ live("with the flag on", () => {
     expect(out).toMatch(/more than 2 tool calls/);
     expect(out).not.toContain("done");
   }, 30_000);
+});
+
+describe("bounds", () => {
+  test("a truncated output never exceeds its cap", () => {
+    expect(bounded("x".repeat(100), 40).length).toBeLessThanOrEqual(40);
+    expect(bounded("short", 40)).toBe("short");
+  });
+
+  test("a peer that never sends a newline cannot grow the buffer", async () => {
+    const inbox = makeInbox();
+    const chunk = new TextEncoder().encode("a".repeat(600_000));
+    inbox.feed(chunk);
+    inbox.feed(chunk);
+    inbox.feed(new TextEncoder().encode("\n"));
+    inbox.close();
+    const first = await inbox.next();
+    expect((first ?? "").length).toBeLessThan(1_000_000);
+  });
 });

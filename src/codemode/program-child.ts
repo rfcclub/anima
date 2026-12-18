@@ -38,7 +38,11 @@ function makeLineReader() {
     feed(chunk: Uint8Array) {
       buffer += decoder.decode(chunk, { stream: true });
       // A line this long is not a tool answer; drop it rather than buffer without bound.
-      if (buffer.length > MAX_LINE_CHARS) buffer = buffer.slice(buffer.lastIndexOf("\n") + 1);
+      if (buffer.length > MAX_LINE_CHARS) {
+        const cut = buffer.lastIndexOf("\n");
+        buffer = cut >= 0 ? buffer.slice(cut + 1) : "";
+        if (buffer.length > MAX_LINE_CHARS) buffer = "";
+      }
       let index = buffer.indexOf("\n");
       while (index >= 0) {
         lines.push(buffer.slice(0, index));
@@ -71,7 +75,8 @@ function boundedValue(value: unknown): string {
     return String(value);
   }
   if (json === undefined) return "null";
-  return json.length > MAX_VALUE_CHARS ? `${json.slice(0, MAX_VALUE_CHARS)}…[truncated]` : json;
+  const marker = "…[truncated]";
+  return json.length > MAX_VALUE_CHARS ? `${json.slice(0, MAX_VALUE_CHARS - marker.length)}${marker}` : json;
 }
 
 async function main(): Promise<void> {
