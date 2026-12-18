@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "../../src/cli";
-import { cliTurnRunner } from "../../src/mesh-jobs/start";
+import { cliTurnRunner, cloneSource } from "../../src/mesh-jobs/start";
 
 let dir: string;
 let fakeCli: string;
@@ -14,7 +14,7 @@ beforeAll(() => {
   fakeCli = join(dir, "fake-cli.ts");
   out = join(dir, "out.json");
   // Stands in for ~/.anima/dist/cli.js: records its argv and stdin.
-  writeFileSync(fakeCli, `const stdin = await Bun.stdin.text();\nawait Bun.write(${JSON.stringify(out)}, JSON.stringify({ argv: process.argv.slice(2), stdin, intent: process.env.ANIMA_INTENT_REVIEW ?? null }));\n`);
+  writeFileSync(fakeCli, `const stdin = await Bun.stdin.text();\nawait Bun.write(${JSON.stringify(out)}, JSON.stringify({ argv: process.argv.slice(2), stdin, intent: process.env.ANIMA_INTENT_REVIEW ?? null, profile: process.env.ANIMA_GITHUB_PROFILE ?? null }));\n`);
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -34,12 +34,21 @@ describe("cliTurnRunner", () => {
     expect((JSON.parse(readFileSync(out, "utf-8")) as { intent: string | null }).intent).toBe("rfcclub/anima#299");
   });
 
+  test("an intent review's child is told the session profile whose GitHub action allowlist applies (#280)", async () => {
+    await cliTurnRunner(fakeCli)({ agent: "cleo", message: "x", signal: new AbortController().signal, intent: { repo: "rfcclub/anima", issue: 299 } });
+    const seen = JSON.parse(readFileSync(out, "utf-8")) as { profile: string | null };
+    expect(seen.profile).toBe("intent-review");
+  });
+
   test("any other turn gets no intent target, even if the server's own environment has one", async () => {
     const before = process.env.ANIMA_INTENT_REVIEW;
     process.env.ANIMA_INTENT_REVIEW = "rfcclub/anima#1";
     try {
       await cliTurnRunner(fakeCli)({ agent: "cleo", message: "x", signal: new AbortController().signal });
-      expect((JSON.parse(readFileSync(out, "utf-8")) as { intent: string | null }).intent).toBeNull();
+      const seen = JSON.parse(readFileSync(out, "utf-8")) as { intent: string | null; profile: string | null };
+      expect(seen.intent).toBeNull();
+      // A turn without a profile keeps the server's own value out of the child too.
+      expect(seen.profile).toBeNull();
     } finally {
       if (before === undefined) delete process.env.ANIMA_INTENT_REVIEW; else process.env.ANIMA_INTENT_REVIEW = before;
     }
@@ -98,6 +107,18 @@ describe("cliTurnRunner", () => {
     expect(flags.m).toBe("-");
     expect(flags.a).toBe("jade");
     expect(flags.permission).toBe("auto");
+  });
+
+  test("a review's final text reaches the host exactly as the agent wrote it, not trimmed", async () => {
+    // The CLI terminates the turn's answer with one newline; the review text itself is preserved, including the
+    // leading blank lines and the indented finding the agent wrote (#725).
+    const child = join(dir, "padded-cli.ts");
+    const padded = "\n\nReviewer: jade\nAPPROVE\n\n  indented finding\n\n";
+    writeFileSync(child, `process.stdout.write(${JSON.stringify(padded)} + "\\n");\n`);
+    const result = await cliTurnRunner(child)({
+      agent: "jade", message: "review", signal: new AbortController().signal, profile: "review", repo: "rfcclub/anima",
+    });
+    expect(result).toEqual({ finalText: padded });
   });
 
   test("WM-5 a worker's review model reaches talk as --provider and --model, read by the real parser", async () => {

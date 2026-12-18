@@ -1,0 +1,3 @@
+# Proposal: Agent identity key lifecycle and continuity
+
+Add `src/identity-runtime/contract/agent-identity.ts` (pure state machine, invariants, historical-evidence classifier) and `src/identity-runtime/agent-identity-store.ts` (durable SQLite lifecycle with audit, operation idempotency and crash recovery). Identity is keyed by the stable agent ID; keys are versioned credentials that can be enrolled, rotated, retired and revoked without touching identity, SOUL, memory, relations or work history. Compromise recovery requires an independent trust anchor. Evidence verification is separate from current authorization. No private material is stored, logged or exported, and the trust root is fixed at construction and unavailable to any agent-facing surface.

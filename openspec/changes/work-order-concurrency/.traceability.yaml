@@ -1,0 +1,29 @@
+scenarios:
+  - scenario: cc-1-up-to-n-agents-start-in-one-tick
+    test: __tests__/work/order-concurrency.test.ts
+    assertion: '[CC-1] up to N agents run an order in the same tick, the rest wait'
+    status: passing
+  - scenario: cc-2-one-agent-never-runs-two-orders-at-once
+    test: __tests__/work/order-concurrency.test.ts
+    assertion: '[CC-2] one agent never runs two orders at once'
+    status: passing
+  - scenario: cc-3-a-finished-order-frees-its-slot-at-once
+    test: __tests__/work/order-concurrency.test.ts
+    assertion: '[CC-3] a finished order frees its slot without waiting for the next tick'
+    status: passing
+  - scenario: cc-4-default-stays-sequential
+    test: __tests__/work/order-concurrency.test.ts
+    assertion: '[CC-4] without a concurrency option the tick stays sequential'
+    status: passing
+  - scenario: cc-5-invalid-value-and-stop
+    test: __tests__/work/order-concurrency.test.ts
+    assertion: '[CC-5] an invalid concurrency is clamped to one, and stop waits for every running order'
+    status: passing
+  - scenario: cc-6-a-throwing-session
+    test: __tests__/work/order-concurrency.test.ts
+    assertion: '[CC-6] a session that throws frees its slot and does not stop the others'
+    status: passing
+  - scenario: cc-7-production-setting
+    test: __tests__/work/order-concurrency.test.ts
+    assertion: '[CC-7] the default is 4, the environment can change it, nonsense falls back to 4'
+    status: passing

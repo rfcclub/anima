@@ -1,14 +1,39 @@
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { MeshJobsClient } from "./client";
-import { loadMeshJobsConfig } from "./config";
+import { loadMeshJobsConfig, type MeshJobsWorkConfig } from "./config";
 import { MeshJobConsumer, type ConsumerLog, type TurnRunner, type WorkJobHandler } from "./consumer";
 import { ghReader, spawnGh } from "./github";
 import { formatIntentTarget, INTENT_REVIEW_ENV, type IntentTarget } from "../tools/review-budget";
+import { GITHUB_PROFILE_ENV } from "../tools/github-actions";
+import { createReviewerImpact, reviewPoster, reviewTreePreparer } from "./review-tree";
+import { formatReviewHead, REVIEW_HEAD_ENV } from "../tools/review-head";
+import { reviewStdoutText } from "./review-text";
+import { reviewerMarker } from "./pr-review-team";
+import { reviewVerdictRetainer } from "./verdict-retain";
+import { reviewLoadGuard, type ReviewLoadGuard } from "./review-limits";
+import { WorkStore } from "../work/store";
+
+/**
+ * Where a review tree clones from: the work loop's `cloneUrl` when it is configured, else the repository's GitHub
+ * URL. Same source and credential as a work, so a review adds no new network or secret path (#725).
+ */
+export function cloneSource(config: { work?: { cloneUrl: string } }, repo: string): string {
+  // A job target may already name the repository with its `.git` suffix; the URL template already adds one, so
+  // strip it rather than asking for `name.git.git`, which no server serves (#725).
+  const name = repo.replace(/\.git$/i, "");
+  return (config.work?.cloneUrl ?? "https://github.com/{repo}.git").replace("{repo}", name);
+}
 
 /** The part of the server's mesh presence the workers need (rfcclub/anima#103). */
 export interface MeshJobsPresence {
   meshId(agent: string): string | null;
   inbox(agent: string): { address: string; capability: string } | null;
+  /**
+   * A direct message to another agent's mesh ID (rfcclub/anima#730, #731). Optional: a presence without it still runs
+   * the work loop, but no notice can be delivered, so nothing is waived and no change request stops blocking.
+   */
+  send?(agent: string, input: { target: string; content: string; messageId?: string }): Promise<{ status: number; body?: unknown }>;
 }
 
 export interface StartMeshJobConsumerOptions {
@@ -16,13 +41,50 @@ export interface StartMeshJobConsumerOptions {
   /** Null when ANIMA_MESH_PRESENCE is off: the workers then have no mesh ID to work as. */
   presence: MeshJobsPresence | null;
   log: ConsumerLog;
+  /** The deployment's room root, for the per-agent `memory.hindsightBank` gate (#664). Defaults to `ANIMA_ROOMS_DIR` or `./rooms`. */
+  roomsDir?: string;
 }
 
-/** The child's environment: ours, with the intent-review target set for an intent review and never inherited otherwise. */
-export function intentReviewEnv(intent?: IntentTarget): Record<string, string | undefined> {
+/** Timer and dispatcher share an in-flight reconciliation rather than racing two ticks. */
+export function singleFlightReconcile(run: () => Promise<void>): () => Promise<void> {
+  let pending: Promise<void> | undefined;
+  return () => {
+    if (!pending) pending = Promise.resolve().then(run).finally(() => { pending = undefined; });
+    return pending;
+  };
+}
+
+/**
+ * The part of the issue dispatcher's options that comes from the work config (rfcclub/anima#781). `reviseStallMs` is
+ * always present: `parseWork` fills the two-hour default, so the dispatcher's reviseWaiting honours the same deadline
+ * the reconciler parks on. Order mode replaces only approved-issue dispatch; reviews keep being dispatched.
+ */
+export function issueDispatchOptions(
+  work: MeshJobsWorkConfig,
+): { issueDispatch: boolean; prReviewDispatch: boolean; reviseStallMs: number } {
+  return {
+    issueDispatch: work.orderMode !== "active",
+    prReviewDispatch: work.reviewOrderMode !== "active",
+    reviseStallMs: work.reviseStallMs,
+  };
+}
+
+/** The child's environment: ours, with the intent-review target, its session profile and the reviewed head set per
+ *  turn, never inherited. */
+export function intentReviewEnv(intent?: IntentTarget, head?: { repo: string; pr: number; headSha: string }): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env };
-  if (intent) env[INTENT_REVIEW_ENV] = formatIntentTarget(intent);
-  else delete env[INTENT_REVIEW_ENV];
+  if (intent) {
+    env[INTENT_REVIEW_ENV] = formatIntentTarget(intent);
+    // The child is where the GitHub tool runs, so it is told which profile's action allowlist applies (#280).
+    env[GITHUB_PROFILE_ENV] = "intent-review";
+  } else {
+    delete env[INTENT_REVIEW_ENV];
+    delete env[GITHUB_PROFILE_ENV];
+  }
+  // A review's GitHub tool binds its POST to this exact revision, so a verdict on the old checkout cannot land on
+  // a newer head (#725).
+  if (head && /^[0-9a-f]{40}$/i.test(head.headSha)) env[REVIEW_HEAD_ENV] = formatReviewHead(head);
+  else delete env[REVIEW_HEAD_ENV];
   return env;
 }
 
@@ -31,24 +93,32 @@ export function intentReviewEnv(intent?: IntentTarget): Record<string, string | 
  * in a child process, killed when the consumer aborts the turn.
  */
 export function cliTurnRunner(cliPath = join(process.env.HOME ?? "~", ".anima", "dist", "cli.js"), log?: ConsumerLog): TurnRunner {
-  return async ({ agent, message, signal, provider, model, profile, repo, intent }) => {
+  return async ({ agent, message, signal, provider, model, profile, repo, pr, headSha, intent, reviewTree }) => {
     // The message goes through stdin: a long diff would exceed Linux's per-argument limit.
     const reviewModel = provider && model ? ["--provider", provider, "--model", model] : [];
     if (profile === "review" && !repo) throw new Error("headless review requires a repository");
-    const headless = profile === "review" ? ["--headless-review", "--review-repo", repo!] : [];
+    const headless = profile === "review"
+      ? ["--headless-review", "--review-repo", repo!, ...(pr ? ["--review-pr", String(pr)] : []), ...(reviewTree ? ["--review-tree", reviewTree] : [])]
+      : [];
     const proc = Bun.spawn([process.execPath, cliPath, "talk", "-a", agent, "-m", "-", "--permission", "auto", ...reviewModel, ...headless], {
       stdin: new Blob([message]),
-      // The child is where the GitHub tool runs, so it is told which issue it reviews (#300). Never inherited.
-      env: intentReviewEnv(intent),
-      stdout: "ignore",
+      // The child is where the GitHub tool runs, so it is told which issue it reviews (#300) and, for a review,
+      // which revision its verdict is for (#725). Never inherited.
+      env: intentReviewEnv(intent, profile === "review" && repo && pr && headSha ? { repo, pr, headSha } : undefined),
+      // A review's stdout is the turn's final text: the host may post it when the agent skipped the review tool.
+      stdout: profile === "review" ? "pipe" : "ignore",
       stderr: "pipe",
       signal,
     });
     const stderrOutput = profile === "review" && log
       ? captureReviewStderr(proc.stderr, agent, log)
       : new Response(proc.stderr).text();
-    const [stderr, code] = await Promise.all([stderrOutput, proc.exited]);
+    const stdoutOutput = profile === "review" && proc.stdout ? new Response(proc.stdout).text() : Promise.resolve("");
+    const [stderr, stdout, code] = await Promise.all([stderrOutput, stdoutOutput, proc.exited]);
     if (code !== 0) throw new Error(`anima talk exited ${code}: ${stderr.trim().slice(-200)}`);
+    // The child frames its answer with one newline; the review itself is kept exactly as the agent wrote it, with
+    // its own whitespace, so the host never edits review content before posting it (#725).
+    if (profile === "review") return { finalText: reviewStdoutText(stdout) };
   };
 }
 
@@ -99,6 +169,7 @@ async function captureReviewStderr(stream: ReadableStream<Uint8Array>, agent: st
  */
 export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() => void) | null {
   const { configPath, presence, log } = options;
+  const roomsDir = options.roomsDir ?? process.env.ANIMA_ROOMS_DIR ?? join(process.cwd(), "rooms");
   try {
     const config = loadMeshJobsConfig(configPath);
     if (!config) return null;
@@ -106,25 +177,64 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
       log("error", "mesh job consumer needs mesh presence (ANIMA_MESH_PRESENCE=on) — off");
       return null;
     }
-    const makeConsumer = (work?: WorkJobHandler) => new MeshJobConsumer({
-      workers: config.workers.map((worker) => ({
-        agent: worker.agent,
-        // Read on every call: the credential changes when the agent rejoins.
-        jobs: new MeshJobsClient(config.gatewayUrl, () => presence.inbox(worker.agent)?.capability ?? null),
-        ...(worker.provider && worker.model ? { provider: worker.provider, model: worker.model } : {}),
-      })),
-      github: ghReader(spawnGh()),
-      runTurn: cliTurnRunner(undefined, log),
-      heartbeatMs: config.heartbeatMs,
-      turnTimeoutMs: config.turnTimeoutMs,
-      ...(work ? { work } : {}),
-      ...(config.work ? {
-        releaseBackoffMs: config.work.releaseBackoffMs,
-        intentReviewers: config.work.reviewers.map(({ agent, login }) => ({ agent, login })),
-        approvalLabel,
-      } : {}),
-      log,
-    });
+    let approvalLabel = "orca:approved";
+    // Review load caps (rfcclub/anima#823): the guard counts a reviewer's open pull requests and the reviewers on one
+    // head from the work store, so a claim costs no GitHub call. Built lazily and once, so every consumer shares one
+    // store connection; absent when neither cap is configured, which keeps the old behavior.
+    let guard: ReviewLoadGuard | null = null;
+    const loadGuard = (): ReviewLoadGuard | null => {
+      const work = config.work;
+      if (!work) return null;
+      if (work.reviewerLoadCap === undefined && work.reviewersPerPullRequestCap === undefined) return null;
+      guard ??= reviewLoadGuard({
+        store: WorkStore.open(),
+        // A reviewer declared outside the pool (`pool: false`) is never counted and never refused (rfcclub/anima#823).
+        reviewers: work.reviewers.filter((reviewer) => reviewer.pool !== false),
+        limits: {
+          ...(work.reviewerLoadCap !== undefined ? { maxOpenReviewsPerReviewer: work.reviewerLoadCap } : {}),
+          ...(work.reviewersPerPullRequestCap !== undefined ? { maxReviewersPerPr: work.reviewersPerPullRequestCap } : {}),
+        },
+      });
+      return guard;
+    };
+    const makeConsumer = (work?: WorkJobHandler, denyReadRoots?: string[]) => {
+      const reviewLoad = loadGuard();
+      return new MeshJobConsumer({
+        workers: config.workers.map((worker) => ({
+          agent: worker.agent,
+          // Read on every call: the credential changes when the agent rejoins.
+          jobs: new MeshJobsClient(config.gatewayUrl, () => presence.inbox(worker.agent)?.capability ?? null),
+          ...(worker.provider && worker.model ? { provider: worker.provider, model: worker.model } : {}),
+        })),
+        github: ghReader(spawnGh()),
+        runTurn: cliTurnRunner(undefined, log),
+        // A review reads the code at its head, and a review the agent wrote but never submitted is posted for it
+        // through the agent's own App (#725). The body is passed through unchanged and never logged here.
+        prepareReviewTree: reviewTreePreparer((repo) => cloneSource(config, repo)),
+        ...(config.work?.codeMap?.enabled ? {
+          reviewImpact: createReviewerImpact(config.work.codeMap, {
+            defaultBase: config.work.base,
+            ...(config.work.repoBases ? { repoBases: config.work.repoBases } : {}),
+            ...(denyReadRoots ? { denyReadRoots } : {}),
+          }),
+        } : {}),
+        postReview: reviewPoster(),
+        ...(config.work ? { markReviewed: reviewerMarker(config.work.reviewers, spawnGh()) } : {}),
+        // A landed review's verdict also reaches her own Hindsight bank and the colony bank (#664), gated per agent
+        // on `memory.hindsightBank`: a room that did not opt in makes no network call.
+        retainReviewVerdict: reviewVerdictRetainer(roomsDir, { log: (level, msg, fields) => log(level === "info" ? "info" : "error", msg, fields) }),
+        heartbeatMs: config.heartbeatMs,
+        turnTimeoutMs: config.turnTimeoutMs,
+        ...(work ? { work } : {}),
+        ...(config.work ? {
+          releaseBackoffMs: config.work.releaseBackoffMs,
+          intentReviewers: config.work.reviewers.map(({ agent, login }) => ({ agent, login })),
+          approvalLabel,
+          ...(reviewLoad ? { reviewLoad } : {}),
+        } : {}),
+        log,
+      });
+    };
     const describeWorkers = () => config.workers.map((w) => {
       const id = presence.meshId(w.agent) ?? `${w.agent} (not yet online)`;
       return w.model ? `${id} (${w.provider}/${w.model})` : id;
@@ -144,26 +254,40 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
     const timers: Array<ReturnType<typeof setInterval>> = [];
     let stopped = false;
     let stopPipeline: (() => void) | null = null;
-    let approvalLabel = "orca:approved";
     void (async () => {
       let handler: WorkJobHandler | undefined;
       let reconcile: (() => Promise<void>) | undefined;
+      let denyReadRoots: string[] | undefined;
+      // The consumer is built after the runtime (it needs the handler), but the reconciler needs the consumer's busy
+      // set. The closure is only read on a reconcile tick, long after both exist, so the reference is safe.
+      let consumerRef: MeshJobConsumer | null = null;
+      // Read-only git in a work tree, so a bounded no-progress transfer can prove its checkpoint before moving.
+      let readTree: ((tree: string, args: string[]) => string) | undefined;
       try {
-        const { createProductionWorkRuntime } = await import("../work/production");
-        const runtime = await createProductionWorkRuntime({ config: work, gatewayUrl: config.gatewayUrl, heartbeatMs: config.heartbeatMs, presence, log });
+        const { createProductionWorkRuntime, defaultDenyReadRoots, gitInTree } = await import("../work/production");
+        denyReadRoots = defaultDenyReadRoots();
+        readTree = gitInTree;
+        const runtime = await createProductionWorkRuntime({
+          config: work, gatewayUrl: config.gatewayUrl, heartbeatMs: config.heartbeatMs, presence, log,
+          busyAgents: () => consumerRef?.busyAgents() ?? [],
+        });
         handler = runtime.handler;
-        reconcile = () => runtime.reconciler.tick();
+        reconcile = singleFlightReconcile(() => runtime.reconciler.tick());
       } catch (error) {
         log("error", "work loop could not start — reviews only, work jobs handed back", { error: error instanceof Error ? error.message : String(error) });
       }
       if (stopped) return;
+      let pipelineConfig: ReturnType<typeof import("./pipeline").loadPipelineConfig> | null = null;
+      let stopOrderScanner: (() => void) | null = null;
       try {
         const { defaultPipelineConfigPath, loadPipelineConfig } = await import("./pipeline");
-        approvalLabel = loadPipelineConfig(defaultPipelineConfigPath())?.issueLabel ?? approvalLabel;
+        pipelineConfig = loadPipelineConfig(defaultPipelineConfigPath());
+        approvalLabel = pipelineConfig?.issueLabel ?? approvalLabel;
       } catch {
         // The pipeline start below reports a bad config; the consumer keeps the default label.
       }
-      const consumer = makeConsumer(handler);
+      const consumer = makeConsumer(handler, denyReadRoots);
+      consumerRef = consumer;
       timers.push(setInterval(() => { void consumer.tick(); }, config.intervalMs));
       if (reconcile) {
         let running = false;
@@ -173,17 +297,129 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
           void reconcile!().catch((error) => log("error", "work reconcile failed", { error: error instanceof Error ? error.message : String(error) })).finally(() => { running = false; });
         }, work.reconcileIntervalMs));
       }
+      if (pipelineConfig) {
+        try {
+          const { WorkOrderQueue } = await import("../work/order-queue");
+          const { ghOrderScannerGitHub } = await import("../work/gh-adapter");
+          const { computeStaleClaimTimeoutMs, startWorkOrderScanner } = await import("../work/order-scanner");
+          const { startWorkOrderBackops } = await import("../work/order-workspace");
+          const { createProductionOrderWorker, createProductionReviewOrderWorker, orderConcurrencyFromEnv, splitOrderLaneConcurrency } = await import("../work/production");
+          const { laneAgents } = await import("../work/lane-agents");
+          const { DEFAULT_CAPS } = await import("../work/config");
+          const orderQueue = WorkOrderQueue.open();
+          const lane = laneAgents(work);
+          const actorToAgent: Record<string, string> = {};
+          for (const [agent, login] of Object.entries(lane.actors)) {
+            actorToAgent[login.toLowerCase()] = agent;
+          }
+          const workRootBase = process.env.ANIMA_WORK_ROOT ?? join(homedir(), ".anima", "work");
+          const stopScan = startWorkOrderScanner({
+            queue: orderQueue,
+            github: ghOrderScannerGitHub(spawnGh(), {
+              approvalLabel,
+              reviewerLogins: [
+                ...work.reviewers.map((r) => r.login),
+                ...work.externalReviewers,
+              ],
+            }),
+            repos: pipelineConfig.repos,
+            reviewRepos: pipelineConfig.reviewRepos,
+            reviewNotBefore: pipelineConfig.notBefore,
+            ...(pipelineConfig.dispatchMode === "assignee" && pipelineConfig.laneAssignee
+              ? { reviewAssignee: pipelineConfig.laneAssignee }
+              : {}),
+            knownAgents: new Set(lane.agents),
+            labelAgents: lane.authors,
+            actorToAgent,
+            reviewers: work.reviewers.map((r) => ({ agent: r.agent, login: r.login })),
+            requiredReviews: work.reviewersPerPullRequestCap,
+            staleClaimTimeoutMs: computeStaleClaimTimeoutMs(work.caps?.sessionWallMs ?? DEFAULT_CAPS.sessionWallMs),
+            log,
+          });
+          const stopBackops = startWorkOrderBackops({
+            queue: orderQueue,
+            workRootBase,
+            baseBranch: work.base,
+            runOnStart: false,
+            log,
+          });
+          const reviewPoolCount = work.reviewers.filter((r) => r.pool !== false).length;
+          const laneConcurrency = splitOrderLaneConcurrency(
+            orderConcurrencyFromEnv(),
+            work.orderMode === "active" && work.reviewOrderMode === "active",
+            reviewPoolCount,
+          );
+          const stopWorker = work.orderMode === "active"
+            ? await createProductionOrderWorker({ config: work, queue: orderQueue, workRootBase, concurrency: laneConcurrency.work, log })
+            : null;
+          const stopReviewWorker = work.reviewOrderMode === "active"
+            ? await createProductionReviewOrderWorker({
+                config: work,
+                workers: config.workers,
+                queue: orderQueue,
+                workRootBase,
+                roomsDir,
+                concurrency: laneConcurrency.review,
+                turnTimeoutMs: config.turnTimeoutMs,
+                log,
+                runTurn: cliTurnRunner(undefined, log),
+              })
+            : null;
+          stopOrderScanner = () => {
+            void Promise.all([
+              stopScan(),
+              stopBackops(),
+              ...(stopWorker ? [stopWorker()] : []),
+              ...(stopReviewWorker ? [stopReviewWorker()] : []),
+            ]).finally(() => {
+              orderQueue.close();
+            });
+          };
+        } catch (error) {
+          log("error", "work order scanner failed to start — non-fatal", { error: error instanceof Error ? error.message : String(error) });
+        }
+      }
       if (handler) {
         try {
           const { defaultPipelineConfigPath, startPipeline } = await import("./pipeline");
+          const { busyReviewerMeshIds } = await import("../work/runtime");
+          // `orderMode` replaces issue dispatch; `reviewOrderMode` replaces PR review dispatch (#935).
+          const { issueDispatch, prReviewDispatch, reviseStallMs } = issueDispatchOptions(work);
           stopPipeline = startPipeline({
             configPath: defaultPipelineConfigPath(), gatewayUrl: config.gatewayUrl, work, presence, log,
+            beforeIssueDispatch: reconcile,
+            busyReviewers: busyReviewerMeshIds(work, () => consumerRef?.busyAgents() ?? []),
+            ...(readTree ? { readTree } : {}),
+            issueDispatch,
+            prReviewDispatch,
+            reviseStallMs,
           });
         } catch (error) {
           log("error", "issue dispatch failed to start — non-fatal", { error: error instanceof Error ? error.message : String(error) });
         }
       }
+      if (work.orderMode === "active") {
+        log(
+          "info",
+          work.reviewOrderMode === "active"
+            ? "pull-based work and review order modes active — legacy issue and PR review dispatch skipped"
+            : "pull-based work order mode active — legacy issue dispatch and crash recovery skipped; review dispatch stays on",
+        );
+      } else if (work.reviewOrderMode === "active") {
+        log("info", "pull-based review order mode active — legacy PR review dispatch skipped");
+      }
+      if (stopped) {
+        stopOrderScanner?.();
+        return;
+      }
       log("info", "mesh job consumer started", { workers: describeWorkers(), intervalMs: config.intervalMs, work: handler ? "on" : "unavailable" });
+      if (stopOrderScanner) {
+        const prevStopPipeline = stopPipeline;
+        stopPipeline = () => {
+          stopOrderScanner?.();
+          prevStopPipeline?.();
+        };
+      }
     })();
     return () => { stopped = true; for (const timer of timers) clearInterval(timer); stopPipeline?.(); };
   } catch (error) {

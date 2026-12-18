@@ -38,6 +38,11 @@ describe("hostCommitMessage", () => {
   test("names the host and the work: issue and work id of the commit", () => {
     expect(hostCommitMessage(7, "wabc1234ef0")).toBe("Host-published work for #7 (wabc1234ef0)");
   });
+
+  test("a revise limit commit names the revise, so it is never read as a start-work open", () => {
+    expect(hostCommitMessage(7, "wabc1234ef0", "revise")).toBe("Host-published revise for #7 (wabc1234ef0)");
+    expect(hostCommitMessage(7, "wabc1234ef0", "start-work")).toBe(hostCommitMessage(7, "wabc1234ef0"));
+  });
 });
 
 describe("createHostCommit", () => {

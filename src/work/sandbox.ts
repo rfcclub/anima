@@ -13,7 +13,7 @@
  */
 
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const SANDBOX_BINARY = "/usr/bin/sandbox-exec";
@@ -95,12 +95,30 @@ export function sandboxCommand(profile: SandboxProfile, argv: string[], binary: 
 
 const ENV_ALLOW = ["PATH", "LANG", "LC_ALL", "TERM"];
 
-/** The only environment a session's tools get: no tokens, no `ANIMA_*`, HOME and TMPDIR inside the work root. */
+/**
+ * The identity every commit made inside a work session defaults to. Without it git derives one from the host
+ * account (the account's full name and `user@host.local`), which would put a real name and machine name into
+ * the history of every work branch. It is neutral and a GitHub noreply address.
+ */
+export const WORK_COMMIT_IDENTITY = { name: "ANIMA work", email: "anima-work@anima.invalid" } as const;
+
+/**
+ * The only environment a session's tools get: no tokens, no `ANIMA_*`, HOME and TMPDIR inside the work root.
+ *
+ * The default commit identity is passed as `GIT_CONFIG_COUNT` config (`user.name`, `user.email`), not as
+ * `GIT_AUTHOR_*` / `GIT_COMMITTER_*`: those variables outrank every `-c` and config identity, so an explicit
+ * identity (a test fixture, the host publisher) could never win. As config it is only a default.
+ */
 export function sanitizedEnv(parent: Record<string, string | undefined>, paths: { home: string; tmp: string }): Record<string, string> {
   const env: Record<string, string> = {};
   for (const key of ENV_ALLOW) if (parent[key] !== undefined) env[key] = parent[key]!;
   env.HOME = paths.home;
   env.TMPDIR = paths.tmp;
+  env.GIT_CONFIG_COUNT = "2";
+  env.GIT_CONFIG_KEY_0 = "user.name";
+  env.GIT_CONFIG_VALUE_0 = WORK_COMMIT_IDENTITY.name;
+  env.GIT_CONFIG_KEY_1 = "user.email";
+  env.GIT_CONFIG_VALUE_1 = WORK_COMMIT_IDENTITY.email;
   return env;
 }
 
@@ -200,6 +218,10 @@ try {
 }
 `;
 
+export const UNIX_SOCKET_PROBE_TIMEOUT_REASON = "isolation unavailable: Unix socket probe timed out";
+export const UNIX_SOCKET_PROBE_EXTRA_RETRIES = 2;
+export const UNIX_SOCKET_PROBE_RETRY_PAUSE_MS = 250;
+
 /**
  * Check the exact work-tool socket policy against real listeners and alias paths on this host. A missing tool,
  * timeout, unexpected output or unenforced boundary all fail closed; no network service is contacted.
@@ -228,7 +250,8 @@ export async function probeWorkUnixSockets(options: { binary?: string; timeoutMs
     });
     let timedOut = false;
     const timer = setTimeout(() => {
-      timedOut = true;
+      // Only a child that is still running counts as a timeout; one that already exited keeps its own verdict.
+      if (child.exitCode === null && child.signalCode === null) timedOut = true;
       try { process.kill(-child.pid, "SIGKILL"); } catch {
         try { child.kill("SIGKILL"); } catch { /* already stopped */ }
       }
@@ -241,7 +264,7 @@ export async function probeWorkUnixSockets(options: { binary?: string; timeoutMs
     } finally {
       clearTimeout(timer);
     }
-    if (timedOut) return { ok: false, reason: "isolation unavailable: Unix socket probe timed out" };
+    if (timedOut) return { ok: false, reason: UNIX_SOCKET_PROBE_TIMEOUT_REASON };
     if (exitCode !== 0 || stdout !== "ok") {
       const detail = stderr.trim().slice(0, 200) || "probe did not complete";
       return { ok: false, reason: `isolation unavailable: Unix socket boundary: ${detail}` };
@@ -251,6 +274,36 @@ export async function probeWorkUnixSockets(options: { binary?: string; timeoutMs
     return { ok: false, reason: `isolation unavailable: Unix socket probe failed (${error instanceof Error ? error.message : String(error)})` };
   } finally {
     if (base) rmSync(base, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Run `probeWorkUnixSockets` and retry only when it returns `UNIX_SOCKET_PROBE_TIMEOUT_REASON`
+ * (transient scheduling delay under host load, rfcclub/anima#932). Any other failure reason or
+ * exhausting the capped extra retries fails closed immediately.
+ */
+export async function probeWorkUnixSocketsWithRetry(options: {
+  probe?: () => Promise<ProbeResult> | ProbeResult;
+  maxRetries?: number;
+  pauseMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+} = {}): Promise<ProbeResult> {
+  const probe = options.probe ?? (() => probeWorkUnixSockets());
+  const maxRetries = Math.max(0, options.maxRetries ?? UNIX_SOCKET_PROBE_EXTRA_RETRIES);
+  const pauseMs = Math.max(0, options.pauseMs ?? UNIX_SOCKET_PROBE_RETRY_PAUSE_MS);
+  const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
+
+  for (let attempt = 0; ; attempt++) {
+    const result = await probe();
+    if (result.ok) return result;
+    if (result.reason !== UNIX_SOCKET_PROBE_TIMEOUT_REASON || attempt >= maxRetries) {
+      return result;
+    }
+    if (pauseMs > 0) {
+      try { await sleep(pauseMs); } catch (error) {
+        return { ok: false, reason: `isolation unavailable: Unix socket probe retry pause failed (${error instanceof Error ? error.message : String(error)})` };
+      }
+    }
   }
 }
 
@@ -291,4 +344,14 @@ export async function probeLoopbackOnly(options: { binary?: string } = {}): Prom
     unix.stop(true);
     rmSync(base, { recursive: true, force: true });
   }
+}
+
+/** Credentials and state the model's tools must not be able to read, when they exist on this host. */
+export function defaultDenyReadRoots(home = homedir()): string[] {
+  const candidates = [
+    join(home, ".anima", "secrets"), join(home, ".anima", "auth"), join(home, ".anima", "providers.d"),
+    join(home, ".anima", "work.db"), join(home, ".ssh"), join(home, ".config/gh"), join(home, ".aws"),
+    join(home, ".gnupg"), join(home, ".netrc"), join(home, "Library", "Keychains"),
+  ];
+  return candidates.filter((path) => existsSync(path));
 }

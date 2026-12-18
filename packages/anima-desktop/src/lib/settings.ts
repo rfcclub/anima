@@ -19,6 +19,12 @@ export interface ApiProfile {
   type: "api";
   baseUrl: string;
   chatUrl?: string;
+  /**
+   * The server's `ANIMA_API_TOKEN`, when it was started with one. Sent as a
+   * bearer header on health probes (and available to the views for the /api/login
+   * cookie exchange).
+   */
+  apiToken?: string;
 }
 
 export interface SshProfile {
@@ -88,6 +94,9 @@ export function validateProfile(profile: Profile): string[] {
     if (profile.chatUrl !== undefined && !isHttpUrl(profile.chatUrl)) {
       errors.push("Chat URL must start with http:// or https://");
     }
+    if (profile.apiToken !== undefined && profile.apiToken.trim() === "") {
+      errors.push("API token must not be blank when set");
+    }
   } else {
     if (!profile.host || profile.host.trim() === "") {
       errors.push("SSH host must not be empty");
@@ -107,12 +116,47 @@ export function validateProfile(profile: Profile): string[] {
   return errors;
 }
 
+/**
+ * The credential is bound to the server it was entered for. When a profile's
+ * `baseUrl` changes origin, the old token is dropped instead of being sent to
+ * the new server: a credential for `https://a.ts.net` must never reach
+ * `https://b.ts.net` just because the same profile was edited.
+ *
+ * A token entered in the same save as the new `baseUrl` is a different case: it
+ * was typed for the server the profile now points at (the Tailscale migration
+ * flow), so it is kept. The old credential is exactly the value already stored
+ * on the profile; anything else was entered for this save.
+ */
+function withOriginBoundCredential(previous: ApiProfile | undefined, next: Profile): Profile {
+  if (next.type !== "api") return next;
+  const token = next.apiToken?.trim();
+  if (!token) return next;
+  // A brand-new profile, or the same origin, keeps the token as entered.
+  if (previous === undefined || originOf(previous.baseUrl) === originOf(next.baseUrl)) return next;
+  // The profile moved to another origin. Keep only a credential entered for
+  // this save; the previous origin's stored token must not follow it.
+  return token === previous.apiToken?.trim() ? { ...next, apiToken: undefined } : next;
+}
+
+function originOf(url: string): string | null {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
+
 /** Add a profile or replace the existing one with the same name. Immutable. */
 export function upsertProfile(settings: Settings, profile: Profile): Settings {
-  const exists = settings.profiles.some((p) => p.name === profile.name);
+  const previous = settings.profiles.find((p) => p.name === profile.name);
+  const next = withOriginBoundCredential(
+    previous?.type === "api" ? previous : undefined,
+    profile,
+  );
+  const exists = previous !== undefined;
   const profiles = exists
-    ? settings.profiles.map((p) => (p.name === profile.name ? profile : p))
-    : [...settings.profiles, profile];
+    ? settings.profiles.map((p) => (p.name === next.name ? next : p))
+    : [...settings.profiles, next];
   return { ...settings, profiles };
 }
 
@@ -191,6 +235,11 @@ function coerceProfile(p: unknown): Profile | null {
     if (typeof o.baseUrl !== "string") return null;
     const profile: ApiProfile = { name: o.name, type: "api", baseUrl: o.baseUrl };
     if (typeof o.chatUrl === "string") profile.chatUrl = o.chatUrl;
+    // Blank tokens are not credentials; dropping them here also keeps the
+    // profile valid instead of failing the whole parse on an empty field.
+    if (typeof o.apiToken === "string" && o.apiToken.trim() !== "") {
+      profile.apiToken = o.apiToken;
+    }
     return profile;
   }
   if (o.type === "ssh") {

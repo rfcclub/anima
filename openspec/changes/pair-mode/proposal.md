@@ -1,0 +1,3 @@
+# Proposal: Pair Mode (`src/pair/`)
+
+Add ANIMA's opt-in Pair Mode (`src/pair/`) where Main plans and reviews while one persistent worker builds, without altering or replacing the single-agent loop. Supports a pluggable worker backend alongside a first-class `low` CLI backend (`low --serve`, `--send --json`, `--session <id>`, `--protect`, `/steer`, `/abort`, `/status`), one latch/inbox for all reports, single active writer and unresolved assignment enforcement, checkpointed review/revision continuity on the same worker session, ordered quota/rate-limit provider fallbacks with explicit announcements, host-verified Git/check evidence, sanitized worker environments, and a liveness watchdog offering steer/abort.

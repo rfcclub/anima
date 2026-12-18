@@ -39,7 +39,13 @@ export interface TransportResult {
   error?: string;
 }
 
-export type Transport = (url: string) => Promise<TransportResult>;
+/** The optional bearer token, read at call time from the settings store. */
+export type TokenSource = () => string | undefined;
+
+export type Transport = (
+  url: string,
+  init?: { headers?: Record<string, string> },
+) => Promise<TransportResult>;
 
 export interface ApiClient {
   getHealth(): Promise<HealthResponse>;
@@ -54,10 +60,15 @@ export interface ApiClient {
 export function createApiClient(
   getBaseUrl: () => string,
   transport: Transport,
+  getToken?: TokenSource,
 ): ApiClient {
   async function get<T>(path: string): Promise<T> {
     const url = `${getBaseUrl()}${path}`;
-    const res = await transport(url);
+    // A server started with ANIMA_API_TOKEN needs the bearer on every /api/* call.
+    const token = getToken?.();
+    const res = token
+      ? await transport(url, { headers: { authorization: `Bearer ${token}` } })
+      : await transport(url);
     if (!res.ok) {
       throw new Error(res.error ?? `HTTP ${res.status} from ${url}`);
     }
@@ -77,12 +88,12 @@ export function createApiClient(
  * back to plain fetch when running in a bare browser.
  */
 export function defaultTransport(): Transport {
-  return async (url: string) => {
+  return async (url: string, init?: { headers?: Record<string, string> }) => {
     if (typeof window !== "undefined" && window.anima) {
-      return window.anima.fetchJson(url);
+      return window.anima.fetchJson(url, init?.headers);
     }
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+      const res = await fetch(url, { headers: init?.headers, signal: AbortSignal.timeout(8000) });
       let json: unknown = null;
       try {
         json = await res.json();

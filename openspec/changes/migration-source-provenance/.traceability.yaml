@@ -1,0 +1,33 @@
+scenarios:
+  - scenario: preserve-explicitly-provided-provenance-matching-row-has-no-source
+    test: test/migration-source-provenance.test.ts
+    assertion: 'migration duplicate source provenance > dry run is read-only; apply backfills once and makes the source index see the existing row'
+    status: passing
+  - scenario: preserve-explicitly-provided-provenance-repeated-migration-and-dry-run
+    test: test/migration-source-provenance.test.ts
+    assertion: 'migration duplicate source provenance > a subsequent sync recognizes the backfilled record'
+    status: passing
+  - scenario: preserve-explicitly-provided-provenance-source-or-destination-provenance-is-not-eligible
+    test: test/migration-source-provenance.test.ts
+    assertion: 'migration duplicate source provenance > preserves an existing destination source, including an empty string'
+    status: passing
+  - scenario: preserve-explicitly-provided-provenance-provenance-appears-before-retirement
+    test: test/migration-source-provenance.test.ts
+    assertion: 'migration duplicate source provenance > backfills provenance added before the retirement fence'
+    status: passing
+  - scenario: preserve-explicitly-provided-provenance-the-backend-maintains-update-timestamps
+    test: test/migration-source-provenance.test.ts
+    assertion: 'migration duplicate source provenance > preserves updated_at and the update trigger when backfilling provenance'
+    status: passing
+  - scenario: preserve-explicitly-provided-provenance-an-existing-source-belongs-to-a-different-destination-row
+    test: test/migration-source-provenance.test.ts
+    assertion: 'migration duplicate source provenance > reports a source mapped to another row and refuses to retire it: hindsight-v2:["sample-bank","12345678-1234-4123-8123-123456789abc"]'
+    status: passing
+  - scenario: preserve-explicitly-provided-provenance-a-backfill-fails-during-trigger-handling
+    test: test/migration-source-provenance.test.ts
+    assertion: 'migration duplicate source provenance > rolls back the trigger and row if a source backfill fails'
+    status: passing
+  - scenario: preserve-explicitly-provided-provenance-source-records-disagree-about-a-hindsight-key
+    test: test/migration-source-provenance.test.ts
+    assertion: 'migration duplicate source provenance > does not choose a provenance owner when source rows share a key with different content: hindsight-v2:["sample-bank","12345678-1234-4123-8123-123456789abc"]'
+    status: passing
