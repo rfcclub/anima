@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { GoogleGenerativeAI, TaskType } from "@google/generative-ai";
 import type { AgentMemoryStore, AgentMemoryEntry, RecallOptions, BootstrapOptions, MemoryScope, RecentFilterOptions } from "./contract";
 import { configureMemoryWal } from "./sqlite-wal";
-import { NO_EGRESS_SCOPES, effectiveScope, isHeldScope } from "./embedding-policy";
+import { NO_EGRESS_SCOPES, type StoredScopeMarkers, effectiveScope, isHeldScope } from "./embedding-policy";
 import { addColumnIfMissing, applyMigrations } from "./schema-version";
 import { embeddingEgressDecision } from "./embedding-egress";
 
@@ -588,6 +588,7 @@ export class AnimaEntityStore implements AgentMemoryStore {
   /** Start an embedding for a neuron and track it so `flushEmbeddings()` can await it. */
   private scheduleEmbedding(neuronId: string, text: string): void {
     if (!this.embeddingsAvailable) return;
+    if (this.neuronHeld(neuronId)) return;
     const pending: Promise<void> = this.storeEmbedding(neuronId, text)
       .catch((err) => {
         console.error(`[anima-entity-store] embedding failed for neuron ${neuronId}:`, err);
@@ -854,7 +855,7 @@ export class AnimaEntityStore implements AgentMemoryStore {
     }>;
     const by_scope: Record<string, number> = {};
     for (const row of rows) {
-      const scope = effectiveScope(row);
+      const scope = effectiveScope(markers(row));
       by_scope[scope] = (by_scope[scope] ?? 0) + 1;
     }
     const low_confidence_count = (this.stmt("SELECT COUNT(*) as c FROM neurons WHERE confidence < 0.4").get() as { c: number }).c;
@@ -882,7 +883,7 @@ export class AnimaEntityStore implements AgentMemoryStore {
   /** The stale neurons a purge would remove: confidential rows are never expired. */
   private purgeableNeuronIds(cutoffIso: string, exemptScopes: readonly string[]): string[] {
     return this.staleNeuronRows(cutoffIso)
-      .filter((row) => !isHeldScope(row, exemptScopes))
+      .filter((row) => !isHeldScope(markers(row), exemptScopes))
       .map((row) => row.id);
   }
 
@@ -917,7 +918,7 @@ export class AnimaEntityStore implements AgentMemoryStore {
       `SELECT e.neuron_id AS neuron_id, n.scope AS scope, n.type AS type, n.metadata AS metadata
          FROM embeddings e JOIN neurons n ON n.id = e.neuron_id`,
     ).all() as Array<Row & { neuron_id: string }>;
-    return rows.filter((row) => isHeldScope(row, disallowedScopes));
+    return rows.filter((row) => isHeldScope(markers(row), disallowedScopes));
   }
 
   /** Whether this database has `name`; a read-only preview must not create it to find out. */
@@ -962,7 +963,7 @@ export class AnimaEntityStore implements AgentMemoryStore {
       // Filter on the resolved scope, not one column: a legacy row can keep its
       // privacy marker in `metadata.scope` while `type` says "fact".
       neurons = (this.stmt("SELECT * FROM neurons").all() as Row[])
-        .filter((row) => scopes.includes(effectiveScope(row)));
+        .filter((row) => scopes.includes(effectiveScope(markers(row))));
     } else {
       neurons = this.stmt("SELECT * FROM neurons").all();
     }
@@ -977,7 +978,7 @@ export class AnimaEntityStore implements AgentMemoryStore {
     // in every read path: `metadata.scope`, then `scope`, then `type`, a locked marker first.
     if (scope) {
       return (this.stmt(`SELECT ${columns} FROM neurons ORDER BY created_at DESC`).all() as Row[])
-        .filter((row) => effectiveScope(row) === scope)
+        .filter((row) => effectiveScope(markers(row)) === scope)
         .slice(offset, offset + limit);
     }
     return this.stmt(`SELECT ${columns} FROM neurons ORDER BY created_at DESC LIMIT ? OFFSET ?`).all(limit, offset);
@@ -1126,7 +1127,7 @@ export class AnimaEntityStore implements AgentMemoryStore {
     return {
       id: row.id as string,
       content: row.content as string,
-      scope: effectiveScope(row, "fact") as MemoryScope,
+      scope: effectiveScope(markers(row), "fact") as MemoryScope,
       tags,
       confidence: (row.confidence as number) ?? 0.5,
       source: (row.source || (meta._source as string) || "unknown") as string,
@@ -1179,6 +1180,11 @@ export class AnimaEntityStore implements AgentMemoryStore {
 /* ------------------------------------------------------------------ */
 
 type Row = Record<string, unknown>;
+
+/** View a raw row as the scope markers the embedding policy reads. */
+function markers(row: Row): StoredScopeMarkers {
+  return row as unknown as StoredScopeMarkers;
+}
 
 /** SQLite caps bound parameters per statement; a big sweep is deleted in batches. */
 const DELETE_BATCH_SIZE = 500;
