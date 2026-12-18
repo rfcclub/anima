@@ -97,6 +97,36 @@ describe("publish guard", () => {
     expect(runGuard({ repo: cleanDir, publicMode: true, history: true, secretFiles: [] }).filter((f) => f.level === "error")).toEqual([]);
   });
 
+  test("a colony-local address in a commit message body or tag points to rewording or re-creating instead of re-authoring (#1077)", () => {
+    const msgDir = repo({ "a.txt": "x\n" });
+    git(msgDir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "ask zorblax@anima.local");
+    const msgEmails = runGuard({ repo: msgDir, publicMode: true, history: true, secretFiles: [] }).filter((f) => f.rule === "email");
+    expect(msgEmails).toHaveLength(1);
+    expect(msgEmails[0]!.detail).toContain("z***@anima.local");
+    expect(msgEmails[0]!.detail).toContain("commit message");
+    expect(msgEmails[0]!.detail).toContain("reword");
+    expect(msgEmails[0]!.detail).not.toContain("git commit --amend --reset-author");
+    expect(msgEmails[0]!.detail).not.toContain("git config user.email");
+
+    const taggerDir = repo({ "a.txt": "x\n" });
+    git(taggerDir, "-c", "user.name=t", "-c", "user.email=zorblax@anima.local", "tag", "-a", "v1", "-m", "release");
+    const taggerEmails = runGuard({ repo: taggerDir, publicMode: true, history: false, secretFiles: [] }).filter((f) => f.rule === "email");
+    expect(taggerEmails).toHaveLength(1);
+    expect(taggerEmails[0]!.detail).toContain("z***@anima.local");
+    expect(taggerEmails[0]!.detail).toContain("tagger");
+    expect(taggerEmails[0]!.detail).toContain("re-create the tag");
+    expect(taggerEmails[0]!.detail).not.toContain("git commit --amend --reset-author");
+
+    const tagBodyDir = repo({ "a.txt": "x\n" });
+    git(tagBodyDir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "tag", "-a", "v2", "-m", "ask zorblax@anima.local");
+    const tagBodyEmails = runGuard({ repo: tagBodyDir, publicMode: true, history: false, secretFiles: [] }).filter((f) => f.rule === "email");
+    expect(tagBodyEmails).toHaveLength(1);
+    expect(tagBodyEmails[0]!.detail).toContain("z***@anima.local");
+    expect(tagBodyEmails[0]!.detail).toContain("tag message");
+    expect(tagBodyEmails[0]!.detail).toContain("re-create the tag");
+    expect(tagBodyEmails[0]!.detail).not.toContain("git commit --amend --reset-author");
+  });
+
   test("tracked evidence, handoff and credential files are errors", () => {
     const dir = repo({ "openspec/changes/x/.orca-verify.json": "{}", "docs/AGENT_HANDOFF_1.md": "x", "x/.harness/red/a.txt": "x", ".env": "A=b", "node_modules/p/index.js": "x" });
     const found = runGuard({ repo: dir, publicMode: false, history: false, secretFiles: [] }).filter((f) => f.rule === "internal-file").map((f) => f.where);
