@@ -29,4 +29,10 @@ describe("ACP host stop-reason mapping", () => {
       expect(toAcpStopReason(reason)).not.toBe("end_turn");
     }
   });
+
+  test("a value outside the union is never mapped to end_turn", () => {
+    const result = toAcpStopReason("budget_exhausted" as StopReason);
+    expect(result).not.toBe("end_turn");
+    expect(result).toBe("refusal");
+  });
 });

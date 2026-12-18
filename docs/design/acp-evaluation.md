@@ -38,6 +38,7 @@ drive. Measured:
 | `session/prompt` | streams `session/update` notifications, then one `stopReason` |
 | `session/cancel` | aborts the in-flight turn; the prompt request gets `stopReason: "cancelled"` |
 | `session/cancel` sent as a request (carrying an `id`) | answered with an empty result, so a client waiting for one does not hang |
+| `session/cancel` for an unknown session id | silent no-op (empty result if sent as a request): cancel is a notification, and a session that is gone has nothing to cancel, unlike `session/prompt`, which has nothing to run and returns `-32602` |
 | `session/cancel` while a permission prompt is pending | settles the pending prompt with `cancelled`, ends the turn, and the same session accepts the next prompt |
 | a host that *rejects* after cancellation (a runner that throws on an aborted signal) | still settles the prompt as `stopReason: "cancelled"`, not `-32603`; a failure without an abort stays `-32603` with generic text |
 | a host that *resolves* after cancellation (a runner that sees the abort and returns normally) | still settles the prompt as `cancelled`, never the host's own `stopReason` |
@@ -51,7 +52,7 @@ drive. Measured:
 | `fs/*`, `terminal/*`, `session/load` | answered `-32601` (method not found), params never echoed |
 | `session/new` with a substrate/secrets segment in `cwd` | refused `-32602` |
 | a host cancel that throws | does not break the read loop; the turn still ends |
-| a host mapping an ANIMA stop reason onto ACP's union (`max_reached`, `interrupted`, `quota`, `provider_error`, `blocked`) | `max_turn_requests` for an exhausted turn budget, `cancelled` for an interrupted turn, and `refusal` for host failures; no failure settles as a clean `end_turn` |
+| a host mapping an ANIMA stop reason onto ACP's union (`max_reached`, `interrupted`, `quota`, `provider_error`, `blocked`) | `max_turn_requests` for an exhausted turn budget, `cancelled` for an interrupted turn, and `refusal` for host failures and for any value outside the union; no failure settles as a clean `end_turn` |
 
 Four suites measure this: `__tests__/acp/stdio-subprocess.test.ts` spawns the fixture as a
 subprocess and speaks newline-delimited JSON-RPC over its pipes (handshake, session, streamed
