@@ -110,17 +110,3 @@ describe("revive order for an exhausted pull request", () => {
     expect(res.blocked).toEqual([]);
   });
 });
-
-describe("fallback agent", () => {
-  test("an unmapped author gets the fallback agent when configured", async () => {
-    gh.author = "stranger";
-    const res = await scan({ fallbackAgent: "rex" });
-    expect(res.created.map((o) => o.assignee)).toEqual(["rex"]);
-  });
-
-  test("without a fallback an unmapped author gets nothing", async () => {
-    gh.author = "stranger";
-    const res = await scan();
-    expect(res.created).toEqual([]);
-  });
-});

@@ -320,7 +320,6 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
             knownAgents: new Set(lane.agents),
             labelAgents: lane.authors,
             actorToAgent,
-            ...(process.env.ANIMA_WORK_FALLBACK_AGENT?.trim() ? { fallbackAgent: process.env.ANIMA_WORK_FALLBACK_AGENT.trim() } : {}),
             staleClaimTimeoutMs: computeStaleClaimTimeoutMs(work.caps?.sessionWallMs ?? DEFAULT_CAPS.sessionWallMs),
             log,
           });

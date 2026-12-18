@@ -94,8 +94,6 @@ export interface ScanWorkOrdersDeps {
   labelAgents?: Iterable<string>;
   /** Maps GitHub PR author logins (any case) to internal agent assignees. */
   actorToAgent?: Readonly<Record<string, string>>;
-  /** Agent that receives resolve-review orders for pull requests whose author maps to no agent; none by default. */
-  fallbackAgent?: string;
   /** Head age that earns an exhausted pull request its revive order; default `REVIVE_AFTER_MS`. */
   reviveAfterMs?: number;
   /** Fallback priority for normal orders (high-priority label adds +100). */
@@ -126,6 +124,7 @@ export interface ScanWorkOrdersResult {
   errors: string[];
 }
 
+const HEAD_DATE_CACHE_MAX = 500;
 const headDateCache = new Map<string, string | null>();
 
 async function headCommittedMs(deps: ScanWorkOrdersDeps, repo: string, headSha: string): Promise<number | null> {
@@ -139,7 +138,13 @@ async function headCommittedMs(deps: ScanWorkOrdersDeps, repo: string, headSha: 
       return null;
     }
     // A commit date never changes; a failed or empty read is retried on the next scan.
-    if (iso !== null) headDateCache.set(key, iso);
+    if (iso !== null) {
+      if (headDateCache.size >= HEAD_DATE_CACHE_MAX) {
+        const oldest = headDateCache.keys().next().value;
+        if (oldest !== undefined) headDateCache.delete(oldest);
+      }
+      headDateCache.set(key, iso);
+    }
   }
   const ms = Date.parse(iso ?? "");
   return Number.isFinite(ms) ? ms : null;
@@ -339,7 +344,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           && failingChecks.length === 0
         ) continue;
 
-        const assignee = actorMap.get(feedback.authorLogin.toLowerCase()) ?? deps.fallbackAgent?.trim() ?? null;
+        const assignee = actorMap.get(feedback.authorLogin.toLowerCase()) ?? null;
         if (!assignee || !knownAgents.has(assignee.toLowerCase())) continue;
 
         if (deps.queue.hasActiveOrder({
