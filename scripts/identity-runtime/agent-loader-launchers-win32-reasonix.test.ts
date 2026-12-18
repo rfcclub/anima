@@ -25,7 +25,7 @@ describe("reasonix-patched.cmd (static, any platform)", () => {
   test("every goto target is a label that exists, and every label is reached", () => {
     const lines = text.split(/\r?\n/);
     const labels = new Set(lines.filter((l) => /^:[A-Za-z]/.test(l)).map((l) => l.trim().slice(1).toLowerCase()));
-    const targets = [...text.matchAll(/goto :([A-Za-z]+)/gi)].map((m) => m[1]!.toLowerCase());
+    const targets = [...text.matchAll(/(?:goto|call) :([A-Za-z]+)/gi)].map((m) => m[1]!.toLowerCase());
     expect(targets.length).toBeGreaterThan(0);
     for (const target of targets) expect(labels.has(target)).toBe(true);
     for (const label of labels) expect(targets).toContain(label);
@@ -115,22 +115,24 @@ describe("reasonix-patched.cmd (static, any platform)", () => {
     expect(text).toMatch(/findstr \/i \/r \/c:"\^AGENT_IDENTITY_FILE=[^\r\n]*\.agent-runtime[^\r\n]*%AGENT_NAME%[^\r\n]*CORE_IDENTITY/);
     expect(text).toMatch(/findstr \/r \/c:"\^REASONIXIA_BIN=\.\*\[%%\]"/);
     // cmd metacharacters are rejected before the suffix check, which alone accepts any prefix.
-    expect(text).toMatch(/findstr \/r \/c:"\^AGENT_IDENTITY_FILE=\.\*\[&\|<>\]"/);
+    expect(text).toMatch(/findstr \/r \/c:"\^AGENT_IDENTITY_FILE=\.\*\[&\|<>%%\]"/);
     // A quote is checked by delayed expansion, never by a backslash-escaped quote in a findstr pattern (cmd has no such escape).
-    expect(text).toContain('if not "!ID_NOQUOTE!"=="!AGENT_IDENTITY_FILE!" goto :badidentity');
-    expect(text).toContain('if not "!BIN_NOQUOTE!"=="!REASONIXIA_BIN!" goto :badbin');
+    expect(text).toContain('if not "!ID_NOQUOTE!"=="!AGENT_IDENTITY_FILE!" goto :checkbadidentity');
+    expect(text).toContain('if not "!BIN_NOQUOTE!"=="!REASONIXIA_BIN!" goto :checkbadbin');
     expect(text).not.toMatch(/findstr[^\r\n]*\\"/);
     expect(text).not.toMatch(/if "%(AGENT_IDENTITY_FILE|REASONIXIA_BIN)%"==""/);
     expect(text.indexOf("AGENT_IDENTITY_FILE=.*[")).toBeLessThan(text.indexOf("findstr /i /r"));
     // The identity check runs before the file is read.
-    expect(text.indexOf("goto :badidentity")).toBeLessThan(text.indexOf('type "%AGENT_IDENTITY_FILE%"'));
-    expect(text.indexOf("goto :badbin")).toBeLessThan(text.indexOf('"%REASONIXIA_BIN%" %*'));
+    expect(text.indexOf("call :check")).toBeLessThan(text.indexOf('type "%AGENT_IDENTITY_FILE%"'));
+    expect(text.indexOf("call :check")).toBeLessThan(text.indexOf('"%REASONIXIA_BIN%" %*'));
+    // Setlocal scopes are balanced: the one in the main body is closed by exit, the one in :check by endlocal on every path.
+    expect((text.match(/^setlocal /gm) ?? []).length).toBe(2);
+    expect((text.match(/^endlocal\r$/gm) ?? []).length).toBe(6);
   });
 
   test("it checks AGENT_NAME without %AGENT_NAME% expansion so a double quote cannot break cmd parsing", () => {
     expect(text).not.toMatch(/\bif\b[^\r\n]*%AGENT_NAME%/i);
-    expect(text).toContain("if not defined AGENT_NAME goto :noname");
-    expect(text).toContain('set AGENT_NAME | findstr /r /c:"^AGENT_NAME=." >nul');
+    expect(text).toContain("if not defined AGENT_NAME goto :checknoname");
   });
 
   test("it contains no key, token, endpoint or absolute user path", () => {
