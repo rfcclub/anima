@@ -12,6 +12,7 @@ import {
   readContext,
   renderProfile,
   resolveCodexBinary,
+  splitWindowsPath,
   MAX_CONTEXT_CHARS,
   validateContext,
   writeProfile,
@@ -206,7 +207,24 @@ describe("assertNoProfileOverride", () => {
   });
 });
 
+describe("splitWindowsPath", () => {
+  test("WHEN a quoted entry holds a semicolon THEN it stays one directory", () => {
+    expect(splitWindowsPath('"C:\\Tools;x\\bin";D:\\b')).toEqual(["C:\\Tools;x\\bin", "D:\\b"]);
+  });
+
+  test("WHEN a quote is unbalanced THEN it is literal and later entries stay separate", () => {
+    expect(splitWindowsPath('C:\\a"b;D:\\c;E:\\d')).toEqual(['C:\\a"b', "D:\\c", "E:\\d"]);
+  });
+});
+
 describe("resolveCodexBinary", () => {
+  test("WHEN a quoted PATH entry holds a semicolon THEN the binary is found inside it", () => {
+    const found = (c: string) => c === "C:\\Tools;x\\bin\\codex.exe";
+    expect(resolveCodexBinary({}, '"C:\\Tools;x\\bin";D:\\b', found, win32Path)).toBe(
+      "C:\\Tools;x\\bin\\codex.exe",
+    );
+  });
+
   const isFileIn = (found: Set<string>) => (candidate: string) => found.has(candidate);
 
   test("WHEN CODEXIA_BIN is set THEN it wins over everything on PATH", () => {
