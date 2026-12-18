@@ -21,7 +21,7 @@ error, and so is a digest truncated below 64 bits whose intended role is not dec
 check could not run and must never be read as "covered". Findings print a file, a line and a redacted snippet:
 never a key, a token or a stored digest.
 
-At the time of writing the scanner sees **117 uses in 96 symbol groups across 74 files, all 117 classified by 96
+At the time of writing the scanner sees **139 uses in 123 symbol groups across 78 files, all 139 classified by 114
 entries**; the majority are low-impact random identifiers. Two groups — `issueDigest` and `issueDigest12` — are
 the truncated approval gate described below, and they stay visible as warnings on every run.
 
@@ -95,6 +95,16 @@ guarantee about the future: the scanner errors on a new cipher call site until i
 | `src/tools/github-app.ts` `signAppJwt` | RS256 (RSASSA-PKCS1-v1_5 + SHA-256) | `~/.anima/secrets/<slug>.*.private-key.pem`, read per call, newest name wins | JWT 9 min (`iat-60`, `exp+540`); installation token ≤ 1 h, cached in memory | GitHub verifies; the key is the App's whole authority over `rfcclub` repositories | Drop a newer `<slug>.*.private-key.pem`; GitHub allows several keys per App |
 | `packages/identity-runtime/src/mesh-enrollment.ts` `signMeshGrant` | EdDSA (Ed25519) JWT | `IDENTITY_RUNTIME_MESH_KEY_FILE`, PEM, must be mode 0600 and must be Ed25519 | 60 s grant, capped by the join's `notAfter` | colony-mesh verifies with the issuer public key | Replace key file + `kid`; Mesh must trust the new public key first |
 | `src/review-loop/issue-signature.ts` | Ed25519 verification + SHA-256 of envelope/payload/key | caller-supplied 32-byte public key, nothing stored | per call | Proves signature math only — it reports `authority: 'unproven'` | Not applicable: custody and revocation are outside this module |
+
+### The post-quantum experiment's uses are classified, not adopted
+
+`src/experiments/pq` (anima #771) signs and verifies synthetic envelopes with Ed25519 and ML-DSA through the same
+platform provider, and its 18 uses are classified in the inventory under `pq-schemes-*` and
+`pq-envelope-payload-sha256` (`owner: src/experiments/pq (isolated experiment, not production, #771)`). They are
+listed there so a new use in that directory still fails the check, not because anything trusts them: the experiment
+holds no production key material, reads no credential and is imported by nothing in the runtime, and the keys it
+uses are synthetic, generated in-process and thrown away with the process. The tables above therefore stay the
+production surface.
 
 ### GitHub RS256 is an interoperability constraint, not a preference
 
