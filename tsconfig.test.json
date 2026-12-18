@@ -1,0 +1,24 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "composite": false,
+    "noEmit": true,
+    "incremental": false
+  },
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "__tests__/**/*.ts",
+    "__tests__/**/*.tsx",
+    "test/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "packages/anima-desktop",
+    "packages/anima-win-electron",
+    "packages/openclaw-adapter-bruno",
+    "scripts",
+    "**/target/**",
+    "**/dist/**"
+  ]
+}
