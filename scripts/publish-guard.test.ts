@@ -79,8 +79,7 @@ describe("publish guard", () => {
     expect(emailFindings[0]!.detail).toContain("z***@anima.local");
     expect(emailFindings[0]!.detail).toContain("git config user.email");
     expect(emailFindings[0]!.detail).toContain("users.noreply.github.com");
-    expect(emailFindings[0]!.detail).toContain("git commit --amend --reset-author");
-    expect(emailFindings[0]!.detail).toContain("rebase");
+    expect(emailFindings[0]!.detail).toContain("git rebase --root --exec 'git commit --amend --reset-author --no-edit'");
     expect(JSON.stringify(found)).not.toContain("zorblax@anima.local");
 
     const cli = spawnSync(process.execPath, ["scripts/publish-guard.ts", dir, "--public", "--history"], {

@@ -204,7 +204,7 @@ export function runGuard(opts: GuardOptions): Finding[] {
       seenEmail.add(e);
       const base = "address " + e.replace(/^(.).*@/, "$1***@") + " is not a GitHub noreply address";
       const detail = COLONY_LOCAL.test(e)
-        ? base + "; set a noreply identity per repository (git config user.email '<id>+<login>@users.noreply.github.com') and re-author unpushed commits (git commit --amend --reset-author or rebase before the first push)"
+        ? base + "; set a noreply identity per repository (git config user.email '<id>+<login>@users.noreply.github.com') and re-author every unpushed commit before the first push (git rebase --root --exec 'git commit --amend --reset-author --no-edit', or use the branch's merge base instead of --root; a plain rebase keeps the author, and --amend --reset-author alone fixes only the tip)"
         : base;
       add("error", "email", where, detail);
     }
