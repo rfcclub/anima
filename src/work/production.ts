@@ -29,6 +29,7 @@ import { createProviderForType } from "../ui/services/providers";
 import { defaultRoomsDir, defaultStateDir } from "../ui/services/session-store";
 import { baseForRepo, DEFAULT_AUTHOR, DEFAULT_CAPS } from "./config";
 import { createSessionExecutor } from "./executor";
+import { execConfigFromEnv, execOffered } from "../codemode/exec";
 import type { WorkerAdapter, WorkerAdapterInput, WorkerAdapterResult } from "./adapter";
 import { createLowAdapter } from "./adapter-low";
 import { buildLaneView, type LaneView } from "./lane";
@@ -791,6 +792,8 @@ export async function createProductionOrderWorker(input: {
         },
         onUnavailable: (error) => log("error", "order fallback provider unavailable", { orderId: order.orderId, error: String(error) }),
       });
+      // Read once: the tool list and the agent's policy must agree on whether `exec` exists.
+      const execConfig = execConfigFromEnv(process.env);
       const workTools = createWorkTools({
         root: workspace.root,
         tree: workspace.tree,
@@ -801,6 +804,12 @@ export async function createProductionOrderWorker(input: {
         parentEnv: process.env,
         agent: agentName,
         ...(config.codeMap ? { codeMap: config.codeMap } : {}),
+        ...(execConfig ? { exec: execConfig } : {}),
+        // An order session has no work store: each nested call is one structured log line naming its parent script.
+        execStep: (record) => log("info", "order exec call", {
+          orderId: order.orderId, index: record.index, tool: record.tool, ok: record.ok, chars: record.chars,
+        }),
+        logLine: (line) => log("info", line, { orderId: order.orderId }),
       });
       const workEnvelope: WorkRecord = {
         workId: order.orderId,
@@ -845,7 +854,7 @@ export async function createProductionOrderWorker(input: {
         provider: { type: use.provider, model: use.model },
         // A work session publishes through the `publish` tool and never gets `anima_github` (#280).
         policy: applySessionProfile(
-          { allowedRoots: [workspace.root], readOnlyRoots: [], allowedTools: ["bash", "read", "write", "edit", "publish"] },
+          { allowedRoots: [workspace.root], readOnlyRoots: [], allowedTools: ["bash", "read", "write", "edit", "publish", ...(execOffered(execConfig) ? ["exec"] : [])] },
           order.kind === "resolve-review" ? "revise" : "work",
         ),
         session: { defaultMode: "auto", autoModeOptIn: true, compactThreshold: 60_000 },
