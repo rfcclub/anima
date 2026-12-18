@@ -939,4 +939,50 @@ describe("ACP stdio adapter: a host that sends malformed fields does not crash t
     await idle();
     expect(out.at(-1)).toMatchObject({ id: 223 });
   });
+
+  test("path redaction covers file URIs and label:/path forms", async () => {
+    const text = "open file:///home/user/secrets/key and path:/home/user/x but keep http://x.com/a";
+    const { send, out } = harness(
+      host({
+        prompt: async (request) => {
+          request.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+          return { stopReason: "end_turn" };
+        },
+      }),
+    );
+    await send({ jsonrpc: "2.0", id: 80, method: "session/new", params: {} });
+    await send({ jsonrpc: "2.0", id: 81, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
+    const update = out.find((line) => line.method === "session/update") as { params: { update: { content: { text: string } } } };
+    expect(update.params.update.content.text).toBe("open <path> and path:<path> but keep http://x.com/a");
+  });
+
+  test("a permission request after session/cancel settles cancelled and frees the session", async () => {
+    const replies: Array<{ outcome: { outcome: string } }> = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const { dispatch, idle, out } = harness(
+      host({
+        prompt: async (request) => {
+          await gate;
+          replies.push(
+            await request.requestPermission({
+              toolCall: { toolCallId: "t-1", title: "write", kind: "edit" },
+              options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+            }),
+          );
+          return { stopReason: "cancelled" };
+        },
+      }),
+    );
+    await dispatch({ jsonrpc: "2.0", id: 90, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 91, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "x" }] } });
+    await Bun.sleep(0);
+    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "session-1" } });
+    release();
+    await idle();
+    expect(replies).toEqual([{ outcome: { outcome: "cancelled" } }]);
+    expect(out.some((line) => line.method === "session/request_permission")).toBe(false);
+    expect(out.find((line) => line.id === 91)).toEqual({ jsonrpc: "2.0", id: 91, result: { stopReason: "cancelled" } });
+  });
 });

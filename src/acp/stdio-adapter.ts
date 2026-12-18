@@ -128,7 +128,12 @@ function protectedSegment(path: string): string | undefined {
  * replaced with `<path>` rather than forwarded.
  */
 function redactPaths(text: string): string {
-  return text.replace(/(?<![\w:/\\.-])(?:[A-Za-z]:)?(?:[\\/][^\s"'`)\]}>,;]*)+/g, "<path>");
+  return text
+    // `file:///abs/path` and `label:/abs/path` carry an absolute path after a
+    // colon, which the boundary rule below skips so that `http://host/a` survives.
+    .replace(/\bfile:\/\/[^\s"'`)\]}>,;]*/gi, "<path>")
+    .replace(/(?<=\b[A-Za-z]{2,}:)\/(?!\/)[^\s"'`)\]}>,;]*/g, "<path>")
+    .replace(/(?<![\w:/\\.-])(?:[A-Za-z]:)?(?:[\\/][^\s"'`)\]}>,;]*)+/g, "<path>");
 }
 
 /**
@@ -544,6 +549,9 @@ export class AcpStdioAdapter {
   }
 
   private requestPermission(session: Session, request: AcpPermissionRequest): Promise<AcpPermissionOutcome> {
+    // A request that arrives after `session/cancel` would never settle: the
+    // cancel already cleared the pending set, so answer `cancelled` here.
+    if (session.controller?.signal.aborted) return Promise.resolve(CANCELLED);
     const id = this.nextRequestId();
     const projected = projectPermission(request, this.clientToolCallId(session, request.toolCall.toolCallId));
     return new Promise<AcpPermissionOutcome>((resolve, reject) => {
