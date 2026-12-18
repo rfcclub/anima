@@ -106,7 +106,7 @@ const EDIT_SCRIPT = [
  * The offered tools. `program` is appended only when the operator enabled it and this runtime can host it; when it is
  * enabled but the Bun release is too old, one log line says why and the list is unchanged.
  */
-function definitionsFor(input: WorkToolsInput, plugins: ProviderToolDefinition[]): ProviderToolDefinition[] {
+function definitionsFor(input: WorkToolsInput, plugins: readonly ProviderToolDefinition[]): ProviderToolDefinition[] {
   const base = [
     ...DEFINITIONS,
     ...(input.codeMap?.enabled ? [CODE_MAP_DEFINITION] : []),
@@ -270,7 +270,7 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
             onHandleDone: (h) => active.delete(h),
             callTool: async (inner) => {
               const close = input.programStep?.(inner);
-              const outcome = await executeWithOutcome({ id: `${call.id}:${inner.name}`, name: inner.name, arguments: JSON.stringify(inner.args) }, signal);
+              const outcome = await executeWithOutcome({ id: `${call.id}:${inner.name}`, name: inner.name, arguments: JSON.stringify(inner.args) }, inner.signal ?? signal);
               close?.(outcome.ok);
               return outcome;
             },

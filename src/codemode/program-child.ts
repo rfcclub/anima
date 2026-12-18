@@ -95,10 +95,10 @@ async function main(): Promise<void> {
         close: onClose,
         end: onClose,
         error: onClose,
+        // The connection is established before `open` resolves; keep the handle so replies can be written.
+        open(socket) { write = (text) => { socket.write(text); }; },
       },
-      // The connection is established before `open` resolves; keep the handle so replies can be written.
-      open(socket) { write = (text) => { socket.write(text); }; },
-    } as never);
+    });
   } catch (error) {
     process.stderr.write(`the program child could not reach the host: ${message(error)}\n`);
     process.exit(2);
@@ -139,7 +139,7 @@ async function main(): Promise<void> {
 
   let nextId = 1;
   const granted = (name: string) =>
-    Host.fn(async (args: unknown[]) => {
+    Host.fn(async (args: readonly unknown[]) => {
       const id = nextId++;
       const result = new Promise<{ text: string; ok: boolean }>((resolve) => { pending.set(id, resolve); });
       const raw = args[0];

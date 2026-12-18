@@ -291,10 +291,13 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         ...(deps.codeMap ? { codeMap: deps.codeMap } : {}),
         ...(() => { const program = deps.program ?? programConfigFromEnv(deps.parentEnv ?? process.env); return program ? { program } : {}; })(),
         logLine: (line) => deps.log?.("info", line, { workId: work.workId }),
-        programStep: (inner) => {
-          const step = deps.store.beginStep({ workId: work.workId, sessionId: session.sessionId, seq: 0, kind: "tool", toolName: inner.name });
-          return () => deps.store.endStep(step, "completed");
-        },
+        programStep: (() => {
+          let programSeq = 0;
+          return (inner) => {
+          const step = deps.store.beginStep({ workId: work.workId, sessionId: session.sessionId, seq: programSeq++, kind: "tool", toolName: inner.name });
+          return (ok: boolean) => deps.store.endStep(step, ok ? "completed" : "unknown");
+          };
+        })(),
       });
       const rawTools: RepairableHostTools = deps.publish
         ? {
