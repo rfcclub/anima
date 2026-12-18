@@ -192,7 +192,7 @@ export type RetireResult =
   | { action: "refused"; reason: string; code: RefusalCode }
   | { action: "retired"; bootedOut: boolean; plistRetiredTo: string | null }
   | { action: "still-loaded" }
-  | { action: "probe-failed"; exitCode: number };
+  | { action: "probe-failed"; exitCode: number; bootedOut: boolean };
 
 export interface RetireOptions {
   now: Date;
@@ -230,7 +230,7 @@ export async function retirePulseLaunchAgent(options: RetireOptions): Promise<Re
   // Only 113 means "not loaded". A different non-zero exit (112 for a wrong
   // domain/uid, 125, …) says nothing about whether the job is loaded, so
   // retiring on it could rename the plist while the agent keeps running.
-  if (before.status === "unknown") return { action: "probe-failed", exitCode: before.exitCode };
+  if (before.status === "unknown") return { action: "probe-failed", exitCode: before.exitCode, bootedOut: false };
   if (before.status === "loaded") {
     await options.runner("launchctl", ["bootout", target]);
     bootedOut = true;
@@ -238,7 +238,7 @@ export async function retirePulseLaunchAgent(options: RetireOptions): Promise<Re
     // print does. Keeping the plist when it is still loaded leaves the
     // service inspectable instead of hiding it.
     const after = await probe();
-    if (after.status === "unknown") return { action: "probe-failed", exitCode: after.exitCode };
+    if (after.status === "unknown") return { action: "probe-failed", exitCode: after.exitCode, bootedOut: true };
     if (after.status === "loaded") return { action: "still-loaded" };
   }
 
@@ -340,10 +340,17 @@ async function main(): Promise<void> {
   } else if (result.action === "still-loaded") {
     console.error(`  ⚠ ${PULSE_ANIMA_LAUNCHD_LABEL} is still loaded after bootout — plist kept for inspection`);
   } else if (result.action === "probe-failed") {
-    console.error(
-      `  ⚠ launchctl print ${PULSE_ANIMA_LAUNCHD_LABEL} exited ${result.exitCode} — ` +
-      "only 113 means \"not loaded\"; refusing to retire on a failed probe",
-    );
+    if (result.bootedOut) {
+      console.error(
+        `  ⚠ bootout of ${PULSE_ANIMA_LAUNCHD_LABEL} ran, but the follow-up launchctl print exited ${result.exitCode} — ` +
+        "state unknown (plist kept); check `launchctl print` by hand before re-running the deploy",
+      );
+    } else {
+      console.error(
+        `  ⚠ launchctl print ${PULSE_ANIMA_LAUNCHD_LABEL} exited ${result.exitCode} before any bootout — ` +
+        "only 113 means \"not loaded\"; nothing was changed",
+      );
+    }
   } else {
     console.log(
       `  ✓ LaunchAgent ${PULSE_ANIMA_LAUNCHD_LABEL} retired`

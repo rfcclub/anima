@@ -219,7 +219,7 @@ test("PO-7: a non-113 launchctl print failure refuses retirement — no bootout,
     stamp: "20261022-1100",
   });
 
-  expect(result).toEqual({ action: "probe-failed", exitCode: 125 } satisfies RetireResult);
+  expect(result).toEqual({ action: "probe-failed", exitCode: 125, bootedOut: false } satisfies RetireResult);
   expect(calls).toEqual([["launchctl", "print", `gui/${process.getuid?.() ?? 0}/${PULSE_ANIMA_LAUNCHD_LABEL}`]]);
   expect(renamed).toEqual([]);
   expect(retirementExitCode(result)).not.toBe(0);
@@ -245,7 +245,7 @@ test("PO-7: a non-113 print after bootout also refuses instead of claiming retir
     stamp: "20261022-1100",
   });
 
-  expect(result).toEqual({ action: "probe-failed", exitCode: 112 } satisfies RetireResult);
+  expect(result).toEqual({ action: "probe-failed", exitCode: 112, bootedOut: true } satisfies RetireResult);
   expect(renamed).toEqual([]);
 });
 
