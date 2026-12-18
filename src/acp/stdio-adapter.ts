@@ -124,7 +124,7 @@ function protectedSegment(path: string): string | undefined {
 }
 
 /** The `scheme://` prefix that marks a run as naming a remote resource rather than a local path. */
-const SCHEME_URL = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//;
+const SCHEME_URL = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/(?![\\/])/;
 
 /**
  * A run that names a path: a token boundary, then an optional scheme and one or
@@ -144,8 +144,9 @@ const PATH_RUN = /(?<![\w:/.\\])(?:[A-Za-z][A-Za-z0-9+.-]*:)*(?:[\\/][^\s"'`)\]}
  * produce — reached the editor verbatim (rfcclub/anima#1110).
  *
  * One form is kept: a single `scheme://` URL whose scheme is on an allow-list of
- * remote schemes (http, https, ws, wss, ftp, ssh) and whose remainder holds no
- * further `scheme:/`, so `https://example.com/docs` is forwarded unchanged.
+ * remote schemes (http, https, ws, wss, ftp, ssh) and whose host is not empty
+ * (`https:///etc/passwd` is a path), and whose remainder holds no further
+ * `scheme:/` and no absolute path after `?`, `#`, `&`, `=` or `;`, so `https://example.com/docs` is forwarded unchanged.
  * Everything else is redacted: `file:` in all its forms, compound schemes such
  * as `git+file:///…`, and chains such as `jar:file:///…` or `a:b:/etc/passwd`.
  */
@@ -154,10 +155,13 @@ const REMOTE_SCHEMES = new Set(["http", "https", "ws", "wss", "ftp", "ssh"]);
 /** A second `scheme:` + slash inside the run, as in `jar:file:///…` or `https://h/?u=file:///…`. */
 const NESTED_SCHEME = /[A-Za-z][A-Za-z0-9+.-]*:[\\/]/;
 
+/** An absolute path riding in a query or fragment, as in `?next=/Users/…` or `#/Users/…`. */
+const EMBEDDED_PATH = /[?#&=;][\\/]/;
+
 function redactPaths(text: string): string {
   return text.replace(PATH_RUN, (run) => {
     const url = SCHEME_URL.exec(run);
-    if (url && REMOTE_SCHEMES.has(url[1].toLowerCase()) && !NESTED_SCHEME.test(run.slice(url[0].length))) return run;
+    if (url && REMOTE_SCHEMES.has(url[1].toLowerCase()) && !NESTED_SCHEME.test(run.slice(url[0].length)) && !EMBEDDED_PATH.test(run.slice(url[0].length))) return run;
     return "<path>";
   });
 }

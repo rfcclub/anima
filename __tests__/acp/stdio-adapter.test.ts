@@ -754,6 +754,29 @@ describe("ACP stdio adapter: review fixes", () => {
     expect(update.params.update.content.text).toBe(text);
   });
 
+  test("a URL carrying an absolute path in its query, fragment or empty authority is redacted", async () => {
+    const cases = [
+      ["https://example.com/?next=/Users/user/keys.md", "<path>"],
+      ["https://example.com/#/Users/user", "<path>"],
+      ["https:///etc/passwd", "<path>"],
+      ["http:///Users/user", "<path>"],
+    ];
+    for (const [input, expected] of cases) {
+      const { send, out } = harness(
+        host({
+          prompt: async (request) => {
+            request.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: input } });
+            return { stopReason: "end_turn" };
+          },
+        }),
+      );
+      await send({ jsonrpc: "2.0", id: 1, method: "session/new", params: {} });
+      await send({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
+      const update = out.find((line) => line.method === "session/update") as { params: { update: { content: { text: string } } } };
+      expect(update.params.update.content.text).toBe(expected);
+    }
+  });
+
   test("a permission request with no forwardable option is settled as cancelled and never sent", async () => {
     const answers: string[] = [];
     const { send, out } = harness(
