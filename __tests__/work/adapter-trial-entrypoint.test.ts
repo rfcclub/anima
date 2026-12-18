@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, linkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -174,6 +174,26 @@ describe("work-adapter-scratch entrypoint", () => {
     try {
       writeFileSync(join(outside, "host.conf"), "[remote \"origin\"]\n  url = https://example.invalid/repo.git\n");
       symlinkSync(join(outside, "host.conf"), join(root, "git", "extra.conf"));
+      writeFileSync(join(root, "git", "config"), "[core]\n  bare = false\n[include]\n  path = extra.conf\n");
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => { runs++; return [...passingChecks]; },
+      }));
+      expect(result.outcome).toBe("not run");
+      expect(runs).toBe(0);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("an included config file that is a hard link to a host file is refused instead of read", async () => {
+    const root = fixture();
+    const outside = mkdtempSync(join(tmpdir(), "adapter-scratch-outside-"));
+    let runs = 0;
+    try {
+      writeFileSync(join(outside, "host.conf"), "[remote \"origin\"]\n  url = https://example.invalid/repo.git\n");
+      linkSync(join(outside, "host.conf"), join(root, "git", "extra.conf"));
       writeFileSync(join(root, "git", "config"), "[core]\n  bare = false\n[include]\n  path = extra.conf\n");
       const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
         root, live: true,

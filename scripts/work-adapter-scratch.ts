@@ -216,6 +216,7 @@ function readConfinedConfig(path: string, gitDir: string): { text: string; real:
     if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) {
       throw new Error("scratch config changed while it was being read");
     }
+    if (opened.nlink > 1) throw new Error("scratch config is a hard link and may point outside the scratch git dir");
     return { text: readFileSync(fd, "utf8"), real };
   } finally {
     closeSync(fd);
