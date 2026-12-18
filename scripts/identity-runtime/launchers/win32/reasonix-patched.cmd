@@ -14,6 +14,9 @@ if errorlevel 1 goto :badname
 if "%AGENT_IDENTITY_FILE%"=="" goto :noidentity
 rem The identity file must be the loader cache file for this agent: <dir>\.agent-runtime\<AGENT_NAME>\CORE_IDENTITY.md.
 rem AGENT_NAME was validated above, so it is safe inside the pattern.
+rem Reject cmd metacharacters first: the suffix pattern alone accepts any prefix, and the value is expanded unquoted below.
+set AGENT_IDENTITY_FILE | findstr /r /c:"^AGENT_IDENTITY_FILE=.*[\"&|<>]" >nul
+if not errorlevel 1 goto :badidentity
 set AGENT_IDENTITY_FILE | findstr /i /r /c:"^AGENT_IDENTITY_FILE=.*\\\.agent-runtime\\%AGENT_NAME%\\CORE_IDENTITY\.md$" >nul
 if errorlevel 1 goto :badidentity
 if not exist "%AGENT_IDENTITY_FILE%" goto :missing

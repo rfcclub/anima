@@ -114,6 +114,9 @@ describe("reasonix-patched.cmd (static, any platform)", () => {
     expect(text).toContain("goto :badbin");
     expect(text).toMatch(/findstr \/i \/r \/c:"\^AGENT_IDENTITY_FILE=[^\r\n]*\.agent-runtime[^\r\n]*%AGENT_NAME%[^\r\n]*CORE_IDENTITY/);
     expect(text).toMatch(/findstr \/r \/c:"\^REASONIXIA_BIN=\.\*\[\\"%%\]"/);
+    // cmd metacharacters are rejected before the suffix check, which alone accepts any prefix.
+    expect(text).toMatch(/findstr \/r \/c:"\^AGENT_IDENTITY_FILE=\.\*\[\\"&\|<>\]"/);
+    expect(text.indexOf("AGENT_IDENTITY_FILE=.*[")).toBeLessThan(text.indexOf("findstr /i /r"));
     // The identity check runs before the file is read.
     expect(text.indexOf("goto :badidentity")).toBeLessThan(text.indexOf('type "%AGENT_IDENTITY_FILE%"'));
     expect(text.indexOf("goto :badbin")).toBeLessThan(text.indexOf('"%REASONIXIA_BIN%" %*'));
