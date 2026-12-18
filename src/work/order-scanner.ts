@@ -54,8 +54,12 @@ export interface OpenPrCandidate {
   labels?: string[];
 }
 
-/** How many ended resolve-review attempts a pull request can have before it is left for a person. */
-export const MAX_RESOLVE_ROUNDS = 2;
+/**
+ * How many finished resolve-review rounds one agent gets on a pull request. After that the pull request is handed to a
+ * different agent, and only when none is left is it flagged for a person. An order that ran out of time is continued
+ * by the same agent and is not a round.
+ */
+export const MAX_RESOLVE_ROUNDS = 5;
 
 export interface PrFeedbackSummary {
   headSha: string;
@@ -317,6 +321,8 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
       for (const pr of openPrs) {
         if (pr.state !== "open" || pr.merged) continue;
         openPrSet.add(pr.number);
+        // A pull request the owner holds is left alone: no order, and it is not flagged either.
+        if ((pr.labels ?? []).some((label) => label.toLowerCase() === "hold")) continue;
         let feedback: PrFeedbackSummary;
         try {
           feedback = await deps.github.readPrFeedback(repo, pr.number);
@@ -348,16 +354,31 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           continue;
         }
 
-        // An order is a working prompt, and a pull request gets at most MAX_RESOLVE_ROUNDS of them. After one has
-        // ended, only something new earns the next: feedback written since, or a conflict or failing check on a head
-        // that has not already exhausted an order. Feedback without a timestamp counts as old.
+        // After a finished order, only something new earns the next: feedback written since, or a conflict or failing
+        // check on a head that has not already exhausted an order. Feedback without a timestamp counts as old. Until
+        // then the pull request waits for its re-review; it is not flagged.
         const rounds = deps.queue.resolveReviewRounds({ repo, prNumber: pr.number, prHead: feedback.headSha });
         const hasNewWrittenFeedback = Date.parse(feedback.newestFeedbackAt ?? "") > Date.parse(rounds.latestAt ?? "");
         const somethingNew = hasNewWrittenFeedback
           || (!rounds.droppedOnHead && (feedback.conflicting === true || failingChecks.length > 0));
-        if (rounds.count >= MAX_RESOLVE_ROUNDS || (rounds.count > 0 && !somethingNew)) {
-          blocked.push({ repo, prNumber: pr.number, headSha: feedback.headSha });
-          continue;
+        if (rounds.count > 0 && !somethingNew) continue;
+
+        // An agent gets MAX_RESOLVE_ROUNDS rounds on a pull request. When the author's agent has used them, the next
+        // order is open to any agent that has not (it excludes the ones that have); only with none left is the pull
+        // request flagged for a person.
+        const spent = Object.entries(deps.queue.resolveReviewRoundsByAgent({ repo, prNumber: pr.number }))
+          .filter(([, count]) => count >= MAX_RESOLVE_ROUNDS)
+          .map(([agent]) => agent);
+        let orderAssignee: string | null = assignee;
+        let excludedAgents: string[] = [];
+        if (spent.includes(assignee.toLowerCase())) {
+          const left = [...knownAgents].filter((agent) => !spent.includes(agent.toLowerCase()));
+          if (left.length === 0) {
+            blocked.push({ repo, prNumber: pr.number, headSha: feedback.headSha });
+            continue;
+          }
+          orderAssignee = null;
+          excludedAgents = spent;
         }
 
         const enq = deps.queue.enqueue({
@@ -366,7 +387,8 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           prNumber: pr.number,
           prHead: feedback.headSha,
           reviewRound: Math.max(0, feedback.reviewRound),
-          assignee,
+          assignee: orderAssignee,
+          ...(excludedAgents.length > 0 ? { excludedAgents } : {}),
           priority: priorityFromLabels(pr.labels, basePriority + 10),
         });
         if (enq.created) created.push(enq.order);

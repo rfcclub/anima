@@ -179,7 +179,10 @@ export function createOrderDoneVerifier(deps: {
       if (fb.state !== "open" || fb.merged) {
         return { ok: false, reason: `PR #${order.prNumber} is no longer open` };
       }
-      if (expectedActor && fb.authorLogin.toLowerCase() !== expectedActor) {
+      // An order handed to a different agent (it excludes the agents that used up their rounds) works on a pull request
+      // that is not that agent's own.
+      const handedOver = (order.excludedAgents?.length ?? 0) > 0;
+      if (expectedActor && !handedOver && fb.authorLogin.toLowerCase() !== expectedActor) {
         return { ok: false, reason: `PR #${order.prNumber} author "${fb.authorLogin}" does not match order assignee` };
       }
       if (order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
