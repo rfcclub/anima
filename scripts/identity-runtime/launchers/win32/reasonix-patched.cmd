@@ -3,7 +3,7 @@ rem reasonix-patched (Windows): start Reasonix as a roster agent. Called by agen
 rem AGENT_NAME and AGENT_IDENTITY_FILE. Fails closed: the harness is not started unless the identity
 rem file is readable and not empty. The identity is passed as the system-prompt appendix file that
 rem Reasonix reads from REASONIX_APPENDIX_FILE, and the remaining arguments pass through untouched.
-rem Set REASONIXIA_BIN to use another reasonix binary (path characters only); otherwise `reasonix` is taken from PATH.
+rem Set REASONIXIA_BIN to use another reasonix binary (no quote or percent sign); otherwise `reasonix` is taken from PATH.
 setlocal
 if not defined AGENT_NAME goto :noname
 set AGENT_NAME | findstr /r /c:"^AGENT_NAME=." >nul
@@ -22,9 +22,9 @@ if errorlevel 1 goto :unreadable
 for %%I in ("%AGENT_IDENTITY_FILE%") do if %%~zI==0 goto :empty
 set "REASONIX_APPENDIX_FILE=%AGENT_IDENTITY_FILE%"
 if "%REASONIXIA_BIN%"=="" set "REASONIXIA_BIN=reasonix"
-rem The binary value may only hold path characters, so no quote, &, |, <, >, ^ or % can reach the command line.
-set REASONIXIA_BIN | findstr /r /c:"^REASONIXIA_BIN=[A-Za-z0-9_.:~ ()\\/-][A-Za-z0-9_.:~ ()\\/-]*$" >nul
-if errorlevel 1 goto :badbin
+rem The binary is invoked quoted, so only a quote or a percent sign can break out of it (%% is expanded before quote handling).
+set REASONIXIA_BIN | findstr /r /c:"^REASONIXIA_BIN=.*[\"%%]" >nul
+if not errorlevel 1 goto :badbin
 "%REASONIXIA_BIN%" %*
 exit /b %ERRORLEVEL%
 
@@ -45,7 +45,7 @@ echo reasonix-patched: AGENT_IDENTITY_FILE is not the identity file of this agen
 exit /b 1
 
 :badbin
-echo reasonix-patched: REASONIXIA_BIN holds characters that are not allowed in a path 1>&2
+echo reasonix-patched: REASONIXIA_BIN must not contain a double quote or a percent sign 1>&2
 exit /b 1
 
 :missing

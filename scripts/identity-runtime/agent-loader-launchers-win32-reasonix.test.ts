@@ -109,11 +109,11 @@ describe("reasonix-patched.cmd (static, any platform)", () => {
     expect(text).toContain("exit /b %ERRORLEVEL%");
   });
 
-  test("it restricts the identity file to the agent cache path and REASONIXIA_BIN to path characters", () => {
+  test("it restricts the identity file to the agent cache path and denies only a quote or percent sign in REASONIXIA_BIN", () => {
     expect(text).toContain("goto :badidentity");
     expect(text).toContain("goto :badbin");
     expect(text).toMatch(/findstr \/i \/r \/c:"\^AGENT_IDENTITY_FILE=[^\r\n]*\.agent-runtime[^\r\n]*%AGENT_NAME%[^\r\n]*CORE_IDENTITY/);
-    expect(text).toMatch(/findstr \/r \/c:"\^REASONIXIA_BIN=\[/);
+    expect(text).toMatch(/findstr \/r \/c:"\^REASONIXIA_BIN=\.\*\[\\"%%\]"/);
     // The identity check runs before the file is read.
     expect(text.indexOf("goto :badidentity")).toBeLessThan(text.indexOf('type "%AGENT_IDENTITY_FILE%"'));
     expect(text.indexOf("goto :badbin")).toBeLessThan(text.indexOf('"%REASONIXIA_BIN%" %*'));
@@ -243,12 +243,12 @@ describe.skipIf(process.platform !== "win32")("reasonix-patched.cmd (runs on Win
     }
   });
 
-  test("WHEN REASONIXIA_BIN holds shell characters THEN it exits 1 and nothing is started", () => {
+  test("WHEN REASONIXIA_BIN holds a quote or percent sign THEN it exits 1 and nothing is started", () => {
     const identity = identityFor("lena");
-    for (const bin of ["a&calc", "a|b", "a>b", "a^b", "a%b"]) {
+    for (const bin of ["a%b", 'a"b']) {
       const { result, out } = run({ AGENT_NAME: "lena", AGENT_IDENTITY_FILE: identity, REASONIXIA_BIN: bin });
       expect(result.status).toBe(1);
-      expect(result.stderr).toContain("REASONIXIA_BIN holds characters");
+      expect(result.stderr).toContain("REASONIXIA_BIN must not contain");
       expect(existsSync(out)).toBe(false);
     }
   });
