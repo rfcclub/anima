@@ -218,6 +218,10 @@ try {
 }
 `;
 
+export const UNIX_SOCKET_PROBE_TIMEOUT_REASON = "isolation unavailable: Unix socket probe timed out";
+export const UNIX_SOCKET_PROBE_EXTRA_RETRIES = 2;
+export const UNIX_SOCKET_PROBE_RETRY_PAUSE_MS = 250;
+
 /**
  * Check the exact work-tool socket policy against real listeners and alias paths on this host. A missing tool,
  * timeout, unexpected output or unenforced boundary all fail closed; no network service is contacted.
@@ -246,7 +250,8 @@ export async function probeWorkUnixSockets(options: { binary?: string; timeoutMs
     });
     let timedOut = false;
     const timer = setTimeout(() => {
-      timedOut = true;
+      // Only a child that is still running counts as a timeout; one that already exited keeps its own verdict.
+      if (child.exitCode === null && child.signalCode === null) timedOut = true;
       try { process.kill(-child.pid, "SIGKILL"); } catch {
         try { child.kill("SIGKILL"); } catch { /* already stopped */ }
       }
@@ -259,7 +264,7 @@ export async function probeWorkUnixSockets(options: { binary?: string; timeoutMs
     } finally {
       clearTimeout(timer);
     }
-    if (timedOut) return { ok: false, reason: "isolation unavailable: Unix socket probe timed out" };
+    if (timedOut) return { ok: false, reason: UNIX_SOCKET_PROBE_TIMEOUT_REASON };
     if (exitCode !== 0 || stdout !== "ok") {
       const detail = stderr.trim().slice(0, 200) || "probe did not complete";
       return { ok: false, reason: `isolation unavailable: Unix socket boundary: ${detail}` };
@@ -269,6 +274,36 @@ export async function probeWorkUnixSockets(options: { binary?: string; timeoutMs
     return { ok: false, reason: `isolation unavailable: Unix socket probe failed (${error instanceof Error ? error.message : String(error)})` };
   } finally {
     if (base) rmSync(base, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Run `probeWorkUnixSockets` and retry only when it returns `UNIX_SOCKET_PROBE_TIMEOUT_REASON`
+ * (transient scheduling delay under host load, rfcclub/anima#932). Any other failure reason or
+ * exhausting the capped extra retries fails closed immediately.
+ */
+export async function probeWorkUnixSocketsWithRetry(options: {
+  probe?: () => Promise<ProbeResult> | ProbeResult;
+  maxRetries?: number;
+  pauseMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+} = {}): Promise<ProbeResult> {
+  const probe = options.probe ?? (() => probeWorkUnixSockets());
+  const maxRetries = Math.max(0, options.maxRetries ?? UNIX_SOCKET_PROBE_EXTRA_RETRIES);
+  const pauseMs = Math.max(0, options.pauseMs ?? UNIX_SOCKET_PROBE_RETRY_PAUSE_MS);
+  const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
+
+  for (let attempt = 0; ; attempt++) {
+    const result = await probe();
+    if (result.ok) return result;
+    if (result.reason !== UNIX_SOCKET_PROBE_TIMEOUT_REASON || attempt >= maxRetries) {
+      return result;
+    }
+    if (pauseMs > 0) {
+      try { await sleep(pauseMs); } catch (error) {
+        return { ok: false, reason: `isolation unavailable: Unix socket probe retry pause failed (${error instanceof Error ? error.message : String(error)})` };
+      }
+    }
   }
 }
 
