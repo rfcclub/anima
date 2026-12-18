@@ -131,7 +131,7 @@ const SCHEME_URL = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//;
  * more slash-prefixed segments. The boundary is a character that cannot end a
  * path, so a word like "and/or" and a ratio like "3/4" are left alone.
  */
-const PATH_RUN = /(?<![\w:/.\\])(?:[A-Za-z][A-Za-z0-9+.-]*:)?(?:[\\/][^\s"'`)\]}>,;]+)+/g;
+const PATH_RUN = /(?<![\w:/.\\])(?:[A-Za-z][A-Za-z0-9+.-]*:)*(?:[\\/][^\s"'`)\]}>,;]+)+/g;
 
 /**
  * Absolute paths never reach the client. A room turn can mention its own room
@@ -143,17 +143,21 @@ const PATH_RUN = /(?<![\w:/.\\])(?:[A-Za-z][A-Za-z0-9+.-]*:)?(?:[\\/][^\s"'`)\]}
  * `source:/Users/…` or `at:/etc/passwd` — every scheme-prefixed form a turn can
  * produce — reached the editor verbatim (rfcclub/anima#1110).
  *
- * One form is kept: `scheme://` for a scheme that fetches from elsewhere, where
- * the run names a remote resource and not a local file, so
- * `https://example.com/docs` is forwarded unchanged. `file:` is the exception
- * and is always redacted, in all three of its forms — `file:///Users/…`,
- * `file://localhost/Users/…` and `file://host/share/…` — because a `file:` URL
- * names a local file wherever it points.
+ * One form is kept: a single `scheme://` URL whose scheme is on an allow-list of
+ * remote schemes (http, https, ws, wss, ftp, ssh) and whose remainder holds no
+ * further `scheme:/`, so `https://example.com/docs` is forwarded unchanged.
+ * Everything else is redacted: `file:` in all its forms, compound schemes such
+ * as `git+file:///…`, and chains such as `jar:file:///…` or `a:b:/etc/passwd`.
  */
+const REMOTE_SCHEMES = new Set(["http", "https", "ws", "wss", "ftp", "ssh"]);
+
+/** A second `scheme:` + slash inside the run, as in `jar:file:///…` or `https://h/?u=file:///…`. */
+const NESTED_SCHEME = /[A-Za-z][A-Za-z0-9+.-]*:[\\/]/;
+
 function redactPaths(text: string): string {
   return text.replace(PATH_RUN, (run) => {
     const url = SCHEME_URL.exec(run);
-    if (url && url[1].toLowerCase() !== "file") return run;
+    if (url && REMOTE_SCHEMES.has(url[1].toLowerCase()) && !NESTED_SCHEME.test(run.slice(url[0].length))) return run;
     return "<path>";
   });
 }

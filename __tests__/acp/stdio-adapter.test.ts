@@ -260,6 +260,10 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
               "open at:/etc/passwd",
               "host form file://localhost/Users/user/substrate/agent-a/keys.md",
               "bare form file://agent-a/keys.md",
+              "jar:file:///Users/user/a.md",
+              "view-source:file:///etc/passwd",
+              "git+file:///Users/user/a.md",
+              "a:b:/etc/passwd",
               "see https://example.com/docs for details",
               "and/or",
             ].join(" "),
@@ -290,7 +294,7 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
     const text = updates[0].params.update.content?.text ?? "";
     // The matched run starts at the scheme, so the scheme goes with it. All three
     // `file:` forms name a local file and none of them survives.
-    expect(text.startsWith("wrote <path> <path> open <path> host form <path> bare form <path>")).toBe(true);
+    expect(text.startsWith("wrote <path> <path> open <path> host form <path> bare form <path> <path> <path> <path> <path> see")).toBe(true);
     // The prose cases the boundary exists for stay untouched.
     expect(text).toContain("see https://example.com/docs for details");
     expect(text).toContain("and/or");
