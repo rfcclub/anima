@@ -13,10 +13,12 @@ describe("ACP host stop-reason mapping", () => {
   test("every ANIMA stop reason maps onto ACP's closed union", () => {
     const cases: Array<[StopReason, AcpStopReason]> = [
       ["max_reached", "max_turn_requests"],
+      ["deadline", "max_turn_requests"],
       ["interrupted", "cancelled"],
       ["quota", "refusal"],
       ["provider_error", "refusal"],
       ["blocked", "refusal"],
+      ["tool_fault", "refusal"],
     ];
     for (const [animaReason, acpReason] of cases) {
       expect(toAcpStopReason(animaReason)).toBe(acpReason);
@@ -24,7 +26,7 @@ describe("ACP host stop-reason mapping", () => {
   });
 
   test("a host failure is never mapped to a clean end_turn", () => {
-    for (const reason of ["quota", "provider_error", "blocked"] as const) {
+    for (const reason of ["quota", "provider_error", "blocked", "tool_fault"] as const) {
       expect(toAcpStopReason(reason)).toBe("refusal");
       expect(toAcpStopReason(reason)).not.toBe("end_turn");
     }
