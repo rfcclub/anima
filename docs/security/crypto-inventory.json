@@ -3243,6 +3243,57 @@
       "apis": [
         "randomBytes"
       ]
+    },
+    {
+      "id": "service-principal-token-timingSafeEqual",
+      "category": "constant-time-comparison",
+      "algorithm": "SHA-256 of both the presented and each configured service token to a fixed length, then compared in constant time",
+      "purpose": "Map a bearer token to one configured service principal. The constant-time claim covers the digest comparison only; every principal is compared so timing does not depend on how many exist",
+      "keySource": "service principal tokens from the identity runtime configuration",
+      "lifetime": "until the token is changed in configuration",
+      "trustBoundary": "the identity runtime HTTP surface: a valid token acts as its service principal",
+      "retention": "held in memory; never logged, only digests are compared",
+      "externalConstraints": "none declared in code: no rate limit on rejected requests",
+      "unknowns": [
+        "how tokens are minted and whether their entropy is enforced",
+        "duplicate tokens across principals are not rejected at parse time"
+      ],
+      "symbols": [
+        "servicePrincipalTenantSecurity.principalFor"
+      ],
+      "apis": [
+        "timingSafeEqual"
+      ],
+      "rotation": "change the configured service principal token and restart the identity runtime",
+      "owner": "packages/identity-runtime",
+      "impact": "high",
+      "urgency": "P3",
+      "file": "packages/identity-runtime/src/tenant-security.ts"
+    },
+    {
+      "id": "service-principal-token-sha256-digest",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256 of a bearer token to a fixed-length value",
+      "purpose": "Reduce tokens to equal-length digests so they can be compared in constant time. It is not stored or sent",
+      "keySource": "no key; the input is a service principal token",
+      "lifetime": "one comparison",
+      "trustBoundary": "inside the identity runtime process",
+      "retention": "digest is transient and never logged",
+      "externalConstraints": "none",
+      "unknowns": [
+        "none known"
+      ],
+      "symbols": [
+        "digest"
+      ],
+      "apis": [
+        "createHash"
+      ],
+      "rotation": "change the configured service principal token and restart the identity runtime",
+      "owner": "packages/identity-runtime",
+      "impact": "high",
+      "urgency": "P3",
+      "file": "packages/identity-runtime/src/tenant-security.ts"
     }
   ]
 }

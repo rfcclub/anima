@@ -24,6 +24,7 @@ import { assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 import type { SessionExecutor, SessionResult, StopCause } from "./consumer";
 import { probeSandbox, probeWorkUnixSocketsWithRetry, type ProbeResult } from "./sandbox";
 import { createWorkTools } from "./tools";
+import { programConfigFromEnv, type ProgramConfig } from "../codemode/program";
 import type { WorkPluginsConfig } from "../plugins/runner";
 import type { FoveaConfig } from "./fovea";
 import { isDirty, prepareWorkspace, WorkspacePreparationStopped, type Workspace } from "./workspace";
@@ -76,6 +77,8 @@ export interface ExecutorDeps {
   silentToolRepairs?: boolean;
   /** Optional repair store override (for tests or custom storage root). */
   repairStore?: RepairStore;
+  /** Optional opt-in program tool (anima #901): one model-written script on psychoscript, off unless enabled. */
+  program?: ProgramConfig;
   /** Optional opt-in sandboxed work plugins (rfcclub/anima#415). Off by default. */
   plugins?: WorkPluginsConfig;
   /** Optional opt-in read-only code_map tool via configured fovea binary (rfcclub/anima#278). Off by default. */
@@ -301,6 +304,15 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         perCallMs: deps.perToolCallMs ?? 120_000, parentEnv: deps.parentEnv ?? process.env, agent: work.author,
         ...(deps.plugins ? { plugins: deps.plugins } : {}),
         ...(deps.codeMap ? { codeMap: deps.codeMap } : {}),
+        ...(() => { const program = deps.program ?? programConfigFromEnv(deps.parentEnv ?? process.env); return program ? { program } : {}; })(),
+        logLine: (line) => deps.log?.("info", line, { workId: work.workId }),
+        programStep: (() => {
+          let programSeq = 0;
+          return (inner) => {
+          const step = deps.store.beginStep({ workId: work.workId, sessionId: session.sessionId, seq: programSeq++, kind: "tool", toolName: inner.name });
+          return (ok: boolean) => deps.store.endStep(step, ok ? "completed" : "unknown");
+          };
+        })(),
       });
       const rawTools: RepairableHostTools = deps.publish
         ? {
