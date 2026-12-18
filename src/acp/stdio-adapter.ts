@@ -73,10 +73,9 @@ export interface AcpHost {
    *
    * A host must not pass its own failure vocabulary through. The adapter
    * cannot distinguish a host failure from host text in this field, so an
-   * out-of-union value settles as `end_turn`; a host that maps a provider
-   * failure straight through would therefore tell the editor the turn
-   * completed normally. Map failures onto an ACP reason that is not a clean
-   * success — `refusal` — before returning it. See `host-stop-reason.ts`.
+   * out-of-union value settles as `refusal` (fail closed, never a clean
+   * success). Hosts should still map failures explicitly before returning
+   * them. See `host-stop-reason.ts`.
    */
   prompt(request: AcpTurnRequest): Promise<{ stopReason: AcpStopReason }>;
   cancel(sessionId: string): Promise<void> | void;
