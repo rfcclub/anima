@@ -94,6 +94,21 @@ describe("order-production & cutover config (#917)", () => {
     baseCfg.work.orderMode = "bogus" as unknown as "active";
     writeFileSync(cfgPath, JSON.stringify(baseCfg), "utf-8");
     expect(() => loadMeshJobsConfig(cfgPath)).toThrow(/orderMode/);
+
+    baseCfg.work.orderMode = "active";
+    (baseCfg.work as Record<string, unknown>).reviewOrderMode = "active";
+    writeFileSync(cfgPath, JSON.stringify(baseCfg), "utf-8");
+    const parsedReviewActive = loadMeshJobsConfig(cfgPath);
+    expect(parsedReviewActive?.work?.reviewOrderMode).toBe("active");
+
+    (baseCfg.work as Record<string, unknown>).reviewOrderMode = "shadow";
+    writeFileSync(cfgPath, JSON.stringify(baseCfg), "utf-8");
+    const parsedReviewShadow = loadMeshJobsConfig(cfgPath);
+    expect(parsedReviewShadow?.work?.reviewOrderMode).toBe("shadow");
+
+    (baseCfg.work as Record<string, unknown>).reviewOrderMode = "invalid";
+    writeFileSync(cfgPath, JSON.stringify(baseCfg), "utf-8");
+    expect(() => loadMeshJobsConfig(cfgPath)).toThrow(/reviewOrderMode/);
   });
 
   hostTest("createOrderGitCheckpointCommit commits dirty changes cleanly and reports clean trees", async () => {

@@ -1,16 +1,32 @@
 import { describe, expect, test } from "bun:test";
 import { dispatchApprovedIssues, dispatchIntentReviews, dispatchPrReviews, pipelineDispatchers } from "../../src/mesh-jobs/pipeline";
+import { issueDispatchOptions } from "../../src/mesh-jobs/start";
 
-// Order mode takes over starting work from approved issues. It must not also switch off the review jobs the same
-// pipeline dispatches: with it on, pull requests waited for a reviewer that was never asked.
+// Order mode takes over starting work from approved issues, and reviewOrderMode takes over dispatching PR reviews (#935).
 describe("pipelineDispatchers", () => {
-  test("with issue dispatch on, a tick runs the issue dispatch and both review dispatches", () => {
+  test("with issue dispatch and PR review dispatch on, a tick runs all three dispatches", () => {
     expect(pipelineDispatchers(true)).toEqual([dispatchApprovedIssues, dispatchIntentReviews, dispatchPrReviews]);
+    expect(pipelineDispatchers(true, true)).toEqual([dispatchApprovedIssues, dispatchIntentReviews, dispatchPrReviews]);
   });
 
   test("with issue dispatch off (order mode), a tick still dispatches intent and pull request reviews", () => {
     const parts = pipelineDispatchers(false);
     expect(parts).toEqual([dispatchIntentReviews, dispatchPrReviews]);
     expect(parts).not.toContain(dispatchApprovedIssues);
+  });
+
+  test("with PR review dispatch off (reviewOrderMode active), a tick skips legacy dispatchPrReviews while keeping intent reviews", () => {
+    const parts = pipelineDispatchers(false, false);
+    expect(parts).toEqual([dispatchIntentReviews]);
+    expect(parts).not.toContain(dispatchApprovedIssues);
+    expect(parts).not.toContain(dispatchPrReviews);
+  });
+
+  test("issueDispatchOptions wires both orderMode and reviewOrderMode independently", () => {
+    const base = { reviseStallMs: 120_000 } as never;
+    expect(issueDispatchOptions(base)).toEqual({ issueDispatch: true, prReviewDispatch: true, reviseStallMs: 120_000 });
+    expect(issueDispatchOptions({ ...base, orderMode: "active" } as never)).toEqual({ issueDispatch: false, prReviewDispatch: true, reviseStallMs: 120_000 });
+    expect(issueDispatchOptions({ ...base, orderMode: "active", reviewOrderMode: "active" } as never)).toEqual({ issueDispatch: false, prReviewDispatch: false, reviseStallMs: 120_000 });
+    expect(issueDispatchOptions({ ...base, reviewOrderMode: "shadow" } as never)).toEqual({ issueDispatch: true, prReviewDispatch: true, reviseStallMs: 120_000 });
   });
 });

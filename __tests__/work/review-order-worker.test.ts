@@ -1,0 +1,290 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
+import type { GitHubReader, PullRequestReview } from "../../src/mesh-jobs/consumer";
+import type { ReviewInfo } from "../../src/work/evidence";
+import { WorkOrderQueue } from "../../src/work/order-queue";
+import type { OpenPrCandidate, PrFeedbackSummary } from "../../src/work/order-scanner";
+import { createProductionReviewOrderWorker } from "../../src/work/review-order-worker";
+
+const HEAD1 = "1".repeat(40);
+const HEAD2 = "2".repeat(40);
+
+function makeRepo(root: string): string {
+  const repoDir = join(root, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  const run = (args: string[]) => Bun.spawnSync({ cmd: ["git", "-C", repoDir, ...args], stdout: "pipe", stderr: "pipe" });
+  run(["init", "-q", "-b", "master"]);
+  writeFileSync(join(repoDir, "README.md"), "hello\n");
+  run(["add", "-A"]);
+  run(["-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "init"]);
+  return repoDir;
+}
+
+function makeConfig(repoDir: string): MeshJobsWorkConfig {
+  return {
+    author: "finn",
+    authorActor: "finn-bot",
+    authorMeshId: "finn-anima@host",
+    extraAuthors: [],
+    maxConcurrentWorks: 1,
+    enqueuer: "finn",
+    base: "master",
+    reviewers: [
+      { agent: "carin", meshId: "carin-anima@host", login: "carin-bot" },
+      { agent: "miriam", meshId: "miriam-anima@host", login: "miriam-bot" },
+      { agent: "ext", meshId: "ext-anima@host", login: "ext-bot", pool: false },
+    ],
+    externalReviewers: [],
+    hostPublish: false,
+    orderMode: "active",
+    reviewOrderMode: "active",
+    staleChangeRequestMs: 7_200_000,
+    reviseStallMs: 7_200_000,
+    releaseBackoffMs: 30_000,
+    reconcileIntervalMs: 60_000,
+    perToolCallMs: 120_000,
+    cloneUrl: repoDir,
+    provider: "anthropic",
+    model: "sonnet",
+  } as unknown as MeshJobsWorkConfig;
+}
+
+describe("createProductionReviewOrderWorker (#935 slice 4)", () => {
+  let dir = "";
+  let repoDir = "";
+  let queue: WorkOrderQueue;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "anima-review-worker-"));
+    repoDir = makeRepo(dir);
+    queue = WorkOrderQueue.open(join(dir, "orders.db"));
+  });
+
+  afterEach(() => {
+    queue.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("executes review order with prepared tree, posts text verdict, retains, marks reviewed, and completes fail-closed", async () => {
+    const impl = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 10 }).order;
+    const rev = queue.enqueue({
+      kind: "review",
+      repo: "org/repo",
+      prNumber: 42,
+      prHead: HEAD1,
+      excludedAgents: ["finn", "miriam"],
+    }).order;
+
+    let reviewsOnPr: PullRequestReview[] = [];
+    let scannerReviews: ReviewInfo[] = [];
+    const retained: Array<Record<string, unknown>> = [];
+    const marked: Array<{ repo: string; pr: number; agent: string }> = [];
+    let treeDisposed = false;
+    const turnCalls: Array<{ agent: string; reviewTree?: string; message: string; provider?: string; model?: string }> = [];
+
+    const github: Pick<GitHubReader, "pullRequest" | "diff" | "issue" | "reviews" | "repositoryVisibility"> = {
+      pullRequest: async () => ({
+        headSha: HEAD1,
+        baseRef: "master",
+        state: "open",
+        merged: false,
+        title: "Add feature X",
+        body: "Closes #10",
+        author: "finn-bot",
+      }),
+      diff: async () => "diff --git a/a.ts b/a.ts\n+export const x = 1;\n",
+      issue: async () => ({ title: "Feature X", body: "Need X", labels: ["orca:approved"] }),
+      reviews: async () => reviewsOnPr,
+      repositoryVisibility: async () => "public",
+    };
+
+    const stop = await createProductionReviewOrderWorker({
+      config: makeConfig(repoDir),
+      workers: [{ agent: "carin", provider: "openai", model: "gpt-5" }],
+      queue,
+      workRootBase: join(dir, "work-root"),
+      intervalMs: 60_000,
+      runOnStart: true,
+      log: () => {},
+      github,
+      listOpenPrs: async (): Promise<OpenPrCandidate[]> => [
+        { repo: "org/repo", number: 42, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false },
+      ],
+      readPrFeedback: async (): Promise<PrFeedbackSummary> => ({
+        headSha: HEAD1, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0,
+      }),
+      readPrReviews: async () => scannerReviews,
+      prepareReviewTree: async () => ({
+        dir: join(dir, "readonly-review-tree"),
+        dispose: () => { treeDisposed = true; },
+      }),
+      postReview: async ({ agent, body }) => {
+        const now = new Date(Date.now() + 1000).toISOString();
+        reviewsOnPr = [{ commitId: HEAD1, body, submittedAt: now, url: "https://github.com/org/repo/pull/42#review-1", authorType: "Bot" }];
+        scannerReviews = [{ id: 1, state: "APPROVED", commitId: HEAD1, authorLogin: `${agent}-bot`, authorType: "Bot", url: "", submittedAt: now, body }];
+      },
+      retainReviewVerdict: async (entry) => { retained.push(entry as unknown as Record<string, unknown>); },
+      markReviewed: async (entry) => { marked.push(entry); },
+      runTurn: async ({ agent, reviewTree, message, provider, model }) => {
+        turnCalls.push({ agent, reviewTree, message, provider, model });
+        return { finalText: "Reviewer: carin\nAPPROVE\n\nLooks clean and well tested." };
+      },
+    });
+
+    for (let i = 0; i < 80 && queue.get(rev.orderId)?.state !== "done"; i++) {
+      await Bun.sleep(15);
+    }
+    await stop();
+
+    expect(queue.get(impl.orderId)?.state).toBe("open");
+    expect(queue.get(rev.orderId)?.state).toBe("done");
+    expect(queue.get(rev.orderId)?.assignee).toBe("carin");
+    expect(turnCalls).toHaveLength(1);
+    expect(turnCalls[0]!.agent).toBe("carin");
+    expect(turnCalls[0]!.provider).toBe("openai");
+    expect(turnCalls[0]!.model).toBe("gpt-5");
+    expect(turnCalls[0]!.reviewTree).toBe(join(dir, "readonly-review-tree"));
+    expect(turnCalls[0]!.message).toContain("Add feature X");
+    expect(treeDisposed).toBe(true);
+    expect(marked).toEqual([{ repo: "org/repo", pr: 42, agent: "carin" }]);
+    expect(retained).toHaveLength(1);
+    expect(retained[0]).toMatchObject({ agent: "carin", repo: "org/repo", number: 42, kind: "change", verdict: "APPROVE" });
+  });
+
+  test("accepts tool-submitted review without duplicate host postReview", async () => {
+    const rev = queue.enqueue({
+      kind: "review",
+      repo: "org/repo",
+      prNumber: 43,
+      prHead: HEAD1,
+      assignee: "miriam",
+    }).order;
+
+    let reviewsOnPr: PullRequestReview[] = [];
+    let scannerReviews: ReviewInfo[] = [];
+    let postCalls = 0;
+
+    const stop = await createProductionReviewOrderWorker({
+      config: makeConfig(repoDir),
+      queue,
+      workRootBase: join(dir, "work-root"),
+      intervalMs: 60_000,
+      runOnStart: true,
+      log: () => {},
+      github: {
+        pullRequest: async () => ({ headSha: HEAD1, baseRef: "master", state: "open", merged: false, title: "Fix Y", body: "", author: "finn-bot" }),
+        diff: async () => "diff --git a/b.ts b/b.ts\n",
+        issue: async () => ({ title: "", body: "", labels: [] }),
+        reviews: async () => reviewsOnPr,
+        repositoryVisibility: async () => "public",
+      },
+      listOpenPrs: async () => [{ repo: "org/repo", number: 43, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false }],
+      readPrFeedback: async () => ({ headSha: HEAD1, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 }),
+      readPrReviews: async () => scannerReviews,
+      prepareReviewTree: async () => null,
+      postReview: async () => { postCalls += 1; },
+      runTurn: async () => {
+        const now = new Date(Date.now() + 1000).toISOString();
+        const body = "Reviewer: miriam\nCOMMENT\n\nChecked locally.";
+        reviewsOnPr = [{ commitId: HEAD1, body, submittedAt: now, url: "https://github.com/org/repo/pull/43#review-2", authorType: "Bot" }];
+        scannerReviews = [{ id: 2, state: "COMMENTED", commitId: HEAD1, authorLogin: "miriam-bot", authorType: "Bot", url: "", submittedAt: now, body }];
+        return { finalText: "" };
+      },
+    });
+
+    for (let i = 0; i < 80 && queue.get(rev.orderId)?.state !== "done"; i++) {
+      await Bun.sleep(15);
+    }
+    await stop();
+
+    expect(queue.get(rev.orderId)?.state).toBe("done");
+    expect(postCalls).toBe(0);
+  });
+
+  test("drops stale-head review order without running turn or dropping unrelated orders", async () => {
+    const rev = queue.enqueue({
+      kind: "review",
+      repo: "org/repo",
+      prNumber: 44,
+      prHead: HEAD1,
+      assignee: "carin",
+    }).order;
+
+    let turnRan = false;
+    const stop = await createProductionReviewOrderWorker({
+      config: makeConfig(repoDir),
+      queue,
+      workRootBase: join(dir, "work-root"),
+      intervalMs: 60_000,
+      runOnStart: true,
+      log: () => {},
+      github: {
+        pullRequest: async () => ({ headSha: HEAD2, baseRef: "master", state: "open", merged: false, title: "Moved head", body: "", author: "finn-bot" }),
+        diff: async () => "",
+        issue: async () => ({ title: "", body: "", labels: [] }),
+        reviews: async () => [],
+      },
+      listOpenPrs: async () => [{ repo: "org/repo", number: 44, headSha: HEAD2, authorLogin: "finn-bot", state: "open", merged: false }],
+      readPrFeedback: async () => ({ headSha: HEAD2, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 }),
+      readPrReviews: async () => [],
+      runTurn: async () => { turnRan = true; return { finalText: "Reviewer: carin\nAPPROVE" }; },
+    });
+
+    for (let i = 0; i < 80 && queue.get(rev.orderId)?.state !== "dropped"; i++) {
+      await Bun.sleep(15);
+    }
+    await stop();
+
+    expect(turnRan).toBe(false);
+    expect(queue.get(rev.orderId)?.state).toBe("dropped");
+  });
+
+  test("drops timed-out review turn without posting partial text fallback", async () => {
+    const rev = queue.enqueue({
+      kind: "review",
+      repo: "org/repo",
+      prNumber: 45,
+      prHead: HEAD1,
+      assignee: "carin",
+    }).order;
+
+    let postCalls = 0;
+    const stop = await createProductionReviewOrderWorker({
+      config: makeConfig(repoDir),
+      queue,
+      workRootBase: join(dir, "work-root"),
+      turnTimeoutMs: 25,
+      intervalMs: 60_000,
+      runOnStart: true,
+      log: () => {},
+      github: {
+        pullRequest: async () => ({ headSha: HEAD1, baseRef: "master", state: "open", merged: false, title: "Slow PR", body: "", author: "finn-bot" }),
+        diff: async () => "diff",
+        issue: async () => ({ title: "", body: "", labels: [] }),
+        reviews: async () => [],
+      },
+      listOpenPrs: async () => [{ repo: "org/repo", number: 45, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false }],
+      readPrFeedback: async () => ({ headSha: HEAD1, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 }),
+      readPrReviews: async () => [],
+      prepareReviewTree: async () => null,
+      postReview: async () => { postCalls += 1; },
+      runTurn: async ({ signal }) => {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return { finalText: "Reviewer: carin\nAPPROVE\npartial" };
+      },
+    });
+
+    for (let i = 0; i < 80 && queue.get(rev.orderId)?.state !== "dropped"; i++) {
+      await Bun.sleep(15);
+    }
+    await stop();
+
+    expect(postCalls).toBe(0);
+    expect(queue.get(rev.orderId)?.state).toBe("dropped");
+  });
+});

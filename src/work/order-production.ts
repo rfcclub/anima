@@ -25,6 +25,14 @@ import { HANDOFF_MAX_CHARS } from "./work-order";
 /** Default worker polling cadence (30 seconds) when `work.orderMode === "active"`. */
 export const ORDER_WORKER_TICK_MS = 30_000;
 
+/** The model plan allows four sessions at once (owner, 2026-12-13); the order worker used to run exactly one. */
+export const DEFAULT_ORDER_CONCURRENCY = 4;
+
+export function orderConcurrencyFromEnv(env: Record<string, string | undefined> = process.env): number {
+  const n = Number(env.ANIMA_WORK_ORDER_CONCURRENCY);
+  return Number.isSafeInteger(n) && n >= 1 ? n : DEFAULT_ORDER_CONCURRENCY;
+}
+
 export type OrderGitRunner = (
   cwd: string,
   home: string,

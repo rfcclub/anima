@@ -18,6 +18,8 @@ import { MeshJobsClient, MeshJobsOfflineError } from "../mesh-jobs/client";
 import type { ConsumerLog } from "../mesh-jobs/consumer";
 import { ghReader, spawnGh } from "../mesh-jobs/github";
 import type { MeshJobsPresence } from "../mesh-jobs/start";
+
+export { createProductionReviewOrderWorker, type ProductionReviewOrderWorkerInput } from "./review-order-worker";
 import { SessionStore } from "../memory/session-store";
 import type { ProviderToolCall, ProviderToolDefinition } from "../providers/interface";
 import { SessionManager } from "../session/manager";
@@ -38,8 +40,11 @@ import {
   buildPullOrderPrompt,
   createOrderDoneVerifier,
   createOrderGitCheckpointCommit,
+  DEFAULT_ORDER_CONCURRENCY,
+  orderConcurrencyFromEnv,
   startWorkOrderWorkerTick,
 } from "./order-production";
+export { DEFAULT_ORDER_CONCURRENCY, orderConcurrencyFromEnv };
 import type { WorkOrderQueue } from "./order-queue";
 import { formatUnresolvedThreads } from "./order-threads";
 import type { OrderSessionOutcome } from "./order-runner";
@@ -448,14 +453,6 @@ const ORDER_PUBLISH_DEFINITION: ProviderToolDefinition = {
     required: ["action"],
   },
 };
-
-/** The model plan allows four sessions at once (owner, 2026-12-13); the order worker used to run exactly one. */
-export const DEFAULT_ORDER_CONCURRENCY = 4;
-
-export function orderConcurrencyFromEnv(env: Record<string, string | undefined> = process.env): number {
-  const n = Number(env.ANIMA_WORK_ORDER_CONCURRENCY);
-  return Number.isSafeInteger(n) && n >= 1 ? n : DEFAULT_ORDER_CONCURRENCY;
-}
 
 export function kiroOrderPublishBase(
   repoBases: Record<string, string> | undefined,
