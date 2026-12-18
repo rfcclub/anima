@@ -248,11 +248,19 @@ export interface OrientationHead {
 export interface OrientationSource {
   /** Complete heads for the projects the prompt names, or the working directory's project; already within budget. */
   heads(prompt: string, directoryOrProject?: string): OrientationHead[];
+  /**
+   * All candidate heads before budget packing, paired with `budgetChars` so
+   * deduplication can skip already-delivered heads before spending the budget.
+   */
+  candidates?(prompt: string, directoryOrProject?: string): OrientationHead[];
+  budgetChars?: number;
 }
 
 export interface SelectOptions {
   budgetChars?: number;
   freshness?(orientation: Orientation): Freshness;
+  /** Canonical head keys already delivered in the session; skipped before spending budget. */
+  seenKeys?: ReadonlySet<string>;
 }
 
 /**
@@ -264,8 +272,12 @@ export function orientationHeads(prompt: string, directoryOrProject?: string, op
 }
 
 /** The committed heads with observed freshness (local checkout dates) resolved per head. */
-export function committedOrientation(options: SelectOptions): OrientationSource {
-  return { heads: (prompt, directory) => orientationHeads(prompt, directory, options) };
+export function committedOrientation(options: SelectOptions = {}): OrientationSource {
+  return {
+    budgetChars: options.budgetChars,
+    heads: (prompt, directory) => orientationHeads(prompt, directory, options),
+    candidates: (prompt, directory) => orientationHeads(prompt, directory, { ...options, budgetChars: Number.POSITIVE_INFINITY }),
+  };
 }
 
 /**
@@ -291,6 +303,8 @@ export function selectOrientations(
   let remaining = options.budgetChars ?? ORIENTATION_BUDGET_CHARS;
   for (const project of projects) {
     const orientation = orientationFor(project);
+    const key = orientation ? orientationKey(orientation) : `orientation:v1:missing:${project}`;
+    if (options.seenKeys?.has(key)) continue;
     const text = orientation
       ? renderOrientation(orientation, options.freshness?.(orientation) ?? "unknown")
       : renderMissing(project);
@@ -300,7 +314,7 @@ export function selectOrientations(
       deferred.push(project);
       continue;
     }
-    heads.push({ project, key: orientation ? orientationKey(orientation) : `orientation:v1:missing:${project}`, text });
+    heads.push({ project, key, text });
     remaining -= cost;
   }
   return { heads, deferred };

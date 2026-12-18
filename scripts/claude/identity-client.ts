@@ -167,8 +167,12 @@ export async function runHook(input: { prompt?: unknown; session_id?: unknown },
   // Orientation is chosen from the raw prompt, so a bare project name shorter than
   // MIN_QUERY_CHARS still reaches the agent; ordinary recall keeps its minimum.
   const guard = deps.guard ?? defaultSensitiveGuard();
-  const orientationKept = (deps.orientation?.heads(prompt, deps.directory) ?? []).filter((head) => !guard.isSensitive(head.text));
-  if (!query && orientationKept.length === 0) return undefined;
+  const rawHeads = deps.orientation?.heads(prompt, deps.directory) ?? [];
+  const orientationKept = rawHeads.filter((head) => !guard.isSensitive(head.text));
+  const orientationCandidates = deps.orientation?.candidates
+    ? deps.orientation.candidates(prompt, deps.directory).filter((head) => !guard.isSensitive(head.text))
+    : orientationKept;
+  if (!query && orientationCandidates.length === 0) return undefined;
   const ms = deps.deadlineMs ?? DEFAULT_DEADLINE_MS;
 
   // Runtime and Hindsight are independent sources: ask both at once, each under its own deadline.
@@ -206,7 +210,9 @@ export async function runHook(input: { prompt?: unknown; session_id?: unknown },
 
   const deduped = await deduplicateRecall(input.session_id, {
     runtime: runtime.ok ? runtime.value : [], hindsight: hindsightKept, local: localKept,
-    orientation: orientationKept.map((head) => ({ key: head.key, text: head.text })), hindsightLabel: deps.hindsight?.label,
+    orientation: orientationCandidates.map((head) => ({ key: head.key, text: head.text })),
+    orientationBudgetChars: deps.orientation?.budgetChars,
+    hindsightLabel: deps.hindsight?.label,
   }, deps.dedup, guard);
   const output = deduped === undefined ? parts : [...notes, ...deduped];
   if (output.length === 0) return undefined;

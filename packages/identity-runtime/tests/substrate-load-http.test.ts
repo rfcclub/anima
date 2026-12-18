@@ -7,7 +7,7 @@ import type {
   RemoteContinuityPort,
 } from "../../../src/identity-runtime/contract/remote-continuity.ts";
 import { mappedSubstrateLoader } from "../../../src/identity-runtime/substrate-load.ts";
-import { handleTenantRuntimeRequest } from "../src/tenant-http.ts";
+import { tenantIdentityRuntimeFetch } from "../src/tenant-http.ts";
 import { TenantIdentityRuntime } from "../src/tenant-runtime.ts";
 
 let root: string | undefined;
@@ -283,8 +283,7 @@ describe("substrate-load route", () => {
       now: () => 100,
     });
     const joined = await runtime.join("eli", joinInput());
-    const call = (body: Record<string, unknown>) => handleTenantRuntimeRequest(
-      runtime,
+    const call = (body: Record<string, unknown>) => tenantIdentityRuntimeFetch(runtime)(
       new Request("http://runtime/identity-runtime/substrate-load/eli", {
         method: "POST",
         headers: { "content-type": "application/json" },
