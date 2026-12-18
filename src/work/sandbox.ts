@@ -250,7 +250,8 @@ export async function probeWorkUnixSockets(options: { binary?: string; timeoutMs
     });
     let timedOut = false;
     const timer = setTimeout(() => {
-      timedOut = true;
+      // Only a child that is still running counts as a timeout; one that already exited keeps its own verdict.
+      if (child.exitCode === null && child.signalCode === null) timedOut = true;
       try { process.kill(-child.pid, "SIGKILL"); } catch {
         try { child.kill("SIGKILL"); } catch { /* already stopped */ }
       }
@@ -298,7 +299,11 @@ export async function probeWorkUnixSocketsWithRetry(options: {
     if (result.reason !== UNIX_SOCKET_PROBE_TIMEOUT_REASON || attempt >= maxRetries) {
       return result;
     }
-    if (pauseMs > 0) await sleep(pauseMs);
+    if (pauseMs > 0) {
+      try { await sleep(pauseMs); } catch (error) {
+        return { ok: false, reason: `isolation unavailable: Unix socket probe retry pause failed (${error instanceof Error ? error.message : String(error)})` };
+      }
+    }
   }
 }
 

@@ -295,6 +295,18 @@ describe("Unix socket probe timeout retry (#932)", () => {
     }
   });
 
+  test("a rejecting sleep yields a structured failure instead of rejecting", async () => {
+    let calls = 0;
+    const result = await sandbox.probeWorkUnixSocketsWithRetry({
+      probe: async () => { calls += 1; return { ok: false, reason: sandbox.UNIX_SOCKET_PROBE_TIMEOUT_REASON }; },
+      pauseMs: 5,
+      sleep: async () => { throw new Error("sleep broke"); },
+    });
+    expect(result.ok).toBe(false);
+    expect((result as { reason: string }).reason).toContain("retry pause failed (sleep broke)");
+    expect(calls).toBe(1);
+  });
+
   test("blocks immediately on sandbox boundary failure without invoking the Unix socket probe", async () => {
     const checkWorkIsolation = (executor as any).checkWorkIsolation;
     expect(typeof checkWorkIsolation).toBe("function");
