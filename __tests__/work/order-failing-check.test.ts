@@ -7,6 +7,7 @@ import { ghOrderScannerGitHub } from "../../src/work/gh-adapter";
 import { buildPullOrderPrompt, createOrderDoneVerifier } from "../../src/work/order-production";
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import {
+  MAX_RESOLVE_ROUNDS,
   scanWorkOrders,
   type ApprovedIssueCandidate,
   type OpenPrCandidate,
@@ -104,31 +105,28 @@ describe("work orders for failing pull request checks (#994)", () => {
 
     const againSameHead = await scan();
     expect(againSameHead.created).toEqual([]);
-    expect(againSameHead.blocked.map((b) => ({ pr: b.prNumber, head: b.headSha }))).toEqual([{ pr: 11, head: OLD }]);
+    // The head already used up an order: the pull request waits for a new head, it is not flagged.
+    expect(againSameHead.blocked).toEqual([]);
   });
 
-  test("gets a second round on a new head, then stops at MAX_RESOLVE_ROUNDS", async () => {
-    gh.prs = [pr(12, OLD)];
-    gh.feedback.set(12, fb(OLD, { failingChecks: ["install"], reviewRound: 1 }));
-    await scan();
-    const first = queue.pullAndClaim("finn")!;
-    expect(queue.complete(first.orderId, "finn", { prNumber: 12, prHead: NEW }).ok).toBe(true);
+  test("gets a new round on every new head that still fails, then stops at MAX_RESOLVE_ROUNDS when no other agent is left", async () => {
+    const head = (n: number) => String.fromCharCode(97 + n).repeat(40);
+    gh.prs = [pr(12, head(0))];
+    gh.feedback.set(12, fb(head(0), { failingChecks: ["install"], reviewRound: 1 }));
+    for (let round = 1; round <= MAX_RESOLVE_ROUNDS; round++) {
+      const scanned = await scan();
+      expect(scanned.created.map((o) => ({ pr: o.prNumber, head: o.prHead }))).toEqual([{ pr: 12, head: head(round - 1) }]);
+      const claimed = queue.pullAndClaim("finn")!;
+      expect(queue.complete(claimed.orderId, "finn", { prNumber: 12, prHead: head(round) }).ok).toBe(true);
+      // The new head still fails a check: it earns the next round.
+      gh.prs = [pr(12, head(round))];
+      gh.feedback.set(12, fb(head(round), { failingChecks: ["test"], reviewRound: 1 }));
+    }
 
-    // The new head still fails a check: earns round 2.
-    gh.prs = [pr(12, NEW)];
-    gh.feedback.set(12, fb(NEW, { failingChecks: ["test"], reviewRound: 1 }));
-    const secondScan = await scan();
-    expect(secondScan.created.map((o) => ({ pr: o.prNumber, head: o.prHead }))).toEqual([{ pr: 12, head: NEW }]);
-
-    const second = queue.pullAndClaim("finn")!;
-    expect(queue.complete(second.orderId, "finn", { prNumber: 12, prHead: THIRD }).ok).toBe(true);
-
-    // Past MAX_RESOLVE_ROUNDS, the PR is blocked instead of looping forever.
-    gh.prs = [pr(12, THIRD)];
-    gh.feedback.set(12, fb(THIRD, { failingChecks: ["test"], reviewRound: 1 }));
-    const thirdScan = await scan();
-    expect(thirdScan.created).toEqual([]);
-    expect(thirdScan.blocked.map((b) => b.prNumber)).toEqual([12]);
+    // Past MAX_RESOLVE_ROUNDS with nobody else to give it to, the PR is flagged instead of looping forever.
+    const last = await scan();
+    expect(last.created).toEqual([]);
+    expect(last.blocked.map((b) => b.prNumber)).toEqual([12]);
   });
 
   test("gh adapter reports terminal check failures and ignores passing or in-progress checks", async () => {

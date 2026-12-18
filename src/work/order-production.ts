@@ -6,7 +6,7 @@
  */
 
 import { dirname } from "node:path";
-import type { WorkOrder, WorkOrderQueue } from "./order-queue";
+import type { WorkOrder, WorkOrderLane, WorkOrderQueue } from "./order-queue";
 import { createWorkOpaqueId } from "./store";
 import {
   runNextWorkOrder,
@@ -25,6 +25,33 @@ import { HANDOFF_MAX_CHARS } from "./work-order";
 /** Default worker polling cadence (30 seconds) when `work.orderMode === "active"`. */
 export const ORDER_WORKER_TICK_MS = 30_000;
 
+/** The model plan allows four sessions at once (owner, 2026-12-13); the order worker used to run exactly one. */
+export const DEFAULT_ORDER_CONCURRENCY = 4;
+
+export function orderConcurrencyFromEnv(env: Record<string, string | undefined> = process.env): number {
+  const n = Number(env.ANIMA_WORK_ORDER_CONCURRENCY);
+  return Number.isSafeInteger(n) && n >= 1 ? n : DEFAULT_ORDER_CONCURRENCY;
+}
+
+/**
+ * Splits total session concurrency between work and review lanes so running both lanes concurrently
+ * stays within the global session plan (`ANIMA_WORK_ORDER_CONCURRENCY`) and caps review slots by reviewer pool size (#935).
+ */
+export function splitOrderLaneConcurrency(
+  total: number,
+  bothActive: boolean,
+  reviewPoolSize?: number,
+): { work: number; review: number } {
+  const safeTotal = Math.max(1, Math.floor(total));
+  const poolCap = reviewPoolSize === undefined ? safeTotal : Math.max(1, Math.floor(reviewPoolSize));
+  if (!bothActive) {
+    return { work: safeTotal, review: Math.min(safeTotal, poolCap) };
+  }
+  const review = Math.min(poolCap, Math.max(1, Math.floor(safeTotal / 2)));
+  const work = Math.max(1, safeTotal - review);
+  return { work, review };
+}
+
 export type OrderGitRunner = (
   cwd: string,
   home: string,
@@ -35,7 +62,7 @@ export type OrderGitRunner = (
  * The order's tree and its Git configuration belong to the author, so the host runs git there only inside the same
  * write sandbox as the author's tools (see `treeGit`). The commit identity is the work lane's.
  */
-function defaultGitRunner(cwd: string, home: string, args: string[]): { ok: boolean; out: string; err: string } {
+export function defaultGitRunner(cwd: string, home: string, args: string[]): { ok: boolean; out: string; err: string } {
   return treeGit(dirname(cwd), home, [
     "-c", `user.name=${WORK_COMMIT_IDENTITY.name}`, "-c", `user.email=${WORK_COMMIT_IDENTITY.email}`, ...args,
   ], defaultDenyReadRoots());
@@ -91,8 +118,16 @@ export function createOrderGitCheckpointCommit(
 export function createOrderDoneVerifier(deps: {
   listOpenPrs: (repo: string) => Promise<OpenPrCandidate[]>;
   readPrFeedback: (repo: string, number: number) => Promise<PrFeedbackSummary>;
+  readPrReviews?: (repo: string, number: number) => Promise<Array<{ commitId: string; authorLogin: string; state: string }>>;
   authorActorByAgent?: Readonly<Record<string, string>>;
+  /** Reads the order's own staged HEAD. When set, a pushed commit GitHub has not shown yet is awaited, not judged. */
+  git?: OrderGitRunner;
+  /** Bounded wait for GitHub to show the pushed commit (default 30s, polled every 5s). */
+  headWaitMs?: number;
+  headPollMs?: number;
+  sleep?: (ms: number) => Promise<void>;
 }): NonNullable<RunNextWorkOrderDeps["verifyDone"]> {
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const expectedActorFor = (agent: string | null): string | null => {
     if (!agent || !deps.authorActorByAgent) return null;
     const direct = deps.authorActorByAgent[agent];
@@ -128,11 +163,30 @@ export function createOrderDoneVerifier(deps: {
     }
 
     if (order.kind === "resolve-review" && order.prNumber !== null) {
-      const fb = await deps.readPrFeedback(order.repo, order.prNumber);
+      let fb = await deps.readPrFeedback(order.repo, order.prNumber);
+      if (deps.git && order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
+        const local = deps.git(workspace.tree, workspace.home, ["rev-parse", "--verify", "HEAD^{commit}"]);
+        const staged = local.ok ? local.out.trim().toLowerCase() : "";
+        if (staged && staged !== order.prHead.toLowerCase()) {
+          const pollMs = Math.max(1, deps.headPollMs ?? 5_000);
+          const attempts = Math.floor((deps.headWaitMs ?? 30_000) / pollMs);
+          for (let i = 0; i < attempts && fb.headSha.toLowerCase() !== staged; i++) {
+            await sleep(pollMs);
+            fb = await deps.readPrFeedback(order.repo, order.prNumber);
+          }
+        }
+      }
       if (fb.state !== "open" || fb.merged) {
         return { ok: false, reason: `PR #${order.prNumber} is no longer open` };
       }
-      if (expectedActor && fb.authorLogin.toLowerCase() !== expectedActor) {
+      // An order handed to a different agent works on a pull request that is not that agent's own: it excludes the
+      // agent the pull request's author belongs to, because that agent used up its rounds. (A claimed order carries its
+      // claimant as assignee, so the assignee alone cannot tell.)
+      const authorAgent = Object.entries(deps.authorActorByAgent ?? {})
+        .find(([, actor]) => actor.toLowerCase() === fb.authorLogin.toLowerCase())?.[0]?.toLowerCase();
+      const handedOver = authorAgent !== undefined
+        && (order.excludedAgents ?? []).some((agent) => agent.toLowerCase() === authorAgent);
+      if (expectedActor && !handedOver && fb.authorLogin.toLowerCase() !== expectedActor) {
         return { ok: false, reason: `PR #${order.prNumber} author "${fb.authorLogin}" does not match order assignee` };
       }
       if (order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
@@ -152,6 +206,37 @@ export function createOrderDoneVerifier(deps: {
           ok: false,
           reason: `PR #${order.prNumber} still has failing check(s): ${fb.failingChecks!.join(", ")}`,
         };
+      }
+      return { ok: true, prNumber: order.prNumber, prHead: fb.headSha };
+    }
+
+    if (order.kind === "review" && order.prNumber !== null) {
+      const fb = await deps.readPrFeedback(order.repo, order.prNumber);
+      if (fb.state !== "open" || fb.merged) {
+        return { ok: false, reason: `PR #${order.prNumber} is no longer open` };
+      }
+      if (order.prHead && fb.headSha.toLowerCase() !== order.prHead.toLowerCase()) {
+        return { ok: false, reason: `PR #${order.prNumber} head moved to ${fb.headSha}` };
+      }
+      if (!deps.readPrReviews || !expectedActor || !order.prHead) {
+        return { ok: false, reason: `cannot verify a submitted review on PR #${order.prNumber}: reviewer identity, review reader or order head is missing` };
+      }
+      const reviews = await deps.readPrReviews(order.repo, order.prNumber);
+      const targetHead = order.prHead.toLowerCase();
+      const expectedLower = expectedActor.toLowerCase();
+      const found = reviews.some(
+        (r) => {
+          const state = r.state.toUpperCase();
+          return (
+            r.commitId.toLowerCase() === targetHead &&
+            r.authorLogin.toLowerCase() === expectedLower &&
+            state !== "PENDING" &&
+            state !== "DISMISSED"
+          );
+        },
+      );
+      if (!found) {
+        return { ok: false, reason: `no submitted review by ${expectedActor} on PR #${order.prNumber} head ${order.prHead}` };
       }
       return { ok: true, prNumber: order.prNumber, prHead: fb.headSha };
     }
@@ -208,6 +293,8 @@ export function buildPullOrderPrompt(
 export interface StartWorkOrderWorkerTickOptions {
   queue: WorkOrderQueue;
   agents: readonly string[];
+  /** Order lane this worker consumes (#935). Defaults to `work`. */
+  lane?: WorkOrderLane;
   workRootBase: string;
   resolveRepoSource: (repo: string) => string;
   baseBranch?: string;
@@ -244,6 +331,7 @@ export interface StartWorkOrderWorkerTickOptions {
  */
 export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOptions): () => Promise<void> {
   const intervalMs = Math.max(100, options.intervalMs ?? ORDER_WORKER_TICK_MS);
+  const orderLane: WorkOrderLane = options.lane ?? "work";
   const agents = [...new Set(options.agents.map((a) => a.trim()).filter(Boolean))];
   const requested = Math.floor(Number(options.concurrency ?? 1));
   const lanes = options.lanes?.length ? options.lanes : undefined;
@@ -264,7 +352,7 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
     if (allowed.size === 0) return false;
     const agentLower = agent.toLowerCase();
     return options.queue
-      .list({ state: "open", lane: "work" })
+      .list({ state: "open", lane: orderLane })
       .some(
         (o) =>
           allowed.has(o.repo.toLowerCase()) &&
@@ -299,6 +387,7 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
         try {
           const res = await runNextWorkOrder({
             agent,
+            lane: orderLane,
             claimSource: laneId,
             queue: options.queue,
             workRootBase: options.workRootBase,
