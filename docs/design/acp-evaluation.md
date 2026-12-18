@@ -52,7 +52,7 @@ drive. Measured:
 | `fs/*`, `terminal/*`, `session/load` | answered `-32601` (method not found), params never echoed |
 | `session/new` with a substrate/secrets segment in `cwd` | refused `-32602` |
 | a host cancel that throws | does not break the read loop; the turn still ends |
-| a host mapping an ANIMA stop reason onto ACP's union (`max_reached`, `interrupted`, `quota`, `provider_error`, `blocked`) | `max_turn_requests` for an exhausted turn budget, `cancelled` for an interrupted turn, and `refusal` for host failures and for any value outside the union; no failure settles as a clean `end_turn` |
+| a host mapping an ANIMA stop reason onto ACP's union (`max_reached`, `interrupted`, `quota`, `provider_error`, `blocked`, `deadline`, `tool_fault`) | `max_turn_requests` for an exhausted turn budget or handoff deadline, `cancelled` for an interrupted turn, and `refusal` for host failures and for any value outside the union; no failure settles as a clean `end_turn` |
 
 Four suites measure this: `__tests__/acp/stdio-subprocess.test.ts` spawns the fixture as a
 subprocess and speaks newline-delimited JSON-RPC over its pipes (handshake, session, streamed
@@ -160,8 +160,8 @@ session for one agent, with the agent's `policy` applied by `executeTool`.
   (`src/agents/run-checkpoint.ts`) must never be passed straight through: `quota`,
   `provider_error` and `blocked` would settle as a clean `end_turn` and tell the editor a failed
   turn completed normally. `src/acp/host-stop-reason.ts` is the explicit mapping a host must use
-  (or an equivalent one): `max_reached` → `max_turn_requests`, `interrupted` → `cancelled`, and
-  `quota` / `provider_error` / `blocked` → `refusal`, the only ACP stop reason that is not a clean
+  (or an equivalent one): `max_reached` and `deadline` → `max_turn_requests`, `interrupted` → `cancelled`, and
+  `quota` / `provider_error` / `blocked` / `tool_fault` → `refusal`, the only ACP stop reason that is not a clean
   success. Tested in-process for every ANIMA reason, and end to end through the fixture
   subprocess for the mapped wire values.
 

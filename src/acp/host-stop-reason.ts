@@ -12,8 +12,8 @@ import type { AcpStopReason } from "./stdio-adapter";
  *
  * A host must map its own stop reasons through this function (or an equivalent
  * explicit mapping) before returning from `AcpHost.prompt`. `refusal` is the
- * only ACP stop reason that is not a clean success, so all three failure
- * reasons map there. `max_reached` is a turn budget exhausted, and
+ * only ACP stop reason that is not a clean success, so all failure
+ * reasons (including `tool_fault`) map there. `max_reached` and `deadline` (a time limit, not a failure) are a budget exhausted, and
  * `interrupted` is a cancelled turn.
  */
 const ANIMA_TO_ACP_STOP_REASON: Record<StopReason, AcpStopReason> = {
@@ -22,6 +22,8 @@ const ANIMA_TO_ACP_STOP_REASON: Record<StopReason, AcpStopReason> = {
   quota: "refusal",
   provider_error: "refusal",
   blocked: "refusal",
+  tool_fault: "refusal",
+  deadline: "max_turn_requests",
 };
 
 /** Map an ANIMA checkpoint stop reason onto ACP's closed stop-reason union. */

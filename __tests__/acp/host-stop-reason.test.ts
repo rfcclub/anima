@@ -17,6 +17,8 @@ describe("ACP host stop-reason mapping", () => {
       ["quota", "refusal"],
       ["provider_error", "refusal"],
       ["blocked", "refusal"],
+      ["tool_fault", "refusal"],
+      ["deadline", "max_turn_requests"],
     ];
     for (const [animaReason, acpReason] of cases) {
       expect(toAcpStopReason(animaReason)).toBe(acpReason);
