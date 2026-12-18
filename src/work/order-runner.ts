@@ -117,6 +117,9 @@ export function resolveOrderBranch(
     const cleanAgent = (root.assignee ?? order.assignee ?? "work").toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
     return `${cleanAgent}/${root.issue ?? order.issue}-${root.orderId}`;
   }
+  if (order.kind === "review") {
+    return `review/${order.prNumber ?? "pr"}-${order.orderId}`;
+  }
   throw new Error(`${order.kind} order ${order.orderId} requires an explicit PR branch in execution context`);
 }
 
@@ -360,6 +363,25 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
     if (takenOver()) return superseded();
 
     if (outcome.status === "limit") {
+      // Read-only review orders produce no branch progress; drop on limit instead of looping un-checkpointed retries.
+      if (order.kind === "review") {
+        if (takenOver()) return superseded();
+        const reason = outcome.reason?.trim() || "session limit reached";
+        const dropped = deps.queue.drop(
+          order.orderId,
+          `dropped: review ${reason}`,
+          credits !== undefined ? { credits } : undefined,
+        );
+        const cleanup =
+          deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
+        deps.log?.("error", "review order dropped on limit", { orderId: order.orderId, reason, agent: deps.agent });
+        return {
+          status: "dropped",
+          order: dropped.ok ? (dropped.order ?? order) : order,
+          reason,
+          ...(cleanup ? { cleanup } : {}),
+        };
+      }
       let checkpoint: OrderCheckpointResult = { committed: false };
       let checkpointError: string | undefined;
       if (deps.checkpointCommit) {

@@ -1693,18 +1693,25 @@ export interface StartPipelineOptions {
   beforeIssueDispatch?: () => Promise<void>;
   /** Start work from approved issues. Off when the pull-based order lane owns that; the review dispatches stay on. Default true. */
   issueDispatch?: boolean;
+  /** False when `work.reviewOrderMode === "active"` so legacy `dispatchPrReviews` yields to the review lane (#935). */
+  prReviewDispatch?: boolean;
   /** Mesh IDs of reviewers working right now; their handover clock waits. */
   busyReviewers?: () => Iterable<string> | Promise<Iterable<string>>;
 }
 
 /**
- * The dispatchers one pipeline tick runs. Approved-issue dispatch is the only one order mode replaces: intent and
- * pull request reviews are not work orders, so they keep running either way.
+ * The dispatchers one pipeline tick runs. Approved-issue dispatch is replaced by `orderMode === "active"`, and pull
+ * request review dispatch is replaced by `reviewOrderMode === "active"` (#935); intent reviews keep running either way.
  */
-export function pipelineDispatchers(issueDispatch: boolean): Array<(deps: IssueDispatchDeps) => Promise<number>> {
-  return issueDispatch
-    ? [dispatchApprovedIssues, dispatchIntentReviews, dispatchPrReviews]
-    : [dispatchIntentReviews, dispatchPrReviews];
+export function pipelineDispatchers(
+  issueDispatch: boolean,
+  prReviewDispatch = true,
+): Array<(deps: IssueDispatchDeps) => Promise<number>> {
+  const dispatchers: Array<(deps: IssueDispatchDeps) => Promise<number>> = [];
+  if (issueDispatch) dispatchers.push(dispatchApprovedIssues);
+  dispatchers.push(dispatchIntentReviews);
+  if (prReviewDispatch) dispatchers.push(dispatchPrReviews);
+  return dispatchers;
 }
 
 /** Starts the poller when its config exists. Never throws; returns null when it is off. */
@@ -1763,7 +1770,9 @@ export function startPipeline(options: StartPipelineOptions): (() => void) | nul
           ...(options.readTree ? { readTree: options.readTree } : {}),
           ...(notify ? { notify } : {}),
         };
-        await Promise.all(pipelineDispatchers(options.issueDispatch !== false).map((dispatch) => dispatch(deps)));
+        await Promise.all(
+          pipelineDispatchers(options.issueDispatch !== false, options.prReviewDispatch !== false).map((dispatch) => dispatch(deps)),
+        );
         // One idle/candidate record per idle stretch (rfcclub/anima#801): the dispatch above already did what the
         // lane may do, so this only records what it found.
         await recordLaneStatus(deps);

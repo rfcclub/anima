@@ -59,8 +59,14 @@ export function singleFlightReconcile(run: () => Promise<void>): () => Promise<v
  * always present: `parseWork` fills the two-hour default, so the dispatcher's reviseWaiting honours the same deadline
  * the reconciler parks on. Order mode replaces only approved-issue dispatch; reviews keep being dispatched.
  */
-export function issueDispatchOptions(work: MeshJobsWorkConfig): { issueDispatch: boolean; reviseStallMs: number } {
-  return { issueDispatch: work.orderMode !== "active", reviseStallMs: work.reviseStallMs };
+export function issueDispatchOptions(
+  work: MeshJobsWorkConfig,
+): { issueDispatch: boolean; prReviewDispatch: boolean; reviseStallMs: number } {
+  return {
+    issueDispatch: work.orderMode !== "active",
+    prReviewDispatch: work.reviewOrderMode !== "active",
+    reviseStallMs: work.reviseStallMs,
+  };
 }
 
 /** The child's environment: ours, with the intent-review target, its session profile and the reviewed head set per
@@ -297,7 +303,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
           const { ghOrderScannerGitHub } = await import("../work/gh-adapter");
           const { computeStaleClaimTimeoutMs, startWorkOrderScanner } = await import("../work/order-scanner");
           const { startWorkOrderBackops } = await import("../work/order-workspace");
-          const { createProductionOrderWorker } = await import("../work/production");
+          const { createProductionOrderWorker, createProductionReviewOrderWorker, orderConcurrencyFromEnv, splitOrderLaneConcurrency } = await import("../work/production");
           const { laneAgents } = await import("../work/lane-agents");
           const { DEFAULT_CAPS } = await import("../work/config");
           const orderQueue = WorkOrderQueue.open();
@@ -317,9 +323,16 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
               ],
             }),
             repos: pipelineConfig.repos,
+            reviewRepos: pipelineConfig.reviewRepos,
+            reviewNotBefore: pipelineConfig.notBefore,
+            ...(pipelineConfig.dispatchMode === "assignee" && pipelineConfig.laneAssignee
+              ? { reviewAssignee: pipelineConfig.laneAssignee }
+              : {}),
             knownAgents: new Set(lane.agents),
             labelAgents: lane.authors,
             actorToAgent,
+            reviewers: work.reviewers.map((r) => ({ agent: r.agent, login: r.login })),
+            requiredReviews: work.reviewersPerPullRequestCap,
             staleClaimTimeoutMs: computeStaleClaimTimeoutMs(work.caps?.sessionWallMs ?? DEFAULT_CAPS.sessionWallMs),
             log,
           });
@@ -330,11 +343,35 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
             runOnStart: false,
             log,
           });
+          const reviewPoolCount = work.reviewers.filter((r) => r.pool !== false).length;
+          const laneConcurrency = splitOrderLaneConcurrency(
+            orderConcurrencyFromEnv(),
+            work.orderMode === "active" && work.reviewOrderMode === "active",
+            reviewPoolCount,
+          );
           const stopWorker = work.orderMode === "active"
-            ? await createProductionOrderWorker({ config: work, queue: orderQueue, workRootBase, log })
+            ? await createProductionOrderWorker({ config: work, queue: orderQueue, workRootBase, concurrency: laneConcurrency.work, log })
+            : null;
+          const stopReviewWorker = work.reviewOrderMode === "active"
+            ? await createProductionReviewOrderWorker({
+                config: work,
+                workers: config.workers,
+                queue: orderQueue,
+                workRootBase,
+                roomsDir,
+                concurrency: laneConcurrency.review,
+                turnTimeoutMs: config.turnTimeoutMs,
+                log,
+                runTurn: cliTurnRunner(undefined, log),
+              })
             : null;
           stopOrderScanner = () => {
-            void Promise.all([stopScan(), stopBackops(), ...(stopWorker ? [stopWorker()] : [])]).finally(() => {
+            void Promise.all([
+              stopScan(),
+              stopBackops(),
+              ...(stopWorker ? [stopWorker()] : []),
+              ...(stopReviewWorker ? [stopReviewWorker()] : []),
+            ]).finally(() => {
               orderQueue.close();
             });
           };
@@ -346,20 +383,30 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
         try {
           const { defaultPipelineConfigPath, startPipeline } = await import("./pipeline");
           const { busyReviewerMeshIds } = await import("../work/runtime");
-          // Order mode replaces only the issue dispatch; intent and pull request review jobs keep being dispatched.
+          // `orderMode` replaces issue dispatch; `reviewOrderMode` replaces PR review dispatch (#935).
+          const { issueDispatch, prReviewDispatch, reviseStallMs } = issueDispatchOptions(work);
           stopPipeline = startPipeline({
             configPath: defaultPipelineConfigPath(), gatewayUrl: config.gatewayUrl, work, presence, log,
             beforeIssueDispatch: reconcile,
             busyReviewers: busyReviewerMeshIds(work, () => consumerRef?.busyAgents() ?? []),
             ...(readTree ? { readTree } : {}),
-            ...issueDispatchOptions(work),
+            issueDispatch,
+            prReviewDispatch,
+            reviseStallMs,
           });
         } catch (error) {
           log("error", "issue dispatch failed to start — non-fatal", { error: error instanceof Error ? error.message : String(error) });
         }
       }
       if (work.orderMode === "active") {
-        log("info", "pull-based work order mode active — legacy issue dispatch and crash recovery skipped; review dispatch stays on");
+        log(
+          "info",
+          work.reviewOrderMode === "active"
+            ? "pull-based work and review order modes active — legacy issue and PR review dispatch skipped"
+            : "pull-based work order mode active — legacy issue dispatch and crash recovery skipped; review dispatch stays on",
+        );
+      } else if (work.reviewOrderMode === "active") {
+        log("info", "pull-based review order mode active — legacy PR review dispatch skipped");
       }
       if (stopped) {
         stopOrderScanner?.();
