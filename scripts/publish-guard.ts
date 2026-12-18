@@ -43,6 +43,8 @@ const NOREPLY = /^(\d+\+)?[A-Za-z0-9-]+@users\.noreply\.github\.com$|^noreply@gi
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
 /** The work lane's identity for an agent without a bot id (and its default): a reserved .invalid address no account can claim. Only accepted in a commit's author and committer fields. */
 const WORK_INVALID = /^[a-z0-9-]+@anima\.invalid$/;
+/** Colony-local addresses are still rejected, with an actionable noreply setup and commit re-author remedy. */
+const COLONY_LOCAL = /^[A-Za-z0-9._%+-]+@anima\.local$/i;
 const HOME_PATH = "/(Users|home)/[A-Za-z0-9._-]+";
 const PLACEHOLDER_USER = /^(user|username|runner|you|name|me|your-name|yourname|home)$/i;
 const INTERNAL_FILE = [
@@ -200,7 +202,11 @@ export function runGuard(opts: GuardOptions): Finding[] {
       const e = m[0];
       if (NOREPLY.test(e) || alsoOk?.test(e) || seenEmail.has(e)) continue;
       seenEmail.add(e);
-      add("error", "email", where, "address " + e.replace(/^(.).*@/, "$1***@") + " is not a GitHub noreply address");
+      const base = "address " + e.replace(/^(.).*@/, "$1***@") + " is not a GitHub noreply address";
+      const detail = COLONY_LOCAL.test(e)
+        ? base + "; set a noreply identity per repository (git config user.email '<id>+<login>@users.noreply.github.com') and re-author unpushed commits (git commit --amend --reset-author or rebase before the first push)"
+        : base;
+      add("error", "email", where, detail);
     }
     for (const m of text.matchAll(new RegExp(HOME_PATH, "g"))) {
       const user = m[0].split("/")[2]!;

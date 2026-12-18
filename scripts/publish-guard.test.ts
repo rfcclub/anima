@@ -70,6 +70,34 @@ describe("publish guard", () => {
     expect(rules(dir, { history: true })).toContain("email");
   });
 
+  test("a colony-local commit identity still fails masked under the email rule, with noreply remedy steps (#998)", () => {
+    const dir = repo({ "a.txt": "x\n" }, "zorblax@anima.local");
+    const found = runGuard({ repo: dir, publicMode: false, history: false, secretFiles: [] });
+    const emailFindings = found.filter((f) => f.rule === "email");
+    expect(emailFindings).toHaveLength(1);
+    expect(emailFindings[0]!.level).toBe("error");
+    expect(emailFindings[0]!.detail).toContain("z***@anima.local");
+    expect(emailFindings[0]!.detail).toContain("git config user.email");
+    expect(emailFindings[0]!.detail).toContain("users.noreply.github.com");
+    expect(emailFindings[0]!.detail).toContain("git commit --amend --reset-author");
+    expect(emailFindings[0]!.detail).toContain("rebase");
+    expect(JSON.stringify(found)).not.toContain("zorblax@anima.local");
+
+    const cli = spawnSync(process.execPath, ["scripts/publish-guard.ts", dir, "--public", "--history"], {
+      cwd: import.meta.dir + "/..",
+      env,
+      encoding: "utf8",
+    });
+    expect(cli.status).toBe(1);
+    expect(cli.stdout).toContain("z***@anima.local");
+    expect(cli.stdout).toContain("git config user.email");
+    expect(cli.stdout).not.toContain("zorblax@anima.local");
+
+    // Control: a commit with a GitHub noreply identity passes with exit 0.
+    const cleanDir = repo({ "a.txt": "x\n" }, "12345+zorblax@users.noreply.github.com");
+    expect(runGuard({ repo: cleanDir, publicMode: true, history: true, secretFiles: [] }).filter((f) => f.level === "error")).toEqual([]);
+  });
+
   test("tracked evidence, handoff and credential files are errors", () => {
     const dir = repo({ "openspec/changes/x/.orca-verify.json": "{}", "docs/AGENT_HANDOFF_1.md": "x", "x/.harness/red/a.txt": "x", ".env": "A=b", "node_modules/p/index.js": "x" });
     const found = runGuard({ repo: dir, publicMode: false, history: false, secretFiles: [] }).filter((f) => f.rule === "internal-file").map((f) => f.where);
