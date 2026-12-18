@@ -363,3 +363,44 @@ describe("order-production & cutover config (#917)", () => {
     }
   });
 });
+
+describe("createOrderDoneVerifier head wait", () => {
+  const mk = (heads: string[], staged: string) => {
+    let reads = 0;
+    const sleeps: number[] = [];
+    const verify = createOrderDoneVerifier({
+      listOpenPrs: async () => [],
+      readPrFeedback: async () => ({
+        headSha: heads[Math.min(reads++, heads.length - 1)]!,
+        state: "open", merged: false, authorLogin: "x", changeRequests: 0, unresolvedComments: 0, reviewRound: 1,
+      }),
+      git: () => ({ ok: true, out: staged, err: "" }),
+      headWaitMs: 30_000,
+      headPollMs: 10_000,
+      sleep: async (ms) => { sleeps.push(ms); },
+    });
+    return { verify, sleeps, reads: () => reads };
+  };
+  const order = { kind: "resolve-review", repo: "o/a", prNumber: 1, prHead: "a".repeat(40), assignee: null } as never;
+  const ws = { tree: "/t", home: "/h", branch: "b" } as never;
+
+  test("waits until GitHub shows the staged commit", async () => {
+    const t = mk(["a".repeat(40), "a".repeat(40), "c".repeat(40)], "c".repeat(40));
+    expect(await t.verify({ order, workspace: ws, outcome: { status: "done" } } as never)).toEqual({ ok: true, prNumber: 1, prHead: "c".repeat(40) });
+    expect(t.sleeps).toEqual([10_000, 10_000]);
+  });
+
+  test("a truly empty order is still dropped", async () => {
+    const t = mk(["a".repeat(40)], "a".repeat(40));
+    const r = await t.verify({ order, workspace: ws, outcome: { status: "done" } } as never);
+    expect(r.ok).toBe(false);
+    expect(t.sleeps).toEqual([]);
+  });
+
+  test("gives up after the bounded wait", async () => {
+    const t = mk(["a".repeat(40)], "c".repeat(40));
+    const r = await t.verify({ order, workspace: ws, outcome: { status: "done" } } as never);
+    expect(r.ok).toBe(false);
+    expect(t.sleeps.length).toBe(3);
+  });
+});

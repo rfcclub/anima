@@ -37,6 +37,7 @@ import { createGhIssueClaimPort } from "./issue-claims";
 import {
   buildPullOrderPrompt,
   createOrderDoneVerifier,
+  defaultGitRunner,
   createOrderGitCheckpointCommit,
   startWorkOrderWorkerTick,
 } from "./order-production";
@@ -590,6 +591,7 @@ export async function createProductionOrderWorker(input: {
       listOpenPrs: scannerGh.listOpenPrs,
       readPrFeedback: scannerGh.readPrFeedback,
       authorActorByAgent: actors,
+      git: defaultGitRunner,
     }),
     checkpointCommit: createOrderGitCheckpointCommit(),
     log,
