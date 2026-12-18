@@ -674,3 +674,42 @@ describe("ACP is off unless the flag names a bare agent", () => {
     expect(acpEnabled({ ANIMA_ACP_AGENT: "../agent-a" })).toBe(false);
   });
 });
+
+describe("ACP stdio adapter: review fixes", () => {
+  test("text without a path passes through unchanged, URLs and slashed words included", async () => {
+    const text = "see https://example.com/docs for details, and/or retry";
+    const { send, out } = harness(
+      host({
+        prompt: async (request) => {
+          request.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+          return { stopReason: "end_turn" };
+        },
+      }),
+    );
+    await send({ jsonrpc: "2.0", id: 1, method: "session/new", params: {} });
+    await send({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
+    const update = out.find((line) => line.method === "session/update") as { params: { update: { content: { text: string } } } };
+    expect(update.params.update.content.text).toBe(text);
+  });
+
+  test("a permission request with no forwardable option is settled as cancelled and never sent", async () => {
+    const answers: string[] = [];
+    const { send, out } = harness(
+      host({
+        prompt: async (request) => {
+          const decision = await request.requestPermission({
+            toolCall: { toolCallId: "t-9", title: "run tool" },
+            options: [{ optionId: "x", name: "X", kind: "bogus" as never }],
+          });
+          answers.push(decision.outcome.outcome);
+          return { stopReason: "refusal" };
+        },
+      }),
+    );
+    await send({ jsonrpc: "2.0", id: 1, method: "session/new", params: {} });
+    await send({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
+    expect(out.some((line) => line.method === "session/request_permission")).toBe(false);
+    expect(answers).toEqual(["cancelled"]);
+    expect(out.find((line) => line.id === 2)).toMatchObject({ result: { stopReason: "refusal" } });
+  });
+});

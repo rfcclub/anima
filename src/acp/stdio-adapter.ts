@@ -129,7 +129,9 @@ function protectedSegment(path: string): string | undefined {
  * replaced with `<path>` rather than forwarded.
  */
 function redactPaths(text: string): string {
-  return text.replace(/(?:[A-Za-z]:)?(?:[\\/][^\s"'`)\]}>,;]*)+/g, "<path>");
+  // A path starts at a token boundary: not after a word character, `:`, `/`, `.`
+  // or `\`, so URLs ("https://host/docs") and words like "and/or" are left alone.
+  return text.replace(/(?<![\w:/.\\])(?:[A-Za-z]:)?(?:[\\/][^\s"'`)\]}>,;]+)+/g, "<path>");
 }
 
 /**
@@ -535,6 +537,8 @@ export class AcpStdioAdapter {
   private requestPermission(session: Session, request: AcpPermissionRequest): Promise<AcpPermissionOutcome> {
     const id = this.nextRequestId();
     const projected = projectPermission(request, this.clientToolCallId(session, request.toolCall.toolCallId));
+    // Nothing the client may choose from: do not send an unanswerable request.
+    if (projected.request.options.length === 0) return Promise.resolve(CANCELLED);
     return new Promise<AcpPermissionOutcome>((resolve, reject) => {
       const pending: PendingPermission = {
         settle: (outcome) => {
