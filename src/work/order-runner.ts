@@ -117,6 +117,9 @@ export function resolveOrderBranch(
     const cleanAgent = (root.assignee ?? order.assignee ?? "work").toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
     return `${cleanAgent}/${root.issue ?? order.issue}-${root.orderId}`;
   }
+  if (order.kind === "review") {
+    return `review/${order.prNumber ?? "pr"}-${order.orderId}`;
+  }
   throw new Error(`${order.kind} order ${order.orderId} requires an explicit PR branch in execution context`);
 }
 
@@ -362,7 +365,7 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
     if (outcome.status === "limit") {
       let checkpoint: OrderCheckpointResult = { committed: false };
       let checkpointError: string | undefined;
-      if (deps.checkpointCommit) {
+      if (order.kind !== "review" && deps.checkpointCommit) {
         try {
           checkpoint = await deps.checkpointCommit({ order, workspace });
         } catch (error) {
@@ -370,13 +373,15 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
         }
       }
       // The continuation order makes a repository of its own, so this one's commits have to reach the shared store.
-      const kept = saveOrderCommit({
-        sharedObjectStore: workspace.sharedObjectStore,
-        root: workspace.root,
-        home: workspace.home,
-        ref: `refs/heads/${workspace.branch}`,
-      });
-      if (!kept.ok) checkpointError = [checkpointError, `progress not kept: ${kept.err}`].filter(Boolean).join("; ");
+      if (order.kind !== "review") {
+        const kept = saveOrderCommit({
+          sharedObjectStore: workspace.sharedObjectStore,
+          root: workspace.root,
+          home: workspace.home,
+          ref: `refs/heads/${workspace.branch}`,
+        });
+        if (!kept.ok) checkpointError = [checkpointError, `progress not kept: ${kept.err}`].filter(Boolean).join("; ");
+      }
       const reasonParts = [outcome.reason?.trim() || "session limit reached"];
       if (checkpointError) reasonParts.push(`checkpoint error: ${checkpointError}`);
       const note = buildOrderHandoffNote({

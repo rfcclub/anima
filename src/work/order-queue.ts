@@ -65,6 +65,7 @@ export interface WorkOrder {
   prHead: string | null;
   reviewRound: number;
   assignee: string | null;
+  excludedAgents: string[];
   priority: number;
   state: WorkOrderState;
   handoffNote: string | null;
@@ -85,6 +86,7 @@ export interface EnqueueWorkOrderInput {
   prHead?: string | null;
   reviewRound?: number;
   assignee?: string | null;
+  excludedAgents?: readonly string[];
   priority?: number;
   handoffNote?: string | null;
 }
@@ -96,7 +98,7 @@ export interface EnqueueWorkOrderResult {
 
 export type ClaimWorkOrderResult =
   | { ok: true; order: WorkOrder }
-  | { ok: false; reason: "not-found" | "not-open" | "assigned-to-other" | "wrong-lane"; order?: WorkOrder };
+  | { ok: false; reason: "not-found" | "not-open" | "assigned-to-other" | "wrong-lane" | "excluded-author"; order?: WorkOrder };
 
 export type CompleteWorkOrderResult =
   | { ok: true; order: WorkOrder }
@@ -127,6 +129,7 @@ export interface WorkOrderLaneStats {
   total: number;
   counts: Record<WorkOrderState, number>;
   oldestActiveAt: string | null;
+  oldestOpenAt: string | null;
 }
 
 export interface WorkOrderStats {
@@ -137,6 +140,8 @@ export interface WorkOrderStats {
   oldestActiveAt: string | null;
   /** The same state counts split by lane; the two lanes sum to the totals above (#935). */
   lanes: Record<WorkOrderLane, WorkOrderLaneStats>;
+  /** The same state counts split by order kind (#935). */
+  kinds: Record<WorkOrderKind, WorkOrderLaneStats>;
 }
 
 const VALID_KINDS = new Set<WorkOrderKind>(["implement", "resolve-review", "review"]);
@@ -213,6 +218,24 @@ function parseStoredCredits(raw: unknown): WorkOrderCredits | null {
   return null;
 }
 
+function normalizeExcludedAgents(agents: readonly string[] | undefined): string[] {
+  if (!agents || agents.length === 0) return [];
+  const unique = new Set<string>();
+  for (const agent of agents) {
+    unique.add(normalizeRequiredAgent(agent).toLowerCase());
+  }
+  return [...unique].sort();
+}
+
+function serializeExcludedAgents(agents: readonly string[]): string | null {
+  return agents.length > 0 ? `,${agents.join(",")},` : null;
+}
+
+function parseExcludedAgents(raw: unknown): string[] {
+  if (typeof raw !== "string" || !raw) return [];
+  return raw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+}
+
 /**
  * Validates one order input the way `enqueue` does and returns the normalized row, so a caller that writes an order
  * (the scan, the migration, the orchestrator's `create`) fails closed at the same boundary (#917).
@@ -225,6 +248,7 @@ export function normalizeEnqueueInput(input: EnqueueWorkOrderInput): {
   prHead: string | null;
   reviewRound: number;
   assignee: string | null;
+  excludedAgents: string[];
   priority: number;
   handoffNote: string | null;
   uniqueKey: string;
@@ -256,6 +280,10 @@ export function normalizeEnqueueInput(input: EnqueueWorkOrderInput): {
     throw new RangeError("priority must be a safe integer");
   }
   const assignee = normalizeOptionalAssignee(input.assignee);
+  const excludedAgents = normalizeExcludedAgents(input.excludedAgents);
+  if (assignee !== null && excludedAgents.includes(assignee.toLowerCase())) {
+    throw new RangeError("assignee cannot be excluded on the same order");
+  }
   const handoffNote = normalizeOptionalHandoff(input.handoffNote);
   const uniqueKey = orderUniqueKey({
     kind: input.kind,
@@ -264,6 +292,7 @@ export function normalizeEnqueueInput(input: EnqueueWorkOrderInput): {
     prNumber,
     prHead,
     reviewRound,
+    assignee,
   });
   return {
     kind: input.kind,
@@ -273,6 +302,7 @@ export function normalizeEnqueueInput(input: EnqueueWorkOrderInput): {
     prHead,
     reviewRound,
     assignee,
+    excludedAgents,
     priority,
     handoffNote,
     uniqueKey,
@@ -280,8 +310,8 @@ export function normalizeEnqueueInput(input: EnqueueWorkOrderInput): {
 }
 
 /**
- * Deterministic deduplication key per `(kind, issue or PR, PR head, review round)` (#917).
- * Guarantees a periodic scan never creates the same order twice.
+ * Deterministic deduplication key per `(kind, issue or PR, PR head, review round[, review assignee])` (#917, #935).
+ * Guarantees a periodic scan never creates the same order twice while allowing distinct pre-assigned CR review orders on one head.
  */
 export function orderUniqueKey(input: {
   kind: WorkOrderKind;
@@ -290,6 +320,7 @@ export function orderUniqueKey(input: {
   prNumber?: number | null;
   prHead?: string | null;
   reviewRound?: number;
+  assignee?: string | null;
 }): string {
   const repo = input.repo.toLowerCase();
   const target = input.kind === "implement"
@@ -300,7 +331,9 @@ export function orderUniqueKey(input: {
   if (!Number.isSafeInteger(round) || round < 0) {
     throw new RangeError("reviewRound must be a non-negative integer");
   }
-  return `${input.kind}:${repo}:${target}:${head}:${round}`;
+  const assignee = input.kind === "review" ? normalizeOptionalAssignee(input.assignee)?.toLowerCase() : null;
+  const suffix = assignee ? `:assignee:${assignee}` : "";
+  return `${input.kind}:${repo}:${target}:${head}:${round}${suffix}`;
 }
 
 type Row = Record<string, unknown>;
@@ -316,6 +349,7 @@ function toWorkOrder(r: Row): WorkOrder {
     prHead: (r.pr_head as string | null) ?? null,
     reviewRound: r.review_round as number,
     assignee: (r.assignee as string | null) ?? null,
+    excludedAgents: parseExcludedAgents(r.excluded_agents),
     priority: r.priority as number,
     state: r.state as WorkOrderState,
     handoffNote: (r.handoff_note as string | null) ?? null,
@@ -365,6 +399,7 @@ export function ensureWorkOrdersSchema(db: Database): void {
   // Which lane process holds a claim; NULL for a claim taken by hand (no heartbeat).
   if (!cols.has("claim_source")) db.run("ALTER TABLE work_orders ADD COLUMN claim_source TEXT");
   if (!cols.has("credits")) db.run("ALTER TABLE work_orders ADD COLUMN credits TEXT");
+  if (!cols.has("excluded_agents")) db.run("ALTER TABLE work_orders ADD COLUMN excluded_agents TEXT");
   // Enforce uniqueness only on active ('open' | 'claimed') orders so dropped/done orders
   // do not permanently wedge re-creation when an issue or PR later still needs work.
   db.run(
@@ -532,11 +567,12 @@ export class WorkOrderQueue {
       this.db.run(
         `INSERT INTO work_orders (
           order_id, unique_key, kind, repo, issue, pr_number, pr_head,
-          review_round, assignee, priority, state, handoff_note, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
+          review_round, assignee, excluded_agents, priority, state, handoff_note, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
         [
           orderId, norm.uniqueKey, norm.kind, norm.repo, norm.issue, norm.prNumber, norm.prHead,
-          norm.reviewRound, norm.assignee, norm.priority, norm.handoffNote, ts, ts,
+          norm.reviewRound, norm.assignee, serializeExcludedAgents(norm.excludedAgents),
+          norm.priority, norm.handoffNote, ts, ts,
         ],
       );
       return { created: true, order: this.get(orderId)! };
@@ -557,6 +593,9 @@ export class WorkOrderQueue {
         return { ok: false, reason: "wrong-lane", order: existing };
       }
       if (existing.state !== "open") return { ok: false, reason: "not-open", order: existing };
+      if (existing.excludedAgents.includes(claimant.toLowerCase())) {
+        return { ok: false, reason: "excluded-author", order: existing };
+      }
       if (existing.assignee !== null && existing.assignee.toLowerCase() !== claimant.toLowerCase()) {
         return { ok: false, reason: "assigned-to-other", order: existing };
       }
@@ -603,7 +642,10 @@ export class WorkOrderQueue {
       const candidate = this.db
         .query(
           `SELECT * FROM work_orders
-           WHERE state = 'open' AND (assignee IS NULL OR lower(assignee) = lower(?)) AND ${kinds.sql}${repoClause}
+           WHERE state = 'open'
+             AND (assignee IS NULL OR lower(assignee) = lower(?))
+             AND (excluded_agents IS NULL OR instr(excluded_agents, ',' || lower(?) || ',') = 0)
+             AND ${kinds.sql}${repoClause}
            ORDER BY
              CASE WHEN lower(assignee) = lower(?) THEN 0 ELSE 1 END ASC,
              priority DESC,
@@ -611,15 +653,18 @@ export class WorkOrderQueue {
              rowid ASC
            LIMIT 1`,
         )
-        .get(claimant, ...kinds.params, ...repoParams, claimant) as Row | null;
+        .get(claimant, claimant, ...kinds.params, ...repoParams, claimant) as Row | null;
       if (!candidate) return null;
       const orderId = candidate.order_id as string;
       const pullTs = this.stamp();
       const res = this.db.run(
         `UPDATE work_orders
          SET state = 'claimed', assignee = ?, claimed_at = ?, updated_at = ?, claim_source = ?
-         WHERE order_id = ? AND state = 'open' AND (assignee IS NULL OR lower(assignee) = lower(?))`,
-        [claimant, pullTs, pullTs, source ?? null, orderId, claimant],
+         WHERE order_id = ?
+           AND state = 'open'
+           AND (assignee IS NULL OR lower(assignee) = lower(?))
+           AND (excluded_agents IS NULL OR instr(excluded_agents, ',' || lower(?) || ',') = 0)`,
+        [claimant, pullTs, pullTs, source ?? null, orderId, claimant, claimant],
       );
       return res.changes > 0 ? this.get(orderId) : null;
     }).immediate();
@@ -782,16 +827,18 @@ export class WorkOrderQueue {
         prNumber: existing.prNumber,
         prHead: existing.prHead,
         reviewRound: nextRound,
+        assignee: nextAssignee,
       });
       const nextId = createWorkOpaqueId("ord_");
       this.db.run(
         `INSERT INTO work_orders (
           order_id, unique_key, kind, repo, issue, pr_number, pr_head,
-          review_round, assignee, priority, state, handoff_note, parent_order_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`,
+          review_round, assignee, excluded_agents, priority, state, handoff_note, parent_order_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`,
         [
           nextId, nextKey, existing.kind, existing.repo, existing.issue, existing.prNumber,
-          existing.prHead, nextRound, nextAssignee, existing.priority, cleanNote, existing.orderId, ts, ts,
+          existing.prHead, nextRound, nextAssignee, serializeExcludedAgents(existing.excludedAgents),
+          existing.priority, cleanNote, existing.orderId, ts, ts,
         ],
       );
       return { ok: true, previous: this.get(orderId)!, next: this.get(nextId)! };
@@ -932,22 +979,40 @@ export class WorkOrderQueue {
     const oldest = this.db
       .query("SELECT MIN(created_at) AS ts FROM work_orders WHERE state IN ('open', 'claimed')")
       .get() as { ts: string | null } | null;
+    const emptyBucket = (): WorkOrderLaneStats => ({
+      total: 0,
+      counts: { open: 0, claimed: 0, done: 0, dropped: 0 },
+      oldestActiveAt: null,
+      oldestOpenAt: null,
+    });
     const lanes: Record<WorkOrderLane, WorkOrderLaneStats> = {
-      work: { total: 0, counts: { open: 0, claimed: 0, done: 0, dropped: 0 }, oldestActiveAt: null },
-      review: { total: 0, counts: { open: 0, claimed: 0, done: 0, dropped: 0 }, oldestActiveAt: null },
+      work: emptyBucket(),
+      review: emptyBucket(),
+    };
+    const kinds: Record<WorkOrderKind, WorkOrderLaneStats> = {
+      implement: emptyBucket(),
+      "resolve-review": emptyBucket(),
+      review: emptyBucket(),
     };
     const kindRows = this.db
       .query(
-        "SELECT kind, state, COUNT(*) AS n, MIN(CASE WHEN state IN ('open', 'claimed') THEN created_at END) AS oldest FROM work_orders GROUP BY kind, state",
+        `SELECT kind, state, COUNT(*) AS n,
+                MIN(CASE WHEN state IN ('open', 'claimed') THEN created_at END) AS oldest,
+                MIN(CASE WHEN state = 'open' THEN created_at END) AS oldest_open
+         FROM work_orders GROUP BY kind, state`,
       )
-      .all() as Array<{ kind: WorkOrderKind; state: WorkOrderState; n: number; oldest: string | null }>;
+      .all() as Array<{ kind: WorkOrderKind; state: WorkOrderState; n: number; oldest: string | null; oldest_open: string | null }>;
     for (const r of kindRows) {
       if (!VALID_KINDS.has(r.kind) || !(r.state in lanes.work.counts)) continue;
-      const laneStats = lanes[laneOfKind(r.kind)];
-      laneStats.counts[r.state] += r.n;
-      laneStats.total += r.n;
-      if (r.oldest !== null && (laneStats.oldestActiveAt === null || r.oldest < laneStats.oldestActiveAt)) {
-        laneStats.oldestActiveAt = r.oldest;
+      for (const bucket of [lanes[laneOfKind(r.kind)], kinds[r.kind]]) {
+        bucket.counts[r.state] += r.n;
+        bucket.total += r.n;
+        if (r.oldest !== null && (bucket.oldestActiveAt === null || r.oldest < bucket.oldestActiveAt)) {
+          bucket.oldestActiveAt = r.oldest;
+        }
+        if (r.oldest_open !== null && (bucket.oldestOpenAt === null || r.oldest_open < bucket.oldestOpenAt)) {
+          bucket.oldestOpenAt = r.oldest_open;
+        }
       }
     }
     const depthRow = this.db
@@ -973,6 +1038,7 @@ export class WorkOrderQueue {
       maxHandoffDepth: depthRow?.max_depth ?? 0,
       oldestActiveAt: oldest?.ts ?? null,
       lanes,
+      kinds,
     };
   }
 }

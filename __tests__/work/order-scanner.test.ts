@@ -3,7 +3,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ghOrderScannerGitHub } from "../../src/work/gh-adapter";
+import type { ReviewInfo } from "../../src/work/evidence";
 import { WorkOrderQueue } from "../../src/work/order-queue";
+import { HIGH_PRIORITY, REVIEW_CR_PRIORITY } from "../../src/work/priority";
 import {
   computeStaleClaimTimeoutMs,
   scanWorkOrders,
@@ -22,6 +24,7 @@ class FakeScannerGitHub implements OrderScannerGitHub {
   issues = new Map<string, ApprovedIssueCandidate[]>();
   prs = new Map<string, OpenPrCandidate[]>();
   feedback = new Map<string, PrFeedbackSummary>();
+  reviews = new Map<string, ReviewInfo[]>();
   failIssuesRepo: string | null = null;
   failPrsRepo: string | null = null;
 
@@ -39,6 +42,10 @@ class FakeScannerGitHub implements OrderScannerGitHub {
     const entry = this.feedback.get(`${repo}#${number}`);
     if (!entry) throw new Error(`missing feedback for ${repo}#${number}`);
     return entry;
+  }
+
+  async readPrReviews(repo: string, number: number): Promise<ReviewInfo[]> {
+    return this.reviews.get(`${repo}#${number}`) ?? [];
   }
 }
 
@@ -496,5 +503,100 @@ describe("scanWorkOrders (#917)", () => {
     gh.issues.set("org/anima", [{ repo: "org/anima", number: 303, labels: ["orca:approved"] }]);
     await scanWorkOrders({ queue, github: gh, repos: ["org/anima"], knownAgents: ["finn", "lumina"], labelAgents: ["finn"] });
     expect(queue.list({ state: "claimed" }).map((o) => [o.issue, o.assignee])).toEqual([[303, "lumina"]]);
+  });
+
+  test("creates review orders idempotently for open non-draft PRs, excludes the PR author, and retires stale heads (#935)", async () => {
+    gh.prs.set("org/anima", [
+      { repo: "org/anima", number: 501, headSha: HEAD1, authorLogin: "carin-bot", state: "open", merged: false },
+      { repo: "org/anima", number: 502, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false, isDraft: true },
+    ]);
+    gh.feedback.set("org/anima#501", { headSha: HEAD1, state: "open", merged: false, authorLogin: "carin-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+    gh.feedback.set("org/anima#502", { headSha: HEAD1, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+
+    const reviewers = [
+      { agent: "carin", login: "carin-bot" },
+      { agent: "samus", login: "samus-bot" },
+      { agent: "miriam", login: "miriam-bot" },
+    ];
+    const scan = () =>
+      scanWorkOrders({
+        queue,
+        github: gh,
+        repos: ["org/anima"],
+        knownAgents: new Set(["finn"]),
+        actorToAgent: { "finn-bot": "finn", "carin-bot": "carin", "samus-bot": "samus", "miriam-bot": "miriam" },
+        reviewers,
+        requiredReviews: 2,
+      } as never);
+
+    const first = await scan();
+    const openReviews = queue.list({ kind: "review", state: "open" });
+    expect(openReviews).toHaveLength(2);
+    expect(first.created.filter((o) => o.kind === "review")).toHaveLength(2);
+    expect(openReviews.every((o) => o.prNumber === 501 && o.prHead === HEAD1 && o.excludedAgents.includes("carin"))).toBe(true);
+    // Author of PR #501 (carin) cannot pull review orders for PR #501; samus and miriam can.
+    expect(queue.pullAndClaim("carin", "review")).toBeNull();
+    expect(queue.pullAndClaim("samus", "review")?.prNumber).toBe(501);
+
+    // Repeat scan creates no duplicate review orders.
+    const second = await scan();
+    expect(second.created).toHaveLength(0);
+    expect(queue.list({ kind: "review", state: ["open", "claimed"] })).toHaveLength(2);
+
+    // Force-push changes HEAD1 -> HEAD2: old open & claimed review orders drop and fresh ones are created for HEAD2.
+    gh.prs.set("org/anima", [
+      { repo: "org/anima", number: 501, headSha: HEAD2, authorLogin: "carin-bot", state: "open", merged: false },
+    ]);
+    gh.feedback.set("org/anima#501", { headSha: HEAD2, state: "open", merged: false, authorLogin: "carin-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+    const afterPush = await scan();
+    expect(afterPush.dropped.filter((o) => o.kind === "review" && o.prHead === HEAD1)).toHaveLength(2);
+    const activeHead2 = queue.list({ kind: "review", state: "open" });
+    expect(activeHead2).toHaveLength(2);
+    expect(activeHead2.every((o) => o.prHead === HEAD2)).toBe(true);
+  });
+
+  test("pre-assigns standing CHANGES_REQUESTED holders on a new head at REVIEW_CR_PRIORITY without colliding (#935)", async () => {
+    gh.prs.set("org/anima", [
+      { repo: "org/anima", number: 601, headSha: HEAD2, authorLogin: "finn-bot", state: "open", merged: false, labels: ["orca:high-priority"] },
+      { repo: "org/anima", number: 602, headSha: HEAD2, authorLogin: "samus-bot", state: "open", merged: false, labels: ["orca:high-priority"] },
+    ]);
+    gh.feedback.set("org/anima#601", { headSha: HEAD2, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+    gh.feedback.set("org/anima#602", { headSha: HEAD2, state: "open", merged: false, authorLogin: "samus-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+    // Two independent reviewers hold standing CHANGES_REQUESTED on HEAD1 of PR #601.
+    gh.reviews.set("org/anima#601", [
+      { id: 1, state: "CHANGES_REQUESTED", commitId: HEAD1, authorLogin: "carin-bot", authorType: "Bot", url: "", submittedAt: "2026-12-18T00:00:00Z", body: "fix" },
+      { id: 2, state: "CHANGES_REQUESTED", commitId: HEAD1, authorLogin: "samus-bot", authorType: "Bot", url: "", submittedAt: "2026-12-18T00:01:00Z", body: "fix" },
+    ]);
+
+    await scanWorkOrders({
+      queue,
+      github: gh,
+      repos: ["org/anima"],
+      knownAgents: new Set(["finn"]),
+      actorToAgent: { "finn-bot": "finn", "carin-bot": "carin", "samus-bot": "samus" },
+      reviewers: [
+        { agent: "carin", login: "carin-bot" },
+        { agent: "samus", login: "samus-bot" },
+      ],
+      requiredReviews: 2,
+    } as never);
+
+    const targeted = queue.list({ kind: "review", state: "open" }).filter((o) => o.prNumber === 601);
+    expect(targeted).toHaveLength(2);
+    expect(targeted.map((o) => o.assignee).sort()).toEqual(["carin", "samus"]);
+    expect(targeted.every((o) => o.priority === REVIEW_CR_PRIORITY && REVIEW_CR_PRIORITY > HIGH_PRIORITY)).toBe(true);
+
+    // High-priority general order for #602 cannot jump ahead of carin's targeted CR order on #601.
+    const carinPull = queue.pullAndClaim("carin", "review");
+    expect(carinPull?.prNumber).toBe(601);
+    expect(carinPull?.assignee).toBe("carin");
+
+    // samus's targeted order on #601 cannot be claimed by another reviewer (miriam).
+    const samusOrder = targeted.find((o) => o.assignee === "samus")!;
+    expect(queue.claim(samusOrder.orderId, "miriam", "review")).toEqual({
+      ok: false,
+      reason: "assigned-to-other",
+      order: expect.objectContaining({ orderId: samusOrder.orderId }),
+    });
   });
 });
