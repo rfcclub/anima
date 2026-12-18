@@ -12,8 +12,9 @@ type "%AGENT_IDENTITY_FILE%" >nul 2>&1
 if errorlevel 1 goto :unreadable
 for %%I in ("%AGENT_IDENTITY_FILE%") do if %%~zI==0 goto :empty
 set "REASONIX_APPENDIX_FILE=%AGENT_IDENTITY_FILE%"
-rem An empty variable cannot exist on Windows, so an empty REASONIXIA_BIN is the same as an unset one and falls back to reasonix.
+rem An empty REASONIXIA_BIN can be defined, so treat it like an unset one and fall back to reasonix.
 if not defined REASONIXIA_BIN set "REASONIXIA_BIN=reasonix"
+if "%REASONIXIA_BIN%"=="" set "REASONIXIA_BIN=reasonix"
 "%REASONIXIA_BIN%" %*
 exit /b %ERRORLEVEL%
 
@@ -22,6 +23,7 @@ rem so a quote or & in it cannot run anything while it is checked. The main body
 :check
 setlocal enabledelayedexpansion
 if not defined AGENT_NAME goto :checknoname
+if "!AGENT_NAME!"=="" goto :checknoname
 rem The name must be a safe roster name. set | findstr reads it through a pipe, so nothing in the value is parsed as a command.
 set AGENT_NAME | findstr /r /c:"^AGENT_NAME=[A-Za-z0-9][A-Za-z0-9_-]*$" >nul
 if errorlevel 1 goto :checkbadname

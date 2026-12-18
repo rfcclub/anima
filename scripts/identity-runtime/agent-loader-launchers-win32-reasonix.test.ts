@@ -120,7 +120,10 @@ describe("reasonix-patched.cmd (static, any platform)", () => {
     expect(text).toContain('if not "!ID_NOQUOTE!"=="!AGENT_IDENTITY_FILE!" goto :checkbadidentity');
     expect(text).toContain('if not "!BIN_NOQUOTE!"=="!REASONIXIA_BIN!" goto :checkbadbin');
     expect(text).not.toMatch(/findstr[^\r\n]*\\"/);
-    expect(text).not.toMatch(/if "%(AGENT_IDENTITY_FILE|REASONIXIA_BIN)%"==""/);
+    expect(text).not.toMatch(/if "%AGENT_IDENTITY_FILE%"==""/);
+    // After validation REASONIXIA_BIN has no quote or percent sign, so this comparison is safe and covers an empty value.
+    expect(text).toContain('if "%REASONIXIA_BIN%"=="" set "REASONIXIA_BIN=reasonix"');
+    expect(text).toContain('if "!AGENT_NAME!"=="" goto :checknoname');
     expect(text.indexOf("AGENT_IDENTITY_FILE=.*[")).toBeLessThan(text.indexOf("findstr /i /r"));
     // The identity check runs before the file is read.
     expect(text.indexOf("call :check")).toBeLessThan(text.indexOf('type "%AGENT_IDENTITY_FILE%"'));
