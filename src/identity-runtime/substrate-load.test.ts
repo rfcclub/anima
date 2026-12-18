@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildPathRewriter, mappedSubstrateLoader, rewriteProjectionPaths, type SubstrateLoaderPort } from "./substrate-load";
 
@@ -182,5 +182,17 @@ describe("rewriteProjectionPaths", () => {
       'See bruno/0_SOUL/axioms.md, not [undeclared substrate path]. Also "[undeclared substrate path]".',
     );
     expect(rewritten).not.toContain(root);
+  });
+
+  test("hides home directory and ~/ paths outside the substrate root", async () => {
+    const { root, loader } = makeSubstrate();
+    const rewriter = await buildPathRewriter(loader, "bruno", root, ["identity_core"]);
+    const prompt = `Read ~/notes/a.md and ${homedir()}/work/b.md. Keep a~b and /api/x.`;
+
+    const rewritten = rewriteProjectionPaths(prompt, rewriter, root);
+
+    expect(rewritten).toBe(
+      "Read [undeclared substrate path] and [undeclared substrate path]. Keep a~b and /api/x.",
+    );
   });
 });

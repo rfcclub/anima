@@ -402,7 +402,9 @@ export class TenantIdentityRuntime {
     // The lease's substrate read grant is fixed here, from the tenant's explicit
     // opt-in, independently of the compile's recall scopes. It is captured once
     // so the advertised capability and the stored grant cannot disagree.
-    const substrateReadScopes = tenant.substrateLoader
+    // Loading is only offered when host paths can also be rewritten (a substrate root is set),
+    // so a tenant never advertises loading while emitting real host paths.
+    const substrateReadScopes = tenant.substrateLoader && tenant.substrateRoot
       ? explicitSubstrateReadScopes(tenant.substrateReadScopes)
       : [];
     // One explicit branch at the single place a compiled identity would be produced. A service

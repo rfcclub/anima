@@ -1,4 +1,5 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { glob } from "glob";
 import { load as parseYaml } from "js-yaml";
@@ -262,7 +263,17 @@ export function rewriteProjectionPaths(
       return `${rewriter.virtualIdFor(trimmed) ?? UNDECLARED_PATH}${tail}`;
     });
   }
-  return result;
+  // Host layout outside the substrate root (home directory, `~/` forms) never reaches a remote client.
+  const home = homedir();
+  const homeAlt = home.length > 1 ? `${escapeRegExp(home)}|` : "";
+  const homePattern = new RegExp(
+    `(?:${homeAlt}(?<![\\w~])~)(?=[\\\\/])[\\\\/][^\\s"'\`<>)\\]]*`,
+    "g",
+  );
+  return result.replace(homePattern, (match) => {
+    const trimmed = match.replace(/[.,:;]+$/, "");
+    return `${UNDECLARED_PATH}${match.slice(trimmed.length)}`;
+  });
 }
 
 /** The first declaring scope (map order) that the lease holds, if any. */
