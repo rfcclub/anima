@@ -323,6 +323,11 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
               ],
             }),
             repos: pipelineConfig.repos,
+            reviewRepos: pipelineConfig.reviewRepos,
+            reviewNotBefore: pipelineConfig.notBefore,
+            ...(pipelineConfig.dispatchMode === "assignee" && pipelineConfig.laneAssignee
+              ? { reviewAssignee: pipelineConfig.laneAssignee }
+              : {}),
             knownAgents: new Set(lane.agents),
             labelAgents: lane.authors,
             actorToAgent,
