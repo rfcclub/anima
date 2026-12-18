@@ -354,18 +354,17 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           continue;
         }
 
-        // After a finished order, only something new earns the next: feedback written since, or a conflict or failing
-        // check on a head that has not already exhausted an order. Feedback without a timestamp counts as old. Until
-        // then the pull request waits for its re-review; it is not flagged.
+        // Something new is feedback written since the last order, or a conflict or failing check on a head that has not
+        // already exhausted an order. Feedback without a timestamp counts as old.
         const rounds = deps.queue.resolveReviewRounds({ repo, prNumber: pr.number, prHead: feedback.headSha });
         const hasNewWrittenFeedback = Date.parse(feedback.newestFeedbackAt ?? "") > Date.parse(rounds.latestAt ?? "");
         const somethingNew = hasNewWrittenFeedback
           || (!rounds.droppedOnHead && (feedback.conflicting === true || failingChecks.length > 0));
-        if (rounds.count > 0 && !somethingNew) continue;
 
         // An agent gets MAX_RESOLVE_ROUNDS rounds on a pull request. When the author's agent has used them, the next
         // order is open to any agent that has not (it excludes the ones that have); only with none left is the pull
-        // request flagged for a person.
+        // request flagged for a person, and that holds whether or not the reviewer has written again, because no order
+        // can ever be made for it.
         const spent = Object.entries(deps.queue.resolveReviewRoundsByAgent({ repo, prNumber: pr.number }))
           .filter(([, count]) => count >= MAX_RESOLVE_ROUNDS)
           .map(([agent]) => agent);
@@ -380,6 +379,10 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           orderAssignee = null;
           excludedAgents = spent;
         }
+
+        // After a finished order only something new earns the next: until then the pull request waits for its
+        // re-review and is not flagged.
+        if (rounds.count > 0 && !somethingNew) continue;
 
         const enq = deps.queue.enqueue({
           kind: "resolve-review",

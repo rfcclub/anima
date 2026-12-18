@@ -179,9 +179,13 @@ export function createOrderDoneVerifier(deps: {
       if (fb.state !== "open" || fb.merged) {
         return { ok: false, reason: `PR #${order.prNumber} is no longer open` };
       }
-      // An order handed to a different agent (it excludes the agents that used up their rounds) works on a pull request
-      // that is not that agent's own.
-      const handedOver = (order.excludedAgents?.length ?? 0) > 0;
+      // An order handed to a different agent works on a pull request that is not that agent's own: it excludes the
+      // agent the pull request's author belongs to, because that agent used up its rounds. (A claimed order carries its
+      // claimant as assignee, so the assignee alone cannot tell.)
+      const authorAgent = Object.entries(deps.authorActorByAgent ?? {})
+        .find(([, actor]) => actor.toLowerCase() === fb.authorLogin.toLowerCase())?.[0]?.toLowerCase();
+      const handedOver = authorAgent !== undefined
+        && (order.excludedAgents ?? []).some((agent) => agent.toLowerCase() === authorAgent);
       if (expectedActor && !handedOver && fb.authorLogin.toLowerCase() !== expectedActor) {
         return { ok: false, reason: `PR #${order.prNumber} author "${fb.authorLogin}" does not match order assignee` };
       }

@@ -126,6 +126,22 @@ describe("an agent that finished an order that did not fix the pull request", ()
     expect(res.blocked.map((b) => b.prNumber)).toEqual([5]);
   });
 
+  test("is flagged for a person when no other agent is left even if the reviewer has not written again", async () => {
+    for (let i = 0; i < MAX_RESOLVE_ROUNDS; i++) await finishRound("finn", ["finn"]);
+    gh.feedback.set(5, fb(sha(step), { newestFeedbackAt: "2026-03-01T11:00:00Z" }));
+    const res = await scan(["finn"]);
+    expect(res.created).toEqual([]);
+    expect(res.blocked.map((b) => b.prNumber)).toEqual([5]);
+  });
+
+  test("waits for the re-review, without being flagged, when another agent is left", async () => {
+    for (let i = 0; i < MAX_RESOLVE_ROUNDS; i++) await finishRound("finn", ["finn", "rex"]);
+    gh.feedback.set(5, fb(sha(step), { newestFeedbackAt: "2026-03-01T11:00:00Z" }));
+    const res = await scan(["finn", "rex"]);
+    expect(res.created).toEqual([]);
+    expect(res.blocked).toEqual([]);
+  });
+
   test("waits, without being flagged, when nothing new was written since the order finished", async () => {
     await finishRound("finn", ["finn"]);
     gh.feedback.set(5, fb(sha(step), { newestFeedbackAt: "2026-03-01T11:00:00Z" }));
@@ -138,6 +154,14 @@ describe("an agent that finished an order that did not fix the pull request", ()
 test("a pull request labelled hold gets no order", async () => {
   gh.prs = [pr(sha(0), ["hold"])];
   const res = await scan();
+  expect(res.created).toEqual([]);
+  expect(res.blocked).toEqual([]);
+});
+
+test("a pull request labelled hold is not flagged either when its only agent used up the rounds", async () => {
+  for (let i = 0; i < MAX_RESOLVE_ROUNDS; i++) await finishRound("finn", ["finn"]);
+  gh.prs = [pr(sha(step), ["hold"])];
+  const res = await scan(["finn"]);
   expect(res.created).toEqual([]);
   expect(res.blocked).toEqual([]);
 });
@@ -156,6 +180,10 @@ describe("an order handed to a different agent", () => {
 
   test("is done when the head moved, although the pull request is another agent's", async () => {
     expect(await done({ excludedAgents: ["finn"] })).toMatchObject({ ok: true });
+  });
+
+  test("an exclusion that does not name the pull request's author agent is not a handover", async () => {
+    expect(await done({ excludedAgents: ["sam"] })).toEqual({ ok: false, reason: expect.stringContaining("does not match order assignee") });
   });
 
   test("an order that was not handed over still has to match the pull request's author", async () => {
