@@ -231,6 +231,8 @@ function substrateLoadAgentId(pathname: string): string | undefined {
 }
 
 function joinAgentId(pathname: string): string | undefined {
+  // `/identity-runtime/substrate-load/<agent>` is a load route even for an agent named `join`.
+  if (substrateLoadAgentId(pathname) !== undefined) return undefined;
   const match = /^\/identity-runtime\/([^/]+)\/join$/.exec(pathname);
   return match?.[1];
 }

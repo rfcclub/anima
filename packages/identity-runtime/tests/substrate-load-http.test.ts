@@ -249,6 +249,29 @@ describe("TenantIdentityRuntime.loadSubstrate", () => {
     runtime.close();
   });
 
+  test("rewrites host paths in the projection to virtual ids", async () => {
+    root = mkdtempSync(join(tmpdir(), "substrate-load-runtime-rewrite-"));
+    const eli = makeSubstrate(root, "eli");
+    const prompt = `Read ${eli.root}/0_SOUL/axioms.md. Also ${eli.root}/secret.md, then ${eli.root}/state/operational.md.`;
+    const runtime = new TenantIdentityRuntime({
+      dbPath: join(root, "runtime.db"),
+      tenants: new Map([["eli", {
+        continuity: continuity("eli", undefined, prompt),
+        substrateLoader: mappedSubstrateLoader({ mapContent: eli.mapContent, rootOverride: eli.root }),
+        substrateRoot: eli.root,
+        substrateReadScopes: ["identity_core"],
+      }]]),
+      now: () => 100,
+    });
+    const joined = await runtime.join("eli", joinInput());
+    expect(joined.projection).not.toContain(eli.root);
+    expect(joined.projection).toContain("Read eli/0_SOUL/axioms.md.");
+    // Declared but outside the lease's granted scopes, and undeclared: both are hidden.
+    expect(joined.projection).toContain("Also [undeclared substrate path],");
+    expect(joined.projection).toContain("then [undeclared substrate path].");
+    runtime.close();
+  });
+
   test("refuses a tenant that declares no substrate loader", async () => {
     root = mkdtempSync(join(tmpdir(), "substrate-load-runtime-none-"));
     const runtime = new TenantIdentityRuntime({
@@ -321,6 +344,34 @@ describe("substrate-load route", () => {
     expect((await call({ ...session, agentId: "bruno" })).status).toBe(400);
     runtime.close();
   });
+
+  test("routes /substrate-load/join to the loader, not a join for an agent named substrate-load", async () => {
+    root = mkdtempSync(join(tmpdir(), "substrate-load-http-join-"));
+    const join_ = makeSubstrate(root, "join");
+    const runtime = new TenantIdentityRuntime({
+      dbPath: join(root, "runtime.db"),
+      tenants: new Map([["join", {
+        continuity: continuity("join"),
+        substrateLoader: mappedSubstrateLoader({ mapContent: join_.mapContent, rootOverride: join_.root }),
+        substrateReadScopes: ["identity_core"],
+      }]]),
+      now: () => 100,
+    });
+    const joined = await runtime.join("join", joinInput());
+    const response = await tenantIdentityRuntimeFetch(runtime)(
+      new Request("http://runtime/identity-runtime/substrate-load/join", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          leaseId: joined.leaseId, clientId: "cli", sessionToken: joined.sessionToken, stateHash: joined.stateHash,
+        }),
+      }),
+    );
+    expect(response.status).toBe(200);
+    const mapping = await response.json() as Array<{ id: string }>;
+    expect(mapping.map((entry) => entry.id)).toEqual(["join/0_SOUL/axioms.md"]);
+    runtime.close();
+  });
 });
 
 function joinInput() {
@@ -330,13 +381,14 @@ function joinInput() {
 function continuity(
   identity: string,
   onCompile?: (input: ActiveJoinIntent) => void,
+  prompt: string = identity + " projection",
 ): RemoteContinuityPort {
   return {
     compile: async (input) => {
       onCompile?.(input);
       return {
         projection: {
-          prompt: identity + " projection",
+          prompt,
           promptStaticHash: "static",
           kernelVersion: "kernel",
           cartridgeVersions: {},

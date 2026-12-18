@@ -18,7 +18,7 @@ import {
 import { RuntimeEventStore } from "../../../src/identity-runtime/contract/runtime-events.ts";
 import { assertMeshInstallationHint, type MeshEnrollmentPort, type MeshEnrollmentResult, type MeshInstallationHint, type MeshSendInput } from "./mesh-enrollment.ts";
 import { StaticServiceContinuity, staticJoinResult } from "./service-continuity.ts";
-import type { SubstrateFile, SubstrateLoaderPort, SubstrateMappingEntry } from "../../../src/identity-runtime/substrate-load.ts";
+import { buildPathRewriter, rewriteProjectionPaths, type SubstrateFile, type SubstrateLoaderPort, type SubstrateMappingEntry } from "../../../src/identity-runtime/substrate-load.ts";
 import type { TenantCaller } from "./tenant-security.ts";
 import { tenantInstanceId } from "./tenant-instance-id.ts";
 import { TenantMutationOutbox } from "./tenant-mutation-outbox.ts";
@@ -154,6 +154,11 @@ export interface TenantRuntimeTenant {
    * Absent means this tenant exposes no substrate over the network.
    */
   substrateLoader?: SubstrateLoaderPort;
+  /**
+   * The host directory the loader serves from. When set, every host path under
+   * it in a compiled projection is rewritten to a virtual id before it leaves.
+   */
+  substrateRoot?: string;
   /**
    * Substrate-map scopes this tenant is willing to serve files from. The set
    * is captured into each lease at join, so widening it later never widens a
@@ -415,6 +420,13 @@ export class TenantIdentityRuntime {
         // the loader when this join can actually reach one.
         substrateLoading: substrateReadScopes.length > 0,
       } satisfies ActiveJoinIntent);
+    if (tenant.substrateLoader && tenant.substrateRoot) {
+      const rewriter = await buildPathRewriter(tenant.substrateLoader, agentId, tenant.substrateRoot, substrateReadScopes);
+      remote.projection = {
+        ...remote.projection,
+        prompt: rewriteProjectionPaths(remote.projection.prompt, rewriter, tenant.substrateRoot),
+      };
+    }
     const narrowed = narrowProjectionGrant(remote.grant, {
       identity: agentId,
       surfaceId: input.surfaceId,

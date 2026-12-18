@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mappedSubstrateLoader, type SubstrateLoaderPort } from "./substrate-load";
+import { buildPathRewriter, mappedSubstrateLoader, rewriteProjectionPaths, type SubstrateLoaderPort } from "./substrate-load";
 
 /** Every scope the fixture map declares, for tests that are not about authorization. */
 const ALL_SCOPES = ["identity_core", "current_state", "relationship"];
@@ -167,5 +167,20 @@ describe("substrate load containment", () => {
     const { loader } = makeSubstrate();
 
     await expect(loader.load("eli/0_SOUL/axioms.md", ALL_SCOPES)).rejects.toThrow(/not declared/);
+  });
+});
+
+describe("rewriteProjectionPaths", () => {
+  test("turns declared host paths into virtual ids and hides every other path under the root", async () => {
+    const { root, loader } = makeSubstrate();
+    const rewriter = await buildPathRewriter(loader, "bruno", root, ["identity_core"]);
+    const prompt = `See ${root}/0_SOUL/axioms.md, not ${root}/secret.md. Also "${root}/state/operational.md".`;
+
+    const rewritten = rewriteProjectionPaths(prompt, rewriter, root);
+
+    expect(rewritten).toBe(
+      'See bruno/0_SOUL/axioms.md, not [undeclared substrate path]. Also "[undeclared substrate path]".',
+    );
+    expect(rewritten).not.toContain(root);
   });
 });

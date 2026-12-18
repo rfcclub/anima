@@ -235,6 +235,36 @@ export function buildPathRewriter(
   });
 }
 
+const UNDECLARED_PATH = "[undeclared substrate path]";
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Replace every host path under the substrate root in a compiled prompt: a
+ * declared file becomes its virtual id, anything else under the root becomes a
+ * fixed placeholder, so a remote projection never carries the host layout.
+ */
+export function rewriteProjectionPaths(
+  prompt: string,
+  rewriter: SubstratePathRewriter,
+  substrateRoot: string,
+): string {
+  const roots = [...new Set([resolve(substrateRoot), safeRealpath(resolve(substrateRoot))])]
+    .sort((a, b) => b.length - a.length);
+  let result = prompt;
+  for (const root of roots) {
+    const pattern = new RegExp(`${escapeRegExp(root)}(?:[\\\\/][^\\s"'\`<>)\\]]*)?`, "g");
+    result = result.replace(pattern, (match) => {
+      const trimmed = match.replace(/[.,:;]+$/, "");
+      const tail = match.slice(trimmed.length);
+      return `${rewriter.virtualIdFor(trimmed) ?? UNDECLARED_PATH}${tail}`;
+    });
+  }
+  return result;
+}
+
 /** The first declaring scope (map order) that the lease holds, if any. */
 function grantedScope(declaring: ReadonlySet<string>, allowed: readonly string[]): string | undefined {
   for (const scope of declaring) if (allowed.includes(scope)) return scope;
