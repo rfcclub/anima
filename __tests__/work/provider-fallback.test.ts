@@ -239,10 +239,39 @@ describe("providerErrorText", () => {
     expect(providerErrorText(new Error("fetch failed: api.example.com"))).toBe("fetch failed: <host>");
   });
 
+  test("replaces a host named without an error code, and a single-label host with a one-digit port", () => {
+    expect(providerErrorText(new Error("dial tcp: lookup db.internal.example: no such host"))).toBe("dial tcp: lookup <host>: no such host");
+    expect(providerErrorText(new Error("connect ECONNREFUSED gateway.internal.example"))).toBe("connect ECONNREFUSED <host>");
+    expect(providerErrorText(new Error("lookup cache.internal.example: i/o timeout"))).toBe("lookup <host>: i/o timeout");
+    expect(providerErrorText(new Error("redis:8"))).toBe("<host>");
+    expect(providerErrorText(new Error("gateway:8"))).toBe("<host>");
+  });
+
+  test("keeps a field name with a number, so a status or a length is not taken for an endpoint", () => {
+    expect(providerErrorText(new Error("status:500"))).toBe("status:500");
+    expect(providerErrorText(new Error("Content-Length:1234"))).toBe("Content-Length:1234");
+    expect(providerErrorText(new Error("line:42 parse error"))).toBe("line:42 parse error");
+    expect(providerErrorText(new Error("version 1.2.3 unsupported"))).toBe("version 1.2.3 unsupported");
+  });
+
+  test("a host= field keeps its spacing", () => {
+    expect(providerErrorText(new Error("host=db.example"))).toBe("host=<host>");
+    expect(providerErrorText(new Error("hostname=db.example"))).toBe("hostname=<host>");
+    expect(providerErrorText(new Error("host: db.example"))).toBe("host: <host>");
+  });
+
   test("is one bounded line", () => {
     const text = providerErrorText(new Error("upstream failed\n" + "x".repeat(2000)));
 
     expect(text).not.toContain("\n");
+    expect(text.length).toBeLessThanOrEqual(300);
+  });
+
+  test("a very long message is scanned in bounded time, not quadratic backtracking", () => {
+    const started = performance.now();
+    const text = providerErrorText(new Error("a.".repeat(64000) + " connect ECONNREFUSED gateway.internal.example"));
+
+    expect(performance.now() - started).toBeLessThan(1000);
     expect(text.length).toBeLessThanOrEqual(300);
   });
 });
