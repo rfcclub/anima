@@ -31,7 +31,12 @@ const HOST_INTRO = String.raw`\b(?:(?:connect|dial|lookup|resolv(?:e|ing)|getadd
 const FIELD_NAMES = new Set([
   "status", "code", "error", "line", "column", "col", "length", "content-length", "size", "count",
   "index", "offset", "attempt", "retry", "step", "version", "timeout", "ttl", "port", "id", "ms", "row",
+  "retry-after", "upstream", "limit", "remaining", "reset", "http", "http_status",
 ]);
+/** A header or field that carries a rate-limit number, "x-ratelimit-remaining-tokens:0", which diagnoses throttling. */
+const isFieldName = (name: string): boolean => FIELD_NAMES.has(name) || /^(?:x-)?rate-?limit/.test(name) || /^retry-after/.test(name);
+/** A one-label host after an errno or "lookup": "connect ECONNREFUSED redis", "lookup redis: no such host". An errno itself is not a host. */
+const SINGLE_LABEL_HOST = /\b((?:connect\s+)?E[A-Z_]{3,}\s+|lookup\s+)(?!E[A-Z_]{3,}\b)([a-z_][a-z0-9_-]{0,62})(?=[\s:,;)]|$)/g;
 /** A bare IPv6 literal in the form Node prints it, "::" compression or all eight groups, so a clock time is never taken for an address. */
 const BARE_IPV6 = /(?<![\w:.])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:\.\d{1,3}){0,3}(?:%\w+)?(?![\w:]|\.\w)/gi;
 
@@ -44,10 +49,11 @@ function redactEndpoints(text: string): string {
     .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")
     .replace(/\[[0-9a-f:.]*:[0-9a-f:.]*(?:%\w+)?\](?::\d{1,5})?/gi, "<host>")
     .replace(BARE_IPV6, (m) => (m.includes("::") || m.split(":").length === 8 ? "<host>" : m))
-    .replace(new RegExp(String.raw`\b${IPV4}(?::${PORT})?(?!\w|\.\w)`, "g"), "<host>")
-    .replace(/\bgetaddrinfo\s+(?:E[A-Z_]+\s+)?[^\s,;)"']+/g, (m) => m.replace(/[^\s,;)"']+$/, "<host>"))
+    .replace(new RegExp(String.raw`(?<!\bversion\s|\bv)\b${IPV4}(?::${PORT})?(?!\w|\.\w)`, "gi"), "<host>")
+    .replace(/\bgetaddrinfo\s+(?:E[A-Z_]+\s+)?[^\s,;)"']+/g, (m) => (/\s(?:E[A-Z_]+|<host>)$/.test(m) ? m : m.replace(/[^\s,;)"']+$/, "<host>")))
     .replace(new RegExp(String.raw`(?:${HOST_INTRO})+${NAMED_HOST}(?::${PORT})?`, "gi"), (m) => m.replace(new RegExp(String.raw`${NAMED_HOST}(?::${PORT})?$`, "i"), "<host>"))
-    .replace(new RegExp(String.raw`\b(?:${DNS_NAME}|localhost|[a-z][a-z0-9-]{0,62}):${PORT}\b`, "gi"), (m) => (FIELD_NAMES.has(m.slice(0, m.lastIndexOf(":")).toLowerCase()) ? m : "<host>"));
+    .replace(new RegExp(String.raw`\b(?:${DNS_NAME}|localhost|[a-z][a-z0-9-]{0,62}):${PORT}\b`, "gi"), (m) => (isFieldName(m.slice(0, m.lastIndexOf(":")).toLowerCase()) ? m : "<host>"))
+    .replace(SINGLE_LABEL_HOST, (_m, intro: string) => `${intro}<host>`);
 }
 
 export interface FallbackTarget {

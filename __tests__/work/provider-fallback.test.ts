@@ -254,6 +254,14 @@ describe("providerErrorText", () => {
     expect(providerErrorText(new Error("version 1.2.3 unsupported"))).toBe("version 1.2.3 unsupported");
   });
 
+  test("replaces a one-label host after an errno or lookup, and keeps errnos and diagnostics", () => {
+    expect(providerErrorText(new Error("connect ECONNREFUSED redis"))).toBe("connect ECONNREFUSED <host>");
+    expect(providerErrorText(new Error("dial tcp: lookup redis: no such host"))).toBe("dial tcp: lookup <host>: no such host");
+    expect(providerErrorText(new Error("getaddrinfo EAI_AGAIN"))).toBe("getaddrinfo EAI_AGAIN");
+    expect(providerErrorText(new Error("retry-after:60 x-ratelimit-remaining-tokens:0 upstream:502"))).toBe("retry-after:60 x-ratelimit-remaining-tokens:0 upstream:502");
+    expect(providerErrorText(new Error("version 1.2.3.4 unsupported"))).toBe("version 1.2.3.4 unsupported");
+  });
+
   test("a host= field keeps its spacing", () => {
     expect(providerErrorText(new Error("host=db.example"))).toBe("host=<host>");
     expect(providerErrorText(new Error("hostname=db.example"))).toBe("hostname=<host>");
