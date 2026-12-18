@@ -6,7 +6,7 @@
  */
 
 import { dirname } from "node:path";
-import type { WorkOrder, WorkOrderQueue } from "./order-queue";
+import type { WorkOrder, WorkOrderLane, WorkOrderQueue } from "./order-queue";
 import { createWorkOpaqueId } from "./store";
 import {
   runNextWorkOrder,
@@ -91,6 +91,7 @@ export function createOrderGitCheckpointCommit(
 export function createOrderDoneVerifier(deps: {
   listOpenPrs: (repo: string) => Promise<OpenPrCandidate[]>;
   readPrFeedback: (repo: string, number: number) => Promise<PrFeedbackSummary>;
+  readPrReviews?: (repo: string, number: number) => Promise<Array<{ commitId: string; authorLogin: string; state: string }>>;
   authorActorByAgent?: Readonly<Record<string, string>>;
 }): NonNullable<RunNextWorkOrderDeps["verifyDone"]> {
   const expectedActorFor = (agent: string | null): string | null => {
@@ -156,6 +157,37 @@ export function createOrderDoneVerifier(deps: {
       return { ok: true, prNumber: order.prNumber, prHead: fb.headSha };
     }
 
+    if (order.kind === "review" && order.prNumber !== null) {
+      const fb = await deps.readPrFeedback(order.repo, order.prNumber);
+      if (fb.state !== "open" || fb.merged) {
+        return { ok: false, reason: `PR #${order.prNumber} is no longer open` };
+      }
+      if (order.prHead && fb.headSha.toLowerCase() !== order.prHead.toLowerCase()) {
+        return { ok: false, reason: `PR #${order.prNumber} head moved to ${fb.headSha}` };
+      }
+      if (!deps.readPrReviews || !expectedActor || !order.prHead) {
+        return { ok: false, reason: `cannot verify a submitted review on PR #${order.prNumber}: reviewer identity, review reader or order head is missing` };
+      }
+      const reviews = await deps.readPrReviews(order.repo, order.prNumber);
+      const targetHead = order.prHead.toLowerCase();
+      const expectedLower = expectedActor.toLowerCase();
+      const found = reviews.some(
+        (r) => {
+          const state = r.state.toUpperCase();
+          return (
+            r.commitId.toLowerCase() === targetHead &&
+            r.authorLogin.toLowerCase() === expectedLower &&
+            state !== "PENDING" &&
+            state !== "DISMISSED"
+          );
+        },
+      );
+      if (!found) {
+        return { ok: false, reason: `no submitted review by ${expectedActor} on PR #${order.prNumber} head ${order.prHead}` };
+      }
+      return { ok: true, prNumber: order.prNumber, prHead: fb.headSha };
+    }
+
     return { ok: false, reason: `unsupported order kind ${order.kind} for verification` };
   };
 }
@@ -208,6 +240,8 @@ export function buildPullOrderPrompt(
 export interface StartWorkOrderWorkerTickOptions {
   queue: WorkOrderQueue;
   agents: readonly string[];
+  /** Order lane this worker consumes (#935). Defaults to `work`. */
+  lane?: WorkOrderLane;
   workRootBase: string;
   resolveRepoSource: (repo: string) => string;
   baseBranch?: string;
@@ -244,6 +278,7 @@ export interface StartWorkOrderWorkerTickOptions {
  */
 export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOptions): () => Promise<void> {
   const intervalMs = Math.max(100, options.intervalMs ?? ORDER_WORKER_TICK_MS);
+  const orderLane: WorkOrderLane = options.lane ?? "work";
   const agents = [...new Set(options.agents.map((a) => a.trim()).filter(Boolean))];
   const requested = Math.floor(Number(options.concurrency ?? 1));
   const lanes = options.lanes?.length ? options.lanes : undefined;
@@ -264,7 +299,7 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
     if (allowed.size === 0) return false;
     const agentLower = agent.toLowerCase();
     return options.queue
-      .list({ state: "open", lane: "work" })
+      .list({ state: "open", lane: orderLane })
       .some(
         (o) =>
           allowed.has(o.repo.toLowerCase()) &&
@@ -299,6 +334,7 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
         try {
           const res = await runNextWorkOrder({
             agent,
+            lane: orderLane,
             claimSource: laneId,
             queue: options.queue,
             workRootBase: options.workRootBase,

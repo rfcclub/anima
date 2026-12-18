@@ -320,6 +320,8 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
             knownAgents: new Set(lane.agents),
             labelAgents: lane.authors,
             actorToAgent,
+            reviewers: work.reviewers.map((r) => ({ agent: r.agent, login: r.login })),
+            requiredReviews: work.reviewersPerPullRequestCap,
             staleClaimTimeoutMs: computeStaleClaimTimeoutMs(work.caps?.sessionWallMs ?? DEFAULT_CAPS.sessionWallMs),
             log,
           });
