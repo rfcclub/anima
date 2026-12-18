@@ -3,7 +3,7 @@ rem reasonix-patched (Windows): start Reasonix as a roster agent. Called by agen
 rem AGENT_NAME and AGENT_IDENTITY_FILE. Fails closed: the harness is not started unless the identity
 rem file is readable and not empty. The identity is passed as the system-prompt appendix file that
 rem Reasonix reads from REASONIX_APPENDIX_FILE, and the remaining arguments pass through untouched.
-rem Set REASONIXIA_BIN to use another reasonix binary; otherwise `reasonix` is taken from PATH.
+rem Set REASONIXIA_BIN to use another reasonix binary (path characters only); otherwise `reasonix` is taken from PATH.
 setlocal
 if not defined AGENT_NAME goto :noname
 set AGENT_NAME | findstr /r /c:"^AGENT_NAME=." >nul
@@ -12,12 +12,19 @@ rem The name must be a safe roster name. set | findstr reads it through a pipe, 
 set AGENT_NAME | findstr /r /c:"^AGENT_NAME=[A-Za-z0-9][A-Za-z0-9_-]*$" >nul
 if errorlevel 1 goto :badname
 if "%AGENT_IDENTITY_FILE%"=="" goto :noidentity
+rem The identity file must be the loader cache file for this agent: <dir>\.agent-runtime\<AGENT_NAME>\CORE_IDENTITY.md.
+rem AGENT_NAME was validated above, so it is safe inside the pattern.
+set AGENT_IDENTITY_FILE | findstr /i /r /c:"^AGENT_IDENTITY_FILE=.*\\\.agent-runtime\\%AGENT_NAME%\\CORE_IDENTITY\.md$" >nul
+if errorlevel 1 goto :badidentity
 if not exist "%AGENT_IDENTITY_FILE%" goto :missing
 type "%AGENT_IDENTITY_FILE%" >nul 2>&1
 if errorlevel 1 goto :unreadable
 for %%I in ("%AGENT_IDENTITY_FILE%") do if %%~zI==0 goto :empty
 set "REASONIX_APPENDIX_FILE=%AGENT_IDENTITY_FILE%"
 if "%REASONIXIA_BIN%"=="" set "REASONIXIA_BIN=reasonix"
+rem The binary value may only hold path characters, so no quote, &, |, <, >, ^ or % can reach the command line.
+set REASONIXIA_BIN | findstr /r /c:"^REASONIXIA_BIN=[A-Za-z0-9_.:~ ()\\/-][A-Za-z0-9_.:~ ()\\/-]*$" >nul
+if errorlevel 1 goto :badbin
 "%REASONIXIA_BIN%" %*
 exit /b %ERRORLEVEL%
 
@@ -31,6 +38,14 @@ exit /b 1
 
 :noidentity
 echo reasonix-patched: AGENT_IDENTITY_FILE is not set 1>&2
+exit /b 1
+
+:badidentity
+echo reasonix-patched: AGENT_IDENTITY_FILE is not the identity file of this agent 1>&2
+exit /b 1
+
+:badbin
+echo reasonix-patched: REASONIXIA_BIN holds characters that are not allowed in a path 1>&2
 exit /b 1
 
 :missing

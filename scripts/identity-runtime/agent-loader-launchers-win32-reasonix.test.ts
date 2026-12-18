@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, win32 as win32Path } from "node:path";
 import { EXIT_USAGE, LoaderError, defaultLaunchDir, resolveLauncher } from "./agent-loader.ts";
@@ -109,6 +109,16 @@ describe("reasonix-patched.cmd (static, any platform)", () => {
     expect(text).toContain("exit /b %ERRORLEVEL%");
   });
 
+  test("it restricts the identity file to the agent cache path and REASONIXIA_BIN to path characters", () => {
+    expect(text).toContain("goto :badidentity");
+    expect(text).toContain("goto :badbin");
+    expect(text).toMatch(/findstr \/i \/r \/c:"\^AGENT_IDENTITY_FILE=[^\r\n]*\.agent-runtime[^\r\n]*%AGENT_NAME%[^\r\n]*CORE_IDENTITY/);
+    expect(text).toMatch(/findstr \/r \/c:"\^REASONIXIA_BIN=\[/);
+    // The identity check runs before the file is read.
+    expect(text.indexOf("goto :badidentity")).toBeLessThan(text.indexOf('type "%AGENT_IDENTITY_FILE%"'));
+    expect(text.indexOf("goto :badbin")).toBeLessThan(text.indexOf('"%REASONIXIA_BIN%" %*'));
+  });
+
   test("it checks AGENT_NAME without %AGENT_NAME% expansion so a double quote cannot break cmd parsing", () => {
     expect(text).not.toMatch(/\bif\b[^\r\n]*%AGENT_NAME%/i);
     expect(text).toContain("if not defined AGENT_NAME goto :noname");
@@ -125,6 +135,14 @@ describe("reasonix-patched.cmd (static, any platform)", () => {
 
 // cmd.exe is only available on Windows, so the runtime cases run there and skip elsewhere.
 describe.skipIf(process.platform !== "win32")("reasonix-patched.cmd (runs on Windows with a stub harness)", () => {
+  function identityFor(name: string, content = "# identity\n"): string {
+    const dir = join(temp(), ".agent-runtime", name);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "CORE_IDENTITY.md");
+    writeFileSync(file, content);
+    return file;
+  }
+
   function run(env: Record<string, string | undefined>, args: string[] = []) {
     const dir = temp();
     const out = join(dir, "stub-out.txt");
@@ -164,9 +182,7 @@ describe.skipIf(process.platform !== "win32")("reasonix-patched.cmd (runs on Win
   }
 
   test("WHEN the identity is present THEN the stub gets the appendix file, the arguments and the exit code", () => {
-    const dir = temp();
-    const identity = join(dir, "CORE_IDENTITY.md");
-    writeFileSync(identity, "# identity\n");
+    const identity = identityFor("lena");
     const { result, out } = run({ AGENT_NAME: "lena", AGENT_IDENTITY_FILE: identity }, ["-p", "hello world"]);
     expect(result.status).toBe(7);
     const seen = readFileSync(out, "utf8");
@@ -177,18 +193,14 @@ describe.skipIf(process.platform !== "win32")("reasonix-patched.cmd (runs on Win
   });
 
   test("WHEN AGENT_NAME is unset THEN it exits 1 and the harness is not started", () => {
-    const dir = temp();
-    const identity = join(dir, "CORE_IDENTITY.md");
-    writeFileSync(identity, "# identity\n");
+    const identity = identityFor("lena");
     const { result, out } = run({ AGENT_IDENTITY_FILE: identity });
     expect(result.status).toBe(1);
     expect(existsSync(out)).toBe(false);
   });
 
   test("WHEN AGENT_NAME is empty THEN it exits 1 with the missing-name error and the harness is not started", () => {
-    const dir = temp();
-    const identity = join(dir, "CORE_IDENTITY.md");
-    writeFileSync(identity, "# identity\n");
+    const identity = identityFor("lena");
     const { result, out } = run({ AGENT_NAME: "", AGENT_IDENTITY_FILE: identity });
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("reasonix-patched: AGENT_NAME is not set");
@@ -196,9 +208,7 @@ describe.skipIf(process.platform !== "win32")("reasonix-patched.cmd (runs on Win
   });
 
   test("WHEN AGENT_NAME is not a safe name THEN it exits 1 with the safe-name error and the harness is not started", () => {
-    const dir = temp();
-    const identity = join(dir, "CORE_IDENTITY.md");
-    writeFileSync(identity, "# identity\n");
+    const identity = identityFor("lena");
     for (const name of ["a&calc", "-lead", "has space", "x|y", 'a"b', '"', 'a"&calc']) {
       const { result, out } = run({ AGENT_NAME: name, AGENT_IDENTITY_FILE: identity });
       expect(result.status).toBe(1);
@@ -209,10 +219,8 @@ describe.skipIf(process.platform !== "win32")("reasonix-patched.cmd (runs on Win
   });
 
   test("WHEN the identity file is missing or empty THEN it exits 1 and the harness is not started", () => {
-    const dir = temp();
-    const empty = join(dir, "empty.md");
-    writeFileSync(empty, "");
-    const missing = run({ AGENT_NAME: "lena", AGENT_IDENTITY_FILE: join(dir, "nope.md") });
+    const empty = identityFor("lena", "");
+    const missing = run({ AGENT_NAME: "lena", AGENT_IDENTITY_FILE: join(temp(), ".agent-runtime", "lena", "CORE_IDENTITY.md") });
     expect(missing.result.status).toBe(1);
     expect(missing.result.stderr).toContain("reasonix-patched: identity file is missing:");
     expect(missing.result.stderr).not.toContain("unreadable identity");
@@ -221,5 +229,27 @@ describe.skipIf(process.platform !== "win32")("reasonix-patched.cmd (runs on Win
     expect(blank.result.status).toBe(1);
     expect(blank.result.stderr).toContain("reasonix-patched: identity file is empty:");
     expect(existsSync(blank.out)).toBe(false);
+  });
+
+  test("WHEN the identity file is outside the agent cache path THEN it exits 1 and the harness is not started", () => {
+    const stray = join(temp(), "CORE_IDENTITY.md");
+    writeFileSync(stray, "# identity\n");
+    const other = identityFor("other");
+    for (const file of [stray, other]) {
+      const { result, out } = run({ AGENT_NAME: "lena", AGENT_IDENTITY_FILE: file });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("is not the identity file of this agent");
+      expect(existsSync(out)).toBe(false);
+    }
+  });
+
+  test("WHEN REASONIXIA_BIN holds shell characters THEN it exits 1 and nothing is started", () => {
+    const identity = identityFor("lena");
+    for (const bin of ["a&calc", "a|b", "a>b", "a^b", "a%b"]) {
+      const { result, out } = run({ AGENT_NAME: "lena", AGENT_IDENTITY_FILE: identity, REASONIXIA_BIN: bin });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("REASONIXIA_BIN holds characters");
+      expect(existsSync(out)).toBe(false);
+    }
   });
 });
