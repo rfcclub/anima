@@ -2,7 +2,7 @@ import { accessSync, closeSync, constants, fstatSync, openSync, readSync, realpa
 import { join, sep } from "node:path";
 import { MAX_MANIFEST_BYTES, PLUGIN_CAPABILITIES, PLUGIN_ID_RE, parsePluginManifest, type PluginCapability, type PluginManifest } from "./manifest";
 
-export const DEFAULT_RESERVED_TOOLS: ReadonlySet<string> = new Set(["bash", "read", "write", "edit", "publish", "code_map"]);
+export const DEFAULT_RESERVED_TOOLS: ReadonlySet<string> = new Set(["bash", "read", "write", "edit", "publish", "code_map", "exec"]);
 
 export type PluginSkipReason =
   | "plugins-dir-unavailable" | "invalid-plugin-id" | "duplicate-plugin-id" | "missing-plugin-dir"

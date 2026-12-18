@@ -36,6 +36,9 @@ import { acquireSharedWriterLock, type SharedWriterLock } from "./conversation/w
 import { detectReboot } from "./session/boot-id";
 import { buildSessionEndHandler, lightNapFromTurns, type SessionEndResult } from "./session/cross-session-memory";
 import { MemoryHealthRegistry } from "./memory/health-registry";
+import { drainBackgroundWrites, trackBackgroundWrite } from "./session/background-writes";
+import { beginShutdown, isShuttingDown, onShutdown, stopIndependently } from "./session/shutdown";
+import { flushWriteTimeEmbeddings, runEmbeddingBackfill } from "./memory/embedding-backfill-job";
 import type { ReflectionScheduler } from "./continuity/reflection-engine";
 import { PULSE_ANIMA_HEALTH_FIELD, pulseAnimaHealthField } from "./continuity/pulse-readiness";
 import { startSharedKnowledgeRefreshJob } from "./shared-knowledge/composition";
@@ -78,7 +81,7 @@ import { readExternalSharedRoom } from "./identity-runtime/shared-room-read";
 import { commitExternalSharedRoom } from "./identity-runtime/shared-room-commit";
 import type { AnimaContinuityServiceOptions } from "./identity-runtime/continuity-service";
 import { meterProvider } from "./cost/meter";
-import { coreGuardConfig, startCoreHttpServer, withCoreGuard } from "./core-http";
+import { coreHandler, startCoreHttpServer } from "./core-http";
 
 const port = Number(Bun.env.PORT ?? 3700);
 let activationMode: ReturnType<typeof parseActivationMode> | undefined;
@@ -611,8 +614,20 @@ async function handleMeshNotify(req: Request): Promise<Response> {
   }
 }
 
+/** The token/guard settings the cached request path was built from. */
+let coreRequestKey: string | undefined;
+let coreRequest: ReturnType<typeof coreHandler> | undefined;
+
 export async function handleRequest(req: Request): Promise<Response> {
-  return withCoreGuard(dispatchRequest, coreGuardConfig(port, Bun.env))(req);
+  // One `ApiAuth` per configuration, never one per request: it holds the sessions minted by
+  // `POST /api/login`, so rebuilding it per request would 401 every cookie the SPA had just been
+  // given. Rebuilt only when the token, trusted origins or cookie transport change.
+  const key = `${Bun.env.ANIMA_API_TOKEN ?? ""}\u0000${Bun.env.ANIMA_CORE_ALLOWED_ORIGINS ?? ""}\u0000${Bun.env.ANIMA_API_COOKIE_SECURE ?? ""}`;
+  if (!coreRequest || coreRequestKey !== key) {
+    coreRequest = coreHandler(dispatchRequest, { port, env: Bun.env });
+    coreRequestKey = key;
+  }
+  return coreRequest(req);
 }
 
 async function dispatchRequest(req: Request): Promise<Response> {
@@ -659,6 +674,11 @@ async function dispatchRequest(req: Request): Promise<Response> {
       agents: statuses.map((agent) => agent.name),
       [PULSE_ANIMA_HEALTH_FIELD]: pulseAnimaHealthField(pulseAnimaScheduled),
     });
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/health") {
+    // Minimal, data-free probe, exempt from the bearer token (api-auth.ts).
+    return json({ status: "ok" });
   }
 
   if (req.method === "GET" && url.pathname === "/status") {
@@ -1064,13 +1084,25 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
 
 if (import.meta.main) {
   try {
+    // One shutdown path: close admission, stop every producer, then drain the
+    // writes. A session that closes during shutdown still has a summary and a
+    // beam in flight, and a timer or gateway that starts one more write after
+    // the drain looked would lose it while the exit status still said success.
+    const shutdown = async (signal: NodeJS.Signals) => {
+      log("info", "shutdown signal received", { signal });
+      await beginShutdown();
+      if (!(await drainBackgroundWrites())) {
+        log("error", "background memory writes did not finish before shutdown", { signal });
+        process.exit(1);
+      }
+      process.exit(0);
+    };
+    process.once("SIGTERM", () => void shutdown("SIGTERM"));
+    process.once("SIGINT", () => void shutdown("SIGINT"));
+
     const { startWebChatFromEnv } = await import("./web-chat/host");
     const webChatHost = await startWebChatFromEnv();
-    if (webChatHost) {
-      const stopWebChat = () => { void webChatHost.stop(); };
-      process.once("SIGTERM", stopWebChat);
-      process.once("SIGINT", stopWebChat);
-    }
+    if (webChatHost) onShutdown(() => webChatHost.stop());
     // The standalone mesh listener is outside startServer's lexical scope but
     // is the same composition root; keep it on the identical process policy.
     const activationMode = processActivationMode();
@@ -1116,6 +1148,9 @@ if (import.meta.main) {
     // sessions.db, ~68MB in prod). (requirement: applies to Town/Castle too)
     const townNoonFlushMarkerPath = join(roomsDir(), "staging", ".town-noon-flush-schedule.json");
     const townNoonFlushCheckTimer = setInterval(async () => {
+      // Admission is closed during shutdown: starting a beam write now would
+      // race the drain.
+      if (isShuttingDown()) return;
       try {
         if (!(await fireDailyIfDue(townNoonFlushMarkerPath, 12))) return;
         const { agents: colonyAgents } = await loadColonyData();
@@ -1144,6 +1179,7 @@ if (import.meta.main) {
     // one that's been open for days.
     const townSendHomeMarkerPath = join(roomsDir(), "staging", ".town-send-home-schedule.json");
     const townSendHomeCheckTimer = setInterval(async () => {
+      if (isShuttingDown()) return;
       try {
         if (!(await fireDailyIfDue(townSendHomeMarkerPath, 22))) return;
         const { agents: colonyAgents } = await loadColonyData();
@@ -1163,16 +1199,76 @@ if (import.meta.main) {
           log("error", "send-agents-home kept sessions open: unfinished summary or a turn landed mid-summary", { agents: sent.keptOpen });
         }
         if (sent.endHandlerMissing) log("error", "send-agents-home closed sessions without an end handler (no summary written)", {});
-        log("info", "town/castle send-agents-home completed", { closed: sent.closed.length });
+        // `closeOpenSessions` bounded the pass and reports whether every end
+        // handler finished inside it, so a completion log never precedes a lost
+        // beam. A stalled handler is reported as unsettled persistence, never
+        // as success.
+        if (sent.drained) {
+          log("info", "town/castle send-agents-home completed", { closed: sent.closed.length });
+        } else {
+          log("error", "send-agents-home end handlers did not finish; summaries or beams may be lost", {
+            closed: sent.closed.length,
+          });
+        }
       } catch (err) {
         log("error", "town send-agents-home cron failed", { error: String(err) });
       }
     }, 5 * 60 * 1000);
 
+    // Embedding backfill — hourly. A write-time embedding failure (provider
+    // rate limit or outage) leaves the neuron unreachable by vector search;
+    // nothing ever retried it. This repairs those neurons from the stores in
+    // the health registry, which is where every memory store registers.
+    const embeddingBackfillTimer = setInterval(() => {
+      if (isShuttingDown()) return;
+      // Started work must outlive a graceful exit: a half-finished pass would
+      // otherwise be killed between reading a neuron and storing its embedding.
+      trackBackgroundWrite((async () => {
+        try {
+          const result = await runEmbeddingBackfill(
+            MemoryHealthRegistry.getInstance().getAll(),
+            (agent, error) => log("error", "embedding backfill failed for agent", { agent, error: error.message }),
+          );
+          if (result.filled > 0) {
+            log("info", "embedding backfill filled neurons", { agents: result.agents, filled: result.filled });
+          }
+        } catch (err) {
+          log("error", "embedding backfill job failed", { error: String(err) });
+        }
+      })());
+    }, 60 * 60 * 1000);
+
+    // The periodic producers stop with admission: a cron tick that fires during
+    // shutdown would otherwise start an end handler the drain never sees.
+    onShutdown(() => {
+      clearInterval(townNoonFlushCheckTimer);
+      clearInterval(townSendHomeCheckTimer);
+      clearInterval(embeddingBackfillTimer);
+    });
+
+    // Write-time embeddings are fire-and-forget and tracked per store, not
+    // process-wide, so a store that nobody flushes at exit drops an in-flight
+    // write. Registered as a tracked write: the drain below awaits it and
+    // reports a timeout as unsettled rather than exiting clean.
+    onShutdown(() => {
+      trackBackgroundWrite(
+        flushWriteTimeEmbeddings(
+          MemoryHealthRegistry.getInstance().getAll(),
+          (agent, error) => log("error", "embedding flush failed for agent", { agent, error: error.message }),
+        ),
+      );
+    });
+
     const threadDbPath = join(process.env.ANIMA_STATE_DIR ?? join(process.cwd(), "state"), "threads.db");
     const threadStore = new PersistentThreadStore(new Database(threadDbPath));
     const gateway = createGatewayFromEnv({ log, sessionStore, threadStore: threadStore as unknown as import("./memory/thread-store").ThreadStore, onEnd: voidSessionEndHandler });
     const mainServer = startServer(gateway ?? undefined);
+    onShutdown(async () => {
+      // Refuse new HTTP work once admission is closed, then let in-flight
+      // requests finish.
+      const server = await mainServer.catch(() => null);
+      await server?.stop();
+    });
 
     if (gateway) {
       await gateway.start();
@@ -1187,6 +1283,10 @@ if (import.meta.main) {
     if (agentGateways.length > 0) {
       log("info", "telegram per-agent gateways started", { count: agentGateways.length });
     }
+    onShutdown(() => {
+      gateway?.stopPolling();
+      for (const agentGateway of agentGateways) agentGateway.stopPolling();
+    });
 
     // rfcclub/anima#103: every hosted agent holds its own mesh ID, reads its A2A inbox and answers on the
     // same conversation. Off unless ANIMA_MESH_PRESENCE=on, so tests and dev servers never join the live mesh.
@@ -1343,9 +1443,20 @@ if (import.meta.main) {
         void mainServer.then(() => { inboxes.start(); return meshPresence.start(); }).catch((error) => log("error", "mesh presence failed to start — non-fatal", {
           error: error instanceof Error ? error.message : String(error),
         }));
-        const stopMesh = () => { inboxes.stop(); void meshPresence.stop(); };
-        process.on("SIGTERM", stopMesh);
-        process.on("SIGINT", stopMesh);
+        // Each producer gets its own error boundary: a throwing inbox stop
+        // must not leave presence (and its in-flight writes) running past the
+        // drain.
+        onShutdown(() =>
+          stopIndependently(
+            [
+              { name: "mesh-inboxes", stop: () => inboxes.stop() },
+              { name: "mesh-presence", stop: () => meshPresence.stop() },
+            ],
+            (name, error) => log("error", "mesh presence stop failed", {
+              producer: name, error: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
         log("info", "colony-mesh presence started", { agents: agentNames });
       }
     } catch (meshErr) {
@@ -1369,7 +1480,8 @@ if (import.meta.main) {
           const provider = await createReflectionProvider(agent);
           if (provider) providers.set(agent.name, provider);
         }
-        startUIServer({ roomsDir: roomsDir(), providers });
+        const uiServer = startUIServer({ roomsDir: roomsDir(), providers });
+        onShutdown(() => { void uiServer.stop(true); });
         log("info", "agent town ui started", {});
       } catch (uiErr) {
         log("error", "agent town ui failed to start — non-fatal", {
@@ -1382,13 +1494,15 @@ if (import.meta.main) {
     // exists; never throws (see startRemoteTalkListener).
     const { startRemoteTalkListener } = await import("./remote-talk/listener");
     const { defaultRemoteTalkConfigPath } = await import("./remote-talk/config");
-    startRemoteTalkListener({ configPath: defaultRemoteTalkConfigPath(), roomsDir: roomsDir(), log });
+    const remoteTalkServer = startRemoteTalkListener({ configPath: defaultRemoteTalkConfigPath(), roomsDir: roomsDir(), log });
+    if (remoteTalkServer) onShutdown(() => { void remoteTalkServer.stop(true); });
 
     // Mesh job consumer (rfcclub/anima#76, slice 3): off unless its config
     // file exists; each worker works as its agent's mesh ID (rfcclub/anima#103). Never throws.
     const { startMeshJobConsumer } = await import("./mesh-jobs/start");
     const { defaultMeshJobsConfigPath } = await import("./mesh-jobs/config");
-    startMeshJobConsumer({ configPath: defaultMeshJobsConfigPath(), presence: meshJobsPresence, roomsDir: roomsDir(), log });
+    const stopMeshJobConsumer = startMeshJobConsumer({ configPath: defaultMeshJobsConfigPath(), presence: meshJobsPresence, roomsDir: roomsDir(), log });
+    if (stopMeshJobConsumer) onShutdown(stopMeshJobConsumer);
   } catch (error) {
     log("error", "server failed to start", {
       stack: error instanceof Error ? error.stack : undefined,

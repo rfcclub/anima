@@ -51,6 +51,7 @@ export {
   type TenantMeshRegistrationPort,
   type TenantRuntimeTenant,
   type TenantKind,
+  type ServiceTenantAdmission,
 } from "./tenant-runtime.ts";
 export {
   StaticServiceContinuity,
@@ -60,14 +61,30 @@ export {
 } from "./service-continuity.ts";
 export {
   startTenantIdentityRuntimeHttp,
+  tenantIdentityRuntimeFetch,
 } from "./tenant-http.ts";
+export {
+  assertConfidentialServiceTransport,
+  defaultListenerHost,
+  isLoopbackHostname,
+  listenerScheme,
+  resolveListenerTls,
+  type ListenerTls,
+} from "./listener-transport.ts";
 export {
   privateTenantRuntimeSecurity,
   uuidBearerTenantSecurity,
+  servicePrincipalTenantSecurity,
+  parseServicePrincipals,
+  unauthenticatedTenantCaller,
+  type ServicePrincipal,
+  type ServicePrincipalTenantSecurityOptions,
+  type TenantCaller,
   type TenantRuntimeSecurity,
 } from "./tenant-security.ts";
 export {
   createDefaultTenantDefinitions,
+  parseServiceTenants,
   type DefaultTenantDefinitionsOptions,
   type ServiceTenantDefinition,
 } from "./default-tenants.ts";
