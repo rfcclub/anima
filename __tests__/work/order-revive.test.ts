@@ -78,6 +78,7 @@ describe("revive order for an exhausted pull request", () => {
     expect(first.blocked).toEqual([]);
     const again = await scan();
     expect(again.created).toEqual([]);
+    expect(again.blocked).toEqual([]);
     endRound();
     const after = await scan();
     expect(after.created).toEqual([]);

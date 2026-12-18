@@ -370,6 +370,12 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           const committedMs = rounds.count >= MAX_RESOLVE_ROUNDS
             ? await headCommittedMs(deps, repo, feedback.headSha)
             : null;
+          // A revive order still in progress is work underway, not a blocked pull request.
+          if (rounds.count >= MAX_RESOLVE_ROUNDS
+            && deps.queue.reviveActive({ repo, prNumber: pr.number, prHead: feedback.headSha })) {
+            skippedDuplicates += 1;
+            continue;
+          }
           const nowMs = (deps.now ?? Date.now)();
           const ageMs = committedMs === null ? undefined : Math.max(0, nowMs - committedMs);
           const revivable = ageMs !== undefined
@@ -464,14 +470,6 @@ export function startWorkOrderScanner(options: StartWorkOrderScannerOptions): ()
           options.log?.("error", "work order blocked: a finished order did not fix the pull request, a person must look", {
             repo: item.repo, prNumber: item.prNumber, head: item.headSha,
             ...(item.ageMs !== undefined ? { ageDays: Math.floor(item.ageMs / 86_400_000) } : {}),
-          });
-        }
-        if (res.blocked.length > 0) {
-          options.log?.("info", "work order scan blocked pull requests", {
-            blocked: res.blocked.map((b) => ({
-              pr: `${b.repo}#${b.prNumber}`,
-              ...(b.ageMs !== undefined ? { ageDays: Math.floor(b.ageMs / 86_400_000) } : {}),
-            })),
           });
         }
         if (res.created.length > 0 || res.dropped.length > 0 || res.requeued.length > 0 || res.skippedLegacy > 0) {

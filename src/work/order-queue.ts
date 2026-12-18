@@ -495,6 +495,18 @@ export class WorkOrderQueue {
     return row.n;
   }
 
+  /** True while a revive order for this pull request head is still open or claimed. */
+  reviveActive(target: { repo: string; prNumber: number; prHead: string }): boolean {
+    const head = normalizeOptionalHead(target.prHead);
+    if (head === null || !REPO_RE.test(target.repo)) return false;
+    const row = this.db.query(
+      `SELECT 1 FROM work_orders
+       WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ? AND lower(pr_head) = ?
+         AND review_round >= ? AND state IN ('open', 'claimed') LIMIT 1`,
+    ).get(target.repo, target.prNumber, head, REVIVE_REVIEW_ROUND);
+    return row !== null && row !== undefined;
+  }
+
   list(filter: ListWorkOrdersFilter = {}): WorkOrder[] {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
