@@ -262,6 +262,27 @@ const NPM_SHIMS = ["codex.cmd", "codex.ps1"] as const;
 /** The vendor packages name one triple each; probe every triple directory that exists. */
 const VENDOR_TRIPLES = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] as const;
 
+/** Splits Windows `PATH` on `;` outside double quotes and removes wrapping quotes. */
+export function splitWindowsPath(pathEnv: string): string[] {
+  const dirs: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  for (const ch of pathEnv) {
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (ch === ";" && !inQuotes) {
+      if (current.length > 0) dirs.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.length > 0) dirs.push(current);
+  return dirs;
+}
+
 /**
  * Finds the codex binary.
  *

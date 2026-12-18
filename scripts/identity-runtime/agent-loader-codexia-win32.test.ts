@@ -236,11 +236,11 @@ describe("resolveCodexBinary", () => {
     );
   });
 
-  test("WHEN a quoted PATH entry contains a semicolon THEN it stays one directory", () => {
+  test("WHEN a quoted PATH entry contains a semicolon THEN it stays one directory (#1040)", () => {
     const found = isFileIn(new Set(["C:\\Tools;x\\bin\\codex.exe"]));
-    expect(resolveCodexBinary({}, 'C:\\other;"C:\\Tools;x\\bin";D:\\z', found, win32Path)).toBe(
-      "C:\\Tools;x\\bin\\codex.exe",
-    );
+    expect(
+      resolveCodexBinary({}, 'C:\\empty;"C:\\Tools;x\\bin";D:\\other', found, win32Path),
+    ).toBe("C:\\Tools;x\\bin\\codex.exe");
   });
 
   test("WHEN only a .cmd shim is on PATH THEN it is never spawned, because every argv would pass cmd.exe", () => {
