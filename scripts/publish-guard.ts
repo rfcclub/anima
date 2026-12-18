@@ -46,7 +46,7 @@ const WORK_INVALID = /^[a-z0-9-]+@anima\.invalid$/;
 /** Colony-local addresses are still rejected, with an actionable noreply setup and commit re-author remedy. */
 const COLONY_LOCAL = /^[A-Za-z0-9._%+-]+@anima\.local$/i;
 const COLONY_LOCAL_REMEDIES = {
-  identity: "; set a noreply identity per repository (git config user.email '<id>+<login>@users.noreply.github.com') and re-author unpushed commits (git commit --amend --reset-author or rebase before the first push)",
+  identity: "; set a noreply identity per repository (git config user.email '<id>+<login>@users.noreply.github.com') and re-author every unpushed commit before the first push (git rebase --root --exec 'git commit --amend --reset-author --no-edit', or use the branch's merge base instead of --root; a plain rebase keeps the author, and --amend --reset-author alone fixes only the tip)",
   message: " in commit message body; reword the commit message before pushing",
   tagger: " in tagger identity; re-create the tag with a GitHub noreply identity before pushing",
   "tag-message": " in tag message; re-create the tag with an updated message before pushing",
