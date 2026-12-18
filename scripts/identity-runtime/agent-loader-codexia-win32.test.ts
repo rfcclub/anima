@@ -236,6 +236,13 @@ describe("resolveCodexBinary", () => {
     );
   });
 
+  test("WHEN a quoted PATH entry contains a semicolon THEN it stays one directory (#1040)", () => {
+    const found = isFileIn(new Set(["C:\\Tools;x\\bin\\codex.exe"]));
+    expect(
+      resolveCodexBinary({}, 'C:\\empty;"C:\\Tools;x\\bin";D:\\other', found, win32Path),
+    ).toBe("C:\\Tools;x\\bin\\codex.exe");
+  });
+
   test("WHEN only a .cmd shim is on PATH THEN it is never spawned, because every argv would pass cmd.exe", () => {
     // The npm install on the Windows host puts codex.cmd on PATH and the real binary 8 levels
     // down. Spawning the shim would route the whole command line through cmd.exe, whose limit is

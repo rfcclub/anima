@@ -254,6 +254,27 @@ const VENDOR_TRIPLES = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] as 
  * exists to avoid. On the Windows host `codex` on PATH *is* such a shim, so the search also
  * looks for the vendored PE next to it before failing closed.
  */
+/** Splits Windows `PATH` on `;` outside double quotes and removes wrapping quotes. */
+export function splitWindowsPath(pathEnv: string): string[] {
+  const dirs: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  for (const ch of pathEnv) {
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (ch === ";" && !inQuotes) {
+      if (current.length > 0) dirs.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.length > 0) dirs.push(current);
+  return dirs;
+}
+
 export function resolveCodexBinary(
   env: Record<string, string | undefined>,
   pathEnv: string,
@@ -268,10 +289,7 @@ export function resolveCodexBinary(
     return override;
   }
 
-  const dirs = pathEnv
-    .split(";")
-    .map((entry) => entry.replace(/^"(.*)"$/, "$1"))
-    .filter((entry) => entry.length > 0);
+  const dirs = splitWindowsPath(pathEnv);
 
   for (const dir of dirs) {
     const candidate = pathApi.join(dir, "codex.exe");
