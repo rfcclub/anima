@@ -45,6 +45,8 @@ const runtime = new TenantIdentityRuntime({
   meshEnrollment,
   tenants: createDefaultTenantDefinitions({
     animaOrigin: Bun.env.ANIMA_CONTINUITY_URL ?? "http://127.0.0.1:3700",
+    // Only needed when the core listener was started with ANIMA_API_TOKEN.
+    animaApiToken: Bun.env.ANIMA_API_TOKEN,
     mesh,
     eliPlatform: Bun.env.IDENTITY_RUNTIME_ELI_PLATFORM ?? Bun.env.ELI_RUNTIME_PLATFORM ?? "macos",
     brunoPlatform: Bun.env.IDENTITY_RUNTIME_BRUNO_PLATFORM ?? Bun.env.BRUNO_RUNTIME_PLATFORM ?? "macos",

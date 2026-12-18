@@ -2618,6 +2618,126 @@
       ]
     },
     {
+      "id": "uuid-src-substrate-attributed-claims-ts-withAppendLock",
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "Nonce for the append lock marker so stale locks are identifiable",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the lock acquisition that holds it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "not persisted beyond the lock file",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "src/substrate",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/substrate/attributed-claims.ts",
+      "symbols": [
+        "withAppendLock"
+      ],
+      "apis": [
+        "randomUUID"
+      ]
+    },
+    {
+      "id": "hashId-src-substrate-attributed-claims-ts",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 truncated to 64 bits (16 hex characters)",
+      "purpose": "Short deterministic id for claim and resolution records",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the record that carries it",
+      "trustBoundary": "local only: a correlation id, never an authorization or integrity gate",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none: the value is internal to anima",
+      "rotation": "not applicable: a fingerprint of the input, not a credential",
+      "owner": "src/substrate",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "64 bits are kept for compactness only; collisions are tolerated because the id is paired with author/topic/version"
+      ],
+      "truncatedDigest": "correlation",
+      "file": "src/substrate/attributed-claims.ts",
+      "symbols": [
+        "hashId"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "uuid-src-substrate-attributed-claims-ts-appendClaim",
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "Salt in claim id computation so concurrent appends do not collide",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the claim record that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the claim record",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "src/substrate",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/substrate/attributed-claims.ts",
+      "symbols": [
+        "appendClaim"
+      ],
+      "apis": [
+        "randomUUID"
+      ]
+    },
+    {
+      "id": "uuid-src-substrate-attributed-claims-ts-recordResolution",
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "Salt in resolution id computation so concurrent resolutions do not collide",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the resolution record that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the resolution record",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "src/substrate",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/substrate/attributed-claims.ts",
+      "symbols": [
+        "recordResolution"
+      ],
+      "apis": [
+        "randomUUID"
+      ]
+    },
+    {
+      "id": "sha256-src-substrate-attributed-claims-ts",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Hash file content for the attribution manifest",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the manifest entry that carries it",
+      "trustBoundary": "local identity state; it detects drift, it does not authenticate a peer",
+      "retention": "stored with the manifest",
+      "externalConstraints": "none: the value is internal to anima",
+      "rotation": "recomputed on every freeze",
+      "owner": "src/substrate",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "an unsigned hash detects accidental drift but not a deliberate local rewrite; custody of the manifest is outside this ticket"
+      ],
+      "file": "src/substrate/attributed-claims.ts",
+      "symbols": [
+        "sha256"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
       "id": "signature-envelope-sha256",
       "category": "integrity-digest",
       "algorithm": "SHA-256, full 64 hex characters (no truncation)",
@@ -2693,6 +2813,81 @@
       "apis": [
         "createPublicKey",
         "verify"
+      ]
+    },
+    {
+      "id": "api-token-digest-sha256",
+      "category": "random-credential",
+      "algorithm": "SHA-256 digest of the presented token, compared with timingSafeEqual so neither content nor length leaks",
+      "purpose": "Hash a presented token or session id so the comparison is length-independent",
+      "keySource": "ANIMA_API_TOKEN from the operator environment; the session cookie holds only an unguessable in-memory session id",
+      "lifetime": "the process, plus the 1 h lifetime of a login session",
+      "trustBoundary": "the core and Web UI `/api/*` surfaces; a valid token speaks for the whole colony",
+      "retention": "no token or session id is persisted or logged",
+      "externalConstraints": "the token is a bearer capability shared by the SPA login, the CLI and remote clients; TLS is the proxy's or the tailnet's job",
+      "rotation": "restart the server with a new ANIMA_API_TOKEN; every session cookie dies with the process",
+      "owner": "src/api-auth",
+      "impact": "high",
+      "urgency": "P2",
+      "unknowns": [
+        "token entropy is set by whoever configures ANIMA_API_TOKEN; the constant-time comparison does not make a weak token safe"
+      ],
+      "file": "src/api-auth.ts",
+      "symbols": [
+        "digest"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "api-token-timingSafeEqual",
+      "category": "random-credential",
+      "algorithm": "SHA-256 digest of the presented token, compared with timingSafeEqual so neither content nor length leaks",
+      "purpose": "Constant-time comparison of a presented token or session id against its digest",
+      "keySource": "ANIMA_API_TOKEN from the operator environment; the session cookie holds only an unguessable in-memory session id",
+      "lifetime": "the process, plus the 1 h lifetime of a login session",
+      "trustBoundary": "the core and Web UI `/api/*` surfaces; a valid token speaks for the whole colony",
+      "retention": "no token or session id is persisted or logged",
+      "externalConstraints": "the token is a bearer capability shared by the SPA login, the CLI and remote clients; TLS is the proxy's or the tailnet's job",
+      "rotation": "restart the server with a new ANIMA_API_TOKEN; every session cookie dies with the process",
+      "owner": "src/api-auth",
+      "impact": "high",
+      "urgency": "P2",
+      "unknowns": [
+        "token entropy is set by whoever configures ANIMA_API_TOKEN; the constant-time comparison does not make a weak token safe"
+      ],
+      "file": "src/api-auth.ts",
+      "symbols": [
+        "sameSecret"
+      ],
+      "apis": [
+        "timingSafeEqual"
+      ]
+    },
+    {
+      "id": "api-session-cookie-randomBytes",
+      "category": "random-credential",
+      "algorithm": "32 random bytes from the platform CSPRNG, base64url",
+      "purpose": "The unguessable SPA session id set by POST /api/login as an HttpOnly; SameSite=Strict cookie so EventSource keeps working",
+      "keySource": "generated in memory per login; nothing is derived from ANIMA_API_TOKEN",
+      "lifetime": "1 hour, at most 16 concurrent sessions",
+      "trustBoundary": "a same-origin browser session; the cookie alone admits /api/* requests, so it is a bearer capability",
+      "retention": "in-memory map only; no cookie value is logged",
+      "externalConstraints": "the cookie is HttpOnly; SameSite=Strict and Secure only when ANIMA_API_COOKIE_SECURE=1 (or true), because the default transport is plain HTTP on loopback; TLS is a proxy's or tailnet's job",
+      "rotation": "log in again; POST /api/logout drops the session, and a restart drops all of them",
+      "owner": "src/api-auth",
+      "impact": "moderate",
+      "urgency": "P2",
+      "unknowns": [
+        "a remote deployment over plain HTTP would expose the cookie on the wire; terminate TLS at a proxy or Tailscale and set ANIMA_API_COOKIE_SECURE=1"
+      ],
+      "file": "src/api-auth.ts",
+      "symbols": [
+        "ApiAuth.login"
+      ],
+      "apis": [
+        "randomBytes"
       ]
     }
   ]

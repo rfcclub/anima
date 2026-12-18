@@ -39,8 +39,8 @@ import type { MeetingOptions } from "./meeting/types";
 import { MailChecker } from "./meeting/daemon";
 import { CartridgeRegistry } from "./cartridge/registry";
 import { buildHeadlessPromptParts, headlessCacheKey } from "./cartridge/headless-profile";
-import { githubActionsForSession } from "./tools/github-actions";
 import { readReviewTree, reviewTurnPolicy } from "./mesh-jobs/review-policy";
+import { applyGithubProfileEnv, GITHUB_PROFILE_ENV } from "./tools/github-actions";
 import { reviewRound, reviewThread, type ReviewRound } from "./mesh-jobs/review-thread";
 import { runCartridgeCli } from "./cartridge/cli";
 import { runSkillsCli } from "./skills/cli";
@@ -181,6 +181,37 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
         }
         return;
       }
+      if (rest[0] === "status") {
+        // One read for the orchestrator (rfcclub/anima#801): the slots, every blocked work with its raise status and
+        // the candidates the owner can approve from. It never starts or approves anything.
+        const { defaultPipelineConfigPath, loadPipelineConfig } = await import("./mesh-jobs/pipeline");
+        const { defaultMeshJobsConfigPath, loadMeshJobsConfig } = await import("./mesh-jobs/config");
+        const { spawnGh } = await import("./mesh-jobs/github");
+        const { formatLaneStatus, laneStatus } = await import("./mesh-jobs/lane-status");
+        const { gitInTree } = await import("./work/production");
+        const pipeline = loadPipelineConfig(defaultPipelineConfigPath());
+        const work = loadMeshJobsConfig(defaultMeshJobsConfigPath())?.work;
+        if (!pipeline || !work) throw new Error("work status refused: the pipeline and work loop must be configured");
+        const store = WorkStore.open();
+        try {
+          // The author pool and the tree reader are the same ones the dispatcher uses, so a candidate marked `lane` is
+          // one the dispatcher takes on its own, never a retry it would refuse (rfcclub/anima#801 review).
+          const status = await laneStatus({
+            store, work, readTree: gitInTree, maxStartRedispatch: pipeline.maxStartRedispatch,
+            repos: pipeline.repos, gh: spawnGh(),
+            issueLabel: pipeline.issueLabel, intentLabel: pipeline.intentLabel, parkedLabel: pipeline.parkedLabel,
+            // The dispatcher's own bounds, so this one caller does not read against the defaults (rfcclub/anima#801
+            // review): the same stall window it counts slots with, and the same start gates it applies.
+            ...(pipeline.laneLabel === undefined ? {} : { laneLabel: pipeline.laneLabel }),
+            reviseStallMs: work.reviseStallMs, notBefore: pipeline.notBefore,
+            ...(pipeline.dispatchMode === undefined ? {} : { dispatchMode: pipeline.dispatchMode }),
+          });
+          process.stdout.write(`${formatLaneStatus(status)}\n`);
+        } finally {
+          store.close();
+        }
+        return;
+      }
       const { parseRecoveryArgs, recoverWork } = await import("./work/recover");
       const input = parseRecoveryArgs(rest);
       const store = WorkStore.open();
@@ -241,8 +272,6 @@ async function talk(args: ParsedArgs): Promise<void> {
   if (headlessReview && (loopMode || typeof reviewRepo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(reviewRepo))) {
     throw new Error("headless review requires a repository in owner/name form and cannot use loop mode");
   }
-  // The GitHub action allowlist is part of the session profile and enforced by the tool, not by the prompt.
-  const profileActions = githubActionsForSession({ headlessReview, env: process.env });
   // A read-only checkout of the reviewed head (#725): the reviewer reads the code it reviews through it. The tree
   // comes from the job consumer and only ever grants reads; no path outside it becomes readable.
   const reviewTree = headlessReview ? readReviewTree(args.flags["review-tree"]) : undefined;
@@ -252,18 +281,18 @@ async function talk(args: ParsedArgs): Promise<void> {
   const agent = headlessReview
     ? await (async () => {
       const config = await loader.loadConfig(agentName);
-      const policy = {
-        ...reviewTurnPolicy(config.policy, reviewTree),
-        ...(profileActions ? { githubActions: profileActions } : {}),
-      };
+      const policy = reviewTurnPolicy(config.policy, reviewTree);
       const roomDir = join(process.env.ANIMA_ROOMS_DIR ?? join(process.env.HOME ?? "~", ".anima", "rooms"), agentName);
       return headlessAgent({ name: config.identity.name, label: config.identity.label }, { ...config, policy }, roomDir);
     })()
-    : await loader.load(agentName);
-  // An intent-review child (started for one issue) gets that profile's GitHub action allowlist as well.
-  if (!headlessReview && profileActions) {
-    agent.config.policy = { ...agent.config.policy, githubActions: profileActions };
-  }
+    : await (async () => {
+      // A job that names its session profile in the environment (#280) gets that profile's GitHub action allowlist,
+      // so an intent-review turn can approve or comment and nothing else. The child is where the tool runs.
+      const loaded = await loader.load(agentName);
+      const policy = applyGithubProfileEnv(loaded.config.policy, process.env[GITHUB_PROFILE_ENV]);
+      if (policy === loaded.config.policy) return loaded;
+      return { ...loaded, config: { ...loaded.config, policy } };
+    })();
   // A review turn's tools resolve repository-relative paths inside the checkout of the reviewed head (#725), so
   // `read src/x.ts` there reads the code under review instead of the agent's room. Ordinary talk keeps the room.
   const turnCwd = reviewTree ?? agent.roomDir;
@@ -405,10 +434,7 @@ async function talk(args: ParsedArgs): Promise<void> {
     const { full: system, staticPrefix, staticHash } = prompt();
     if (headlessReview) {
       try {
-        structuredLog("info", "headless profile", {
-          sessionId, profile: "work-review", promptStaticHash: staticHash,
-          githubActions: agent.config.policy.githubActions ?? [],
-        });
+        structuredLog("info", "headless profile", { sessionId, profile: "work-review", promptStaticHash: staticHash });
       } catch {
         // Observability must not change the review session's result.
       }

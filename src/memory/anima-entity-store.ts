@@ -16,6 +16,13 @@ const SCHEMA_VERSION = 1;
 
 export interface Neuron {
   id: string;
+  /**
+   * The scope the record was written under, resolved by the same rule as
+   * `AgentMemoryEntry.scope` (`scope || type || "fact"`), so a write guard
+   * cannot read `undefined` and silently never fire. Rows that predate the
+   * scope column report their legacy `type` here, exactly as they are read back.
+   */
+  scope: MemoryScope;
   type: string;
   content: string;
   metadata: Record<string, unknown>;
@@ -1008,6 +1015,9 @@ export class AnimaEntityStore implements AgentMemoryStore {
   private mapNeuron(row: Row): Neuron {
     return {
       id: row.id as string,
+      // Same resolution as `toAgentMemoryEntry`: the column, then the legacy
+      // `type`, then "fact". A guard reading this must never see `undefined`.
+      scope: (row.scope || row.type || "fact") as MemoryScope,
       type: row.type as string,
       content: row.content as string,
       metadata: JSON.parse((row.metadata as string) || "{}"),

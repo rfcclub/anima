@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { ToolPolicy } from "../config/types";
 import registry from "../../data/github-apps.json";
 import { canonicalize, isPathInside } from "./policy-enforcer";
+import { deniedGithubAction } from "./github-actions";
 import { reviewBudgets, type RefusalReason, type ReviewBudgets } from "./review-budget";
 import { parseReviewHead, REVIEW_HEAD_ENV } from "./review-head";
 
@@ -128,7 +129,7 @@ function signAppJwt(appId: number, pem: string, nowMs: number): string {
   return `${payload}.${b64url(signature)}`;
 }
 
-type AuditReason = RefusalReason | "duplicate" | "unverifiable" | "not-in-profile";
+type AuditReason = RefusalReason | "duplicate" | "unverifiable" | "action-not-allowed";
 
 /** A refusal or API error. `message` is safe to show to the agent; `reason` is written to the audit line. */
 class ToolError extends Error {
@@ -167,11 +168,6 @@ function duplicateWindow(override: number | undefined): number {
   const raw = process.env[DUPLICATE_WINDOW_ENV];
   const value = raw && /^\d+$/.test(raw) ? Number(raw) : NaN;
   return value >= 60_000 && value <= 86_400_000 ? value : DEFAULT_DUPLICATE_WINDOW_MS;
-}
-
-/** The refusal names the actions the profile does allow, so the model can correct itself instead of retrying. */
-function profileRefusal(allowed: readonly string[]): string {
-  return `Error: this session may only use anima_github with ${allowed.map((a) => `action=${a}`).join(" or ")}; every other action is refused.`;
 }
 
 const BUDGET_MESSAGES: Record<RefusalReason, (issue: number) => string> = {
@@ -216,13 +212,14 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
     const app = ctx.agentName ? APPS[ctx.agentName] : undefined;
     if (!app) throw new ToolError("Error: unknown agent identity");
     if (!ctx.policy?.allowedTools?.includes(TOOL)) throw new ToolError(`Error: ${TOOL} not in allowedTools for this agent`);
-    // The session profile's allowlist, enforced here rather than in the prompt: a review model runs on
-    // untrusted text, so anything the profile does not name fails closed before a token is minted.
-    const profileActions = ctx.policy?.githubActions;
-    if (profileActions && !profileActions.includes(action)) {
-      if (Number(args.issue) > 0) target = `issue#${Number(args.issue)}`;
-      else if (Number(args.pr) > 0) target = `pr#${Number(args.pr)}`;
-      throw new ToolError(profileRefusal(profileActions), "not-in-profile");
+    // The session profile's action allowlist (#280): a denied action fails closed here, in the tool, so a hostile
+    // diff or description cannot steer a review turn into a write the prompt merely discourages.
+    if (deniedGithubAction(ctx.policy, action)) {
+      const allowed = ctx.policy?.allowedGithubActions ?? [];
+      throw new ToolError(
+        `Error: action "${action}" is not allowed in this session (allowed: ${allowed.length > 0 ? allowed.join(", ") : "none"}).`,
+        "action-not-allowed",
+      );
     }
     if (!repo) throw new ToolError("Error: repo not allowed (rfcclub/<name> only)");
     if (args.force || args.force_with_lease) throw new ToolError("Error: force not allowed");

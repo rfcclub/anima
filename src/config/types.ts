@@ -68,9 +68,10 @@ export interface ToolPolicy {
   allowedRoots: string[];
   readOnlyRoots?: string[];
   allowedTools?: string[];
+  /** The `anima_github` actions this session may call (#280). Absent: no session allowlist applies, which is a
+   *  host-side path (publisher, review poster) whose actions the host chooses and no model does. */
+  allowedGithubActions?: string[];
   deniedPatterns?: string[];
-  /** A headless session profile's GitHub action allowlist; absent means the profile restricts nothing extra. */
-  githubActions?: string[];
   /** Rollout flag for path/pattern enforcement. Default `warn` (#751): log violations, change nothing. */
   enforce?: PolicyEnforceMode;
 }

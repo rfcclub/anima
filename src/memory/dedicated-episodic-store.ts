@@ -658,6 +658,7 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
   /** One memory in the shape the memory tools expect, or null when absent. */
   getNeuron(id: string): {
     id: string;
+    scope: MemoryScope;
     type: string;
     content: string;
     metadata: Record<string, unknown>;
@@ -671,6 +672,7 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     const entry = this.rowToEntry(row);
     return {
       id: entry.id,
+      scope: entry.scope,
       type: row.memory_type,
       content: entry.content,
       metadata: entry.metadata ?? {},
