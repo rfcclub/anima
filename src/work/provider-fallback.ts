@@ -26,8 +26,9 @@ function redactEndpoints(text: string): string {
     .replace(/\[[0-9a-f:.]*:[0-9a-f:.]*\](?::\d{1,5})?/gi, "<host>")
     .replace(/(?<![\w:.])[0-9a-f:]*:(?:(?:\d{1,3}\.){3}\d{1,3}(?![\w.])|[0-9a-f:]*(?![\w:]))/gi, (m) => (m.includes("::") || m.split(":").length === 8 ? "<host>" : m))
     .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?!\w|\.\w)/g, "<host>")
-    .replace(/\b(ENOTFOUND|EAI_AGAIN|fetch failed:|getaddrinfo\s+\w+|host(?:name)?\s*[=:])\s*[^\s,;)"']+/gi, "$1 <host>")
-    .replace(/\b(?:(?:[a-z0-9-]+\.)+[a-z0-9-]+|[a-z][a-z0-9-]*(?=:\d{2,5}\b)):\d{1,5}\b/gi, "<host>");
+    .replace(/\bgetaddrinfo\s+(?:E[A-Z_]+\s+)?[^\s,;)"']+/g, (m) => m.replace(/[^\s,;)"']+$/, "<host>"))
+    .replace(/\b(ENOTFOUND|EAI_AGAIN|fetch failed:|host(?:name)?\s*[=:])\s*[^\s,;)"']+/gi, "$1 <host>")
+    .replace(/\b(?:(?:[a-z0-9-]+\.)+[a-z0-9-]+|localhost|[a-z][a-z0-9-]*(?=:\d{2,5}\b)):\d{1,5}\b/gi, "<host>");
 }
 
 export interface FallbackTarget {

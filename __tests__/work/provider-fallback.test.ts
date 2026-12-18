@@ -231,6 +231,9 @@ describe("providerErrorText", () => {
       expect(text).not.toMatch(/192\.0\.2|internal\.example:8|2001:db8|::1|8080|127\.0\.0|:8443|:6379/);
     }
     expect(providerErrorText(new Error("connect ECONNREFUSED 192.0.2.10:8080"))).toContain("ECONNREFUSED");
+    expect(providerErrorText(new Error("::ffff:192.0.2.128"))).toBe("<host>");
+    expect(providerErrorText(new Error("getaddrinfo gateway.internal.example"))).toBe("getaddrinfo <host>");
+    expect(providerErrorText(new Error("connect ECONNREFUSED localhost:8"))).toBe("connect ECONNREFUSED <host>");
     expect(providerErrorText(new Error("429 too many requests"))).toBe("429 too many requests");
     expect(providerErrorText(new Error("server error at 12:30:45"))).toBe("server error at 12:30:45");
     expect(providerErrorText(new Error("fetch failed: api.example.com"))).toBe("fetch failed: <host>");
