@@ -94,6 +94,21 @@ describe("order-production & cutover config (#917)", () => {
     baseCfg.work.orderMode = "bogus" as unknown as "active";
     writeFileSync(cfgPath, JSON.stringify(baseCfg), "utf-8");
     expect(() => loadMeshJobsConfig(cfgPath)).toThrow(/orderMode/);
+
+    baseCfg.work.orderMode = "active";
+    (baseCfg.work as Record<string, unknown>).reviewOrderMode = "active";
+    writeFileSync(cfgPath, JSON.stringify(baseCfg), "utf-8");
+    const parsedReviewActive = loadMeshJobsConfig(cfgPath);
+    expect(parsedReviewActive?.work?.reviewOrderMode).toBe("active");
+
+    (baseCfg.work as Record<string, unknown>).reviewOrderMode = "shadow";
+    writeFileSync(cfgPath, JSON.stringify(baseCfg), "utf-8");
+    const parsedReviewShadow = loadMeshJobsConfig(cfgPath);
+    expect(parsedReviewShadow?.work?.reviewOrderMode).toBe("shadow");
+
+    (baseCfg.work as Record<string, unknown>).reviewOrderMode = "invalid";
+    writeFileSync(cfgPath, JSON.stringify(baseCfg), "utf-8");
+    expect(() => loadMeshJobsConfig(cfgPath)).toThrow(/reviewOrderMode/);
   });
 
   hostTest("createOrderGitCheckpointCommit commits dirty changes cleanly and reports clean trees", async () => {
@@ -376,6 +391,14 @@ describe("order-production & cutover config (#917)", () => {
     } finally {
       store.close();
     }
+  });
+
+  test("splitOrderLaneConcurrency keeps total concurrent sessions within budget across lanes and caps review slots by pool size (#935)", async () => {
+    const { splitOrderLaneConcurrency } = await import("../../src/work/production");
+    expect(splitOrderLaneConcurrency(4, false, 3)).toEqual({ work: 4, review: 3 });
+    expect(splitOrderLaneConcurrency(4, false, 6)).toEqual({ work: 4, review: 4 });
+    expect(splitOrderLaneConcurrency(4, true, 5)).toEqual({ work: 2, review: 2 });
+    expect(splitOrderLaneConcurrency(4, true, 1)).toEqual({ work: 3, review: 1 });
   });
 });
 

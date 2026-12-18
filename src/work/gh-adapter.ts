@@ -356,11 +356,12 @@ export function ghOrderScannerGitHub(
       checkRepo(repo);
       const raw = await run([
         "pr", "list", "--repo", repo, "--state", "open",
-        "--json", "number,headRefOid,headRefName,author,isDraft,labels,closingIssuesReferences", "--limit", String(GH_LIST_LIMIT),
+        "--json", "number,headRefOid,headRefName,author,isDraft,createdAt,labels,assignees,closingIssuesReferences", "--limit", String(GH_LIST_LIMIT),
       ]);
       const prs = JSON.parse(raw) as Array<{
         number: number; headRefOid?: string; headRefName?: string; author?: { login?: string }; isDraft?: boolean;
-        labels?: Array<{ name?: string }>; closingIssuesReferences?: Array<{ number?: number }>;
+        createdAt?: string; labels?: Array<{ name?: string }>; assignees?: Array<{ login?: string }>;
+        closingIssuesReferences?: Array<{ number?: number }>;
       }>;
       if (!Array.isArray(prs)) throw new Error(`unexpected PR list response for ${repo}`);
       if (prs.length >= GH_LIST_LIMIT) {
@@ -373,6 +374,10 @@ export function ghOrderScannerGitHub(
           number: p.number,
           headSha: String(p.headRefOid),
           ...(typeof p.headRefName === "string" && p.headRefName.trim() ? { headRefName: p.headRefName.trim() } : {}),
+          ...(typeof p.createdAt === "string" && p.createdAt.trim() ? { createdAt: p.createdAt.trim() } : {}),
+          ...(Array.isArray(p.assignees)
+            ? { assignees: p.assignees.map((a) => restLogin(String(a?.login ?? ""))).filter(Boolean) }
+            : {}),
           closingIssues: collectIssueNumbersFromPr(p),
           authorLogin: restLogin(String(p.author?.login ?? "")),
           state: "open" as const,

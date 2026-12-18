@@ -25,6 +25,33 @@ import { HANDOFF_MAX_CHARS } from "./work-order";
 /** Default worker polling cadence (30 seconds) when `work.orderMode === "active"`. */
 export const ORDER_WORKER_TICK_MS = 30_000;
 
+/** The model plan allows four sessions at once (owner, 2026-12-13); the order worker used to run exactly one. */
+export const DEFAULT_ORDER_CONCURRENCY = 4;
+
+export function orderConcurrencyFromEnv(env: Record<string, string | undefined> = process.env): number {
+  const n = Number(env.ANIMA_WORK_ORDER_CONCURRENCY);
+  return Number.isSafeInteger(n) && n >= 1 ? n : DEFAULT_ORDER_CONCURRENCY;
+}
+
+/**
+ * Splits total session concurrency between work and review lanes so running both lanes concurrently
+ * stays within the global session plan (`ANIMA_WORK_ORDER_CONCURRENCY`) and caps review slots by reviewer pool size (#935).
+ */
+export function splitOrderLaneConcurrency(
+  total: number,
+  bothActive: boolean,
+  reviewPoolSize?: number,
+): { work: number; review: number } {
+  const safeTotal = Math.max(1, Math.floor(total));
+  const poolCap = reviewPoolSize === undefined ? safeTotal : Math.max(1, Math.floor(reviewPoolSize));
+  if (!bothActive) {
+    return { work: safeTotal, review: Math.min(safeTotal, poolCap) };
+  }
+  const review = Math.min(poolCap, Math.max(1, Math.floor(safeTotal / 2)));
+  const work = Math.max(1, safeTotal - review);
+  return { work, review };
+}
+
 export type OrderGitRunner = (
   cwd: string,
   home: string,
