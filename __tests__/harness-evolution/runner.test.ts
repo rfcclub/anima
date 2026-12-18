@@ -384,6 +384,36 @@ describe("offline runner", () => {
     }
   });
 
+  test("a candidate whose module throws at import time exits 2 (inconclusive), never an uncaught throw", async () => {
+    // Regression test for rfcclub/anima#962: a digest-valid module inside the trusted registry passes every
+    // pre-import gate, then throws when `import()` runs its top-level code. `runHarnessEvaluation` must catch that
+    // rejection and report exit code 2 instead of letting an uncaught exception escape the runner.
+    const modulePath = "harness-candidates/import-throw/mod.ts";
+    const source = `throw new Error("boom at candidate import");\nexport const createHooks = () => ({});\n`;
+    const repo = gitRepo({
+      "harness-candidates/import-throw/manifest.json": JSON.stringify({
+        ...checkedInManifest(),
+        candidateId: "import-throw",
+        module: { path: modulePath, digest: moduleDigest(source) },
+        allowedChangeScope: ["harness-candidates/import-throw/"],
+      }),
+      [modulePath]: source,
+    });
+    try {
+      const result = await runHarnessEvaluation({
+        candidateDir: join(repo, "harness-candidates", "import-throw"),
+        repoRoot: repo,
+      });
+      expect(result.code).toBe(2);
+      expect(result.bundle).toBeNull();
+      expect(result.message).toContain("inconclusive");
+      expect(result.message).toContain(modulePath);
+      expect(result.message).toContain("boom at candidate import");
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   test("a manifest whose module digest does not match the module on disk is refused", () => {
     const manifest: HarnessCandidateManifest = parseCandidateManifest(checkedInManifest());
     const bundle = evaluateCandidate({
