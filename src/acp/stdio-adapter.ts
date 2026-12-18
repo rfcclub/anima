@@ -124,12 +124,12 @@ function protectedSegment(path: string): string | undefined {
 }
 
 /**
- * Absolute paths never reach the client. A room turn can mention its own room
+ * Absolute paths (at a path-start boundary, so URLs, `a/b` and `and/or` are left alone) never reach the client. A room turn can mention its own room
  * directory or a substrate file in text or a tool title; those runs are
  * replaced with `<path>` rather than forwarded.
  */
 function redactPaths(text: string): string {
-  return text.replace(/(?:[A-Za-z]:)?(?:[\\/][^\s"'`)\]}>,;]*)+/g, "<path>");
+  return text.replace(/(?<![\w:/\\.-])(?:[A-Za-z]:)?(?:[\\/][^\s"'`)\]}>,;]*)+/g, "<path>");
 }
 
 /**
@@ -145,7 +145,7 @@ const PERMISSION_OPTION_KINDS = new Set(["allow_once", "allow_always", "reject_o
  * union is host text, not a protocol value, and would otherwise reach the client
  * verbatim (a `kind` naming a path is exactly such a string). A non-member is
  * dropped for `tool_call`, and a non-member stop reason settles the turn as
- * `end_turn` rather than being forwarded.
+ * `refusal` rather than being forwarded.
  */
 const TOOL_KINDS = new Set([
   "read",
@@ -170,15 +170,14 @@ function unionMember(allowed: ReadonlySet<string>, value: unknown): string | und
 }
 
 /**
- * A host stop reason projected to ACP's own union; anything else is `end_turn`.
+ * A host stop reason projected to ACP's own union; anything else is `refusal`.
  *
  * This is the leak guard: a host string in the stop-reason position must not
- * reach the client. It is deliberately not a failure signal. A host's own
- * failure vocabulary has to be mapped to an ACP reason before it gets here,
- * because a non-member is indistinguishable from leaked host text.
+ * reach the client. It fails closed: an unmapped host reason is never reported
+ * to the client as a clean `end_turn`.
  */
 function stopReason(value: unknown): AcpStopReason {
-  return ACP_STOP_REASONS.find((reason) => reason === value) ?? "end_turn";
+  return ACP_STOP_REASONS.find((reason) => reason === value) ?? "refusal";
 }
 
 /** Prompt content blocks to plain text. Only `text` blocks are used; others are ignored. */

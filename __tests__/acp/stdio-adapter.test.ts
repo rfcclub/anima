@@ -353,9 +353,9 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
     await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: choice } } }));
     await idle();
     expect(answers).toEqual(["reject"]);
-    // A stop reason outside ACP's union settles as the benign `end_turn`, never
-    // as the host's text.
-    expect(out.find((line) => line.id === 91)).toEqual({ jsonrpc: "2.0", id: 91, result: { stopReason: "end_turn" } });
+    // A stop reason outside ACP's union fails closed as `refusal`, never as
+    // `end_turn` and never as the host's text.
+    expect(out.find((line) => line.id === 91)).toEqual({ jsonrpc: "2.0", id: 91, result: { stopReason: "refusal" } });
   });
 
   test("a throwing host.cancel does not break the read loop", async () => {
@@ -458,6 +458,33 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
     expect(turnReply.error?.code).toBe(-32603);
     expect(turnReply.error?.message).toBe("the turn failed");
     expect(JSON.stringify(out)).not.toContain("turn runner failed");
+  });
+
+  test("an unmapped host stop reason settles as refusal", async () => {
+    const { send, out } = harness(
+      host({
+        prompt: async () => ({ stopReason: "provider_error" }) as never,
+      }),
+    );
+    await send({ jsonrpc: "2.0", id: 70, method: "session/new", params: {} });
+    await send({ jsonrpc: "2.0", id: 71, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
+    expect(out.find((line) => line.id === 71)).toEqual({ jsonrpc: "2.0", id: 71, result: { stopReason: "refusal" } });
+  });
+
+  test("path redaction leaves URLs, ratios and and/or alone", async () => {
+    const text = "use TCP/IP and/or 50/50, see http://x.com/a and src/foo.ts but not /home/user/x";
+    const { send, out } = harness(
+      host({
+        prompt: async (request) => {
+          request.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+          return { stopReason: "end_turn" };
+        },
+      }),
+    );
+    await send({ jsonrpc: "2.0", id: 72, method: "session/new", params: {} });
+    await send({ jsonrpc: "2.0", id: 73, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
+    const update = out.find((line) => line.method === "session/update") as { params: { update: { content: { text: string } } } };
+    expect(update.params.update.content.text).toBe("use TCP/IP and/or 50/50, see http://x.com/a and src/foo.ts but not <path>");
   });
 });
 
