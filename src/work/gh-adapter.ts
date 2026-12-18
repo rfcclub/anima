@@ -382,6 +382,7 @@ export function ghOrderScannerGitHub(
     },
 
     readPrFeedback,
+    readPrReviews: workGh.reviews,
 
     async isIssueOpenAndApproved(repo: string, number: number): Promise<{ open: boolean; approved: boolean }> {
       checkRepo(repo);
