@@ -27,6 +27,7 @@ describe("pipelineDispatchers", () => {
     expect(issueDispatchOptions(base)).toEqual({ issueDispatch: true, prReviewDispatch: true, reviseStallMs: 120_000 });
     expect(issueDispatchOptions({ ...base, orderMode: "active" } as never)).toEqual({ issueDispatch: false, prReviewDispatch: true, reviseStallMs: 120_000 });
     expect(issueDispatchOptions({ ...base, orderMode: "active", reviewOrderMode: "active" } as never)).toEqual({ issueDispatch: false, prReviewDispatch: false, reviseStallMs: 120_000 });
+    expect(issueDispatchOptions({ ...base, reviewOrderMode: "active" } as never)).toEqual({ issueDispatch: true, prReviewDispatch: false, reviseStallMs: 120_000 });
     expect(issueDispatchOptions({ ...base, reviewOrderMode: "shadow" } as never)).toEqual({ issueDispatch: true, prReviewDispatch: true, reviseStallMs: 120_000 });
   });
 });

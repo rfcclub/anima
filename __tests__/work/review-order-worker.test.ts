@@ -288,4 +288,46 @@ describe("createReviewOrderWorkerTick (#935 slice 4)", () => {
     expect(postCalls).toBe(0);
     expect(queue.get(rev.orderId)?.state).toBe("dropped");
   });
+
+  test("refuses self-review cleanly in worker even if order lacks excludedAgents (#935)", async () => {
+    const rev = queue.enqueue({
+      kind: "review",
+      repo: "org/repo",
+      prNumber: 46,
+      prHead: HEAD1,
+      assignee: "carin",
+    }).order;
+
+    let turnRan = false;
+    const stop = await createReviewOrderWorkerTick({
+      config: makeConfig(repoDir),
+      queue,
+      workRootBase: join(dir, "work-root"),
+      intervalMs: 60_000,
+      runOnStart: true,
+      log: () => {},
+      github: {
+        pullRequest: async () => ({ headSha: HEAD1, baseRef: "master", state: "open", merged: false, title: "Self PR", body: "", author: "carin-bot" }),
+        diff: async () => "diff",
+        issue: async () => ({ title: "", body: "", labels: [] }),
+        reviews: async () => [],
+      },
+      listOpenPrs: async () => [{ repo: "org/repo", number: 46, headSha: HEAD1, authorLogin: "carin-bot", state: "open", merged: false }],
+      readPrFeedback: async () => ({ headSha: HEAD1, state: "open", merged: false, authorLogin: "carin-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 }),
+      readPrReviews: async () => [],
+      postReview: async () => {},
+      runTurn: async () => {
+        turnRan = true;
+        return { finalText: "Reviewer: carin\nAPPROVE" };
+      },
+    });
+
+    for (let i = 0; i < 80 && queue.get(rev.orderId)?.state !== "dropped"; i++) {
+      await Bun.sleep(15);
+    }
+    await stop();
+
+    expect(turnRan).toBe(false);
+    expect(queue.get(rev.orderId)?.state).toBe("dropped");
+  });
 });

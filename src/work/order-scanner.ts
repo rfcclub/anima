@@ -637,6 +637,12 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           dropped.push(res.order);
           droppedIds.add(order.orderId);
         }
+      } else if (order.state === "open") {
+        const res = deps.queue.drop(order.orderId, "dropped: repository excluded from reviewRepos");
+        if (res.ok) {
+          dropped.push(res.order);
+          droppedIds.add(order.orderId);
+        }
       }
     }
   }

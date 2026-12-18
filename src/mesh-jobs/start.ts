@@ -303,7 +303,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
           const { ghOrderScannerGitHub } = await import("../work/gh-adapter");
           const { computeStaleClaimTimeoutMs, startWorkOrderScanner } = await import("../work/order-scanner");
           const { startWorkOrderBackops } = await import("../work/order-workspace");
-          const { createProductionOrderWorker, createProductionReviewOrderWorker } = await import("../work/production");
+          const { createProductionOrderWorker, createProductionReviewOrderWorker, orderConcurrencyFromEnv, splitOrderLaneConcurrency } = await import("../work/production");
           const { laneAgents } = await import("../work/lane-agents");
           const { DEFAULT_CAPS } = await import("../work/config");
           const orderQueue = WorkOrderQueue.open();
@@ -343,8 +343,14 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
             runOnStart: false,
             log,
           });
+          const reviewPoolCount = work.reviewers.filter((r) => r.pool !== false).length;
+          const laneConcurrency = splitOrderLaneConcurrency(
+            orderConcurrencyFromEnv(),
+            work.orderMode === "active" && work.reviewOrderMode === "active",
+            reviewPoolCount,
+          );
           const stopWorker = work.orderMode === "active"
-            ? await createProductionOrderWorker({ config: work, queue: orderQueue, workRootBase, log })
+            ? await createProductionOrderWorker({ config: work, queue: orderQueue, workRootBase, concurrency: laneConcurrency.work, log })
             : null;
           const stopReviewWorker = work.reviewOrderMode === "active"
             ? await createProductionReviewOrderWorker({
@@ -353,6 +359,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
                 queue: orderQueue,
                 workRootBase,
                 roomsDir,
+                concurrency: laneConcurrency.review,
                 turnTimeoutMs: config.turnTimeoutMs,
                 log,
                 runTurn: cliTurnRunner(undefined, log),

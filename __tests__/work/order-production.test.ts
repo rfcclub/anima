@@ -392,4 +392,12 @@ describe("order-production & cutover config (#917)", () => {
       store.close();
     }
   });
+
+  test("splitOrderLaneConcurrency keeps total concurrent sessions within budget across lanes and caps review slots by pool size (#935)", async () => {
+    const { splitOrderLaneConcurrency } = await import("../../src/work/production");
+    expect(splitOrderLaneConcurrency(4, false, 3)).toEqual({ work: 4, review: 3 });
+    expect(splitOrderLaneConcurrency(4, false, 6)).toEqual({ work: 4, review: 4 });
+    expect(splitOrderLaneConcurrency(4, true, 5)).toEqual({ work: 2, review: 2 });
+    expect(splitOrderLaneConcurrency(4, true, 1)).toEqual({ work: 3, review: 1 });
+  });
 });

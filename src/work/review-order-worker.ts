@@ -22,7 +22,9 @@ const DEFAULT_REVIEW_TURN_TIMEOUT_MS = 30 * 60_000;
 const FULL_SHA = /^[0-9a-f]{40}$/i;
 
 function sameHead(a: string, b: string): boolean {
-  return b.length >= 7 && a.toLowerCase().startsWith(b.toLowerCase());
+  const al = a.toLowerCase();
+  const bl = b.toLowerCase();
+  return al.length >= 7 && bl.length >= 7 && (al.startsWith(bl) || bl.startsWith(al));
 }
 
 function errorText(error: unknown): string {
@@ -147,7 +149,7 @@ export async function createReviewOrderWorkerTick(
     baseBranch: config.base,
     ...(input.intervalMs !== undefined ? { intervalMs: input.intervalMs } : {}),
     ...(input.runOnStart !== undefined ? { runOnStart: input.runOnStart } : {}),
-    concurrency: input.concurrency ?? orderConcurrencyFromEnv(),
+    concurrency: input.concurrency ?? Math.max(1, Math.min(Math.max(1, reviewAgents.length), orderConcurrencyFromEnv())),
     verifyDone: createOrderDoneVerifier({
       listOpenPrs,
       readPrFeedback,
@@ -162,6 +164,11 @@ export async function createReviewOrderWorkerTick(
       if (!agentName || order.prNumber === null || !FULL_SHA.test(targetHead)) {
         return { status: "error", reason: "review order missing reviewer, PR number, or full head SHA" };
       }
+      const actorLower = actors[agentName]?.trim().toLowerCase() ?? "";
+      const isSelfAuthor = (login: string): boolean => {
+        const lower = login.trim().toLowerCase();
+        return lower.length > 0 && (lower === actorLower || lower === agentName.toLowerCase());
+      };
       const prNumber = order.prNumber;
       const startedAt = Date.now();
       const pr = await github.pullRequest(order.repo, prNumber);
@@ -170,6 +177,9 @@ export async function createReviewOrderWorkerTick(
       }
       if (!sameHead(pr.headSha, targetHead)) {
         return { status: "limit", reason: `stale-head: PR moved to ${pr.headSha}` };
+      }
+      if (isSelfAuthor(pr.author)) {
+        return { status: "limit", reason: `reviewer ${agentName} cannot review own pull request` };
       }
 
       let tree: ReviewTree | null = null;
@@ -196,6 +206,9 @@ export async function createReviewOrderWorkerTick(
         const atDiff = await github.pullRequest(order.repo, prNumber);
         if (atDiff.state !== "open" || atDiff.merged || !sameHead(atDiff.headSha, targetHead)) {
           return { status: "limit", reason: "stale-head after reading diff" };
+        }
+        if (isSelfAuthor(atDiff.author)) {
+          return { status: "limit", reason: `reviewer ${agentName} cannot review own pull request` };
         }
         let impact: string | null = null;
         if (tree && reviewImpact) {

@@ -44,9 +44,10 @@ import {
   createOrderGitCheckpointCommit,
   DEFAULT_ORDER_CONCURRENCY,
   orderConcurrencyFromEnv,
+  splitOrderLaneConcurrency,
   startWorkOrderWorkerTick,
 } from "./order-production";
-export { DEFAULT_ORDER_CONCURRENCY, orderConcurrencyFromEnv };
+export { DEFAULT_ORDER_CONCURRENCY, orderConcurrencyFromEnv, splitOrderLaneConcurrency };
 import type { WorkOrderQueue } from "./order-queue";
 import { formatUnresolvedThreads } from "./order-threads";
 import type { OrderSessionOutcome } from "./order-runner";

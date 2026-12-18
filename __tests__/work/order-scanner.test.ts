@@ -930,4 +930,33 @@ describe("scanWorkOrders (#917)", () => {
     expect(afterUnassign.dropped.some((o) => o.prNumber === 705)).toBe(true);
     expect(queue.list({ kind: "review", state: "open" })).toHaveLength(0);
   });
+
+  test("retires closed and out-of-scope review orders for repos excluded from a narrower reviewRepos subset (#935)", async () => {
+    const staleClosed = queue.enqueue({ kind: "review", repo: "org/b", prNumber: 801, prHead: HEAD1 }).order;
+    const staleOpen = queue.enqueue({ kind: "review", repo: "org/b", prNumber: 802, prHead: HEAD2 }).order;
+    const staleClaimed = queue.enqueue({ kind: "review", repo: "org/b", prNumber: 803, prHead: HEAD1 }).order;
+    expect(queue.claim(staleClaimed.orderId, "carin", "review").ok).toBe(true);
+
+    // On org/b, #801 is closed, #802 is still open, and #803 was closed too while claimed.
+    gh.prs.set("org/anima", []);
+    gh.prs.set("org/b", [
+      { repo: "org/b", number: 802, headSha: HEAD2, authorLogin: "finn-bot", state: "open", merged: false },
+    ]);
+    gh.feedback.set("org/b#802", { headSha: HEAD2, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+
+    const res = await scanWorkOrders({
+      queue,
+      github: gh,
+      repos: ["org/anima", "org/b"],
+      reviewRepos: ["org/anima"],
+      knownAgents: new Set(["finn"]),
+      actorToAgent: { "finn-bot": "finn" },
+      reviewers: [{ agent: "carin", login: "carin-bot" }],
+    });
+
+    expect(res.dropped.some((o) => o.orderId === staleClosed.orderId)).toBe(true);
+    expect(res.dropped.some((o) => o.orderId === staleOpen.orderId)).toBe(true);
+    expect(res.dropped.some((o) => o.orderId === staleClaimed.orderId)).toBe(true);
+    expect(queue.list({ kind: "review", repo: "org/b", state: ["open", "claimed"] })).toHaveLength(0);
+  });
 });
