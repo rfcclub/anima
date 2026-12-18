@@ -14,7 +14,8 @@
  */
 
 import { rmSync } from "node:fs";
-import { DEFAULT_MAX_HANDOFF_DEPTH, type WorkOrder, type WorkOrderLane, type WorkOrderQueue } from "./order-queue";
+import { isKiroRepoAllowed } from "./lane-providers";
+import { DEFAULT_MAX_HANDOFF_DEPTH, type WorkOrder, type WorkOrderCredits, type WorkOrderLane, type WorkOrderQueue } from "./order-queue";
 import {
   cleanupFinishedOrderWorktrees,
   orderWorktreeRoot,
@@ -36,12 +37,14 @@ export interface OrderExecutionContext {
   head?: string;
   /** GitHub reported that the pull request conflicts with its base. */
   conflicting?: boolean;
+  /** Check names currently failing on the pull request head. */
+  failingChecks?: string[];
 }
 
 export type OrderSessionOutcome =
-  | { status: "done"; prNumber?: number; prHead?: string }
-  | { status: "limit"; agentNote?: string; reason?: string }
-  | { status: "error"; reason: string };
+  | { status: "done"; prNumber?: number; prHead?: string; credits?: WorkOrderCredits; cancelled?: boolean }
+  | { status: "limit"; agentNote?: string; reason?: string; credits?: WorkOrderCredits; cancelled?: boolean }
+  | { status: "error"; reason: string; credits?: WorkOrderCredits; cancelled?: boolean };
 
 export interface OrderCheckpointResult {
   committed: boolean;
@@ -69,11 +72,16 @@ export interface RunNextWorkOrderDeps {
   baseBranch?: string;
   sharedNodeModulesDir?: string;
   maxHandoffDepth?: number;
+  /** Optional repository allow-list filter for pulling and executing orders (gateway slots). */
+  allowedRepos?: readonly string[];
+  /** Optional external cancellation signal forwarded to the running session. */
+  signal?: AbortSignal;
   resolveContext?: (order: WorkOrder) => Promise<OrderExecutionContext> | OrderExecutionContext;
   runSession: (input: {
     order: WorkOrder;
     workspace: OrderWorkspace;
     context: OrderExecutionContext;
+    signal: AbortSignal;
   }) => Promise<OrderSessionOutcome>;
   verifyDone?: (input: {
     order: WorkOrder;
@@ -108,6 +116,9 @@ export function resolveOrderBranch(
     const root = queue?.rootOrder(order.orderId) ?? order;
     const cleanAgent = (root.assignee ?? order.assignee ?? "work").toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
     return `${cleanAgent}/${root.issue ?? order.issue}-${root.orderId}`;
+  }
+  if (order.kind === "review") {
+    return `review/${order.prNumber ?? "pr"}-${order.orderId}`;
   }
   throw new Error(`${order.kind} order ${order.orderId} requires an explicit PR branch in execution context`);
 }
@@ -161,8 +172,22 @@ function runOrderCleanup(
  * Unfinished attempts never resume in place: they become fresh child orders carrying a handoff note.
  */
 export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextWorkOrderResult> {
-  const order = deps.queue.pullAndClaim(deps.agent, deps.lane ?? "work", deps.claimSource);
+  const order = deps.queue.pullAndClaim(
+    deps.agent,
+    deps.lane ?? "work",
+    deps.claimSource,
+    deps.allowedRepos !== undefined ? { repos: deps.allowedRepos } : undefined,
+  );
   if (!order) return { status: "empty" };
+
+  const cancelController = new AbortController();
+  const onExternalAbort = (): void => {
+    cancelController.abort();
+  };
+  if (deps.signal) {
+    if (deps.signal.aborted) cancelController.abort();
+    else deps.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
 
   const takenOver = (): boolean =>
     deps.claimSource !== undefined && deps.queue.claimSource(order.orderId) !== deps.claimSource;
@@ -172,6 +197,11 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
   };
   const renew = (): void => {
     try {
+      const cur = deps.queue.get(order.orderId);
+      if (!cur || cur.state !== "claimed") {
+        cancelController.abort();
+        return;
+      }
       deps.queue.renewClaim(order.orderId, deps.agent, deps.claimSource);
     } catch {
       // Best-effort heartbeat; runner still settles cleanly if queue closed.
@@ -182,6 +212,7 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
   const heartbeatTimer = heartbeatMs > 0 ? setInterval(renew, heartbeatMs) : null;
   const stopHeartbeat = (): void => {
     if (heartbeatTimer) clearInterval(heartbeatTimer);
+    if (deps.signal) deps.signal.removeEventListener("abort", onExternalAbort);
   };
 
   let workspace: OrderWorkspace | null = null;
@@ -229,11 +260,54 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
   }
 
   try {
+    if (deps.allowedRepos !== undefined && !isKiroRepoAllowed(order.repo, deps.allowedRepos)) {
+      if (takenOver()) return superseded();
+      const reason = "repository is not in gateway allow-list";
+      const dropped = deps.queue.drop(order.orderId, `dropped: ${reason}`);
+      const cleanup =
+        deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
+      deps.log?.("error", "work order blocked by repository allow-list", { orderId: order.orderId, repo: order.repo });
+      return {
+        status: "dropped",
+        order: dropped.ok ? (dropped.order ?? order) : order,
+        reason,
+        ...(cleanup ? { cleanup } : {}),
+      };
+    }
+
     let outcome: OrderSessionOutcome;
     try {
-      outcome = await deps.runSession({ order, workspace, context });
+      outcome = await deps.runSession({ order, workspace, context, signal: cancelController.signal });
     } catch (error) {
       outcome = { status: "error", reason: error instanceof Error ? error.message : String(error) };
+    }
+
+    const credits = outcome.credits;
+
+    if (outcome.cancelled || cancelController.signal.aborted) {
+      if (takenOver()) return superseded();
+      const reason = "reason" in outcome && outcome.reason ? outcome.reason : "order cancelled";
+      const current = deps.queue.get(order.orderId);
+      let settledOrder = current ?? order;
+      if (current?.state === "claimed") {
+        const dropped = deps.queue.drop(
+          order.orderId,
+          "dropped: order cancelled",
+          credits !== undefined ? { credits } : undefined,
+        );
+        settledOrder = dropped.ok ? dropped.order : (deps.queue.get(order.orderId) ?? settledOrder);
+      } else if (credits !== undefined) {
+        settledOrder = deps.queue.recordCredits(order.orderId, credits) ?? settledOrder;
+      }
+      const cleanup =
+        deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
+      deps.log?.("info", "work order cancelled", { orderId: order.orderId, reason });
+      return {
+        status: "dropped",
+        order: settledOrder,
+        reason,
+        ...(cleanup ? { cleanup } : {}),
+      };
     }
 
     if (outcome.status === "done") {
@@ -243,24 +317,40 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
         try {
           const verified = await deps.verifyDone({ order, workspace, outcome });
           if (!verified.ok) {
-            outcome = { status: "limit", reason: `done verification failed: ${verified.reason}` };
+            outcome = {
+              status: "limit",
+              reason: `done verification failed: ${verified.reason}`,
+              ...(credits !== undefined ? { credits } : {}),
+            };
           } else {
             prNumber = verified.prNumber ?? prNumber;
             prHead = verified.prHead ?? prHead;
           }
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
-          outcome = { status: "limit", reason: `done verification threw: ${msg}` };
+          outcome = {
+            status: "limit",
+            reason: `done verification threw: ${msg}`,
+            ...(credits !== undefined ? { credits } : {}),
+          };
         }
       }
       if (outcome.status === "done") {
         if (takenOver()) return superseded();
-        const doneRes = deps.queue.complete(order.orderId, deps.agent, { prNumber, prHead });
+        const doneRes = deps.queue.complete(order.orderId, deps.agent, {
+          prNumber,
+          prHead,
+          ...(credits !== undefined ? { credits } : {}),
+        });
         const cleanup = deps.cleanupOnFinish !== false ? runOrderCleanup(deps, false) : undefined;
         if (!doneRes.ok) {
+          let latest = doneRes.order ?? order;
+          if (credits !== undefined && latest.state === "dropped") {
+            latest = deps.queue.recordCredits(order.orderId, credits) ?? latest;
+          }
           return {
             status: "dropped",
-            order: doneRes.order ?? order,
+            order: latest,
             reason: `complete refused (${doneRes.reason})`,
             ...(cleanup ? { cleanup } : {}),
           };
@@ -273,6 +363,25 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
     if (takenOver()) return superseded();
 
     if (outcome.status === "limit") {
+      // Read-only review orders produce no branch progress; drop on limit instead of looping un-checkpointed retries.
+      if (order.kind === "review") {
+        if (takenOver()) return superseded();
+        const reason = outcome.reason?.trim() || "session limit reached";
+        const dropped = deps.queue.drop(
+          order.orderId,
+          `dropped: review ${reason}`,
+          credits !== undefined ? { credits } : undefined,
+        );
+        const cleanup =
+          deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
+        deps.log?.("error", "review order dropped on limit", { orderId: order.orderId, reason, agent: deps.agent });
+        return {
+          status: "dropped",
+          order: dropped.ok ? (dropped.order ?? order) : order,
+          reason,
+          ...(cleanup ? { cleanup } : {}),
+        };
+      }
       let checkpoint: OrderCheckpointResult = { committed: false };
       let checkpointError: string | undefined;
       if (deps.checkpointCommit) {
@@ -301,10 +410,15 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
       if (takenOver()) return superseded();
       const handed = deps.queue.handoff(order.orderId, deps.agent, note, {
         maxDepth: deps.maxHandoffDepth ?? DEFAULT_MAX_HANDOFF_DEPTH,
+        ...(credits !== undefined ? { credits } : {}),
       });
       const cleanup =
         deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
       if (!handed.ok) {
+        let latest = handed.order ?? order;
+        if (credits !== undefined && handed.reason !== "depth-cap-reached" && latest.state === "dropped") {
+          latest = deps.queue.recordCredits(order.orderId, credits) ?? latest;
+        }
         deps.log?.("error", "work order handoff stopped", {
           orderId: order.orderId,
           reason: handed.reason,
@@ -312,7 +426,7 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
         });
         return {
           status: "dropped",
-          order: handed.order ?? order,
+          order: latest,
           reason: handed.reason,
           capReached: handed.reason === "depth-cap-reached",
           ...(cleanup ? { cleanup } : {}),
@@ -331,13 +445,21 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
       };
     }
 
-    const dropped = deps.queue.drop(order.orderId, `dropped: ${outcome.reason}`);
+    const dropped = deps.queue.drop(
+      order.orderId,
+      `dropped: ${outcome.reason}`,
+      credits !== undefined ? { credits } : undefined,
+    );
+    let finalOrder = dropped.ok ? (dropped.order ?? order) : (dropped.order ?? order);
+    if (!dropped.ok && dropped.reason === "already-terminal" && credits !== undefined) {
+      finalOrder = deps.queue.recordCredits(order.orderId, credits) ?? finalOrder;
+    }
     const cleanup =
       deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
     deps.log?.("error", "work order dropped on failure", { orderId: order.orderId, reason: outcome.reason });
     return {
       status: "dropped",
-      order: dropped.ok ? (dropped.order ?? order) : order,
+      order: finalOrder,
       reason: outcome.reason,
       ...(cleanup ? { cleanup } : {}),
     };

@@ -70,6 +70,63 @@ describe("publish guard", () => {
     expect(rules(dir, { history: true })).toContain("email");
   });
 
+  test("a colony-local commit identity still fails masked under the email rule, with noreply remedy steps (#998)", () => {
+    const dir = repo({ "a.txt": "x\n" }, "zorblax@anima.local");
+    const found = runGuard({ repo: dir, publicMode: false, history: false, secretFiles: [] });
+    const emailFindings = found.filter((f) => f.rule === "email");
+    expect(emailFindings).toHaveLength(1);
+    expect(emailFindings[0]!.level).toBe("error");
+    expect(emailFindings[0]!.detail).toContain("z***@anima.local");
+    expect(emailFindings[0]!.detail).toContain("git config user.email");
+    expect(emailFindings[0]!.detail).toContain("users.noreply.github.com");
+    expect(emailFindings[0]!.detail).toContain("git rebase --root --exec 'git commit --amend --reset-author --no-edit'");
+    expect(JSON.stringify(found)).not.toContain("zorblax@anima.local");
+
+    const cli = spawnSync(process.execPath, ["scripts/publish-guard.ts", dir, "--public", "--history"], {
+      cwd: import.meta.dir + "/..",
+      env,
+      encoding: "utf8",
+    });
+    expect(cli.status).toBe(1);
+    expect(cli.stdout).toContain("z***@anima.local");
+    expect(cli.stdout).toContain("git config user.email");
+    expect(cli.stdout).not.toContain("zorblax@anima.local");
+
+    // Control: a commit with a GitHub noreply identity passes with exit 0.
+    const cleanDir = repo({ "a.txt": "x\n" }, "12345+zorblax@users.noreply.github.com");
+    expect(runGuard({ repo: cleanDir, publicMode: true, history: true, secretFiles: [] }).filter((f) => f.level === "error")).toEqual([]);
+  });
+
+  test("a colony-local address in a commit message body or tag points to rewording or re-creating instead of re-authoring (#1077)", () => {
+    const msgDir = repo({ "a.txt": "x\n" });
+    git(msgDir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "ask zorblax@anima.local");
+    const msgEmails = runGuard({ repo: msgDir, publicMode: true, history: true, secretFiles: [] }).filter((f) => f.rule === "email");
+    expect(msgEmails).toHaveLength(1);
+    expect(msgEmails[0]!.detail).toContain("z***@anima.local");
+    expect(msgEmails[0]!.detail).toContain("commit message");
+    expect(msgEmails[0]!.detail).toContain("reword");
+    expect(msgEmails[0]!.detail).not.toContain("git commit --amend --reset-author");
+    expect(msgEmails[0]!.detail).not.toContain("git config user.email");
+
+    const taggerDir = repo({ "a.txt": "x\n" });
+    git(taggerDir, "-c", "user.name=t", "-c", "user.email=zorblax@anima.local", "tag", "-a", "v1", "-m", "release");
+    const taggerEmails = runGuard({ repo: taggerDir, publicMode: true, history: false, secretFiles: [] }).filter((f) => f.rule === "email");
+    expect(taggerEmails).toHaveLength(1);
+    expect(taggerEmails[0]!.detail).toContain("z***@anima.local");
+    expect(taggerEmails[0]!.detail).toContain("tagger");
+    expect(taggerEmails[0]!.detail).toContain("re-create the tag");
+    expect(taggerEmails[0]!.detail).not.toContain("git commit --amend --reset-author");
+
+    const tagBodyDir = repo({ "a.txt": "x\n" });
+    git(tagBodyDir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "tag", "-a", "v2", "-m", "ask zorblax@anima.local");
+    const tagBodyEmails = runGuard({ repo: tagBodyDir, publicMode: true, history: false, secretFiles: [] }).filter((f) => f.rule === "email");
+    expect(tagBodyEmails).toHaveLength(1);
+    expect(tagBodyEmails[0]!.detail).toContain("z***@anima.local");
+    expect(tagBodyEmails[0]!.detail).toContain("tag message");
+    expect(tagBodyEmails[0]!.detail).toContain("re-create the tag");
+    expect(tagBodyEmails[0]!.detail).not.toContain("git commit --amend --reset-author");
+  });
+
   test("tracked evidence, handoff and credential files are errors", () => {
     const dir = repo({ "openspec/changes/x/.orca-verify.json": "{}", "docs/AGENT_HANDOFF_1.md": "x", "x/.harness/red/a.txt": "x", ".env": "A=b", "node_modules/p/index.js": "x" });
     const found = runGuard({ repo: dir, publicMode: false, history: false, secretFiles: [] }).filter((f) => f.rule === "internal-file").map((f) => f.where);

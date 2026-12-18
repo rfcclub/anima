@@ -6,6 +6,7 @@
 
 import type { SessionRecord, WorkRecord } from "./store";
 import type { StopCause } from "./consumer";
+import type { WorkOrderCredits } from "./order-queue";
 import type { Workspace } from "./workspace";
 
 export interface WorkerAdapterInput {
@@ -29,6 +30,7 @@ export interface WorkerAdapterResult {
   cessation: "proven" | "unproven";
   cessationCheck?: string;
   blockedReason?: string;
+  credits?: WorkOrderCredits;
 }
 
 export interface WorkerAdapter {

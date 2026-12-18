@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { WorkOrderQueue, kindsOfLane, laneOfKind } from "../../src/work/order-queue";
 import { parseWorkOrdersArgs, runWorkOrdersCommand } from "../../src/work/order-cli";
 import { runNextWorkOrder } from "../../src/work/order-runner";
+import { startWorkOrderWorkerTick } from "../../src/work/order-production";
 
 const HEAD1 = "a".repeat(40);
 const HEAD2 = "b".repeat(40);
@@ -159,5 +160,159 @@ describe("two-lane order queue, slice 1 (#935)", () => {
     expect(statsText).toContain("review:");
 
     expect(() => parseWorkOrdersArgs(["orders", "pull", "--agent", "ria", "--lane", "bogus"])).toThrow(/lane/);
+  });
+
+  test("[LN-9] pre-assigned review orders for distinct reviewers on one head do not collide", () => {
+    const first = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 80, prHead: HEAD1, assignee: "carin", priority: 200 });
+    const second = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 80, prHead: HEAD1, assignee: "samus", priority: 200 });
+    const dup = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 80, prHead: HEAD1, assignee: "carin", priority: 200 });
+    expect(first.created).toBe(true);
+    expect(second.created).toBe(true);
+    expect(first.order.orderId).not.toBe(second.order.orderId);
+    expect(dup.created).toBe(false);
+    expect(dup.order.orderId).toBe(first.order.orderId);
+  });
+
+  test("[LN-10] excludedAgents prevents an author from pulling or claiming a review order on their own PR", () => {
+    const ord = queue.enqueue({
+      kind: "review",
+      repo: "org/repo",
+      prNumber: 81,
+      prHead: HEAD1,
+      excludedAgents: ["finn"],
+    }).order;
+    expect(ord.excludedAgents).toEqual(["finn"]);
+    expect(queue.pullAndClaim("finn", "review")).toBeNull();
+    const denied = queue.claim(ord.orderId, "finn", "review");
+    expect(denied).toEqual({ ok: false, reason: "excluded-author", order: expect.objectContaining({ orderId: ord.orderId }) });
+    expect(queue.get(ord.orderId)?.state).toBe("open");
+
+    expect(() =>
+      queue.enqueue({
+        kind: "review",
+        repo: "org/repo",
+        prNumber: 82,
+        prHead: HEAD1,
+        assignee: "finn",
+        excludedAgents: ["finn"],
+      }),
+    ).toThrow(RangeError);
+
+    const claimed = queue.pullAndClaim("ria", "review");
+    expect(claimed?.orderId).toBe(ord.orderId);
+  });
+
+  test("[LN-11] stats expose per-kind counts and oldestOpenAt so idle and starved lanes are distinct", async () => {
+    const idleStats = queue.stats();
+    expect(idleStats.lanes.review.oldestOpenAt).toBeNull();
+    expect(idleStats.kinds.implement.total).toBe(0);
+    expect(idleStats.kinds["resolve-review"].total).toBe(0);
+    expect(idleStats.kinds.review.total).toBe(0);
+
+    queue.enqueue({ kind: "implement", repo: "org/repo", issue: 91 });
+    queue.enqueue({ kind: "resolve-review", repo: "org/repo", prNumber: 92, prHead: HEAD1 });
+    const rev = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 93, prHead: HEAD2 }).order;
+
+    const starved = queue.stats();
+    expect(starved.kinds.implement.counts.open).toBe(1);
+    expect(starved.kinds["resolve-review"].counts.open).toBe(1);
+    expect(starved.kinds.review.counts.open).toBe(1);
+    expect(starved.lanes.review.oldestOpenAt).toBe(rev.createdAt);
+
+    queue.pullAndClaim("ria", "review");
+    const claimedOnly = queue.stats();
+    expect(claimedOnly.lanes.review.counts.open).toBe(0);
+    expect(claimedOnly.lanes.review.counts.claimed).toBe(1);
+    expect(claimedOnly.lanes.review.oldestActiveAt).toBe(rev.createdAt);
+    expect(claimedOnly.lanes.review.oldestOpenAt).toBeNull();
+
+    const text = await runWorkOrdersCommand(queue, parseWorkOrdersArgs(["orders", "stats"]));
+    expect(text).toContain("implement:");
+    expect(text).toContain("resolve-review:");
+    expect(text).toContain("review:");
+  });
+
+  test("[LN-12] a free work-lane worker claims an unassigned implement order on one tick despite another agent's resolve-review backlog", async () => {
+    queue.enqueue({ kind: "resolve-review", repo: "org/repo", prNumber: 11, prHead: HEAD1, assignee: "finn", priority: 200 });
+    queue.enqueue({ kind: "resolve-review", repo: "org/repo", prNumber: 12, prHead: HEAD2, assignee: "finn", priority: 200 });
+    const impl = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 95, priority: 0 }).order;
+
+    const started: Array<{ agent: string; orderId: string }> = [];
+    const repoDir = join(dir, "repo");
+    const init = (args: string[]) => Bun.spawnSync({ cmd: ["git", ...args], stdout: "pipe", stderr: "pipe" });
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    mkdirSync(repoDir, { recursive: true });
+    init(["-C", repoDir, "init", "-q", "-b", "master"]);
+    writeFileSync(join(repoDir, "README.md"), "hi\n");
+    init(["-C", repoDir, "add", "-A"]);
+    init(["-C", repoDir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "init"]);
+
+    const stop = startWorkOrderWorkerTick({
+      queue,
+      agents: ["finn", "cleo"],
+      lane: "work",
+      concurrency: 2,
+      intervalMs: 60_000,
+      runOnStart: true,
+      workRootBase: join(dir, "work-root"),
+      resolveRepoSource: () => repoDir,
+      verifyDone: async () => ({ ok: true }),
+      runSession: async ({ order, agent }: any) => {
+        started.push({ agent: order.assignee ?? agent, orderId: order.orderId });
+        if (order.orderId === impl.orderId) return { status: "done" };
+        await Bun.sleep(20);
+        return { status: "done" };
+      },
+    });
+    for (let i = 0; i < 40 && queue.get(impl.orderId)?.state !== "done"; i++) {
+      await Bun.sleep(15);
+    }
+    await stop();
+    expect(queue.get(impl.orderId)?.state).toBe("done");
+    expect(started.some((s) => s.agent === "cleo" && s.orderId === impl.orderId)).toBe(true);
+  });
+
+  test("[LN-13] review-lane worker tick consumes review orders without touching work orders or checkpoint committing", async () => {
+    const impl = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 96, priority: 100 }).order;
+    const rev = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 97, prHead: HEAD1, priority: 0 }).order;
+    const rev2 = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 98, prHead: HEAD2, priority: 0 }).order;
+
+    const repoDir = join(dir, "rev-repo");
+    const init = (args: string[]) => Bun.spawnSync({ cmd: ["git", ...args], stdout: "pipe", stderr: "pipe" });
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    mkdirSync(repoDir, { recursive: true });
+    init(["-C", repoDir, "init", "-q", "-b", "master"]);
+    writeFileSync(join(repoDir, "README.md"), "hi\n");
+    init(["-C", repoDir, "add", "-A"]);
+    init(["-C", repoDir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "init"]);
+
+    let checkpoints = 0;
+    const stop = startWorkOrderWorkerTick({
+      queue,
+      agents: ["carin"],
+      lane: "review",
+      intervalMs: 60_000,
+      runOnStart: true,
+      workRootBase: join(dir, "work-root-rev"),
+      resolveRepoSource: () => repoDir,
+      checkpointCommit: async () => {
+        checkpoints += 1;
+        return { committed: true };
+      },
+      runSession: async ({ order }) => {
+        expect(order.kind).toBe("review");
+        return order.orderId === rev.orderId ? { status: "limit", reason: "max_reached" } : { status: "done" };
+      },
+    });
+    for (let i = 0; i < 60 && queue.get(rev2.orderId)?.state !== "done"; i++) {
+      await Bun.sleep(15);
+    }
+    await stop();
+    expect(checkpoints).toBe(0);
+    expect(queue.get(impl.orderId)?.state).toBe("open");
+    // A review order hitting limit drops cleanly rather than creating un-checkpointed handoff retries.
+    expect(queue.get(rev.orderId)?.state).toBe("dropped");
+    expect(queue.list({ kind: "review", state: "open" })).toHaveLength(0);
+    expect(queue.get(rev2.orderId)?.state).toBe("done");
   });
 });

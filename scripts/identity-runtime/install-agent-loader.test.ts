@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 const INSTALL = join(import.meta.dir, "install-agent-loader.sh");
 const LOADER = join(import.meta.dir, "agent-loader.sh");
+const KIROIA = join(import.meta.dir, "launchers", "kiro", "kiroia");
 
 async function install(dir: string) {
   const proc = Bun.spawn(["sh", INSTALL], { env: { ...process.env, AGENT_LOADER_INSTALL_DIR: dir }, stdout: "pipe", stderr: "pipe" });
@@ -35,4 +36,29 @@ test("refuses to overwrite a regular file and leaves it untouched", async () => 
   expect(result.stderr).toContain("not a symlink");
   expect(lstatSync(join(dir, "agent-loader")).isSymbolicLink()).toBe(false);
   expect(readFileSync(join(dir, "agent-loader"), "utf8")).toBe("MINE");
+});
+
+test("links the kiro launcher in the layout the loader resolves", async () => {
+  const dir = join(mkdtempSync(join(tmpdir(), "install-")), "scripts");
+  expect((await install(dir)).code).toBe(0);
+  expect(readlinkSync(join(dir, "kiro", "kiroia"))).toBe(KIROIA);
+});
+
+test("refreshes a dangling kiro launcher symlink instead of refusing it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "install-"));
+  mkdirSync(join(dir, "kiro"), { recursive: true });
+  symlinkSync("/nonexistent/old-checkout/kiroia", join(dir, "kiro", "kiroia"));
+  expect((await install(dir)).code).toBe(0);
+  expect(readlinkSync(join(dir, "kiro", "kiroia"))).toBe(KIROIA);
+});
+
+test("refuses to overwrite a regular kiro launcher and leaves it untouched", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "install-"));
+  mkdirSync(join(dir, "kiro"), { recursive: true });
+  writeFileSync(join(dir, "kiro", "kiroia"), "MINE");
+  const result = await install(dir);
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("not a symlink");
+  expect(lstatSync(join(dir, "kiro", "kiroia")).isSymbolicLink()).toBe(false);
+  expect(readFileSync(join(dir, "kiro", "kiroia"), "utf8")).toBe("MINE");
 });

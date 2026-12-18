@@ -6,7 +6,7 @@
 
 import type { GhRunner } from "../mesh-jobs/github";
 import type { UnresolvedThread } from "./order-threads";
-import { readReviews, type PullRequestInfo, type ReviewCommentInfo, type ReviewInfo, type WorkGitHub } from "./evidence";
+import { failingCheckNames, readReviews, type PullRequestInfo, type ReviewCommentInfo, type ReviewInfo, type WorkGitHub } from "./evidence";
 import type { OrderMigrationGitHub } from "./order-migration";
 import type { ApprovedIssueCandidate, OpenPrCandidate, OrderScannerGitHub, PrFeedbackSummary } from "./order-scanner";
 
@@ -116,7 +116,7 @@ export function ghWorkGitHub(run: GhRunner): WorkGitHub {
       const list = Array.isArray(parsed.statusCheckRollup) ? parsed.statusCheckRollup : [];
       return list.map((entry) => ({
         name: String(entry.name ?? entry.context ?? entry.workflow ?? "check"),
-        state: String(entry.conclusion ?? entry.state ?? entry.status ?? "UNKNOWN"),
+        state: String(entry.conclusion || entry.state || entry.status || "UNKNOWN"),
       }));
     },
 
@@ -262,10 +262,12 @@ export function ghOrderScannerGitHub(
   async function readPrFeedback(repo: string, number: number): Promise<PrFeedbackSummary> {
     checkRepo(repo);
     if (!Number.isInteger(number) || number <= 0) throw new RangeError(`not a pull request number: ${number}`);
-    const [pr, reviews, unresolvedComments] = await Promise.all([
+    const [pr, reviews, unresolvedComments, checks] = await Promise.all([
       workGh.pullRequest(repo, number),
       workGh.reviews(repo, number),
       workGh.unresolvedThreads!(repo, number),
+      // Check reads supplement review feedback; a transient check query failure must not hide standing reviews or threads.
+      workGh.checks!(repo, number).catch(() => []),
     ]);
     const headLower = pr.headSha.toLowerCase();
     const changeRequests = countIndependentStandingChanges(
@@ -279,7 +281,10 @@ export function ghOrderScannerGitHub(
     ).length;
     // Only an explicit `false` is a conflict: `null` means GitHub has not computed it yet.
     const conflicting = pr.mergeable === false;
-    const reviewRound = changesOnHead > 0 ? changesOnHead : unresolvedComments > 0 || conflicting ? 1 : 0;
+    const failingChecks = failingCheckNames(checks);
+    const reviewRound = changesOnHead > 0
+      ? changesOnHead
+      : unresolvedComments > 0 || conflicting || failingChecks.length > 0 ? 1 : 0;
     const actor = (login: string): string => login.toLowerCase().replace(/\[bot\]$/, "");
     const threads = unresolvedComments > 0 ? await workGh.unresolvedThreadTexts!(repo, number) : [];
     const written = [
@@ -295,6 +300,7 @@ export function ghOrderScannerGitHub(
       changeRequests,
       unresolvedComments,
       ...(conflicting ? { conflicting: true } : {}),
+      ...(failingChecks.length > 0 ? { failingChecks } : {}),
       reviewRound,
     };
   }
@@ -350,11 +356,12 @@ export function ghOrderScannerGitHub(
       checkRepo(repo);
       const raw = await run([
         "pr", "list", "--repo", repo, "--state", "open",
-        "--json", "number,headRefOid,headRefName,author,isDraft,labels,closingIssuesReferences", "--limit", String(GH_LIST_LIMIT),
+        "--json", "number,headRefOid,headRefName,author,isDraft,createdAt,labels,assignees,closingIssuesReferences", "--limit", String(GH_LIST_LIMIT),
       ]);
       const prs = JSON.parse(raw) as Array<{
         number: number; headRefOid?: string; headRefName?: string; author?: { login?: string }; isDraft?: boolean;
-        labels?: Array<{ name?: string }>; closingIssuesReferences?: Array<{ number?: number }>;
+        createdAt?: string; labels?: Array<{ name?: string }>; assignees?: Array<{ login?: string }>;
+        closingIssuesReferences?: Array<{ number?: number }>;
       }>;
       if (!Array.isArray(prs)) throw new Error(`unexpected PR list response for ${repo}`);
       if (prs.length >= GH_LIST_LIMIT) {
@@ -367,6 +374,10 @@ export function ghOrderScannerGitHub(
           number: p.number,
           headSha: String(p.headRefOid),
           ...(typeof p.headRefName === "string" && p.headRefName.trim() ? { headRefName: p.headRefName.trim() } : {}),
+          ...(typeof p.createdAt === "string" && p.createdAt.trim() ? { createdAt: p.createdAt.trim() } : {}),
+          ...(Array.isArray(p.assignees)
+            ? { assignees: p.assignees.map((a) => restLogin(String(a?.login ?? ""))).filter(Boolean) }
+            : {}),
           closingIssues: collectIssueNumbersFromPr(p),
           authorLogin: restLogin(String(p.author?.login ?? "")),
           state: "open" as const,
@@ -376,6 +387,7 @@ export function ghOrderScannerGitHub(
     },
 
     readPrFeedback,
+    readPrReviews: workGh.reviews,
 
     async isIssueOpenAndApproved(repo: string, number: number): Promise<{ open: boolean; approved: boolean }> {
       checkRepo(repo);
