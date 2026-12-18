@@ -363,9 +363,28 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
     if (takenOver()) return superseded();
 
     if (outcome.status === "limit") {
+      // Read-only review orders produce no branch progress; drop on limit instead of looping un-checkpointed retries.
+      if (order.kind === "review") {
+        if (takenOver()) return superseded();
+        const reason = outcome.reason?.trim() || "session limit reached";
+        const dropped = deps.queue.drop(
+          order.orderId,
+          `dropped: review ${reason}`,
+          credits !== undefined ? { credits } : undefined,
+        );
+        const cleanup =
+          deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
+        deps.log?.("error", "review order dropped on limit", { orderId: order.orderId, reason, agent: deps.agent });
+        return {
+          status: "dropped",
+          order: dropped.ok ? (dropped.order ?? order) : order,
+          reason,
+          ...(cleanup ? { cleanup } : {}),
+        };
+      }
       let checkpoint: OrderCheckpointResult = { committed: false };
       let checkpointError: string | undefined;
-      if (order.kind !== "review" && deps.checkpointCommit) {
+      if (deps.checkpointCommit) {
         try {
           checkpoint = await deps.checkpointCommit({ order, workspace });
         } catch (error) {
@@ -373,15 +392,13 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
         }
       }
       // The continuation order makes a repository of its own, so this one's commits have to reach the shared store.
-      if (order.kind !== "review") {
-        const kept = saveOrderCommit({
-          sharedObjectStore: workspace.sharedObjectStore,
-          root: workspace.root,
-          home: workspace.home,
-          ref: `refs/heads/${workspace.branch}`,
-        });
-        if (!kept.ok) checkpointError = [checkpointError, `progress not kept: ${kept.err}`].filter(Boolean).join("; ");
-      }
+      const kept = saveOrderCommit({
+        sharedObjectStore: workspace.sharedObjectStore,
+        root: workspace.root,
+        home: workspace.home,
+        ref: `refs/heads/${workspace.branch}`,
+      });
+      if (!kept.ok) checkpointError = [checkpointError, `progress not kept: ${kept.err}`].filter(Boolean).join("; ");
       const reasonParts = [outcome.reason?.trim() || "session limit reached"];
       if (checkpointError) reasonParts.push(`checkpoint error: ${checkpointError}`);
       const note = buildOrderHandoffNote({

@@ -897,6 +897,24 @@ export class WorkOrderQueue {
     }).immediate();
   }
 
+  /** Update `excludedAgents` on an open unassigned order (e.g., excluding reviewers who already reviewed this PR head). */
+  setExcludedAgents(orderId: string, excludedAgents: readonly string[]): WorkOrder | null {
+    const normalized = normalizeExcludedAgents(excludedAgents);
+    const serialized = serializeExcludedAgents(normalized);
+    return this.db.transaction((): WorkOrder | null => {
+      const existing = this.get(orderId);
+      if (!existing || existing.state !== "open" || existing.assignee !== null) return null;
+      if (existing.excludedAgents.length === normalized.length && existing.excludedAgents.every((a, i) => a === normalized[i])) {
+        return existing;
+      }
+      this.db.run(
+        "UPDATE work_orders SET excluded_agents = ?, updated_at = ? WHERE order_id = ? AND state = 'open' AND assignee IS NULL",
+        [serialized, this.stamp(), orderId],
+      );
+      return this.get(orderId);
+    }).immediate();
+  }
+
   /** Drop an open or claimed order (for example when its issue closed or assignee was removed). */
   drop(orderId: string, note?: string, opts: { credits?: WorkOrderCredits } = {}): DropWorkOrderResult {
     const cleanNote = normalizeOptionalHandoff(note);

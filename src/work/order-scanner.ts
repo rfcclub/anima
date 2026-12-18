@@ -419,10 +419,11 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
             head: pr.headSha,
             authorActor: pr.authorLogin,
             reviewerLogins,
-          }).filter((entry) => entry.state === "CHANGES_REQUESTED");
+          }).filter((entry) => entry.state.toUpperCase() === "CHANGES_REQUESTED");
+          const isTargetedOrder = (o: WorkOrder): boolean => o.uniqueKey.includes(":assignee:");
           const targetedAgents = new Set<string>();
           for (const o of headOrders) {
-            if (o.assignee !== null) targetedAgents.add(o.assignee.toLowerCase());
+            if (isTargetedOrder(o) && o.assignee !== null) targetedAgents.add(o.assignee.toLowerCase());
           }
           for (const cr of standingCr) {
             const crAgent = reviewerLoginToAgent.get(cr.login.toLowerCase());
@@ -454,7 +455,8 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           const reviewedOnHead = new Set<string>();
           for (const rev of reviews) {
             if (rev.commitId.toLowerCase() !== headLower) continue;
-            if (rev.state === "PENDING" || rev.state === "DISMISSED") continue;
+            const revState = rev.state.toUpperCase();
+            if (revState === "PENDING" || revState === "DISMISSED") continue;
             const loginLower = rev.authorLogin.toLowerCase();
             if (!reviewerLoginToAgent.has(loginLower) || loginLower === authorLoginLower) continue;
             reviewedOnHead.add(loginLower);
@@ -472,15 +474,22 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           // Only unfinished targeted orders count, and never for an agent whose review is already counted.
           const targetedOnHead = headOrders.filter(
             (o) =>
+              isTargetedOrder(o) &&
               o.assignee !== null &&
               (o.state === "open" || o.state === "claimed") &&
               !reviewedAgents.has(o.assignee.toLowerCase()),
           ).length;
-          // Only unfinished general orders are live slots; finished ones are replaced when the review did not count.
-          const allGeneral = headOrders.filter((o) => o.assignee === null);
+          // Identify general slots by key (`!isTargetedOrder`) so claimed general orders keep their round reserved.
+          const allGeneral = headOrders.filter((o) => !isTargetedOrder(o));
           const existingGeneral = allGeneral.filter((o) => o.state === "open" || o.state === "claimed");
           const neededGeneral = Math.max(0, targetTotal - reviewedOnHead.size - targetedOnHead);
           const generalExcluded = [...new Set([...excludedAgents, ...reviewedAgents])];
+          // Refresh exclusions on still-open general slots so already-counted reviewers cannot claim another slot.
+          for (const openSlot of existingGeneral) {
+            if (openSlot.state === "open" && openSlot.assignee === null) {
+              deps.queue.setExcludedAgents(openSlot.orderId, generalExcluded);
+            }
+          }
           const usedGeneralRounds = new Set(allGeneral.map((o) => o.reviewRound));
           let nextSlot = 0;
           for (let i = existingGeneral.length; i < neededGeneral; i++) {

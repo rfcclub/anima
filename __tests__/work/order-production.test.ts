@@ -175,7 +175,7 @@ describe("order-production & cutover config (#917)", () => {
     expect((await run({ ...base, authorActorByAgent: { finn: "finn-bot" } })).ok).toBe(false);
     expect((await run({ ...base, readPrReviews: review("APPROVED") })).ok).toBe(false);
     expect((await run({ ...base, authorActorByAgent: { finn: "finn-bot" }, readPrReviews: review("DISMISSED") })).ok).toBe(false);
-    expect((await run({ ...base, authorActorByAgent: { finn: "finn-bot" }, readPrReviews: review("COMMENTED") })).ok).toBe(true);
+    expect((await run({ ...base, authorActorByAgent: { finn: "Finn-Bot" }, readPrReviews: review("commented") })).ok).toBe(true);
   });
 
   test("a free slot is offered past agents that have nothing to pull, in the same pass", async () => {

@@ -275,6 +275,7 @@ describe("two-lane order queue, slice 1 (#935)", () => {
   test("[LN-13] review-lane worker tick consumes review orders without touching work orders or checkpoint committing", async () => {
     const impl = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 96, priority: 100 }).order;
     const rev = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 97, prHead: HEAD1, priority: 0 }).order;
+    const rev2 = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 98, prHead: HEAD2, priority: 0 }).order;
 
     const repoDir = join(dir, "rev-repo");
     const init = (args: string[]) => Bun.spawnSync({ cmd: ["git", ...args], stdout: "pipe", stderr: "pipe" });
@@ -286,7 +287,6 @@ describe("two-lane order queue, slice 1 (#935)", () => {
     init(["-C", repoDir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "init"]);
 
     let checkpoints = 0;
-    let sessionCalls = 0;
     const stop = startWorkOrderWorkerTick({
       queue,
       agents: ["carin"],
@@ -301,17 +301,18 @@ describe("two-lane order queue, slice 1 (#935)", () => {
       },
       runSession: async ({ order }) => {
         expect(order.kind).toBe("review");
-        sessionCalls += 1;
-        return sessionCalls === 1 ? { status: "limit", reason: "max_reached" } : { status: "done" };
+        return order.orderId === rev.orderId ? { status: "limit", reason: "max_reached" } : { status: "done" };
       },
     });
-    for (let i = 0; i < 60 && queue.list({ kind: "review", state: "done" }).length === 0; i++) {
+    for (let i = 0; i < 60 && queue.get(rev2.orderId)?.state !== "done"; i++) {
       await Bun.sleep(15);
     }
     await stop();
     expect(checkpoints).toBe(0);
     expect(queue.get(impl.orderId)?.state).toBe("open");
+    // A review order hitting limit drops cleanly rather than creating un-checkpointed handoff retries.
     expect(queue.get(rev.orderId)?.state).toBe("dropped");
-    expect(queue.list({ kind: "review", state: "done" })).toHaveLength(1);
+    expect(queue.list({ kind: "review", state: "open" })).toHaveLength(0);
+    expect(queue.get(rev2.orderId)?.state).toBe("done");
   });
 });

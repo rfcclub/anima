@@ -170,12 +170,17 @@ export function createOrderDoneVerifier(deps: {
       }
       const reviews = await deps.readPrReviews(order.repo, order.prNumber);
       const targetHead = order.prHead.toLowerCase();
+      const expectedLower = expectedActor.toLowerCase();
       const found = reviews.some(
-        (r) =>
-          r.commitId.toLowerCase() === targetHead &&
-          r.authorLogin.toLowerCase() === expectedActor &&
-          r.state !== "PENDING" &&
-          r.state !== "DISMISSED",
+        (r) => {
+          const state = r.state.toUpperCase();
+          return (
+            r.commitId.toLowerCase() === targetHead &&
+            r.authorLogin.toLowerCase() === expectedLower &&
+            state !== "PENDING" &&
+            state !== "DISMISSED"
+          );
+        },
       );
       if (!found) {
         return { ok: false, reason: `no submitted review by ${expectedActor} on PR #${order.prNumber} head ${order.prHead}` };
