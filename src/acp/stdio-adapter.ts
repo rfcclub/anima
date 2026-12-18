@@ -237,7 +237,11 @@ function projectPermission(
 ): { request: AcpPermissionRequest; options: Map<string, string> } {
   const toolCall: AcpPermissionRequest["toolCall"] = {
     toolCallId,
-    title: redactPaths(request.toolCall.title),
+    // A host field can be any value, not only the string ACP documents. Guard
+    // it as `projectUpdate` guards a tool-call title: `redactPaths` takes a
+    // string, so an unguarded one throws out of the turn and the client is
+    // never answered. Host text that is not a string is dropped, not forwarded.
+    title: typeof request.toolCall.title === "string" ? redactPaths(request.toolCall.title) : "",
   };
   const kind = unionMember(TOOL_KINDS, request.toolCall.kind);
   if (kind !== undefined) toolCall.kind = kind;
@@ -247,7 +251,10 @@ function projectPermission(
     if (!PERMISSION_OPTION_KINDS.has(option.kind)) continue;
     const optionId = `option-${options.size + 1}`;
     options.set(optionId, option.optionId);
-    projected.push({ optionId, name: redactPaths(option.name), kind: option.kind });
+    // Same guard as the title: an option name that is not a string is not host
+    // text the client may see, so it becomes empty rather than crashing.
+    const name = typeof option.name === "string" ? redactPaths(option.name) : "";
+    projected.push({ optionId, name, kind: option.kind });
   }
   return { request: { toolCall, options: projected }, options };
 }
@@ -503,10 +510,16 @@ export class AcpStdioAdapter {
       // client's answer must not outlive the cancel.
       this.cancelPendingPermissions(session);
       session.controller?.abort();
+      // The host cancel is advisory: the abort above already settles the turn.
+      // It is fired and forgotten rather than awaited, because a host whose
+      // `cancel` never resolves would otherwise keep this request in `inflight`
+      // forever, so `idle()` never returns and a reader stalls on shutdown.
       try {
-        await this.host.cancel(session.hostId);
+        void Promise.resolve(this.host.cancel(session.hostId)).catch(() => {
+          // A failing host cancel must not end the read loop or leave the turn stuck.
+        });
       } catch {
-        // A failing host cancel must not end the read loop or leave the turn stuck.
+        // A host that throws synchronously is ignored for the same reason.
       }
     }
     // `session/cancel` is a notification in ACP and normally carries no id. A

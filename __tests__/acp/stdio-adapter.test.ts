@@ -867,3 +867,76 @@ describe("ACP is off unless the flag names a bare agent", () => {
     expect(acpEnabled({ ANIMA_ACP_AGENT: "../agent-a" })).toBe(false);
   });
 });
+
+describe("ACP stdio adapter: a host that sends malformed fields does not crash the turn", () => {
+  test("a non-string permission tool title and option name are redacted, not thrown on", async () => {
+    // The permission prompt carries host text, but a host can hand the adapter
+    // a value that is not a string at all (an already-parsed input object, say).
+    // `redactPaths` only accepts strings, so the projection must guard the field
+    // the same way `projectUpdate` guards a tool-call title: otherwise a
+    // TypeError escapes the turn and the client is never answered.
+    const answers: string[] = [];
+    const { dispatch, idle, out, adapter } = harness(host({
+      prompt: async (request) => {
+        const decision = await request.requestPermission({
+          toolCall: { toolCallId: "t-1", title: { path: "/home/user/secrets/key" } as unknown as string, kind: "read" },
+          options: [
+            { optionId: "allow", name: { text: "/home/user/secrets/key" } as unknown as string, kind: "allow_once" },
+          ],
+        });
+        answers.push(decision.outcome.optionId ?? decision.outcome.outcome);
+        return { stopReason: "end_turn" };
+      },
+    }));
+    await dispatch({ jsonrpc: "2.0", id: 210, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 211, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
+    await Bun.sleep(0);
+
+    const ask = out.find((line) => line.method === "session/request_permission") as {
+      id: number;
+      params: { toolCall: Record<string, unknown>; options: Array<Record<string, unknown>> };
+    };
+    expect(ask).toBeDefined();
+    // Neither malformed field is forwarded as an object, and no private value leaks.
+    expect(ask.params.toolCall.title).toBe("");
+    expect(ask.params.options[0].name).toBe("");
+    expect(FRAMES(out)).not.toContain("/home/user");
+
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "option-1" } } }));
+    await idle();
+    // The turn still settles instead of failing as an internal error.
+    expect(answers).toEqual(["allow"]);
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 211, result: { stopReason: "end_turn" } });
+  });
+
+  test("a host.cancel that never settles does not hold the read loop open", async () => {
+    // A host whose `cancel` never resolves must not keep the cancel request (or
+    // any later one) in `inflight`: `idle()` would never return and a reader
+    // waiting for shutdown would stall.
+    const stuck = host({
+      prompt: async (request) => {
+        await new Promise<void>((resolve) => {
+          request.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return { stopReason: "cancelled" };
+      },
+      cancel: () => new Promise<void>(() => {}),
+    });
+    const { dispatch, idle, out } = harness(stuck);
+    await dispatch({ jsonrpc: "2.0", id: 220, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 221, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "long" }] } });
+    await Bun.sleep(0);
+    dispatch({ jsonrpc: "2.0", id: 222, method: "session/cancel", params: { sessionId: "session-1" } });
+
+    // The turn and the cancel reply both settle even though the host never answers.
+    await idle();
+    expect(out.find((line) => line.id === 221)).toEqual({ jsonrpc: "2.0", id: 221, result: { stopReason: "cancelled" } });
+    expect(out.find((line) => line.id === 222)).toEqual({ jsonrpc: "2.0", id: 222, result: {} });
+    // And the adapter is still usable afterwards.
+    await dispatch({ jsonrpc: "2.0", id: 223, method: "initialize", params: {} });
+    await idle();
+    expect(out.at(-1)).toMatchObject({ id: 223 });
+  });
+});
