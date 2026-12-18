@@ -44,6 +44,8 @@ export interface OpenPrCandidate {
   number: number;
   headSha: string;
   headRefName?: string;
+  createdAt?: string;
+  assignees?: string[];
   closingIssues?: number[];
   authorLogin: string;
   state: "open" | "closed";
@@ -91,6 +93,12 @@ export interface ScanWorkOrdersDeps {
   queue: WorkOrderQueue;
   github: OrderScannerGitHub;
   repos: readonly string[];
+  /** Repositories scanned for `review` orders (#935); defaults to `repos`. */
+  reviewRepos?: readonly string[];
+  /** Optional creation timestamp cutoff (epoch ms) for `review` orders (#935); mirrors `pipelineConfig.notBefore`. */
+  reviewNotBefore?: number;
+  /** Optional assignee filter login for `review` orders (#935); mirrors `pipelineConfig.dispatchMode === "assignee"`. */
+  reviewAssignee?: string;
   /** Known agent IDs in the colony; orders assigned to removed agents are dropped. */
   knownAgents: ReadonlySet<string>;
   /** Configured reviewers eligible to receive `review` orders (#935); when provided, the scanner maintains review orders per PR head. */
@@ -176,6 +184,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
   let skippedDuplicates = 0;
   const blocked: ScanWorkOrdersResult["blocked"] = [];
   let skippedLegacy = 0;
+  const openPrsByRepo = new Map<string, OpenPrCandidate[]>();
 
   // Fail closed when roster could not be loaded (empty knownAgents): never wipe active orders.
   // When populated, drop unstarted open orders for removed assignees and hand off claimed ones.
@@ -303,6 +312,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     }
 
     if (openPrs !== null) {
+      openPrsByRepo.set(repo, openPrs);
       const openPrSet = new Set<number>();
       for (const pr of openPrs) {
         if (pr.state !== "open" || pr.merged) continue;
@@ -363,26 +373,67 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         else skippedDuplicates += 1;
       }
 
-      // 3. Scan open non-draft PRs for review orders (#935).
-      if (configuredReviewers.length > 0) {
-        const activeReviews = deps.queue.list({ state: ["open", "claimed"], kind: "review", repo });
-        for (const pr of openPrs) {
-          const headLower = pr.headSha.toLowerCase();
-          for (const order of activeReviews) {
-            if (droppedIds.has(order.orderId) || order.prNumber !== pr.number) continue;
-            const staleHead = !order.prHead || order.prHead.toLowerCase() !== headLower;
-            if (pr.isDraft === true || staleHead) {
-              const res = deps.queue.drop(
-                order.orderId,
-                pr.isDraft ? "dropped: pull request is draft" : "dropped: pull request head changed",
-              );
-              if (res.ok) {
-                dropped.push(res.order);
-                droppedIds.add(order.orderId);
-              }
+      // Drop active resolve-review orders whose pull request is no longer open.
+      for (const order of deps.queue.list({ state: ["open", "claimed"], kind: "resolve-review", repo })) {
+        if (droppedIds.has(order.orderId)) continue;
+        if (order.prNumber === null || !openPrSet.has(order.prNumber)) {
+          const res = deps.queue.drop(order.orderId, "dropped: pull request closed or merged");
+          if (res.ok) {
+            dropped.push(res.order);
+            droppedIds.add(order.orderId);
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Scan `reviewRepos` (defaulting to `repos`) for review orders (#935).
+  const reviewReposList = [...new Set(deps.reviewRepos ?? deps.repos)];
+  for (const repo of reviewReposList) {
+    let openPrs = openPrsByRepo.get(repo) ?? null;
+    if (openPrs === null) {
+      try {
+        openPrs = await deps.github.listOpenPrs(repo);
+      } catch (error) {
+        errors.push(`listOpenPrs(${repo}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (openPrs === null) continue;
+
+    const openPrSet = new Set<number>();
+    for (const pr of openPrs) {
+      if (pr.state === "open" && !pr.merged) openPrSet.add(pr.number);
+    }
+
+    if (configuredReviewers.length > 0) {
+      const activeReviews = deps.queue.list({ state: ["open", "claimed"], kind: "review", repo });
+      for (const pr of openPrs) {
+        const headLower = pr.headSha.toLowerCase();
+        const beforeCutoff =
+          deps.reviewNotBefore !== undefined &&
+          (!pr.createdAt || !Number.isFinite(Date.parse(pr.createdAt)) || Date.parse(pr.createdAt) < deps.reviewNotBefore);
+        const wrongAssignee =
+          deps.reviewAssignee !== undefined &&
+          (!Array.isArray(pr.assignees) ||
+            !pr.assignees.some((a) => a.toLowerCase() === deps.reviewAssignee!.toLowerCase()));
+        for (const order of activeReviews) {
+          if (droppedIds.has(order.orderId) || order.prNumber !== pr.number) continue;
+          const staleHead = !order.prHead || order.prHead.toLowerCase() !== headLower;
+          const outOfScopeOpen = (beforeCutoff || wrongAssignee) && order.state === "open";
+          if (pr.isDraft === true || staleHead || outOfScopeOpen) {
+            const reason = pr.isDraft
+              ? "dropped: pull request is draft"
+              : staleHead
+                ? "dropped: pull request head changed"
+                : "dropped: pull request outside review scope";
+            const res = deps.queue.drop(order.orderId, reason);
+            if (res.ok) {
+              dropped.push(res.order);
+              droppedIds.add(order.orderId);
             }
           }
-          if (pr.state !== "open" || pr.merged || pr.isDraft === true) continue;
+        }
+        if (pr.state !== "open" || pr.merged || pr.isDraft === true || beforeCutoff || wrongAssignee) continue;
 
           const authorLoginLower = pr.authorLogin.trim().toLowerCase();
           const excludedSet = new Set<string>();
@@ -547,20 +598,50 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           if (neededGeneral > 0 && remainingGeneral.length > 0) {
             skippedDuplicates += Math.min(remainingGeneral.length, neededGeneral);
           }
+      }
+    }
+
+    // Drop active review orders whose pull request is no longer open.
+    for (const order of deps.queue.list({ state: ["open", "claimed"], kind: "review", repo })) {
+      if (droppedIds.has(order.orderId)) continue;
+      if (order.prNumber === null || !openPrSet.has(order.prNumber)) {
+        const res = deps.queue.drop(order.orderId, "dropped: pull request closed or merged");
+        if (res.ok) {
+          dropped.push(res.order);
+          droppedIds.add(order.orderId);
         }
       }
+    }
+  }
 
-      // Drop active PR orders whose pull request is no longer open.
-      for (const kind of ["resolve-review", "review"] as const) {
-        for (const order of deps.queue.list({ state: ["open", "claimed"], kind, repo })) {
-          if (droppedIds.has(order.orderId)) continue;
-          if (order.prNumber === null || !openPrSet.has(order.prNumber)) {
-            const res = deps.queue.drop(order.orderId, "dropped: pull request closed or merged");
-            if (res.ok) {
-              dropped.push(res.order);
-              droppedIds.add(order.orderId);
-            }
-          }
+  // Repos scanned for resolve-review but outside `reviewRepos` get no new review orders, yet orders created while
+  // they were in scope must still be dropped once their pull request closes (#935).
+  const reviewScanned = new Set(reviewReposList);
+  for (const repo of new Set(deps.repos)) {
+    if (reviewScanned.has(repo)) continue;
+    let openPrs = openPrsByRepo.get(repo) ?? null;
+    if (openPrs === null) {
+      try {
+        openPrs = await deps.github.listOpenPrs(repo);
+      } catch (error) {
+        errors.push(`listOpenPrs(${repo}): ${error instanceof Error ? error.message : String(error)}`);
+        continue;
+      }
+    }
+    const openNumbers = new Set(openPrs.filter((pr) => pr.state === "open" && !pr.merged).map((pr) => pr.number));
+    for (const order of deps.queue.list({ state: ["open", "claimed"], kind: "review", repo })) {
+      if (droppedIds.has(order.orderId)) continue;
+      if (order.prNumber === null || !openNumbers.has(order.prNumber)) {
+        const res = deps.queue.drop(order.orderId, "dropped: pull request closed or merged");
+        if (res.ok) {
+          dropped.push(res.order);
+          droppedIds.add(order.orderId);
+        }
+      } else if (order.state === "open") {
+        const res = deps.queue.drop(order.orderId, "dropped: repository excluded from reviewRepos");
+        if (res.ok) {
+          dropped.push(res.order);
+          droppedIds.add(order.orderId);
         }
       }
     }
