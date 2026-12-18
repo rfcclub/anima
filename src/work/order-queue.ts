@@ -515,6 +515,21 @@ export class WorkOrderQueue {
     return { count: row.count, latestAt: row.at, droppedOnHead: droppedRow !== null };
   }
 
+  /**
+   * Finished resolve-review rounds of one pull request, per agent (lower-case name). An order that ran out of time and
+   * was continued is not a round; one that finished, or whose continuation chain hit its cap, is.
+   */
+  resolveReviewRoundsByAgent(target: { repo: string; prNumber: number }): Record<string, number> {
+    if (typeof target.repo !== "string" || !REPO_RE.test(target.repo)) return {};
+    const rows = this.db.query(
+      `SELECT lower(assignee) AS agent, COUNT(*) AS count FROM work_orders
+       WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ? AND assignee IS NOT NULL
+         AND (state = 'done' OR (state = 'dropped' AND handoff_note LIKE 'dropped: handoff depth cap%'))
+       GROUP BY lower(assignee)`,
+    ).all(target.repo, target.prNumber) as Array<{ agent: string; count: number }>;
+    return Object.fromEntries(rows.map((r) => [r.agent, r.count]));
+  }
+
   list(filter: ListWorkOrdersFilter = {}): WorkOrder[] {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
