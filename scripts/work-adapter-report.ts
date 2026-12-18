@@ -223,14 +223,13 @@ export async function buildAdapterComparisonReport(options: AdapterReportOptions
       outcome.openedPrs += 1;
       try {
         const repo = String(work.repo);
-        const [pr, reviews] = await Promise.all([
-          options.github.pullRequest(repo, prNumber),
-          options.github.reviews(repo, prNumber),
-        ]);
+        const pr = await options.github.pullRequest(repo, prNumber);
         if (pr.number !== prNumber || pr.repo.toLowerCase() !== repo.toLowerCase()) {
           throw new Error("pull request identity mismatch");
         }
         if (pr.merged) outcome.mergedPrs += 1;
+        // Merged state is counted before reviews are read, so a review failure cannot drop a merged PR.
+        const reviews = await options.github.reviews(repo, prNumber);
         const measured = reviewMetrics(reviews, pr.authorLogin);
         outcome.reviewRounds += measured.reviewRounds;
         outcome.requestedChanges += measured.requestedChanges;

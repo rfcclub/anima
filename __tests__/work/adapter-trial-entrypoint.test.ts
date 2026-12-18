@@ -131,6 +131,25 @@ describe("work-adapter-scratch entrypoint", () => {
     }
   });
 
+  test("an uppercase object id in packed-refs is still read as a remote-tracking ref", async () => {
+    const root = fixture();
+    let runs = 0;
+    try {
+      writeFileSync(
+        join(root, "git", "packed-refs"),
+        `# pack-refs with: peeled fully-peeled sorted\n${"A".repeat(40)} refs/remotes/origin/main\n`,
+      );
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => { runs++; return [...passingChecks]; },
+      }));
+      expect(result.outcome).toBe("not run");
+      expect(runs).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("a packed-refs file without remote-tracking refs is still admitted", async () => {
     const root = fixture();
     try {
@@ -231,6 +250,40 @@ describe("work-adapter-scratch entrypoint", () => {
     try {
       writeFileSync(join(root, "git", "extra.conf"), "[remote \"origin\"]\n  url = https://example.invalid/repo.git\n");
       writeFileSync(join(root, "git", "config"), "[core]\n  bare = false\n[include]\n  path = extra.conf ; note\n");
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => { runs++; return [...passingChecks]; },
+      }));
+      expect(result.outcome).toBe("not run");
+      expect(runs).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("an unquoted include path keeps a literal backslash", async () => {
+    const root = fixture();
+    let runs = 0;
+    try {
+      writeFileSync(join(root, "git", "file\\x"), "[remote \"origin\"]\n  url = https://example.invalid/repo.git\n");
+      writeFileSync(join(root, "git", "config"), "[core]\n  bare = false\n[include]\n  path = file\\x\n");
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => { runs++; return [...passingChecks]; },
+      }));
+      expect(result.outcome).toBe("not run");
+      expect(runs).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("an unknown escape inside quotes stays a literal backslash", async () => {
+    const root = fixture();
+    let runs = 0;
+    try {
+      writeFileSync(join(root, "git", "a\\.conf"), "[remote \"origin\"]\n  url = https://example.invalid/repo.git\n");
+      writeFileSync(join(root, "git", "config"), "[core]\n  bare = false\n[include]\n  path = \"a\\.conf\"\n");
       const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
         root, live: true,
         execute: async () => { runs++; return [...passingChecks]; },

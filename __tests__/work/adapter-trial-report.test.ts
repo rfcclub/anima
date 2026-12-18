@@ -192,6 +192,30 @@ describe("adapter comparison report (#420 Task 12)", () => {
     }
   });
 
+  test("a merged PR is still counted when its reviews cannot be read", async () => {
+    const { root, dbPath } = fixtureDb();
+    try {
+      const report = await buildAdapterComparisonReport({
+        dbPath,
+        github: remotePort({
+          reviews: async () => {
+            throw new Error("reviews offline");
+          },
+        }),
+      });
+      expect(report.workOutcomes.mixed).toEqual({
+        works: 1,
+        openedPrs: 1,
+        mergedPrs: 1,
+        reviewRounds: 0,
+        requestedChanges: 0,
+        unknownEvidence: 1,
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("a missing PR reader is reported as unknown evidence rather than invented", async () => {
     const { root, dbPath } = fixtureDb();
     try {

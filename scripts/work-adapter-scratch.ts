@@ -15,8 +15,8 @@
  * refuses to follow a symbolic link, so a compromised worker cannot redirect removal outside the root.
  */
 
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 export type ScratchOutcome = "pass" | "fail" | "not run";
 
@@ -137,7 +137,7 @@ function configSection(line: string): string | undefined {
  * A configuration value the way Git reads one: quoted sections keep their spaces and escapes, everything
  * after an unquoted `#` or `;` is a comment, and unquoted trailing whitespace is dropped. Keeping the
  * comment in the value (as a naive regex does) turns `path = extra.conf # note` into a filename that does
- * not exist, so an include Git follows would be missed. Malformed quoting escapes are `undefined`.
+ * not exist, so an include Git follows would be missed. An unterminated quote is `undefined`.
  */
 function configValue(raw: string): string | undefined {
   let value = "";
@@ -147,13 +147,18 @@ function configValue(raw: string): string | undefined {
     const char = raw[index]!;
     if (char === "\\") {
       const next = raw[index + 1];
-      if (next === undefined) return undefined;
+      // Outside double quotes a backslash is literal; inside, Git reads unknown escapes as backslash + char.
+      if (next === undefined || !quoted) {
+        value += `${pending}\\`;
+        pending = "";
+        continue;
+      }
       index += 1;
       if (next === "n") value += `${pending}\n`;
       else if (next === "t") value += `${pending}\t`;
       else if (next === "b") value += `${pending}\b`;
       else if (next === "\\" || next === '"') value += `${pending}${next}`;
-      else return undefined;
+      else value += `${pending}\\${next}`;
       pending = "";
       continue;
     }
@@ -193,15 +198,43 @@ function resolveInclude(baseDir: string, path: string): string | undefined {
  * path outside the git dir throws, so admission refuses instead of reading it.
  */
 function readConfinedConfig(path: string, gitDir: string): { text: string; real: string } | undefined {
-  let real: string;
+  const real = canonicalConfigPath(path);
+  if (real === undefined) return undefined;
+  if (!isUnder(gitDir, real)) throw new Error("scratch config reaches a path outside the scratch git dir");
+  const before = lstatSync(real);
+  if (!before.isFile()) throw new Error("scratch config reaches something that is not a regular file");
+  // Read through a descriptor opened without following a final symbolic link, and check it is the same file
+  // that was inspected: a worker that swaps the path for a link between the check and the read is refused.
+  let fd: number;
   try {
-    real = realpathSync(path);
+    fd = openSync(real, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch {
+    throw new Error("scratch config changed while it was being read");
+  }
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) {
+      throw new Error("scratch config changed while it was being read");
+    }
+    return { text: readFileSync(fd, "utf8"), real };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * The canonical path of a config file, or `undefined` when it is missing. A regular file is resolved through
+ * its parent directory, because Bun's `realpathSync` rejects names that contain a backslash; a symbolic link
+ * is resolved in full so its target is what the confinement check sees.
+ */
+function canonicalConfigPath(path: string): string | undefined {
+  try {
+    const entry = lstatSync(path);
+    if (entry.isSymbolicLink()) return realpathSync(path);
+    return join(realpathSync(dirname(path)), basename(path));
   } catch {
     return undefined;
   }
-  if (!isUnder(gitDir, real)) throw new Error("scratch config reaches a path outside the scratch git dir");
-  if (!lstatSync(real).isFile()) throw new Error("scratch config reaches something that is not a regular file");
-  return { text: readFileSync(real, "utf8"), real };
 }
 
 /**
@@ -240,7 +273,7 @@ function hasRemoteTrackingRefs(gitDir: string): boolean {
   if (existsSync(join(gitDir, "refs", "remotes"))) return true;
   const packed = readConfinedConfig(join(gitDir, "packed-refs"), gitDir);
   if (!packed) return false;
-  return /^[0-9a-f^][^\s]*\s+refs\/remotes\//m.test(packed.text);
+  return /^[0-9a-f^][^\s]*\s+refs\/remotes\//im.test(packed.text);
 }
 
 function hasConfiguredRemote(gitDir: string): boolean {
