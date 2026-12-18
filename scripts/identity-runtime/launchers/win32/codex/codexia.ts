@@ -226,6 +226,25 @@ export function assertNoProfileOverride(hostArgs: string[]): void {
 }
 
 /**
+ * Split a Windows PATH on ";" outside double quotes, so a quoted entry that itself contains a
+ * semicolon stays one directory. Quote characters are removed from the entries.
+ */
+export function splitWindowsPath(pathEnv: string): string[] {
+  const entries: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  for (const ch of pathEnv) {
+    if (ch === '"') inQuotes = !inQuotes;
+    else if (ch === ";" && !inQuotes) {
+      entries.push(current);
+      current = "";
+    } else current += ch;
+  }
+  entries.push(current);
+  return entries.filter((entry) => entry.length > 0);
+}
+
+/**
  * The npm layout the Windows host actually has: `codex` on PATH is a `.cmd` shim (with a `.ps1`
  * twin) that runs `node ...\@openai\codex\bin\codex.js`, and the native binary lives inside the
  * platform package next to it. Returns the vendor roots to probe, given a shim's directory.
@@ -268,10 +287,7 @@ export function resolveCodexBinary(
     return override;
   }
 
-  const dirs = pathEnv
-    .split(";")
-    .map((entry) => entry.replace(/^"(.*)"$/, "$1"))
-    .filter((entry) => entry.length > 0);
+  const dirs = splitWindowsPath(pathEnv);
 
   for (const dir of dirs) {
     const candidate = pathApi.join(dir, "codex.exe");
