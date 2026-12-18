@@ -15,11 +15,13 @@ import { buildHeadlessPromptParts } from "../cartridge/headless-profile";
 import { applySessionProfile } from "../tools/github-actions";
 import type { MeshJobsWorkConfig } from "../mesh-jobs/config";
 import { MeshJobsClient, MeshJobsOfflineError } from "../mesh-jobs/client";
-import type { ConsumerLog } from "../mesh-jobs/consumer";
+import type { ConsumerLog, TurnRunner } from "../mesh-jobs/consumer";
 import { ghReader, spawnGh } from "../mesh-jobs/github";
+import { reviewerMarker } from "../mesh-jobs/pr-review-team";
+import { createReviewerImpact, reviewPoster, reviewTreePreparer } from "../mesh-jobs/review-tree";
+import { reviewVerdictRetainer } from "../mesh-jobs/verdict-retain";
 import type { MeshJobsPresence } from "../mesh-jobs/start";
-
-export { createProductionReviewOrderWorker, type ProductionReviewOrderWorkerInput } from "./review-order-worker";
+import { createReviewOrderWorkerTick, type ReviewOrderWorkerDeps } from "./review-order-worker";
 import { SessionStore } from "../memory/session-store";
 import type { ProviderToolCall, ProviderToolDefinition } from "../providers/interface";
 import { SessionManager } from "../session/manager";
@@ -906,4 +908,70 @@ export async function createProductionOrderWorker(input: {
       sessionStore.close();
     }
   };
+}
+
+export interface ProductionReviewOrderWorkerInput {
+  config: MeshJobsWorkConfig;
+  workers?: ReadonlyArray<{ agent: string; provider?: string; model?: string }>;
+  queue: WorkOrderQueue;
+  workRootBase: string;
+  roomsDir?: string;
+  turnTimeoutMs?: number;
+  intervalMs?: number;
+  concurrency?: number;
+  runOnStart?: boolean;
+  log: ConsumerLog;
+  runTurn: TurnRunner;
+}
+
+/**
+ * Starts the pull-based `review`-lane consumer tick wired to live GitHub, read-only review checkouts,
+ * turn execution, verdict retention, and fail-closed completion checks (#935 slice 4).
+ */
+export async function createProductionReviewOrderWorker(
+  input: ProductionReviewOrderWorkerInput,
+): Promise<() => Promise<void>> {
+  const { config, queue, log } = input;
+  const gh = spawnGh();
+  const github = ghReader(gh);
+  const scannerGh = ghOrderScannerGitHub(gh, {
+    reviewerLogins: [...config.reviewers.map((r) => r.login), ...config.externalReviewers],
+  });
+  const denyReadRoots = defaultDenyReadRoots();
+  const deps: ReviewOrderWorkerDeps = {
+    config,
+    ...(input.workers ? { workers: input.workers } : {}),
+    queue,
+    workRootBase: input.workRootBase,
+    ...(input.turnTimeoutMs !== undefined ? { turnTimeoutMs: input.turnTimeoutMs } : {}),
+    ...(input.intervalMs !== undefined ? { intervalMs: input.intervalMs } : {}),
+    ...(input.concurrency !== undefined ? { concurrency: input.concurrency } : {}),
+    ...(input.runOnStart !== undefined ? { runOnStart: input.runOnStart } : {}),
+    log,
+    runTurn: input.runTurn,
+    github,
+    listOpenPrs: scannerGh.listOpenPrs,
+    readPrFeedback: scannerGh.readPrFeedback,
+    readPrReviews: scannerGh.readPrReviews!,
+    prepareReviewTree: reviewTreePreparer((repo) => config.cloneUrl.replace("{repo}", repo.replace(/\.git$/i, ""))),
+    ...(config.codeMap?.enabled
+      ? {
+          reviewImpact: createReviewerImpact(config.codeMap, {
+            defaultBase: config.base,
+            ...(config.repoBases ? { repoBases: config.repoBases } : {}),
+            denyReadRoots,
+          }),
+        }
+      : {}),
+    postReview: reviewPoster(),
+    markReviewed: reviewerMarker(config.reviewers, gh),
+    ...(input.roomsDir
+      ? {
+          retainReviewVerdict: reviewVerdictRetainer(input.roomsDir, {
+            log: (level, msg, fields) => log(level === "info" ? "info" : "error", msg, fields),
+          }),
+        }
+      : {}),
+  };
+  return createReviewOrderWorkerTick(deps);
 }

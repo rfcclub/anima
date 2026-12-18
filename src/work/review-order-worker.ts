@@ -1,27 +1,22 @@
 /**
- * Production review-lane worker wiring for `work.reviewOrderMode === "active"` (#935 slice 4).
+ * Pull-based review-lane worker orchestration for `work.reviewOrderMode === "active"` (#935 slice 4).
  *
- * Executes `review` orders from the pull-based `WorkOrderQueue` (`lane: "review"`) using the same read-only
- * review checkout, diff/intent prompt, host verdict posting fallback, verdict retention, and fail-closed
- * completion verification as legacy mesh PR reviews, while letting `dispatchPrReviews` retire cleanly.
+ * Pure dependency-injected loop over `WorkOrderQueue` (`lane: "review"`): all live GitHub / git-checkout /
+ * review-posting ports are injected by `src/work/production.ts` (`createProductionReviewOrderWorker`).
  */
 import type { MeshJobsWorkConfig } from "../mesh-jobs/config";
 import { findReview, type ConsumerLog, type GitHubReader, type PullRequestReview, type TurnRunner } from "../mesh-jobs/consumer";
-import { ghReader, spawnGh } from "../mesh-jobs/github";
 import { buildReviewMessage } from "../mesh-jobs/review-message";
 import { parseReviewText, reviewConclusion, type ReviewEvent } from "../mesh-jobs/review-text";
-import { reviewerMarker } from "../mesh-jobs/pr-review-team";
-import { createReviewerImpact, reviewPoster, reviewTreePreparer, type ReviewTree } from "../mesh-jobs/review-tree";
-import { reviewVerdictRetainer, type ReviewVerdict } from "../mesh-jobs/verdict-retain";
+import type { ReviewTree } from "../mesh-jobs/review-tree";
+import type { ReviewVerdict } from "../mesh-jobs/verdict-retain";
 import type { ReviewInfo } from "./evidence";
-import { ghOrderScannerGitHub } from "./gh-adapter";
 import { laneAgents } from "./lane-agents";
 import { createOrderDoneVerifier, orderConcurrencyFromEnv, startWorkOrderWorkerTick } from "./order-production";
 import type { WorkOrderQueue } from "./order-queue";
 import type { OrderSessionOutcome } from "./order-runner";
 import type { OpenPrCandidate, PrFeedbackSummary } from "./order-scanner";
 import { redactSecrets } from "./publish-secrets";
-import { defaultDenyReadRoots } from "./sandbox";
 
 const DEFAULT_REVIEW_TURN_TIMEOUT_MS = 30 * 60_000;
 const FULL_SHA = /^[0-9a-f]{40}$/i;
@@ -41,22 +36,21 @@ function reviewRoundNumber(reviews: PullRequestReview[], headSha: string): numbe
   return new Set(earlier.map((review) => review.commitId)).size + 1;
 }
 
-export interface ProductionReviewOrderWorkerInput {
+export interface ReviewOrderWorkerDeps {
   config: MeshJobsWorkConfig;
   workers?: ReadonlyArray<{ agent: string; provider?: string; model?: string }>;
   queue: WorkOrderQueue;
   workRootBase: string;
-  roomsDir?: string;
   turnTimeoutMs?: number;
   intervalMs?: number;
   concurrency?: number;
   runOnStart?: boolean;
   log: ConsumerLog;
   runTurn: TurnRunner;
-  github?: Pick<GitHubReader, "pullRequest" | "diff" | "issue" | "reviews" | "repositoryVisibility">;
-  listOpenPrs?: (repo: string) => Promise<OpenPrCandidate[]>;
-  readPrFeedback?: (repo: string, prNumber: number) => Promise<PrFeedbackSummary>;
-  readPrReviews?: (repo: string, prNumber: number) => Promise<ReviewInfo[]>;
+  github: Pick<GitHubReader, "pullRequest" | "diff" | "issue" | "reviews" | "repositoryVisibility">;
+  listOpenPrs: (repo: string) => Promise<OpenPrCandidate[]>;
+  readPrFeedback: (repo: string, prNumber: number) => Promise<PrFeedbackSummary>;
+  readPrReviews: (repo: string, prNumber: number) => Promise<ReviewInfo[]>;
   prepareReviewTree?: (input: {
     repo: string;
     headSha: string;
@@ -71,7 +65,7 @@ export interface ProductionReviewOrderWorkerInput {
     tree: string;
     signal?: AbortSignal;
   }) => Promise<string | null>;
-  postReview?: (input: {
+  postReview: (input: {
     agent: string;
     repo: string;
     pr: number;
@@ -84,42 +78,13 @@ export interface ProductionReviewOrderWorkerInput {
 }
 
 /**
- * Starts the pull-based `review`-lane consumer tick wired to live GitHub, read-only review checkouts,
+ * Starts the pull-based `review`-lane consumer tick with injected GitHub, review-checkout,
  * turn execution, verdict retention, and fail-closed completion checks (#935).
  */
-export async function createProductionReviewOrderWorker(
-  input: ProductionReviewOrderWorkerInput,
+export async function createReviewOrderWorkerTick(
+  input: ReviewOrderWorkerDeps,
 ): Promise<() => Promise<void>> {
-  const { config, queue, log } = input;
-  const gh = spawnGh();
-  const github = input.github ?? ghReader(gh);
-  const scannerGh = ghOrderScannerGitHub(gh, {
-    reviewerLogins: [...config.reviewers.map((r) => r.login), ...config.externalReviewers],
-  });
-  const listOpenPrs = input.listOpenPrs ?? scannerGh.listOpenPrs;
-  const readPrFeedback = input.readPrFeedback ?? scannerGh.readPrFeedback;
-  const readPrReviews = input.readPrReviews ?? scannerGh.readPrReviews;
-  const denyReadRoots = defaultDenyReadRoots();
-  const prepareReviewTree =
-    input.prepareReviewTree ?? reviewTreePreparer((repo) => config.cloneUrl.replace("{repo}", repo.replace(/\.git$/i, "")));
-  const reviewImpact =
-    input.reviewImpact ??
-    (config.codeMap?.enabled
-      ? createReviewerImpact(config.codeMap, {
-          defaultBase: config.base,
-          ...(config.repoBases ? { repoBases: config.repoBases } : {}),
-          denyReadRoots,
-        })
-      : undefined);
-  const postReview = input.postReview ?? reviewPoster();
-  const markReviewed = input.markReviewed ?? reviewerMarker(config.reviewers, gh);
-  const retainReviewVerdict =
-    input.retainReviewVerdict ??
-    (input.roomsDir
-      ? reviewVerdictRetainer(input.roomsDir, {
-          log: (level, msg, fields) => log(level === "info" ? "info" : "error", msg, fields),
-        })
-      : undefined);
+  const { config, queue, log, github, listOpenPrs, readPrFeedback, readPrReviews, postReview, prepareReviewTree, reviewImpact, markReviewed, retainReviewVerdict } = input;
 
   const workerModel = new Map<string, { provider: string; model: string }>();
   for (const w of input.workers ?? []) {
@@ -213,12 +178,12 @@ export async function createProductionReviewOrderWorker(
       let turnError: unknown = null;
       try {
         try {
-          tree = await prepareReviewTree({
+          tree = (await prepareReviewTree?.({
             repo: order.repo,
             headSha: targetHead,
             ...(pr.baseRef ? { baseRef: pr.baseRef } : {}),
             signal,
-          });
+          })) ?? null;
         } catch (error) {
           log("error", "review order checkout unavailable", {
             orderId: order.orderId,
@@ -333,7 +298,7 @@ export async function createProductionReviewOrderWorker(
       const evidence = await landed();
       if (evidence) {
         await retainLandedReview(agentName, order.repo, prNumber, evidence.body);
-        try { await markReviewed({ repo: order.repo, pr: prNumber, agent: agentName }); } catch (error) {
+        try { await markReviewed?.({ repo: order.repo, pr: prNumber, agent: agentName }); } catch (error) {
           log("error", "could not mark the pull request as reviewed", { agent: agentName, repo: order.repo, pr: prNumber, error: redactSecrets(errorText(error)) });
         }
         return { status: "done", prNumber, prHead: targetHead };
@@ -363,7 +328,7 @@ export async function createProductionReviewOrderWorker(
         return { status: "error", reason: "review-not-posted after host fallback" };
       }
       await retainLandedReview(agentName, order.repo, prNumber, posted.body);
-      try { await markReviewed({ repo: order.repo, pr: prNumber, agent: agentName }); } catch (error) {
+      try { await markReviewed?.({ repo: order.repo, pr: prNumber, agent: agentName }); } catch (error) {
         log("error", "could not mark the pull request as reviewed", { agent: agentName, repo: order.repo, pr: prNumber, error: redactSecrets(errorText(error)) });
       }
       return { status: "done", prNumber, prHead: targetHead };

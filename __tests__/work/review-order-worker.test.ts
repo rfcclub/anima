@@ -7,7 +7,7 @@ import type { GitHubReader, PullRequestReview } from "../../src/mesh-jobs/consum
 import type { ReviewInfo } from "../../src/work/evidence";
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import type { OpenPrCandidate, PrFeedbackSummary } from "../../src/work/order-scanner";
-import { createProductionReviewOrderWorker } from "../../src/work/review-order-worker";
+import { createReviewOrderWorkerTick } from "../../src/work/review-order-worker";
 
 const HEAD1 = "1".repeat(40);
 const HEAD2 = "2".repeat(40);
@@ -52,7 +52,7 @@ function makeConfig(repoDir: string): MeshJobsWorkConfig {
   } as unknown as MeshJobsWorkConfig;
 }
 
-describe("createProductionReviewOrderWorker (#935 slice 4)", () => {
+describe("createReviewOrderWorkerTick (#935 slice 4)", () => {
   let dir = "";
   let repoDir = "";
   let queue: WorkOrderQueue;
@@ -101,7 +101,7 @@ describe("createProductionReviewOrderWorker (#935 slice 4)", () => {
       repositoryVisibility: async () => "public",
     };
 
-    const stop = await createProductionReviewOrderWorker({
+    const stop = await createReviewOrderWorkerTick({
       config: makeConfig(repoDir),
       workers: [{ agent: "carin", provider: "openai", model: "gpt-5" }],
       queue,
@@ -167,7 +167,7 @@ describe("createProductionReviewOrderWorker (#935 slice 4)", () => {
     let scannerReviews: ReviewInfo[] = [];
     let postCalls = 0;
 
-    const stop = await createProductionReviewOrderWorker({
+    const stop = await createReviewOrderWorkerTick({
       config: makeConfig(repoDir),
       queue,
       workRootBase: join(dir, "work-root"),
@@ -214,7 +214,7 @@ describe("createProductionReviewOrderWorker (#935 slice 4)", () => {
     }).order;
 
     let turnRan = false;
-    const stop = await createProductionReviewOrderWorker({
+    const stop = await createReviewOrderWorkerTick({
       config: makeConfig(repoDir),
       queue,
       workRootBase: join(dir, "work-root"),
@@ -230,6 +230,7 @@ describe("createProductionReviewOrderWorker (#935 slice 4)", () => {
       listOpenPrs: async () => [{ repo: "org/repo", number: 44, headSha: HEAD2, authorLogin: "finn-bot", state: "open", merged: false }],
       readPrFeedback: async () => ({ headSha: HEAD2, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 }),
       readPrReviews: async () => [],
+      postReview: async () => {},
       runTurn: async () => { turnRan = true; return { finalText: "Reviewer: carin\nAPPROVE" }; },
     });
 
@@ -252,7 +253,7 @@ describe("createProductionReviewOrderWorker (#935 slice 4)", () => {
     }).order;
 
     let postCalls = 0;
-    const stop = await createProductionReviewOrderWorker({
+    const stop = await createReviewOrderWorkerTick({
       config: makeConfig(repoDir),
       queue,
       workRootBase: join(dir, "work-root"),
