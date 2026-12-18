@@ -22,7 +22,7 @@ import { baseForRepo } from "./config";
 import { createLoopHost, type Reconciler } from "./runner";
 import { assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 import type { SessionExecutor, SessionResult, StopCause } from "./consumer";
-import { probeSandbox, probeWorkUnixSockets } from "./sandbox";
+import { probeSandbox, probeWorkUnixSocketsWithRetry, type ProbeResult } from "./sandbox";
 import { createWorkTools } from "./tools";
 import type { WorkPluginsConfig } from "../plugins/runner";
 import type { FoveaConfig } from "./fovea";
@@ -175,6 +175,23 @@ export function toolFaultNextProvider(input: { hasFallback: boolean; ranOnFallba
   return input.hasFallback && !input.ranOnFallback ? "fallback" : "none";
 }
 
+export async function checkWorkIsolation(deps: {
+  probeSandbox?: () => ProbeResult;
+  probeUnixSockets?: () => Promise<ProbeResult> | ProbeResult;
+  maxRetries?: number;
+  pauseMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+} = {}): Promise<ProbeResult> {
+  const boundary = (deps.probeSandbox ?? probeSandbox)();
+  if (!boundary.ok) return boundary;
+  return probeWorkUnixSocketsWithRetry({
+    probe: deps.probeUnixSockets,
+    maxRetries: deps.maxRetries,
+    pauseMs: deps.pauseMs,
+    sleep: deps.sleep,
+  });
+}
+
 export function createSessionExecutor(deps: ExecutorDeps): SessionExecutor {
   const now = deps.now ?? Date.now;
   const prepare = deps.prepare ?? prepareWorkspace;
@@ -183,10 +200,7 @@ export function createSessionExecutor(deps: ExecutorDeps): SessionExecutor {
   return {
     adapterKind: adapter.kind,
     ...(adapter.handoffGraceMs !== undefined ? { handoffGraceMs: adapter.handoffGraceMs } : {}),
-    ready: deps.ready ?? (() => {
-      const boundary = probeSandbox();
-      return boundary.ok ? probeWorkUnixSockets() : boundary;
-    }),
+    ready: deps.ready ?? (() => checkWorkIsolation()),
 
     async runSession(input): Promise<SessionResult> {
       const { work } = input;
