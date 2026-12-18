@@ -31,6 +31,17 @@ describe("reasonix-patched.cmd (static, any platform)", () => {
     for (const label of labels) expect(targets).toContain(label);
   });
 
+  test("the safe-name check pipes `set AGENT_NAME` straight into findstr with no redirect", () => {
+    const checks = text.split(/\r?\n/).filter((l) => /^set AGENT_NAME\s*\|/i.test(l.trim()) && l.includes("[A-Za-z0-9]"));
+    expect(checks).toHaveLength(1);
+    // A redirect such as `2>nul` before the pipe makes `set` fail for every valid name (regression from #1042).
+    expect(checks[0]!.trim()).toBe(
+      'set AGENT_NAME | findstr /r /c:"^AGENT_NAME=[A-Za-z0-9][A-Za-z0-9_-]*$" >nul',
+    );
+    const beforePipe = checks[0]!.slice(0, checks[0]!.indexOf("|"));
+    expect(beforePipe).not.toMatch(/[<>]/);
+  });
+
   test("it exists and the loader finds it without a PATH hit", () => {
     expect(existsSync(REASONIX_CMD)).toBe(true);
 
