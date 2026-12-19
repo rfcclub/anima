@@ -46,3 +46,17 @@ WHEN a claimed review order passes the completion deadline and the head already 
 WHEN a claimed review order passes the completion deadline and the cloud reviewers have not reviewed that head THEN the order goes to a harness reviewer (Aura or Rina) or to a VPS reviewer (Vesta, Lila or Samus), never to the PR author.
 WHEN a review is posted on the head named by the order THEN the order is done.
 
+
+### Requirement: review rounds are counted per agent and hand over
+WHEN an order for a pull request finishes THEN it counts as one round for its assignee, and an order that ran out of time and was continued by the same agent does not.
+WHEN the author's agent has used 5 rounds on a pull request and something new exists (feedback after the last order, or a conflict) THEN the scanner creates the next resolve-review order excluding that agent, so any other agent may claim it.
+WHEN every agent has used its rounds THEN the pull request is flagged for a person and no order is created.
+WHEN nothing is new since the last finished order THEN the scanner creates no order and does not flag the pull request.
+
+### Requirement: held and conflicting pull requests
+WHEN a pull request has the `hold` label THEN the scanner creates no order and does not flag it.
+WHEN a pull request conflicts with its base THEN the scanner creates a resolve-review order for its author even if no review is open.
+
+### Requirement: the host verifies a resolve-review order
+WHEN a resolve-review session ends THEN the order is done only if the pull request head changed, no review thread is unresolved and the pull request does not conflict with its base.
+WHEN a check fails THEN the order is not done and carries the failing reason.

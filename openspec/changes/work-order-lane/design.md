@@ -1,6 +1,6 @@
 # Design: work orders
 
-Status: draft for review. Intent: rfcclub/anima#917. Naming: the repository already calls issue slices "work order #N S1"; in this change **order** means a row in the new `orders` table.
+Status: updated 2026-12-19 to the rules the order lane runs today (section 12 supersedes any earlier section that differs). Intent: rfcclub/anima#917. Naming: the repository already calls issue slices "work order #N S1"; in this change **order** means a row in the new `orders` table.
 
 ## 1. What stays, what goes
 
@@ -109,3 +109,31 @@ Each phase merges on its own and leaves the lane working.
 
 - Should `review` orders (reviewing someone else's PR) live in the same table, or stay on the mesh review queue for now? The draft keeps them out of scope for phases 1-3.
 - The depth cap and the retry cap are guesses; set them from the first week of data.
+
+## 12. Rules as they run today (2026-12-19)
+
+This section replaces the earlier text where they differ. It describes what the scanner, the queue and the host verification do now, not a plan.
+
+### Review rounds
+
+- A **round** is one finished resolve-review order on a pull request. An order that ran out of time is continued by the same agent as a new order and is not a round.
+- One agent gets at most 5 rounds on one pull request (`MAX_RESOLVE_ROUNDS`).
+- When the author's agent has used its rounds, the next resolve-review order is created open to any other agent: the scanner records the spent agents as excluded for that order. Only when no agent is left is the pull request flagged for a person.
+- After a finished order the scanner opens the next one only when something is new: feedback written after the previous order, or a conflict with the base. A pull request waiting for its re-review is not flagged.
+- A pull request that cannot merge because it conflicts with its base gets an order too, even when it has no open review.
+- A pull request with the `hold` label is skipped entirely: no order, and it is not flagged.
+
+### Host verification of a resolve-review order
+
+The host, not the model, decides an order is done. After the session it checks that the pull request head changed, that no review thread is left unresolved, and that the pull request no longer conflicts with its base. A failed check records the reason on the order (for example "PR head unchanged" or "still has N unresolved review thread(s)") and the order is not done.
+
+Replying to and resolving a thread is an in-process agent tool and only the pull request author's own app identity may resolve a thread. A headless adapter without that tool cannot satisfy the check by itself; closing that gap is a host step after the push (reply with the commit, resolve the threads the push made outdated), tracked separately.
+
+### Cleanup
+
+- A finished or dropped order's workspace is removed by backops. Order worktrees are detached from the branch they were created on, so a later order can fetch the same branch without a "refusing to fetch into branch" failure (this was the largest single cause of dropped orders: 15 of 30 dropped orders in the measured window).
+- Leftover trees from before that change were archived and removed once.
+
+### What is not in the order lane
+
+Deciding whether to dismiss an old change request is not an order. It stays a separate, manual decision.
