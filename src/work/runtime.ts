@@ -7,7 +7,7 @@ import type { MeshJobsWorkConfig } from "../mesh-jobs/config";
 import type { WorkJobHandler } from "../mesh-jobs/consumer";
 import type { GitHubReader } from "../mesh-jobs/consumer";
 import type { ConsumerLog } from "../mesh-jobs/consumer";
-import { createWorkHandler, type SessionExecutor, type StopCause } from "./consumer";
+import { createWorkHandler, type ProvidedCapabilityIssuer, type ProvidedCheckpointPublisher, type ProvidedSessionRunner, type SessionExecutor, type StopCause } from "./consumer";
 import { loadWorkConfig } from "./config";
 import { authorActorFor, authorActorsByAgent, readReviews, type WorkGitHub } from "./evidence";
 import type { IssueClaimPort } from "./issue-claims";
@@ -69,6 +69,12 @@ export interface WorkRuntimeDeps {
   random?: () => number;
   /** Manages `claimed:<agent>` labels on approved issues (rfcclub/anima#833); absent skips claim label writes. */
   issueClaims?: IssueClaimPort;
+  /** The host side of a provided session (anima #741); absent leaves provided works to a host that has it. */
+  providedSession?: ProvidedSessionRunner;
+  /** Issues the narrow broker capability a provided session gets instead of a GitHub credential. */
+  providedCapability?: ProvidedCapabilityIssuer;
+  /** Commits, pushes and proves one checkpoint on the work branch before the host acknowledges it. */
+  providedCheckpoint?: ProvidedCheckpointPublisher;
   /** When true (`orderMode === "active"`), skips legacy crash/checkpoint recovery (#917) and revise rounds (#983). */
   skipLegacyRecovery?: boolean;
   log: ConsumerLog;
@@ -170,6 +176,11 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     // readable tree no baseline is claimed, and a later request is treated as unproven (#776 review).
     ...(deps.treeRead ? { readStartHead: (work: WorkRecord) => readWorkHead(deps.treeRead!, work) } : {}),
     authors: (config.extraAuthors ?? []).map((extra) => extra.agent),
+    providedClaimers: config.providedClaimers,
+    providedCaps: config.providedCaps,
+    ...(deps.providedSession ? { providedSession: deps.providedSession } : {}),
+    ...(deps.providedCapability ? { providedCapability: deps.providedCapability } : {}),
+    ...(deps.providedCheckpoint ? { providedCheckpoint: deps.providedCheckpoint } : {}),
     maxConcurrentWorks: config.maxConcurrentWorks,
     config: loadWorkConfig({
       author: config.author,
