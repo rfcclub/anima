@@ -1,5 +1,8 @@
 import yaml from "js-yaml";
 import { BudgetConfigError, parseBudgetBlock, type BudgetOverrides } from "../cost/budget";
+import type { SkillsConfig } from "../skills/types";
+
+export type { SkillsConfig };
 
 export type ProviderType = string;
 export type PermissionMode = "plan" | "edit" | "auto";
@@ -65,12 +68,18 @@ export interface ToolPolicy {
   allowedRoots: string[];
   readOnlyRoots?: string[];
   allowedTools?: string[];
+  /** The `anima_github` actions this session may call (#280). Absent: no session allowlist applies, which is a
+   *  host-side path (publisher, review poster) whose actions the host chooses and no model does. */
+  allowedGithubActions?: string[];
   deniedPatterns?: string[];
-  /** Rollout flag for path/pattern enforcement. Default `warn`: log violations, change nothing. */
+  /** Rollout flag for path/pattern enforcement. Default `warn` (#751): log violations, change nothing. */
   enforce?: PolicyEnforceMode;
 }
 
 export type PolicyEnforceMode = "off" | "warn" | "block";
+
+/** The mode a room gets when its `policy` block declares no `enforce` (#751). */
+export const DEFAULT_POLICY_ENFORCE: PolicyEnforceMode = "warn";
 
 export interface SessionConfig {
   defaultMode: PermissionMode;
@@ -83,6 +92,10 @@ export interface SessionConfig {
   resetAfterDream?: boolean;
   /** Idle threshold for that reset; a session with a newer turn is left alone. Default 30 minutes. */
   resetIdleMs?: number;
+  /** Age at which the next `anima talk` closes this agent's open talk session and starts a fresh one. Default one day. */
+  talkRotateAgeMs?: number;
+  /** Turn count at which the next `anima talk` rotates the open talk session. Default 200. */
+  talkRotateTurns?: number;
 }
 
 export interface BootConfig {
@@ -202,6 +215,8 @@ export interface RoomConfig {
   reflection?: ReflectionConfig;
   continuity?: ContinuityConfig;
   cartridges?: CartridgesConfig;
+  /** Optional Agent Skills (agentskills.io) configuration. Off by default. */
+  skills?: SkillsConfig;
   /** Daily budget cap for this agent (anima #30); fields it leaves out come from the colony default. */
   budget?: BudgetOverrides;
 }
@@ -289,6 +304,8 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
       substrateViewMaxTokens: readNumber(session, "session.substrateViewMaxTokens"),
       resetAfterDream: readOptionalBoolean(session, "session.resetAfterDream"),
       resetIdleMs: readNumber(session, "session.resetIdleMs"),
+      talkRotateAgeMs: readNumber(session, "session.talkRotateAgeMs"),
+      talkRotateTurns: readNumber(session, "session.talkRotateTurns"),
     },
     boot: {
       gene,
@@ -338,7 +355,23 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
         }
       : undefined,
     cartridges: readCartridgesConfig(parsed.cartridges, "cartridges"),
+    skills: readSkillsConfig(parsed.skills, "skills"),
   };
+}
+
+function readSkillsConfig(value: unknown, path: string): SkillsConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) {
+    throw new ConfigValidationError(`invalid field: ${path}`);
+  }
+  return withoutUndefined({
+    enabled: readOptionalBoolean(value, `${path}.enabled`),
+    projectDirs: readStringArray(value, `${path}.projectDirs`),
+    userDirs: readStringArray(value, `${path}.userDirs`),
+    enabledSkills: readStringArray(value, `${path}.enabledSkills`),
+    trustedWorkspace: readOptionalBoolean(value, `${path}.trustedWorkspace`),
+    cleanProfile: readOptionalBoolean(value, `${path}.cleanProfile`),
+  });
 }
 
 function readCartridgesConfig(value: unknown, path: string): CartridgesConfig | undefined {
@@ -553,7 +586,7 @@ function readBudget(value: unknown): BudgetOverrides | undefined {
 
 function readEnforceMode(parent: Record<string, unknown>, path: string): PolicyEnforceMode {
   const value = readAtPath(parent, path);
-  if (value === undefined) return "warn";
+  if (value === undefined) return DEFAULT_POLICY_ENFORCE;
   if (value !== "off" && value !== "warn" && value !== "block") {
     throw new ConfigValidationError(`invalid field: ${path}`);
   }

@@ -502,6 +502,52 @@
       ]
     },
     {
+      "id": "recall-dedup-orientation-key",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of an orientation head's stable key",
+      "purpose": "Key an injected orientation head in the recall dedup state so the same head is not re-injected on a later turn",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one recall pass",
+      "trustBoundary": "developer tooling on one host: a dedup key, never an authorization",
+      "retention": "the dedup state",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "scripts",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "scripts/claude/recall-dedup.ts",
+      "symbols": [
+        "orientationItem"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "orientation-head-key",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of a project's canonical orientation content",
+      "purpose": "Give one orientation head a stable key so deduplication recognises the same head across turns without depending on budget or freshness text",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the head it identifies",
+      "trustBoundary": "developer tooling on one host: a dedup key, never an authorization",
+      "retention": "carried with the head and recorded in the dedup state",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "scripts",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "scripts/claude/orientation.ts",
+      "symbols": [
+        "orientationKey"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
       "id": "recall-guard-shard",
       "category": "non-security-hash",
       "algorithm": "SHA-256 of a session id, first 32 bits as a shard index",
@@ -1221,7 +1267,7 @@
       "id": "uuid-src-memory-anima-entity-store-ts",
       "category": "random-correlation",
       "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
-      "purpose": "A neuron id",
+      "purpose": "A neuron id and a synapse id",
       "keySource": "no key material (no key is involved)",
       "lifetime": "the row or message that carries it",
       "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
@@ -1235,7 +1281,7 @@
       "file": "src/memory/anima-entity-store.ts",
       "symbols": [
         "AnimaEntityStore",
-        "AnimaEntityStore.remember"
+        "AnimaEntityStore.insertEntry"
       ],
       "apis": [
         "randomUUID"
@@ -1268,7 +1314,7 @@
       "id": "uuid-src-memory-session-store-ts",
       "category": "random-correlation",
       "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
-      "purpose": "A run checkpoint id",
+      "purpose": "A run checkpoint id, and an opaque claim token for a rotation, write or foreground-turn claim (a local fencing marker, not a secret)",
       "keySource": "no key material (no key is involved)",
       "lifetime": "the row or message that carries it",
       "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
@@ -1284,7 +1330,8 @@
         "SessionStore",
         "SessionStore.createSession",
         "SessionStore.createSharedConversation",
-        "SessionStore.saveRunCheckpoint"
+        "SessionStore.saveRunCheckpoint",
+        "newClaimToken"
       ],
       "apis": [
         "randomUUID"
@@ -2423,6 +2470,476 @@
       "apis": [
         "randomBytes"
       ]
+    },
+    {
+      "id": "pair-controller-sha256",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Compute deterministic host-verification checkpointHash, live working-tree digest, and protected-file baseline content hashes for Pair mode",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the active Pair mode assignment and review checkpoint",
+      "trustBoundary": "local host verification gate; detects workspace and report drift between inspection and approval",
+      "retention": "in memory only",
+      "externalConstraints": "none",
+      "rotation": "recomputed on every verification and approval check",
+      "owner": "src/pair",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/pair/controller.ts",
+      "symbols": [
+        "sha256Hex"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "harness-evolution-module-digest",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters, prefixed sha256:",
+      "purpose": "Digest a harness-evolution candidate module source, baseline artifact and canonical manifest, so an evaluation refuses when the code handed over is not the code the manifest pinned",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one evaluation; the digest is also recorded in the evaluation bundle as evidence",
+      "trustBoundary": "local offline harness evaluation on one host; it detects a module, baseline or manifest mismatch before any fixture run, it does not authenticate a peer or authorize a deployment",
+      "retention": "the manifest and the evaluation bundle / evidence record that carry it",
+      "externalConstraints": "none: the value is internal to anima and compared only with digests recomputed in the same evaluation",
+      "rotation": "recomputed on every evaluation; a source or manifest edit yields a new digest",
+      "owner": "src/harness-evolution",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "an unsigned hash detects accidental or declared mismatch but not a deliberate local rewrite of both source and manifest; custody of the candidate files is outside this entry"
+      ],
+      "file": "src/harness-evolution/manifest.ts",
+      "symbols": [
+        "moduleDigest"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "uuid-src-pair-controller-ts",
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "Generate a local Pair mode task id when none is provided",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the active Pair mode task",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "in memory only",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "src/pair",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/pair/controller.ts",
+      "symbols": [
+        "PairController.dispatch"
+      ],
+      "apis": [
+        "randomUUID"
+      ]
+    },
+    {
+      "id": "promotion-receipt-digest",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters, over canonical JSON of the receipt fields",
+      "purpose": "Receipt self-consistency: the digest covers receiptId, moduleId, version, policyDigest, passed, issuedAt and issuer, so a receipt whose fields were altered after issuance is refused as receipt-unverified",
+      "keySource": "no key material (no key is involved); provenance is established separately by consulting the TrustedEvaluator store field-for-field, never by this digest alone",
+      "lifetime": "as long as the receipt row it belongs to lives in the promotion ledger",
+      "trustBoundary": "local promotion ledger only; the digest proves a receipt matches its own fields, it does not authenticate an issuer (that is the TrustedEvaluator boundary) and it admits no caller",
+      "retention": "stored with the receipt inside the promotion ledger database",
+      "externalConstraints": "none: a producer and the ledger must agree on this one canonical encoding, which receiptDigest exports for that purpose",
+      "rotation": "not applicable: a fingerprint of the receipt fields, not a credential",
+      "owner": "src/evaluation",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "the digest is unkeyed: anyone can mint a self-consistent receipt, so authenticity rests entirely on the TrustedEvaluator provenance check that runs alongside it"
+      ],
+      "file": "src/evaluation/promotion.ts",
+      "symbols": [
+        "receiptDigest"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "shared-knowledge-content-hash",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Detect that a shared-knowledge document changed since the last refresh, so an unchanged file is not re-indexed",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the document row it belongs to in the local knowledge index",
+      "trustBoundary": "local index only; it detects content change, it does not authenticate a document or admit a caller",
+      "retention": "stored with the document row in the local knowledge index database",
+      "externalConstraints": "none",
+      "rotation": "not applicable: a fingerprint of the document content, not a credential",
+      "owner": "src/shared-knowledge",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the digest is unkeyed: anyone able to write the shared directory can collide a document, but the consequence is only a skipped re-index of that document, never an admission"
+      ],
+      "file": "src/shared-knowledge/knowledge-index.ts",
+      "symbols": [
+        "refreshKnowledgeIndex"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "skill-eval-description-hash",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Tie a stored skill-activation eval result to the exact description text it measured, so a passed eval only keeps a skill on-demand while the description is unchanged",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the stored eval result for that skill and model",
+      "trustBoundary": "local skill cartridge state only; it detects a description change, it does not authenticate a caller or authorize activation by itself (the passed flag and model key must also match)",
+      "retention": "stored as description_hash beside the skill in its eval result file",
+      "externalConstraints": "none",
+      "rotation": "not applicable: a fingerprint of the description text, not a credential; a description edit yields a new digest and the stored result stops matching",
+      "owner": "src/skills",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the digest is unkeyed: anyone able to write the eval result file could forge a match, but the consequence is only keeping a skill on-demand that was measured for a different description, never an admission"
+      ],
+      "file": "src/skills/eval.ts",
+      "symbols": [
+        "hashDescription"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "uuid-src-substrate-attributed-claims-ts-withAppendLock",
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "Nonce for the append lock marker so stale locks are identifiable",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the lock acquisition that holds it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "not persisted beyond the lock file",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "src/substrate",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/substrate/attributed-claims.ts",
+      "symbols": [
+        "withAppendLock"
+      ],
+      "apis": [
+        "randomUUID"
+      ]
+    },
+    {
+      "id": "hashId-src-substrate-attributed-claims-ts",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 truncated to 64 bits (16 hex characters)",
+      "purpose": "Short deterministic id for claim and resolution records",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the record that carries it",
+      "trustBoundary": "local only: a correlation id, never an authorization or integrity gate",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none: the value is internal to anima",
+      "rotation": "not applicable: a fingerprint of the input, not a credential",
+      "owner": "src/substrate",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "64 bits are kept for compactness only; collisions are tolerated because the id is paired with author/topic/version"
+      ],
+      "truncatedDigest": "correlation",
+      "file": "src/substrate/attributed-claims.ts",
+      "symbols": [
+        "hashId"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "uuid-src-substrate-attributed-claims-ts-appendClaim",
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "Salt in claim id computation so concurrent appends do not collide",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the claim record that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the claim record",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "src/substrate",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/substrate/attributed-claims.ts",
+      "symbols": [
+        "appendClaim"
+      ],
+      "apis": [
+        "randomUUID"
+      ]
+    },
+    {
+      "id": "uuid-src-substrate-attributed-claims-ts-recordResolution",
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "Salt in resolution id computation so concurrent resolutions do not collide",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the resolution record that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the resolution record",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "src/substrate",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/substrate/attributed-claims.ts",
+      "symbols": [
+        "recordResolution"
+      ],
+      "apis": [
+        "randomUUID"
+      ]
+    },
+    {
+      "id": "sha256-src-substrate-attributed-claims-ts",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Hash file content for the attribution manifest",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the manifest entry that carries it",
+      "trustBoundary": "local identity state; it detects drift, it does not authenticate a peer",
+      "retention": "stored with the manifest",
+      "externalConstraints": "none: the value is internal to anima",
+      "rotation": "recomputed on every freeze",
+      "owner": "src/substrate",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "an unsigned hash detects accidental drift but not a deliberate local rewrite; custody of the manifest is outside this ticket"
+      ],
+      "file": "src/substrate/attributed-claims.ts",
+      "symbols": [
+        "sha256"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "signature-envelope-sha256",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters (no truncation)",
+      "purpose": "Fingerprint the accepted envelope bytes, the canonical payload bytes and the trusted public key for an inspection result",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the inspection result that carries it",
+      "trustBoundary": "local inspection evidence only: a digest names bytes, it does not authenticate a peer and it grants no authority",
+      "retention": "returned inside the inspection result; no key material is retained",
+      "externalConstraints": "the payload digest is over the canonical payload alone so a re-signed or migrated envelope can be checked against the payload it carries",
+      "rotation": "not applicable: a fingerprint of bytes, not a credential",
+      "owner": "src/security",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "an unsigned digest detects drift but not a deliberate rewrite; custody and publication of the signed artifact are outside this module"
+      ],
+      "file": "src/security/signature-envelope.ts",
+      "symbols": [
+        "sha256"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "signature-envelope-sign-ed25519",
+      "category": "asymmetric-signature",
+      "algorithm": "Ed25519 signature over the domain-separated canonical envelope bytes (alg ed25519)",
+      "purpose": "Sign an ANIMA-owned versioned envelope so a verifier can prove the bytes were signed by the holder of the trusted key",
+      "keySource": "a caller-supplied Ed25519 private KeyObject; this module never loads, stores or derives keys",
+      "lifetime": "the envelope's own iat/exp window as declared by the caller and enforced by the verifier policy",
+      "trustBoundary": "verification proves signature math only: a valid signature is never authorization, never automatic merge, and never issuer/custody/revocation proof",
+      "retention": "the signed envelope is returned to the caller; no key material is retained",
+      "externalConstraints": "domain anima-signed-envelope/v1; payload is strict canonical JSON only; external wire formats (GitHub App RS256 JWTs, Colony Mesh grants) are out of scope",
+      "rotation": "the verifier binds kid+alg+purpose+issuer to a trusted key set and refuses revoked or out-of-window keys; key distribution is outside this module",
+      "owner": "src/security",
+      "impact": "high",
+      "urgency": "P2",
+      "unknowns": [
+        "who issues and publishes the trusted public keys for ANIMA-owned envelopes, and how revocation is distributed",
+        "which caller is allowed to treat a verified inspection as an approval signal; this module always reports authorization unproven"
+      ],
+      "file": "src/security/signature-envelope.ts",
+      "symbols": [
+        "signEnvelope"
+      ],
+      "apis": [
+        "sign"
+      ]
+    },
+    {
+      "id": "signature-envelope-verify-ed25519",
+      "category": "signature-verification",
+      "algorithm": "Ed25519 verification over the domain-separated canonical envelope bytes, plus SPKI construction from the trusted raw public key",
+      "purpose": "Verify an ANIMA-owned versioned envelope against an explicit trusted-key policy and report a typed accept/refuse inspection",
+      "keySource": "trusted Ed25519 raw public keys supplied in the verification policy; nothing is fetched, stored or derived here",
+      "lifetime": "per call; freshness is enforced only through a caller-supplied nonce claim (claimNonce) when requireFreshness is true",
+      "trustBoundary": "proves signature math and policy binding only: reports authorization unproven and automaticMerge false, and never treats a valid signature as authority",
+      "retention": "returns SHA-256 fingerprints of envelope/payload/key; no key material is retained",
+      "externalConstraints": "domain anima-signed-envelope/v1; strict canonical JSON wire bytes; unknown version/algorithm/key/purpose/issuer fail closed; small-order Ed25519 public keys are refused",
+      "rotation": "policy carries the trusted key set with notBefore/notAfter/revokedAt; a revoked key never verifies again",
+      "owner": "src/security",
+      "impact": "high",
+      "urgency": "P2",
+      "unknowns": [
+        "who issues and publishes the trusted public keys and revocation state for ANIMA-owned envelopes",
+        "nonce claim storage is caller-owned; replay resistance is only as strong as the claimNonce implementation supplied in policy"
+      ],
+      "file": "src/security/signature-envelope.ts",
+      "symbols": [
+        "checkEnvelope"
+      ],
+      "apis": [
+        "createPublicKey",
+        "verify"
+      ]
+    },
+    {
+      "id": "api-token-digest-sha256",
+      "category": "random-credential",
+      "algorithm": "SHA-256 digest of the presented token, compared with timingSafeEqual so neither content nor length leaks",
+      "purpose": "Hash a presented token or session id so the comparison is length-independent",
+      "keySource": "ANIMA_API_TOKEN from the operator environment; the session cookie holds only an unguessable in-memory session id",
+      "lifetime": "the process, plus the 1 h lifetime of a login session",
+      "trustBoundary": "the core and Web UI `/api/*` surfaces; a valid token speaks for the whole colony",
+      "retention": "no token or session id is persisted or logged",
+      "externalConstraints": "the token is a bearer capability shared by the SPA login, the CLI and remote clients; TLS is the proxy's or the tailnet's job",
+      "rotation": "restart the server with a new ANIMA_API_TOKEN; every session cookie dies with the process",
+      "owner": "src/api-auth",
+      "impact": "high",
+      "urgency": "P2",
+      "unknowns": [
+        "token entropy is set by whoever configures ANIMA_API_TOKEN; the constant-time comparison does not make a weak token safe"
+      ],
+      "file": "src/api-auth.ts",
+      "symbols": [
+        "digest"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "api-token-timingSafeEqual",
+      "category": "random-credential",
+      "algorithm": "SHA-256 digest of the presented token, compared with timingSafeEqual so neither content nor length leaks",
+      "purpose": "Constant-time comparison of a presented token or session id against its digest",
+      "keySource": "ANIMA_API_TOKEN from the operator environment; the session cookie holds only an unguessable in-memory session id",
+      "lifetime": "the process, plus the 1 h lifetime of a login session",
+      "trustBoundary": "the core and Web UI `/api/*` surfaces; a valid token speaks for the whole colony",
+      "retention": "no token or session id is persisted or logged",
+      "externalConstraints": "the token is a bearer capability shared by the SPA login, the CLI and remote clients; TLS is the proxy's or the tailnet's job",
+      "rotation": "restart the server with a new ANIMA_API_TOKEN; every session cookie dies with the process",
+      "owner": "src/api-auth",
+      "impact": "high",
+      "urgency": "P2",
+      "unknowns": [
+        "token entropy is set by whoever configures ANIMA_API_TOKEN; the constant-time comparison does not make a weak token safe"
+      ],
+      "file": "src/api-auth.ts",
+      "symbols": [
+        "sameSecret"
+      ],
+      "apis": [
+        "timingSafeEqual"
+      ]
+    },
+    {
+      "id": "api-session-cookie-randomBytes",
+      "category": "random-credential",
+      "algorithm": "32 random bytes from the platform CSPRNG, base64url",
+      "purpose": "The unguessable SPA session id set by POST /api/login as an HttpOnly; SameSite=Strict cookie so EventSource keeps working",
+      "keySource": "generated in memory per login; nothing is derived from ANIMA_API_TOKEN",
+      "lifetime": "1 hour, at most 16 concurrent sessions",
+      "trustBoundary": "a same-origin browser session; the cookie alone admits /api/* requests, so it is a bearer capability",
+      "retention": "in-memory map only; no cookie value is logged",
+      "externalConstraints": "the cookie is HttpOnly; SameSite=Strict and Secure only when ANIMA_API_COOKIE_SECURE=1 (or true), because the default transport is plain HTTP on loopback; TLS is a proxy's or tailnet's job",
+      "rotation": "log in again; POST /api/logout drops the session, and a restart drops all of them",
+      "owner": "src/api-auth",
+      "impact": "moderate",
+      "urgency": "P2",
+      "unknowns": [
+        "a remote deployment over plain HTTP would expose the cookie on the wire; terminate TLS at a proxy or Tailscale and set ANIMA_API_COOKIE_SECURE=1"
+      ],
+      "file": "src/api-auth.ts",
+      "symbols": [
+        "ApiAuth.login"
+      ],
+      "apis": [
+        "randomBytes"
+      ]
+    },
+    {
+      "id": "service-principal-token-timingSafeEqual",
+      "category": "constant-time-comparison",
+      "algorithm": "SHA-256 of both the presented and each configured service token to a fixed length, then compared in constant time",
+      "purpose": "Map a bearer token to one configured service principal. The constant-time claim covers the digest comparison only; every principal is compared so timing does not depend on how many exist",
+      "keySource": "service principal tokens from the identity runtime configuration",
+      "lifetime": "until the token is changed in configuration",
+      "trustBoundary": "the identity runtime HTTP surface: a valid token acts as its service principal",
+      "retention": "held in memory; never logged, only digests are compared",
+      "externalConstraints": "none declared in code: no rate limit on rejected requests",
+      "unknowns": [
+        "how tokens are minted and whether their entropy is enforced",
+        "duplicate tokens across principals are not rejected at parse time"
+      ],
+      "symbols": [
+        "servicePrincipalTenantSecurity.principalFor"
+      ],
+      "apis": [
+        "timingSafeEqual"
+      ],
+      "rotation": "change the configured service principal token and restart the identity runtime",
+      "owner": "packages/identity-runtime",
+      "impact": "high",
+      "urgency": "P3",
+      "file": "packages/identity-runtime/src/tenant-security.ts"
+    },
+    {
+      "id": "service-principal-token-sha256-digest",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256 of a bearer token to a fixed-length value",
+      "purpose": "Reduce tokens to equal-length digests so they can be compared in constant time. It is not stored or sent",
+      "keySource": "no key; the input is a service principal token",
+      "lifetime": "one comparison",
+      "trustBoundary": "inside the identity runtime process",
+      "retention": "digest is transient and never logged",
+      "externalConstraints": "none",
+      "unknowns": [
+        "none known"
+      ],
+      "symbols": [
+        "digest"
+      ],
+      "apis": [
+        "createHash"
+      ],
+      "rotation": "change the configured service principal token and restart the identity runtime",
+      "owner": "packages/identity-runtime",
+      "impact": "high",
+      "urgency": "P3",
+      "file": "packages/identity-runtime/src/tenant-security.ts"
     }
   ]
 }

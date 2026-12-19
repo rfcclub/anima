@@ -35,6 +35,12 @@ class FakeJobs implements JobsPort {
   async report(id: string, report: MeshJobReport) { this.calls.push(`report:${id}`); this.reports.push(report); return CLAIM; }
 }
 
+/** A port that can hand a claim back, as the gateway's `release` route allows (rfcclub/anima#823). */
+class ReleasingJobs extends FakeJobs {
+  released: string[] = [];
+  async release(id: string) { this.calls.push(`release:${id}`); this.released.push(id); return CLAIM; }
+}
+
 function github(reviews: PullRequestReview[] = [], headSha = HEAD): GitHubReader & { reviewReads: number } {
   return {
     reviewReads: 0,
@@ -169,6 +175,77 @@ describe("MeshJobConsumer: the review deadline bounds every read (rfcclub/anima#
     expect(jobs.reports).toEqual([{ outcome: "failed" }]);
     release();
   });
+
+  test("a transient diff failure is retried once and the review continues", async () => {
+    const jobs = new FakeJobs();
+    let calls = 0;
+    const gh = {
+      ...github([review()]),
+      diff: async () => {
+        calls += 1;
+        if (calls === 1) throw new Error("gh pr diff exited 1: HTTP 500: Server Error: Sorry, this diff is temporarily unavailable due to heavy server load.");
+        return "diff --git a/src/a.ts b/src/a.ts\n+x\n";
+      },
+    };
+    const { c, lines } = consumer(jobs, gh, turn());
+    await c.tick();
+    expect(calls).toBe(2);
+    expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);
+    expect(lines.some((line) => line.includes("mesh job diff retry"))).toBe(true);
+  });
+
+  test("a diff failure that outlasts the retry fails the claim rather than hanging", async () => {
+    const jobs = new FakeJobs();
+    let calls = 0;
+    const gh = {
+      ...github([review()]),
+      diff: async () => {
+        calls += 1;
+        throw new Error("gh pr diff exited 1: HTTP 500: Server Error: Sorry, this diff is temporarily unavailable due to heavy server load.");
+      },
+    };
+    const { c, lines } = consumer(jobs, gh, turn());
+    await c.tick();
+    expect(calls).toBe(2);
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    expect(lines.some((line) => line.includes("mesh job diff retry"))).toBe(true);
+  });
+
+  test("a deadline that passes during the retry backoff ends the retry instead of sleeping it out", async () => {
+    const jobs = new FakeJobs();
+    let calls = 0;
+    const gh = {
+      ...github([review()]),
+      diff: async () => {
+        calls += 1;
+        throw new Error("gh pr diff exited 1: HTTP 500: Server Error: Sorry, this diff is temporarily unavailable due to heavy server load.");
+      },
+    };
+    const { c, lines } = consumer(jobs, gh, turn(), { turnTimeoutMs: 25 });
+    const started = Date.now();
+    await c.tick();
+    expect(Date.now() - started).toBeLessThan(400);
+    expect(calls).toBe(1);
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    expect(lines.some((line) => line.includes("turn-timeout"))).toBe(true);
+  });
+
+  test("a non-transient diff failure is not retried", async () => {
+    const jobs = new FakeJobs();
+    let calls = 0;
+    const gh = {
+      ...github([review()]),
+      diff: async () => {
+        calls += 1;
+        throw new Error("gh pr diff exited 1: HTTP 404: Not Found");
+      },
+    };
+    const { c, lines } = consumer(jobs, gh, turn());
+    await c.tick();
+    expect(calls).toBe(1);
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    expect(lines.some((line) => line.includes("mesh job diff retry"))).toBe(false);
+  });
 });
 
 describe("MeshJobConsumer: review lifecycle failure reasons", () => {
@@ -211,6 +288,43 @@ describe("MeshJobConsumer: review lifecycle failure reasons", () => {
     await c.tick();
     expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);
     expect(lines.some((line) => line.includes("mesh job review tree unavailable"))).toBe(true);
+  });
+});
+
+describe("MeshJobConsumer: session profile (#280)", () => {
+  test("a review claim records its profile and the GitHub actions it grants", async () => {
+    const { c, lines } = consumer(new FakeJobs(), github([review()]), turn());
+    await c.tick();
+    const record = lines.find((line) => line.includes("mesh job profile"))!;
+    expect(JSON.parse(record.slice(record.indexOf("{")))).toMatchObject({
+      agent: "jade", jobId: "job-1", profile: "review", githubActions: ["review", "review_threads"],
+    });
+  });
+
+  test("an intent-review claim records the narrow allowlist its job runs under", async () => {
+    const jobs = new FakeJobs();
+    jobs.jobResult = job({ type: "review-intent", target: { repo: "rfcclub/anima", kind: "issue", number: 7 } });
+    const gh: GitHubReader = {
+      async pullRequest() { throw new Error("not used"); },
+      async diff() { return ""; },
+      async issue() { return { title: "Intent", body: "INTENT" }; },
+      async reviews() { return []; },
+      async issueState() {
+        return {
+          title: "Intent", body: "INTENT", labels: ["orca:intent"], authorLogin: "rfcclub",
+          comments: [{
+            id: 1, author: "github-actions[bot]", url: "https://github.com/rfcclub/anima/issues/7#issuecomment-1",
+            body: "<!-- orca-approve -->\n- [x] Approve", updatedAt: "2026-10-14T01:03:00Z",
+          }],
+        };
+      },
+    };
+    const { c, lines } = consumer(jobs, gh, turn(), { intentReviewers: [{ agent: "jade", login: "jade-gotako[bot]" }] });
+    await c.tick();
+    const record = lines.find((line) => line.includes("mesh job profile"))!;
+    expect(JSON.parse(record.slice(record.indexOf("{")))).toMatchObject({
+      profile: "intent-review", githubActions: ["issue_comment", "approve_intent"],
+    });
   });
 });
 
@@ -640,6 +754,80 @@ describe("MeshJobConsumer: a written review is posted (#725)", () => {
     expect(jobs.reports).toEqual([{ outcome: "failed" }]);
     expect(lines.some((line) => line.includes("stale-head"))).toBe(true);
   });
+  test("a lease lost after the review may have been posted keeps its claim, so the slot waits for closure", async () => {
+    const jobs = new FakeJobs();
+    const world = postingGitHub();
+    const t = textTurn("Reviewer: jade\nAPPROVE\nNo findings");
+    const dropped: string[] = [];
+    const completed: string[] = [];
+    // The write says the claim was taken over: the review may already be on GitHub, so its slot must keep counting.
+    const postReview = async () => { throw new LeaseLostError(409, "lease-lost"); };
+    const { c } = consumerWith(jobs, world.gh, t as unknown as FakeTurn, {
+      postReview,
+      reviewLoad: {
+        reserve: () => null,
+        renew: () => {},
+        complete: ({ claimId }: { claimId: string }) => { completed.push(claimId); },
+        drop: ({ claimId }: { claimId: string }) => { dropped.push(claimId); },
+      },
+    });
+    await c.tick();
+    // A lease-lost reports nothing, and the row is left for the lease prune rather than freed without evidence.
+    expect(jobs.reports).toEqual([]);
+    expect(dropped).toEqual([]);
+    expect(completed).toEqual([]);
+  });
+
+  test("a review that threw before posting frees its slot at once", async () => {
+    const jobs = new FakeJobs();
+    const world = postingGitHub();
+    const t = turn(async () => { throw new Error("cli exited 1"); });
+    const dropped: string[] = [];
+    const { c } = consumerWith(jobs, world.gh, t, {
+      reviewLoad: {
+        reserve: () => null,
+        renew: () => {},
+        complete: () => {},
+        drop: ({ claimId }: { claimId: string }) => { dropped.push(claimId); },
+      },
+    });
+    await c.tick();
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    // Nothing was posted, so the claim never counted and its slot is free without waiting for the pull request.
+    expect(dropped).toEqual(["claim-1"]);
+  });
+
+  /**
+   * rfcclub/anima#823 review: the bookkeeping writes go to a second store connection, so they can hit `SQLITE_BUSY`.
+   * A busy store must never turn a posted review into `failed`, and must never lose the report the queue needs.
+   */
+  test("a busy store on the terminal claim write still reports the review that was posted", async () => {
+    const jobs = new FakeJobs();
+    const world = postingGitHub();
+    const t = textTurn("Reviewer: jade\nAPPROVE\nNo findings");
+    const busy = () => { throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }); };
+    const { c, lines } = consumerWith(jobs, world.gh, t as unknown as FakeTurn, {
+      postReview: world.postReview,
+      reviewLoad: { reserve: () => null, renew: () => {}, complete: busy, drop: busy },
+    });
+    await c.tick();
+    // The review is on GitHub: the report says so, and the busy row is left for the lease prune.
+    expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);
+    expect(lines.some((line) => line.includes("review claim bookkeeping failed"))).toBe(true);
+  });
+
+  test("a busy store while dropping a failed claim never suppresses the failed report", async () => {
+    const jobs = new FakeJobs();
+    const world = postingGitHub();
+    const t = turn(async () => { throw new Error("cli exited 1"); });
+    const busy = () => { throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }); };
+    const { c } = consumerWith(jobs, world.gh, t, {
+      reviewLoad: { reserve: () => null, renew: () => {}, complete: busy, drop: busy },
+    });
+    await c.tick();
+    // The report still reaches the queue: a busy store frees the row later, it does not swallow the outcome.
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+  });
 });
 
 describe("parseReviewText", () => {
@@ -709,6 +897,75 @@ describe("MeshJobConsumer: review tree (#725)", () => {
     });
     await failing.tick();
     expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);
+  });
+});
+
+describe("MeshJobConsumer: review load caps (rfcclub/anima#823)", () => {
+  test("a refused claim is handed back, writes one log line, and is not run", async () => {
+    const jobs = new ReleasingJobs();
+    const t = turn();
+    const lines: string[] = [];
+    // Build a consumer whose review-load guard refuses this claim.
+    const c2 = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }],
+      github: github([review()]), runTurn: t.run, heartbeatMs: 60_000, turnTimeoutMs: 600_000,
+      now: () => CLAIM_AT,
+      reviewLoad: {
+        reserve: () => ({ limit: "open-reviews", reason: "jade already holds 2 other open reviews; the pool limit is 2" }),
+        renew: () => {},
+        complete: () => {},
+        drop: () => {},
+      },
+      log: (level, message, fields) => lines.push(`${level} ${message} ${JSON.stringify(fields ?? {})}`),
+    });
+    await c2.tick();
+    expect(t.calls.length).toBe(0);
+    expect(jobs.calls).toContain("claim");
+    // The claim was handed back rather than reported failed: a release, and the job is not dropped.
+    expect(jobs.reports).toEqual([]);
+    expect(jobs.released).toEqual(["claim-1"]);
+    const refusal = lines.filter((line) => line.includes("review claim refused"));
+    expect(refusal).toHaveLength(1);
+    expect(refusal[0]).toContain("open-reviews");
+  });
+
+  /**
+   * rfcclub/anima#823 review: the reservation carries the queue's lease and every confirmed heartbeat renews it, so
+   * an unposted row is expired on evidence its lease stopped, never on the wall clock alone.
+   */
+  test("the reservation carries the queue's lease and each confirmed heartbeat renews it", async () => {
+    const jobs = new FakeJobs();
+    const renewals: number[] = [];
+    let reservedWith: number | undefined;
+    // A review that exists only as the turn's text: the host writes it, and must confirm the lease first (`alive`),
+    // which is the heartbeat whose lease evidence renews the claim row.
+    const posted: PullRequestReview[] = [];
+    const base = github([]);
+    const calls: unknown[] = [];
+    const gh: GitHubReader = { ...base, reviews: async () => [...posted] };
+    const t = turn(async () => {}, "Reviewer: jade\nAPPROVE\nNo findings");
+    const postReview = async (input: unknown) => { calls.push(input); posted.push(review()); };
+    const c2 = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }],
+      github: gh, runTurn: t.run, postReview,
+      heartbeatMs: 60_000, turnTimeoutMs: 600_000,
+      now: () => CLAIM_AT,
+      reviewLoad: {
+        reserve: ({ leaseExpiresAt }: { leaseExpiresAt?: number }) => { reservedWith = leaseExpiresAt; return null; },
+        renew: ({ leaseExpiresAt }: { claimId: string; leaseExpiresAt: number }) => { renewals.push(leaseExpiresAt); },
+        complete: () => {},
+        drop: () => {},
+      },
+      log: () => {},
+    });
+    await c2.tick();
+    // The claim's own lease is the evidence the row is first written with...
+    expect(reservedWith).toBe(CLAIM.leaseExpiresAt);
+    // ...and every confirmed heartbeat renews it with the lease the queue handed back.
+    expect(renewals.length).toBeGreaterThan(0);
+    expect(renewals.every((at) => at === CLAIM.leaseExpiresAt)).toBe(true);
+    // The review really was posted, so this is the confirmed post path and not a stand-in.
+    expect(calls).toHaveLength(1);
   });
 });
 
@@ -821,5 +1078,75 @@ describe("MeshJobConsumer: reviewer code-map impact injection (#278)", () => {
     await c.tick();
     expect(t.calls[0]!.message).not.toContain("=== CODE MAP IMPACT ===");
     expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);
+  });
+});
+
+describe("MeshJobConsumer: handing a work claim back (#426)", () => {
+  const workJob = () => job({ type: "start-work", target: { repo: "rfcclub/anima", kind: "issue", number: 7 } });
+
+  /** A port that records the release, as the real one can. */
+  class ReleasePort extends FakeJobs {
+    released: string[] = [];
+    releaseError: Error | null = null;
+    async release(id: string) {
+      this.calls.push(`release:${id}`);
+      if (this.releaseError) throw this.releaseError;
+      this.released.push(id);
+      return { ...CLAIM, state: "released" as const };
+    }
+  }
+
+  function workConsumer(jobs: JobsPort, run: (() => Promise<never>) | (() => Promise<{ kind: "release"; reason?: string }>)) {
+    const lines: string[] = [];
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }],
+      github: github(),
+      runTurn: turn().run,
+      heartbeatMs: 60_000,
+      turnTimeoutMs: 600_000,
+      work: { run: run as unknown as WorkJobHandler["run"] },
+      releaseBackoffMs: 30_000,
+      now: () => CLAIM_AT,
+      log: (level, message, fields) => lines.push(`${level} ${message} ${JSON.stringify(fields ?? {})}`),
+    });
+    return { c, lines };
+  }
+
+  test("an error thrown by the handler is never read as an outage: it fails the claim", async () => {
+    // Provoking a connection error after the session (post-session evidence collection) must not release the claim:
+    // releasing it re-runs the whole session, and the author is the only eligible worker (#426 review).
+    const jobs = new ReleasePort(); jobs.jobResult = workJob();
+    const { c, lines } = workConsumer(jobs, async () => { throw new Error("error connecting to api.github.com"); });
+    await c.tick();
+    expect(jobs.released).toEqual([]);
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    expect(lines.some((line) => line.startsWith("error mesh work job failed"))).toBe(true);
+  });
+
+  test("a release the handler asked for is logged with its reason only once the queue confirms it", async () => {
+    const jobs = new ReleasePort(); jobs.jobResult = workJob();
+    const { c, lines } = workConsumer(jobs, async () => ({ kind: "release", reason: "pull request lookup failed" }));
+    await c.tick();
+    expect(jobs.released).toEqual(["claim-1"]);
+    const handedBack = lines.filter((line) => line.includes("mesh job claim handed back"));
+    expect(handedBack).toHaveLength(1);
+    expect(handedBack[0]).toContain("pull request lookup failed");
+  });
+
+  test("a refused release logs the failure and never a completed handback", async () => {
+    const jobs = new ReleasePort(); jobs.jobResult = workJob();
+    jobs.releaseError = new Error("release refused");
+    const { c, lines } = workConsumer(jobs, async () => ({ kind: "release", reason: "pull request lookup failed" }));
+    await c.tick();
+    expect(lines.some((line) => line.startsWith("error mesh job release failed"))).toBe(true);
+    expect(lines.some((line) => line.includes("mesh job claim handed back"))).toBe(false);
+  });
+
+  test("a port without release reports the claim failed and logs no completed handback", async () => {
+    const jobs = new FakeJobs(); jobs.jobResult = workJob();
+    const { c, lines } = workConsumer(jobs, async () => ({ kind: "release" }));
+    await c.tick();
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    expect(lines.some((line) => line.includes("mesh job claim handed back"))).toBe(false);
   });
 });

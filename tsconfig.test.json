@@ -1,0 +1,27 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "composite": false,
+    "noEmit": true,
+    "incremental": false
+  },
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "__tests__/**/*.ts",
+    "__tests__/**/*.tsx",
+    "test/**/*.ts",
+    "test/**/*.tsx",
+    "packages/*/src/**/*.ts",
+    "packages/*/src/**/*.tsx",
+    "scripts/test-typecheck-baseline.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "packages/anima-desktop",
+    "packages/anima-win-electron",
+    "packages/openclaw-adapter-bruno",
+    "**/target/**",
+    "**/dist/**"
+  ]
+}

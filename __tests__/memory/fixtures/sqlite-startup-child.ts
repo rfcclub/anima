@@ -13,16 +13,39 @@ const [mode, dbPath, marker] = process.argv.slice(2);
 
 try {
   if (mode === "ddl-session" || mode === "ddl-event" || mode === "ddl-shared") {
+    // The marker records the attempt to take the write lock, with the
+    // busy_timeout that is in force at that moment. Schema creation may run
+    // its CREATE TABLEs inside a write transaction (`applyMigrations`), so the
+    // DDL itself is no longer the first thing that needs the lock: the
+    // transaction that wraps it is. Intercept both, so whichever comes first
+    // reports the same attempt.
+    const reportAttempt = (db: Database) => {
+      const timeout = db.query("PRAGMA busy_timeout").get() as { timeout: number };
+      writeFileSync(marker, String(timeout.timeout));
+    };
     for (const method of ["run", "exec"] as const) {
       const original = Database.prototype[method];
       (Database.prototype as any)[method] = function(this: Database, sql: string, ...bindings: unknown[]) {
         if (this.filename === dbPath && /CREATE TABLE IF NOT EXISTS (sessions|events|memories)\s*\(/i.test(sql)) {
-          const timeout = this.query("PRAGMA busy_timeout").get() as { timeout: number };
-          writeFileSync(marker, String(timeout.timeout));
+          reportAttempt(this);
         }
         return Reflect.apply(original, this, [sql, ...bindings]);
       };
     }
+    const originalTransaction = Database.prototype.transaction;
+    (Database.prototype as any).transaction = function(this: Database, fn: (...args: unknown[]) => unknown) {
+      const transaction = originalTransaction.call(this, fn as never);
+      if (this.filename !== dbPath) return transaction;
+      const wrapped = ((...args: unknown[]) => (transaction as (...a: unknown[]) => unknown)(...args)) as
+        Record<"deferred" | "immediate" | "exclusive", (...args: unknown[]) => unknown>;
+      for (const kind of ["deferred", "immediate", "exclusive"] as const) {
+        wrapped[kind] = (...args: unknown[]) => {
+          reportAttempt(this);
+          return (transaction as unknown as Record<string, (...a: unknown[]) => unknown>)[kind](...args);
+        };
+      }
+      return wrapped as unknown as typeof transaction;
+    };
     if (mode === "ddl-session") (await SessionStore.open(dbPath)).close();
     else if (mode === "ddl-event") await SqliteStore.open(dbPath);
     else (await SharedMemoryAdapter.open(dbPath)).close();

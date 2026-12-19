@@ -208,6 +208,65 @@ test("work-pool-lane-limit: four lanes run six queued works without duplicate wr
   expect(new Set(started.map(({ issue }) => issue)).size).toBe(4);
 });
 
+describe("a revise that ends done with a dirty tree (rfcclub/anima#841)", () => {
+  test("is not counted as a finished round: it blocks and records why", async () => {
+    const config = loadWorkConfig({ externalAdapter: "low" });
+    const { work } = store.createWork({ repo: "example/repo", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config });
+    const head = "a".repeat(40);
+    store.recordPullRequest(work.workId, { number: 12, head, url: "https://github.com/example/repo/pull/12" });
+    store.setState(work.workId, "revising");
+    const recordStop = createStopRecorder({ store, read: (_tree, args) => args[0] === "rev-parse" ? head : " M src/x.ts\n" });
+    const handler = createWorkHandler({
+      store, config, github, heartbeatMs: 10,
+      executor: {
+        adapterKind: "low", ready: () => ({ ok: true }),
+        async runSession() { return { stopCause: "done", iterations: 3, execMs: 1000, cessation: "proven" }; },
+      },
+      continuation: () => ({ ok: true }),
+      recordStop: (input) => recordStop(input),
+      collectEvidence: async () => ({ ok: false, reason: "no new commit since the review that asked for changes" }),
+    });
+    const jobs = new FakeJobs();
+    const job = workJob({ type: "revise", target: { repo: work.repo, kind: "pr", number: 12, headSha: head } });
+    store.appendEvent(work.workId, "revise-dispatched", { jobId: job.id, head, number: 12 });
+    jobs.queued.push(job);
+    const claim = (await jobs.claim())!;
+    await handler.run({ worker: config.author, claim, job, jobs });
+
+    const blocked = store.getWork(work.workId)!.blockedReason;
+    expect(blocked).toContain("dirty tree at done");
+    expect(blocked).toContain("no new commit since the review that asked for changes");
+    expect(store.listEvents(work.workId).some((event) => event.kind === "dirty-tree-at-done")).toBe(true);
+  });
+  test("with a verified head, the reason names the leftover edits and does not claim no head was published", async () => {
+    const config = loadWorkConfig({ externalAdapter: "low" });
+    const { work } = store.createWork({ repo: "example/repo", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config });
+    const head = "a".repeat(40);
+    store.recordPullRequest(work.workId, { number: 12, head, url: "https://github.com/example/repo/pull/12" });
+    store.setState(work.workId, "revising");
+    const recordStop = createStopRecorder({ store, read: (_tree, args) => args[0] === "rev-parse" ? head : " M src/x.ts\n" });
+    const handler = createWorkHandler({
+      store, config, github, heartbeatMs: 10,
+      executor: {
+        adapterKind: "low", ready: () => ({ ok: true }),
+        async runSession() { return { stopCause: "done", iterations: 3, execMs: 1000, cessation: "proven" }; },
+      },
+      continuation: () => ({ ok: true }),
+      recordStop: (input) => recordStop(input),
+      collectEvidence: async () => ({ ok: true, url: "https://github.com/example/repo/pull/12" }),
+    });
+    const jobs = new FakeJobs();
+    const job = workJob({ type: "revise", target: { repo: work.repo, kind: "pr", number: 12, headSha: head } });
+    store.appendEvent(work.workId, "revise-dispatched", { jobId: job.id, head, number: 12 });
+    jobs.queued.push(job);
+    const claim = (await jobs.claim())!;
+    await handler.run({ worker: config.author, claim, job, jobs });
+
+    expect(store.getWork(work.workId)!.blockedReason).toBe("dirty tree at done: uncommitted edits remain beside the verified head");
+    expect(store.listEvents(work.workId).some((event) => event.kind === "dirty-tree-at-done")).toBe(true);
+  });
+});
+
 describe("an issue given directly to an agent", () => {
   test("is released before its first session, and starts once the assigned label is removed", async () => {
     currentLabels = ["orca:approved", "orca:assigned"];
@@ -300,7 +359,7 @@ describe("a failing issue lookup (#643)", () => {
     for (const message of ["gh issue view exited 1: HTTP 404: Not Found", "gh issue view exited 1: getaddrinfo: host not found", "gh: command not found"]) {
       const { handler } = handlerWith(async () => { throw new Error(message); });
       const result = await handler.run({ worker: "finn", claim, job: workJob(), jobs: new FakeJobs() });
-      expect(result).toEqual({ kind: "release" });
+      expect(result).toEqual({ kind: "release", reason: "issue lookup failed" });
       expect(store.getWork("wabc1234ef0")!.state).toBe("queued");
     }
   });
@@ -322,6 +381,13 @@ describe("a failing issue lookup (#643)", () => {
     expect(executorUsed).toBe(false);
   });
 
+  test("a GitHub 5xx server error is a transient remote read, not a verdict", async () => {
+    const { handler } = handlerWith(async () => { throw new Error("gh issue view exited 1: gh: Server Error (HTTP 502)"); });
+    const result = await handler.run({ worker: "finn", claim, job: workJob(), jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "issue lookup failed" });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("queued");
+  });
+
   test("a successful lookup resets the count", async () => {
     let fail = true;
     const { handler } = handlerWith(async () => { if (fail) throw new Error("gh issue view exited 1: timeout"); return { title: "t", body: BODY }; });
@@ -332,6 +398,177 @@ describe("a failing issue lookup (#643)", () => {
     const outcomes = [];
     for (let i = 0; i < 5; i++) outcomes.push((await handler.run({ worker: "finn", claim, job: workJob(), jobs: new FakeJobs() })).kind);
     expect(outcomes).toEqual(Array(5).fill("release"));
+  });
+});
+
+describe("a remote read before the session (#426)", () => {
+  const HEAD = "a".repeat(40);
+  const claim = { id: "claim-1", jobId: "job-1" } as MeshClaim;
+
+  /** A revising work whose pull request the read must confirm before any session is reserved. */
+  function revising() {
+    const created = store.createWork({
+      repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config: loadWorkConfig({}),
+    }).work;
+    store.recordPullRequest(created.workId, { number: 12, head: HEAD, url: "https://github.com/rfcclub/anima/pull/12" });
+    store.setState(created.workId, "revising");
+    const revise = workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD } });
+    store.appendEvent(created.workId, "revise-dispatched", { jobId: revise.id, head: HEAD, number: 12 });
+    return revise;
+  }
+
+  function handlerWith(overrides: Partial<Parameters<typeof createWorkHandler>[0]> = {}) {
+    const executor = new FakeExecutor();
+    const handler = createWorkHandler({
+      store, executor, github, heartbeatMs: 10, now: () => clock,
+      collectEvidence: async () => ({ ok: false, reason: "unused" }),
+      ...overrides,
+    });
+    return { handler, executor };
+  }
+
+  test("a failing pull-request lookup releases the claim with its reason before any session", async () => {
+    const { handler, executor } = handlerWith({
+      github: { ...github, pullRequest: async () => { throw new Error("error connecting to ghes.example.test:443"); } },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "pull request lookup failed" });
+    expect(executor.inputs).toEqual([]);
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
+  });
+
+  test("a pull request GitHub says is gone is a verdict on the job, not an outage", async () => {
+    const { handler } = handlerWith({
+      github: { ...github, pullRequest: async () => { throw new Error("GraphQL: Could not resolve to a PullRequest with the number of 12."); } },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "report", report: { outcome: "failed" } });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
+  });
+
+  test("a failing revision feedback check releases the claim with its reason", async () => {
+    const { handler } = handlerWith({
+      validateRevision: async () => { throw new Error("error connecting to ghes.example.test:443"); },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+  });
+
+  test("the gh runner's own timeout text is a transient remote read, not a verdict", async () => {
+    // The exact message spawnGh throws when Bun's spawn deadline kills gh (src/mesh-jobs/github.ts).
+    const { handler } = handlerWith({
+      validateRevision: async () => { throw new Error("gh pr view timed out after 60000ms"); },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
+  });
+
+  test("an older `exited 143` deadline kill is a transient remote read too", async () => {
+    // The shape a runner without the timeout wording produced: silence before the SIGTERM is the outage, not a verdict.
+    const { handler } = handlerWith({
+      validateRevision: async () => { throw new Error("gh pr view exited 143: "); },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+  });
+
+  test("GitHub's rate limit answer is a transient remote read", async () => {
+    const { handler } = handlerWith({
+      validateRevision: async () => { throw new Error("gh: API rate limit exceeded for 203.0.113.7. (HTTP 403)"); },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
+  });
+
+  test("a secondary rate limit answer is a transient remote read", async () => {
+    const { handler } = handlerWith({
+      validateRevision: async () => { throw new Error("gh: You have exceeded a secondary rate limit. (HTTP 403)"); },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
+  });
+
+  test("a GitHub 5xx in the revision feedback check is a transient remote read", async () => {
+    const { handler } = handlerWith({
+      validateRevision: async () => { throw new Error("gh: Server Error (HTTP 502)"); },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
+  });
+
+  test("a permanent misconfiguration is not released forever: after the bound the work blocks with the cause", async () => {
+    const { handler } = handlerWith({
+      github: { ...github, pullRequest: async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:8080"); } },
+    });
+    const revise = revising();
+    const outcomes: Array<{ kind: string }> = [];
+    for (let i = 0; i < 241; i++) {
+      outcomes.push(await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() }) as never);
+    }
+    expect(outcomes.slice(0, 240).every((o) => o.kind === "release")).toBe(true);
+    expect(outcomes[240]).toEqual({ kind: "report", report: { outcome: "failed" } });
+    const work = store.getWork("wabc1234ef0")!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toBe("pull request lookup kept failing");
+  });
+
+  test("a non-transient pull-request error is reported failed, not released", async () => {
+    const { handler } = handlerWith({
+      github: { ...github, pullRequest: async () => { throw new Error("GraphQL: Resource not accessible by integration"); } },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "report", report: { outcome: "failed" } });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
+  });
+
+  test("a successful feedback check after a failed one resets the consecutive-failure count", async () => {
+    // The counter must count consecutive failures: a work whose feedback read failed once per revision and then
+    // answered every time must never accumulate its way into the bound (rfcclub/anima#426 review).
+    let fail = true;
+    const { handler } = handlerWith({
+      validateRevision: async () => { if (fail) throw new Error("error connecting to ghes.example.test:443"); return { ok: true }; },
+    });
+    const revise = revising();
+    const retries = () => store.countEventsSince("wabc1234ef0",
+      "remote-lookup-retry:revision feedback check", "remote-lookup-recovered:revision feedback check");
+    expect((await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() })).kind).toBe("release");
+    expect(retries()).toBe(1);
+    fail = false;
+    await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(retries()).toBe(0);
+    fail = true;
+    for (let i = 0; i < 5; i++) {
+      expect((await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() })).kind).toBe("release");
+    }
+    expect(retries()).toBe(5);
+  });
+
+  test("a connection error thrown after the session is never turned into a release", async () => {
+    // The session already ran and closed: releasing here would re-run the whole start-work turn (#426 review).
+    const executor = new FakeExecutor();
+    executor.results.push({ stopCause: "done", iterations: 1, execMs: 100, cessation: "proven" });
+    const { jobs, consumer } = build({
+      executor,
+      evidence: async () => { throw new Error("error connecting to ghes.example.test:443"); },
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(store.listSessions("wabc1234ef0")).toHaveLength(1);
+    expect(jobs.released).toEqual([]);
+    expect(jobs.reports.map(({ report }) => report.outcome)).toEqual(["failed"]);
   });
 });
 
@@ -1159,6 +1396,39 @@ describe("host publish fallback", () => {
     expect(store.getWork(created.workId)?.prHead).toBe(NEXT);
     expect(store.listEvents(created.workId).filter((event) => event.kind === "revise-round-stalled")).toEqual([]);
     expect(store.getWork(created.workId)?.state).not.toBe("blocked");
+  });
+
+  test("a revise that says done over a dirty tree the host cannot publish is blocked with that reason (#841)", async () => {
+    // The session edited the pull request branch and then stopped as done without committing or publishing. The host
+    // publish declares the tree unclean, and this lane has no host publish at all: the round must not be reported done
+    // and must not read as "no verified pull request" (the pull request exists; its head simply did not move).
+    const HEAD = "a".repeat(40);
+    const url = "https://github.com/rfcclub/anima/pull/12";
+    const created = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0",
+      config: loadWorkConfig({}) }).work;
+    store.recordPullRequest(created.workId, { number: 12, head: HEAD, url });
+    store.setState(created.workId, "revising");
+    const executor = new FakeExecutor();
+    executor.results.push({ stopCause: "done", iterations: 3, execMs: 90_000, cessation: "proven" });
+    const recordStop = createStopRecorder({ store, read: (_tree, args) => args[0] === "rev-parse" ? HEAD : " M src/example.ts\n" });
+    const { jobs, consumer } = build({
+      executor, recordStop,
+      publishFallback: async () => ({ published: false, reason: "working tree is not clean" }),
+      evidence: async () => ({ ok: false, reason: "no new commit since the review that asked for changes" }),
+    });
+    const reviseJob = workJob({ type: "revise", target: { repo: created.repo, kind: "pr", number: 12, headSha: HEAD } });
+    store.appendEvent(created.workId, "revise-dispatched", { jobId: reviseJob.id, head: HEAD, number: 12 });
+    jobs.queued.push(reviseJob);
+    await consumer.tick();
+
+    // A block is reported to Mesh as failed, never as done: the round did not finish.
+    expect(jobs.reports.map(({ report }) => report.outcome)).toEqual(["failed"]);
+    const work = store.getWork(created.workId)!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toContain("dirty tree at done");
+    // The evidence failure is kept after the specific prefix: the operator must not lose the real cause.
+    expect(work.blockedReason).toContain("no new commit since the review that asked for changes");
+    expect(work.blockedReason).not.toContain("no verified pull request");
   });
 
   test("SC-026 max_reached sets limitTerminal only when a cap is exhausted", async () => {
