@@ -189,6 +189,52 @@ boot:
   });
 });
 
+describe("SessionConfig contextWindow and explicit compactThreshold", () => {
+  const base = (sessionExtra: string) => `
+identity:
+  name: test-agent
+  label: Test Agent
+provider:
+  type: openai
+policy:
+  allowedRoots: ["/tmp"]
+session:
+  defaultMode: plan
+${sessionExtra}
+boot:
+  gene: /tmp/gene.md
+  sessionContext:
+    - path: /tmp/context.md
+`;
+
+  test("contextWindow is parsed when present and undefined when absent", async () => {
+    const { loadRoomConfig } = await import("../../src/config/types");
+    expect(loadRoomConfig(base("  contextWindow: 1050000")).session.contextWindow).toBe(1_050_000);
+    expect(loadRoomConfig(base("")).session.contextWindow).toBeUndefined();
+  });
+
+  test("maxTokens stays the response cap and is never read as the window", async () => {
+    const { loadRoomConfig } = await import("../../src/config/types");
+    const config = loadRoomConfig(base("  maxTokens: 16000"));
+    expect(config.session.maxTokens).toBe(16_000);
+    expect(config.session.contextWindow).toBeUndefined();
+  });
+
+  test("compactThresholdExplicit is true only when config.yaml names the key", async () => {
+    const { loadRoomConfig } = await import("../../src/config/types");
+    const absent = loadRoomConfig(base(""));
+    expect(absent.session.compactThreshold).toBe(60_000);
+    expect(absent.session.compactThresholdExplicit).toBeUndefined();
+
+    // An explicit 60,000 is honoured as an override, not mistaken for the loader's default.
+    const explicitDefault = loadRoomConfig(base("  compactThreshold: 60000"));
+    expect(explicitDefault.session.compactThreshold).toBe(60_000);
+    expect(explicitDefault.session.compactThresholdExplicit).toBe(true);
+
+    expect(loadRoomConfig(base("  compactThreshold: 30000")).session.compactThresholdExplicit).toBe(true);
+  });
+});
+
 describe("CartridgesConfig — the cartridges block", () => {
   const baseYaml = (extra: string) => `
 identity:
