@@ -27,7 +27,7 @@ New table `orders` in the work database (separate from `works`, which stays read
 
 Transitions: `open -> claimed` (atomic, by the assignee), `claimed -> done`, `open|claimed -> dropped` (issue closed, PR closed, agent gone, or the order was already taken). A handoff is `claimed -> done` plus a new `open` order whose parent is the old one and whose assignee is the same agent. There is no `blocked` and no `checkpointed`.
 
-`claim(id, agent)` is one SQL statement: `UPDATE orders SET state='claimed', assignee=?, claimed_at=? WHERE id=? AND state='open' AND (assignee IS NULL OR assignee=?)`. Zero rows changed means the order was taken or reassigned, and the agent drops it and picks the next one.
+`claim(id, agent)` is one SQL statement: `UPDATE orders SET state='claimed', assignee=?, claimed_at=? WHERE id=? AND state='open' AND (assignee IS NULL OR assignee=?)`. Zero rows changed means the order was taken or reassigned, and the agent drops it and picks the next one. Orders that any agent may claim (a review-cr order after its claim window, a resolve-review order after the author's agent spent its rounds, an overrun review order, a handed-off order whose agent left) have no assignee and carry a list of excluded agents; their claim is the same statement with the excluded-agent check added, and the PR author is always excluded from review orders.
 
 ## 3. Agent flow
 
@@ -62,7 +62,7 @@ A deterministic function, run by the server every 5 minutes (same pattern as the
 1. Approved, open issues in the lane with no open order and no open or merged PR: create an `implement` order for an idle author (author choice reuses the existing free-author rule). An implement order is done when its PR opens, so an issue that already has an open PR gets no new order.
 2. PRs with feedback on the current head and no open order for it: create `resolve-review`.
 2b. PRs whose head changed while a reviewer holds a change request on an earlier head: create one `review-cr` order per (PR, head, reviewer), as section 4b and the review-lane requirements describe. That order is done when a review exists on the head it names (section 4b).
-3. Orders whose issue or PR is closed, or whose assignee is not in the roster: `dropped`.
+3. Orders whose issue or PR is closed: `dropped`. Orders whose assignee is not in the roster: an open one is `dropped`; a claimed one is handed off as an open order with no assignee, so any agent may claim it.
 4. Orders `claimed` for longer than the session limit with no session activity: back to `open`, same assignee, once; a second time `dropped`.
 
 The orchestrator role (Aria in ANIMA) owns the text of orders and the cases the scan cannot decide (for example a PR whose feedback is a design disagreement). It uses the same table and the same `create` function; there is no second path.

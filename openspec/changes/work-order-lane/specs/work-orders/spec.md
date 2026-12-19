@@ -20,7 +20,7 @@ WHEN the scan runs twice over the same GitHub state THEN the second run creates 
 WHEN the scan runs THEN it makes no model call.
 
 ### Requirement: dead orders are dropped
-WHEN the issue of an open or claimed order is closed, or the PR is closed or merged, or the assignee is not in the roster THEN the order is dropped (a claimed order of an assignee who left is handed off instead).
+WHEN the issue of an open or claimed order is closed, or the PR is closed or merged, or the assignee is not in the roster THEN the order is dropped (a claimed order of an assignee who left is handed off as an open order with no assignee, which any agent may claim).
 
 ### Requirement: finished means merged
 WHEN an implement order's PR is opened THEN the order is done, and the PR is tracked by the scan until it is merged or closed.
@@ -48,8 +48,8 @@ WHEN a review is posted on the head named by the order THEN the order is done.
 
 
 ### Requirement: review rounds are counted per agent and hand over
-WHEN an order for a pull request finishes THEN it counts as one round for its assignee, and an order that ran out of time and was continued by the same agent does not.
-WHEN any agent has used 5 rounds on a pull request (rounds are counted per agent and per pull request) and something new exists (feedback after the last order, or a conflict) THEN the scanner creates the next resolve-review order excluding that agent, so any other agent may claim it.
+WHEN a resolve-review order for a pull request finishes THEN it counts as one round for its assignee (implement and review orders are not rounds), and an order that ran out of time and was continued by the same agent does not.
+WHEN any agent has used 5 rounds on a pull request (rounds are counted per agent and per pull request) and something new exists (feedback after the last order, or a conflict) THEN the scanner creates the next resolve-review order excluding every agent that has used its rounds, so any other agent may claim it.
 WHEN every agent has used its rounds THEN the pull request is flagged for a person and no order is created.
 WHEN nothing is new since the last finished order THEN the scanner creates no order and does not flag the pull request.
 
