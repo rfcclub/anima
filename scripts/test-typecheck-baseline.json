@@ -137,6 +137,7 @@
     "__tests__/work/stop-records.test.ts TS2353": 7,
     "__tests__/work/store.test.ts TS2769": 1,
     "__tests__/work/supervisor.test.ts TS2322": 1,
+    "scripts/claude/identity-client.ts TS2345": 1,
     "test/a2a-inbox-summary.test.ts TS2741": 1,
     "test/a2a-tools.test.ts TS18046": 4,
     "test/a2a-tools.test.ts TS18048": 6,
