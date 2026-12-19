@@ -59,6 +59,7 @@ interface AcpClientApp {
 
 interface AcpClientContext {
   request(method: string, params: unknown): Promise<Record<string, unknown>>;
+  notify(method: string, params: unknown): Promise<void>;
   buildSession(cwd: string): { withSession<T>(op: (session: AcpSession) => Promise<T>): Promise<T> };
 }
 

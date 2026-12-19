@@ -13,6 +13,7 @@
     "cli": "bun src/cli.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
+    "typecheck:tests": "bun scripts/test-typecheck-baseline.ts",
     "build": "bun build src/server.ts --outfile .anima/dist/server.js --target bun --format esm --minify --sourcemap=inline --external typescript && bun build src/cli.ts --outfile .anima/dist/cli.js --target bun --format esm --minify --external typescript && bun build src/web-chat/worker.ts --outfile .anima/dist/web-chat-worker.js --target bun --format esm --minify && bun build src/web-chat/browser-worker.ts --outfile .anima/dist/web-chat-browser-worker.mjs --target node --format esm --external playwright && bun build src/web-chat/cli.ts --outfile .anima/dist/web-chat-cli.js --target bun --format esm --minify && bun build src/codemode/exec-child.ts --outfile .anima/dist/exec-child.js --target bun --format esm",
     "import-memory": "bun scripts/import-cross-platform.ts",
     "deploy": "bash scripts/deploy.sh",
