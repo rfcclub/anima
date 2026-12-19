@@ -10,7 +10,10 @@
     "src/**/*.tsx",
     "__tests__/**/*.ts",
     "__tests__/**/*.tsx",
-    "test/**/*.ts"
+    "test/**/*.ts",
+    "test/**/*.tsx",
+    "packages/*/src/**/*.ts",
+    "packages/*/src/**/*.tsx"
   ],
   "exclude": [
     "node_modules",

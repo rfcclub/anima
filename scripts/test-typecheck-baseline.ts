@@ -81,7 +81,12 @@ function collect(): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   for (const raw of out.split(/\r?\n/)) {
     const match = /^(.+?)\((\d+),(\d+)\): (error|warning) (TS\d+): (.*)$/.exec(raw);
-    if (match === null) continue;
+    if (match === null) {
+      // Global diagnostics (e.g. TS2688, TS6053) carry no file location; count them under a pseudo-file.
+      const global = /^error (TS\d+): (.*)$/.exec(raw);
+      if (global !== null) diagnostics.push({ file: "<global>", line: 0, code: global[1], message: global[2] });
+      continue;
+    }
     // tsc reports non-zero when it *finds* errors; that is normal here, so the exit code alone is not a failure signal.
     diagnostics.push({
       file: relative(ROOT, resolve(ROOT, match[1])).split("\\").join("/"),
@@ -129,7 +134,8 @@ function main(): number {
   const asJson = process.argv.includes("--json");
 
   const typescript = tsVersion();
-  const current = count(collect());
+  const diagnostics = collect();
+  const current = count(diagnostics);
 
   if (update) {
     writeBaselineFile(current, typescript);
@@ -149,7 +155,7 @@ function main(): number {
   const regressions: { key: string; baseline: number; current: number; sample: Diagnostic }[] = [];
   const fixed: { key: string; baseline: number; current: number }[] = [];
   const byKey = new Map<string, Diagnostic>();
-  for (const diagnostic of collect()) byKey.set(`${diagnostic.file} ${diagnostic.code}`, diagnostic);
+  for (const diagnostic of diagnostics) byKey.set(`${diagnostic.file} ${diagnostic.code}`, diagnostic);
 
   for (const key of new Set([...Object.keys(baseline.errors), ...Object.keys(current)])) {
     const was = baseline.errors[key] ?? 0;
