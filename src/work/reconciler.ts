@@ -953,10 +953,11 @@ export class Reconciler {
       : decided;
     const alreadySameBlock = decision.kind === "blocked" && work.state === "blocked" && work.blockedReason === decision.reason;
     let settled = false;
+    const observed = { number: pr.number, head: pr.headSha, state: pr.state, merged: pr.merged };
     if (decision.kind === "blocked") {
-      settled = store.settleObservedWork({ expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha }, decision });
+      settled = store.settleObservedWork({ expected: work, eventSeq, pr: observed, decision });
     } else if (decision.kind === "accepted") {
-      settled = store.settleObservedWork({ expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha },
+      settled = store.settleObservedWork({ expected: work, eventSeq, pr: observed,
         decision: { kind: "accepted", approvals: decision.approvals.map((r) => r.id) } });
     }
     if (settled && !alreadySameBlock && issueClaims) {

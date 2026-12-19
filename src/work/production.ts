@@ -64,6 +64,7 @@ import { publishCommittedWork, type PublishFallbackInput, type PublishFallbackRe
 import { meshRereviewNotify } from "./rereview-notify";
 import { buildWorkRuntime, reviewFeedback, type WorkRuntime } from "./runtime";
 import { WorkStore, createWorkOpaqueId } from "./store";
+import { sessionCostReader } from "./telemetry";
 import { readRecoveryTreeGit, readTreeGit } from "./workspace";
 import { buildWorkOrder } from "./work-order";
 import { handoffFileName, readHandoffNote } from "./handoff-note";
@@ -115,6 +116,20 @@ export function hostBaseSha(read: (path: string) => string = (path) => readFileS
     try { text = read(`${work.root}.base-sha`).trim(); } catch { throw new Error("no recorded base commit for this work"); }
     if (!/^[0-9a-f]{40}$/.test(text)) throw new Error("recorded base commit is not a commit id");
     return text;
+  };
+}
+
+/**
+ * Wraps the host's base-commit reader so a work without a trusted recorded base (rfcclub/anima#715 tree facts) yields
+ * `null` instead of throwing: the telemetry recorder then records no commits or files rather than a guess.
+ */
+export function optionalBaseSha(read: (work: WorkRecord) => string): (work: WorkRecord) => string | null {
+  return (work) => {
+    try {
+      return read(work);
+    } catch {
+      return null;
+    }
   };
 }
 
@@ -273,7 +288,14 @@ const recordProviderError = createProviderErrorLog(defaultProviderErrorLogPath()
 
 export async function createProductionWorkRuntime(input: ProductionWorkInput): Promise<WorkRuntime> {
   const { config, log } = input;
-  const store = WorkStore.open(undefined, config.budget ? { budget: config.budget } : {});
+  // The outcome totals fall back to the cost ledger for any session whose telemetry row is missing, so a failed
+  // telemetry write never shrinks a work's recorded cost (rfcclub/anima#715).
+  const store = WorkStore.open(undefined, {
+    readSessionCost: sessionCostReader(),
+    // A telemetry write that does not land is reported here and nowhere else: the work's own transition stands.
+    log,
+    ...(config.budget ? { budget: config.budget } : {}),
+  });
   const sessionStore = new SessionStore(join(defaultStateDir(), "sessions.db"));
   const sessionManager = new SessionManager({ store: sessionStore, maxTokens: 200_000 });
   const loader = new AgentLoader({ roomsDir: defaultRoomsDir() });
@@ -402,6 +424,9 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     publishFallback, treeRead: gitInTree, checkpointCommit,
     ...(notify ? { notify } : {}),
     ...(budgetNotify && config.budgetOwnerMeshId ? { budgetNotice: { target: config.budgetOwnerMeshId, notify: budgetNotify } } : {}),
+    // The commits and files each session added are measured from the host's recorded base commit; a work without one
+    // records no tree facts rather than a guess. The reader is built once, not per session.
+    baseSha: optionalBaseSha(hostBaseSha()),
     onTrustedStop: (work, stop) => captureLimitHandoff(store, work, stop),
     // The work loop's own inbox, which the operator reads; without it the owner is never told and nothing is waived.
     // Read at each notice, not once at startup: the presence may register the loop's inbox after the runtime is built
@@ -691,6 +716,7 @@ export async function createProductionOrderWorker(input: {
           iterations: 0,
           execMs: 0,
           endedUnknown: false,
+          kind: order.kind === "resolve-review" ? "revise" : "start-work",
         };
         const adapter = createKiroAdapter({
           buildTask: () =>
