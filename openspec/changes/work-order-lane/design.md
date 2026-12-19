@@ -59,8 +59,9 @@ The review side uses the same table. A review-cr order is keyed by (repo, PR, he
 
 A deterministic function, run by the server every 5 minutes (same pattern as the pulse-anima dispatcher: an interval in the server, a claimed slot name so two ticks cannot overlap, no model call). It does four things:
 
-1. Approved, open issues in the lane with no open order and no merged PR: create an `implement` order for an idle author (author choice reuses the existing free-author rule).
+1. Approved, open issues in the lane with no open order and no open or merged PR: create an `implement` order for an idle author (author choice reuses the existing free-author rule). An implement order is done when its PR opens, so an issue that already has an open PR gets no new order.
 2. PRs with feedback on the current head and no open order for it: create `resolve-review`.
+2b. PRs whose head changed while a reviewer holds a change request on an earlier head: create one `review-cr` order per (PR, head, reviewer), as section 4b and the review-lane requirements describe.
 3. Orders whose issue or PR is closed, or whose assignee is not in the roster: `dropped`.
 4. Orders `claimed` for longer than the session limit with no session activity: back to `open`, same assignee, once; a second time `dropped`.
 
@@ -107,6 +108,8 @@ Each phase merges on its own and leaves the lane working.
 
 ## 11. Open questions
 
+- The overrun rule trusts any review on the head from an account that is neither a roster agent nor the PR author. A reviewer pointed out that this lets an unrelated account suppress the agent review of a pull request. The owner accepted this rule; narrowing it to an explicit list of known cloud reviewer accounts is the alternative, and it stays an owner decision.
+
 - Should `review` orders (reviewing someone else's PR) live in the same table, or stay on the mesh review queue for now? The draft keeps them out of scope for phases 1-3.
 - The depth cap and the retry cap are guesses; set them from the first week of data.
 
@@ -117,11 +120,15 @@ This section replaces the earlier text where they differ. It describes what the 
 ### Review rounds
 
 - A **round** is one finished resolve-review order on a pull request. An order that ran out of time is continued by the same agent as a new order and is not a round.
-- One agent gets at most 5 rounds on one pull request (`MAX_RESOLVE_ROUNDS`).
+- Every agent gets at most 5 rounds on one pull request (`MAX_RESOLVE_ROUNDS`); the count is kept per agent. The author's agent is simply the first one to use its rounds. Agents that took over the pull request have their own 5, and the scanner excludes each agent that has spent them.
 - When the author's agent has used its rounds, the next resolve-review order is created open to any other agent: the scanner records the spent agents as excluded for that order. Only when no agent is left is the pull request flagged for a person.
 - After a finished order the scanner opens the next one only when something is new: feedback written after the previous order, or a conflict with the base. A pull request waiting for its re-review is not flagged.
 - A pull request that cannot merge because it conflicts with its base gets an order too, even when it has no open review.
 - A pull request with the `hold` label is skipped entirely: no order, and it is not flagged.
+
+### Handoff chains
+
+The handoff chain depth cap still applies (`DEFAULT_MAX_HANDOFF_DEPTH = 5`): an order that would exceed it is dropped with the reason "handoff depth cap" and no continuation is created. This is separate from review rounds, which count finished orders on a pull request.
 
 ### Host verification of a resolve-review order
 
