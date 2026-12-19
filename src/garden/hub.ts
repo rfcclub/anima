@@ -54,22 +54,31 @@ export class GardenHub {
     this.workQueue.push({ ...task, events: [...task.events] });
   }
 
+  /** Read-only view of the tasks `claimTask` could take: the options a dispatch decision chooses between. */
+  claimableTasks(agentId: string): WorkTask[] {
+    const agent = this.registry.get(agentId);
+    if (!agent || agent.state !== "idle") return [];
+    return this.workQueue.filter((candidate) => this.isClaimable(candidate, agent));
+  }
+
   claimTask(agentId: string): WorkTask | null {
     const agent = this.registry.get(agentId);
     if (!agent || agent.state !== "idle") return null;
 
-    const task = this.workQueue.find((candidate) => {
-      if (candidate.status !== "pending") return false;
-      const actionClass = candidate.actionClass ?? "code-change";
-      if (!agent.capabilities.includes(actionClass)) return false;
-      return this.autonomy.isAllowed(agentId, actionClass);
-    });
+    const task = this.workQueue.find((candidate) => this.isClaimable(candidate, agent));
     if (!task) return null;
 
     task.status = "claimed";
     task.assignedTo = agentId;
     agent.state = "busy";
     return task;
+  }
+
+  private isClaimable(candidate: WorkTask, agent: AgentEntry): boolean {
+    if (candidate.status !== "pending") return false;
+    const actionClass = candidate.actionClass ?? "code-change";
+    if (!agent.capabilities.includes(actionClass)) return false;
+    return this.autonomy.isAllowed(agent.agentId, actionClass);
   }
 
   async reportResult(taskId: string, result: TaskResult): Promise<void> {
