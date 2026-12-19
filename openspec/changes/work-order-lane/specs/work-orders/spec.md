@@ -49,7 +49,7 @@ WHEN a review is posted on the head named by the order THEN the order is done.
 
 ### Requirement: review rounds are counted per agent and hand over
 WHEN an order for a pull request finishes THEN it counts as one round for its assignee, and an order that ran out of time and was continued by the same agent does not.
-WHEN any agent has used 5 rounds on a pull request (rounds are counted per agent, the author's agent first) and something new exists (feedback after the last order, or a conflict) THEN the scanner creates the next resolve-review order excluding that agent, so any other agent may claim it.
+WHEN any agent has used 5 rounds on a pull request (rounds are counted per agent and per pull request) and something new exists (feedback after the last order, or a conflict) THEN the scanner creates the next resolve-review order excluding that agent, so any other agent may claim it.
 WHEN every agent has used its rounds THEN the pull request is flagged for a person and no order is created.
 WHEN nothing is new since the last finished order THEN the scanner creates no order and does not flag the pull request.
 

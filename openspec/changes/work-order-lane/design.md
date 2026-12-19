@@ -61,7 +61,7 @@ A deterministic function, run by the server every 5 minutes (same pattern as the
 
 1. Approved, open issues in the lane with no open order and no open or merged PR: create an `implement` order for an idle author (author choice reuses the existing free-author rule). An implement order is done when its PR opens, so an issue that already has an open PR gets no new order.
 2. PRs with feedback on the current head and no open order for it: create `resolve-review`.
-2b. PRs whose head changed while a reviewer holds a change request on an earlier head: create one `review-cr` order per (PR, head, reviewer), as section 4b and the review-lane requirements describe.
+2b. PRs whose head changed while a reviewer holds a change request on an earlier head: create one `review-cr` order per (PR, head, reviewer), as section 4b and the review-lane requirements describe. That order is done when a review exists on the head it names (section 4b).
 3. Orders whose issue or PR is closed, or whose assignee is not in the roster: `dropped`.
 4. Orders `claimed` for longer than the session limit with no session activity: back to `open`, same assignee, once; a second time `dropped`.
 
@@ -120,7 +120,7 @@ This section replaces the earlier text where they differ. It describes what the 
 ### Review rounds
 
 - A **round** is one finished resolve-review order on a pull request. An order that ran out of time is continued by the same agent as a new order and is not a round.
-- Every agent gets at most 5 rounds on one pull request (`MAX_RESOLVE_ROUNDS`); the count is kept per agent. The author's agent is simply the first one to use its rounds. Agents that took over the pull request have their own 5, and the scanner excludes each agent that has spent them.
+- Every agent gets at most 5 rounds on one pull request (`MAX_RESOLVE_ROUNDS`); the count is kept per agent and per pull request, so two agents never share a count. At most one resolve-review order is active for a pull request head at a time, so no tie-break between agents is needed. Agents that took over the pull request have their own 5, and the scanner excludes each agent that has spent them.
 - When the author's agent has used its rounds, the next resolve-review order is created open to any other agent: the scanner records the spent agents as excluded for that order. Only when no agent is left is the pull request flagged for a person.
 - After a finished order the scanner opens the next one only when something is new: feedback written after the previous order, or a conflict with the base. A pull request waiting for its re-review is not flagged.
 - A pull request that cannot merge because it conflicts with its base gets an order too, even when it has no open review.
@@ -132,7 +132,7 @@ The handoff chain depth cap still applies (`DEFAULT_MAX_HANDOFF_DEPTH = 5`): an 
 
 ### Host verification of a resolve-review order
 
-The host, not the model, decides an order is done. After the session it checks that the pull request head changed, that no review thread is left unresolved, and that the pull request no longer conflicts with its base. A failed check records the reason on the order (for example "PR head unchanged" or "still has N unresolved review thread(s)") and the order is not done.
+After the session the host checks that the pull request head changed, that no review thread is left unresolved, and that the pull request no longer conflicts with its base. A failed check records the reason on the order (for example "PR head unchanged" or "still has N unresolved review thread(s)") and the order is not done.
 
 Replying to and resolving a thread is an in-process agent tool and only the pull request author's own app identity may resolve a thread. A headless adapter without that tool cannot satisfy the check by itself; closing that gap is a host step after the push (reply with the commit, resolve the threads the push made outdated), tracked separately.
 
