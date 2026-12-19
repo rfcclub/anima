@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSessionExecutor, toolFaultNextProvider, useFallbackProvider, type ExecutorDeps } from "../../src/work/executor";
 import { createWorkHandler, type SessionExecutor, type SessionResult } from "../../src/work/consumer";
+import { approvedSnapshot } from "../helpers/approved-issue";
 import { issueDigest12 } from "../../src/work/approval";
 import { loadWorkConfig } from "../../src/work/config";
 import { WorkStore, type WorkRecord } from "../../src/work/store";
@@ -54,7 +55,10 @@ function scripted(results: SessionResult[]): SessionExecutor & { sessions: numbe
 function handlerFor(executor: SessionExecutor) {
   return createWorkHandler({
     store, executor, heartbeatMs: 1_000,
-    github: { issue: async () => ({ title: "T", body: BODY }) } as never,
+    github: {
+      issue: async () => ({ title: "T", body: BODY }),
+      issueState: async () => approvedSnapshot("T", BODY),
+    } as never,
     collectEvidence: async () => ({ ok: false, reason: "no pull request" }),
   });
 }

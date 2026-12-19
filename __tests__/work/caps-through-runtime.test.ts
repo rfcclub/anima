@@ -8,6 +8,7 @@ import { issueDigest12 } from "../../src/work/approval";
 import { DEFAULT_BUDGET, DEFAULT_CAPS, loadWorkConfig, parseStoredCaps } from "../../src/work/config";
 import { buildWorkRuntime } from "../../src/work/runtime";
 import { WorkStore } from "../../src/work/store";
+import { approvedReader } from "../helpers/approved-issue";
 
 const BODY = "Approved test issue";
 const WORK_ID = "wabc1234ef0";
@@ -52,7 +53,7 @@ async function start(caps?: unknown, bypassParser = false) {
         return { stopCause: "max_reached" as const, iterations: input.maxIterations, execMs: 1, cessation: "proven" as const };
       },
     },
-    github: { issue: async () => ({ title: "test", body: BODY }) },
+    github: approvedReader("test", BODY),
     workGithub: { findPullRequest: async () => null, reviews: async () => [] },
     enqueuer: { enqueue: async () => ({ id: "j" }), confirm: async () => {} },
     heartbeatMs: 1000,
@@ -149,7 +150,7 @@ describe("work caps (WC)", () => {
         ready: () => ({ ok: true as const }),
         runSession: async () => ({ stopCause: "max_reached" as const, iterations: 1, execMs: 1, cessation: "proven" as const }),
       },
-      github: { issue: async () => ({ title: "test", body: BODY }) },
+      github: approvedReader("test", BODY),
       workGithub: { findPullRequest: async () => null, reviews: async () => [] },
       enqueuer: { enqueue: async () => ({ id: "j" }), confirm: async () => {} },
       heartbeatMs: 1000,

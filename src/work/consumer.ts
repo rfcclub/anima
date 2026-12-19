@@ -11,8 +11,9 @@
 
 import { mkdirSync } from "node:fs";
 import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob } from "../mesh-jobs/client";
-import type { GitHubReader, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog } from "../mesh-jobs/consumer";
+import type { GitHubReader, IssueState, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog } from "../mesh-jobs/consumer";
 import { ASSIGNED_LABEL, claimLabelFor, findClaimedLabels, hasForeignClaimLabel, issueDigest12, parseWorkRef } from "./approval";
+import { APPROVAL_LABEL, intentRevision, workApproved } from "../mesh-jobs/intent-quorum";
 import { loadWorkConfig, type WorkConfig } from "./config";
 import { NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX } from "./evidence";
 import type { IssueClaimPort } from "./issue-claims";
@@ -76,6 +77,14 @@ export interface WorkHandlerDeps {
   store: WorkStore;
   executor: SessionExecutor;
   github: GitHubReader;
+  /**
+   * GitHub logins of the intent's independent reviewers (rfcclub/anima#780). A start is admitted only when the issue
+   * carries approval evidence for the title and body read at claim time, so an edit between enqueue and claim cannot
+   * spend a session on a revision nobody approved. Absent: only the workflow's or the owner's own label grant counts.
+   */
+  intentReviewers?: string[];
+  /** The label the workflow applies and withdraws; defaults to `APPROVAL_LABEL`. */
+  approvalLabel?: string;
   heartbeatMs: number;
   /**
    * How long one heartbeat request may stay unanswered before the lease is treated as lost (fail closed). Defaults
@@ -271,6 +280,39 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * What the issue says about the revision work would start on (rfcclub/anima#780).
+ *
+ * The label names no text, so it is not evidence by itself: the work reference carries the body digest (checked by
+ * `observeApproval`), and this reads the title too, which the digest does not cover. `approved` means this exact
+ * title and body carries approval evidence; `not-approved` means it does not, and the work must not start;
+ * `unavailable` means the lookup itself failed, which is not a verdict on the approval.
+ */
+async function revisionApproval(
+  deps: Pick<WorkHandlerDeps, "github" | "intentReviewers" | "approvalLabel">,
+  work: WorkRecord,
+  issue: { title: string; body: string },
+): Promise<"approved" | "not-approved" | "unavailable"> {
+  const state = deps.github.issueState;
+  // A reader without the issue snapshot cannot establish the revision, and the label names no text: retiring the claim
+  // is the only fail-closed answer. "approved" here would start work on an edit nobody re-approved.
+  if (!state) return "unavailable";
+  let snapshot: IssueState;
+  try {
+    snapshot = await state.call(deps.github, work.repo, work.issue);
+  } catch {
+    return "unavailable";
+  }
+  if (snapshot.title !== issue.title || snapshot.body !== issue.body) return "not-approved";
+  return workApproved({
+    comments: snapshot.comments,
+    revision: intentRevision(snapshot.title, snapshot.body),
+    authorLogin: snapshot.authorLogin,
+    reviewers: deps.intentReviewers ?? [],
+    labelled: snapshot.labels.includes(deps.approvalLabel ?? APPROVAL_LABEL),
+  }) ? "approved" : "not-approved";
+}
+
 export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
   const { store, executor } = deps;
   const config = deps.config ?? loadWorkConfig({});
@@ -326,20 +368,23 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
        * error after a session is reserved must not release anything, because the next claim would repeat work the agent
        * already did (rfcclub/anima#426 review).
        */
-      const releaseAfterRemoteFailure = (workId: string, what: string, error: unknown): WorkOutcome => {
-        const text = errorText(error);
+      const releaseAfterFailure = (workId: string, what: string, detail: string): WorkOutcome => {
         const tries = transientRetries(workId, what) + 1;
         if (tries > MAX_TRANSIENT_RELEASES) {
           // A transient outage heals; a permanent misconfiguration (a mistyped API base URL, a service that never
-          // listens) does not. The two are indistinguishable at the transport layer, so the count separates them: the
-          // work is blocked with the cause instead of being released and reclaimed forever, every backoff interval.
-          log("error", `${what} kept failing; blocking the work`, { workId, tries, error: text.slice(0, 200) });
+          // listens, a reader the service does not have) does not. The two are indistinguishable at the point of
+          // failure, so the count separates them: the work is blocked with the cause instead of being released and
+          // reclaimed forever, every backoff interval.
+          log("error", `${what} kept failing; blocking the work`, { workId, tries, error: detail.slice(0, 200) });
           return block(workId, `${what} kept failing`);
         }
         store.appendEvent(workId, `${TRANSIENT_RELEASE_EVENT}:${what}`, { jobId: job.id, tries, what });
-        log("info", `${what} failed; releasing the claim`, { workId, tries, error: text.slice(0, 200) });
+        log("info", `${what} failed; releasing the claim`, { workId, tries, error: detail.slice(0, 200) });
         return { kind: "release", reason: `${what} failed` };
       };
+      /** A remote read that threw: only a transport-level failure is an outage, so the count is the same either way. */
+      const releaseAfterRemoteFailure = (workId: string, what: string, error: unknown): WorkOutcome =>
+        releaseAfterFailure(workId, what, errorText(error));
       /** This remote read answered: its consecutive-failure count starts over. */
       const remoteReadSucceeded = (workId: string, what: string): void => {
         if (transientRetries(workId, what) > 0) {
@@ -457,6 +502,17 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         return releaseAfterRemoteFailure(work.workId, "issue lookup", error);
       }
       remoteReadSucceeded(work.workId, "issue lookup");
+      // The approval is bound to the revision that was approved, not to the body digest alone (rfcclub/anima#780):
+      // the work reference names the reviewed title+body, and the issue must still carry approval evidence for
+      // exactly that revision. An edit between enqueue and claim therefore starts nothing.
+      const approval = await revisionApproval(deps, work, issue);
+      if (approval === "unavailable") {
+        // A failed read of the evidence is not a verdict on the approval: hand the claim back, as for any other
+        // transient failure, and let the bound turn a reader that never answers into a block with the cause.
+        return releaseAfterFailure(work.workId, "approval evidence read", "the issue snapshot could not be read");
+      }
+      remoteReadSucceeded(work.workId, "approval evidence read");
+      if (approval === "not-approved") return block(work.workId, "approval changed");
       if (store.observeApproval(work.workId, issueDigest12(issue.body)) === "blocked") {
         const blocked = store.getWork(work.workId);
         scheduleClaimRelease(work.workId);

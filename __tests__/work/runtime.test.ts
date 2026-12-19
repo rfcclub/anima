@@ -8,6 +8,7 @@ import { loadWorkConfig } from "../../src/work/config";
 import { buildWorkRuntime, reviewFeedback, validateRevisionFeedback } from "../../src/work/runtime";
 import { authorActorFor, authorActorsByAgent } from "../../src/work/evidence";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
+import { approvedSnapshot } from "../helpers/approved-issue";
 
 const config: MeshJobsWorkConfig = {
   author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn-anima-1@mac", enqueuer: "bruno", base: "master",
@@ -62,7 +63,12 @@ test.each([
       ready: () => ({ ok: true as const }),
       runSession: async () => { ran = true; return { stopCause: "max_reached", iterations: 1, execMs: 1, cessation: "proven" }; },
     },
-    github: { issue: async () => ({ title: "t", body: "b" }), pullRequest: async () => pr, diff: async () => "", reviews: async () => [] },
+    // The claim-time approval gate reads the issue snapshot before any session is reserved (rfcclub/anima#780),
+    // so the reader serves the approval evidence bound to the very text the work was approved for.
+    github: {
+      issue: async () => ({ title: "t", body: "b" }), issueState: async () => approvedSnapshot("t", "b"),
+      pullRequest: async () => pr, diff: async () => "", reviews: async () => [],
+    },
     workGithub: {
       findPullRequest: async () => null, pullRequest: async () => pr,
       reviews: async () => [{ id: 1, state: "CHANGES_REQUESTED", commitId: head, authorLogin: "cleo-gotako[bot]", authorType: "Bot", url: "u", submittedAt: "t" }],

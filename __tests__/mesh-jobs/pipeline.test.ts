@@ -20,6 +20,7 @@ import {
   type PipelineConfig,
 } from "../../src/mesh-jobs/pipeline";
 import { issueDigest12 } from "../../src/work/approval";
+import { ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
 import type { IssueClaimPort } from "../../src/work/issue-claims";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import { HIGH_PRIORITY, HIGH_PRIORITY_LABEL, hasHighPriority } from "../../src/work/priority";
@@ -62,8 +63,20 @@ function issue(number: number, body: string, labels = ["orca:intent", "orca:appr
   return { number, title: `issue ${number}`, body, createdAt, labels: labels.map((name) => ({ name })) };
 }
 
-/** A gh stub for the dispatcher: the issue list, and the per-issue label read taken right before an enqueue. */
-function ghList(issues: Array<{ number: number; labels: Array<{ name: string }> }>, labelsNow?: (number: number) => string[] | "unreadable") {
+/** The owner's hand approval as the installed workflow records it: a per-revision grant (#780). */
+function ownerGrant(entry: { title?: string; body: string }): string {
+  return JSON.stringify({
+    id: 900, user: { login: "github-actions[bot]" }, html_url: "u",
+    body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision(entry.title ?? "", entry.body))}`,
+  });
+}
+
+/**
+ * A gh stub for the dispatcher: the issue list, the per-issue label read taken right before an enqueue, and the
+ * per-issue comment read the approval decision takes. The label names no text, so the comment read answers the one
+ * approval a label alone carries: the installed workflow's record of the owner's own hand grant for that text (#780).
+ */
+function ghList(issues: Array<{ number: number; title?: string; labels: Array<{ name: string }>; body?: string }>, labelsNow?: (number: number) => string[] | "unreadable") {
   return async (args: string[]): Promise<string> => {
     if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) {
       const number = Number(args[1]!.split("/").pop());
@@ -71,6 +84,23 @@ function ghList(issues: Array<{ number: number; labels: Array<{ name: string }> 
       if (now === "unreadable") throw new Error("gh: HTTP 502");
       return JSON.stringify(now);
     }
+    if (args[0] === "api" && /^repos\/.+\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+      const number = Number(/\/issues\/(\d+)\//.exec(args[1] ?? "")?.[1]);
+      const found = issues.find((entry) => entry.number === number);
+      return found && typeof found.body === "string" ? ownerGrant(found) : "";
+    }
+    return JSON.stringify(issues);
+  };
+}
+
+/**
+ * A gh stub for the intent poll: the issue list, and an empty comment read (no reviewer has decided yet). The
+ * comments read is a separate paginated call now, so a fake that answered it with the list would look like a
+ * malformed decision read (#780).
+ */
+function intentGh(issues: unknown[]): (args: string[]) => Promise<string> {
+  return async (args: string[]) => {
+    if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) return "";
     return JSON.stringify(issues);
   };
 }
@@ -880,21 +910,23 @@ describe("dispatchApprovedIssues", () => {
 });
 
 describe("intent review dispatch", () => {
-  test("buildIntentReviewJob is one job per revision for the independent reviewers only", () => {
+  test("buildIntentReviewJob is one job per revision and reviewer, for that reviewer only", () => {
     const job = buildIntentReviewJob({
       repo: "rfcclub/anima", issue: 7, revision: "abcdef123456",
-      reviewerMeshIds: ["cleo@anima", "pia@anima"], authorMeshId: WORK.authorMeshId, now: 1_000,
+      reviewerMeshId: "cleo@anima", authorMeshId: WORK.authorMeshId, now: 1_000,
     });
     expect(job).toMatchObject({
       type: "review-intent",
       target: { repo: "rfcclub/anima", kind: "issue", number: 7 },
       slots: 1,
-      eligible: ["cleo@anima", "pia@anima"],
+      eligible: ["cleo@anima"],
       excluded: [WORK.authorMeshId],
-      idempotencyKey: "intent:rfcclub/anima#7@abcdef123456",
+      // The reviewer is part of the key: the next reviewer is a new job, a replay is the same one (#780).
+      idempotencyKey: "intent:rfcclub/anima#7@abcdef123456:cleo@anima",
     });
+    // The revision is the one the review tool writes into every decision marker.
     expect(intentRevision("title", "body")).toBe(
-      createHash("sha256").update(JSON.stringify(["title", "body"])).digest("hex").slice(0, 12),
+      createHash("sha256").update("title\nbody").digest("hex").slice(0, 12),
     );
   });
 
@@ -903,7 +935,7 @@ describe("intent review dispatch", () => {
     const count = await dispatchIntentReviews({
       config: CONFIG, work: WORK, store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent"])]),
+      gh: intentGh([issue(7, "body", ["orca:intent"])]),
       log: () => {},
     });
     expect(count).toBe(1);
@@ -913,13 +945,56 @@ describe("intent review dispatch", () => {
   test("an intent authored by a configured reviewer excludes that reviewer", async () => {
     const enqueued: Array<Record<string, any>> = [];
     const authored = { ...issue(7, "body", ["orca:intent"]), author: { login: "cleo-gotako[bot]" } };
+    // One reviewer at a time (#780): the author's own account is never dispatched, so pia is the one offered here.
+    const TWO = { ...WORK, reviewers: [
+      ...WORK.reviewers,
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
     await dispatchIntentReviews({
-      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      config: CONFIG, work: TWO, store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([authored]),
+      gh: intentGh([authored]),
       log: () => {},
     });
+    expect(enqueued).toHaveLength(1);
     expect(enqueued[0]!.excluded).toEqual(["finn-anima-cab0dbd4@host-1", "cleo-anima-cab0dbd4@host-1"]);
+  });
+
+  test("decides against the union of the runtime roster and the default-branch actor list (#780 review)", async () => {
+    // The lane's configured reviewer list and `openspec/actors.yaml` on the default branch are read in different
+    // places. Each side counted only its own list before, so a login approving on one side was invisible to the other.
+    const enqueued: Array<Record<string, any>> = [];
+    const logs: Array<{ message: string; fields?: Record<string, unknown> }> = [];
+    const TWO = { ...WORK, reviewers: [
+      ...WORK.reviewers,
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const approval = (login: string) => JSON.stringify({
+      id: 1, user: { login }, html_url: "u",
+      body: `Approved.\n\n<!-- anima-approval:${intentRevision("issue 7", "body")} -->`,
+    });
+    const gh = async (args: string[]) => {
+      if (args[0] === "api" && args[1]?.includes("/contents/")) {
+        return "reviewers:\n  - login: cleo-gotako[bot]\n  - login: jade-gotako[bot]\n";
+      }
+      if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+        // cleo is configured and on the branch; jade is only on the branch.
+        return `${approval("cleo-gotako[bot]")}\n${approval("jade-gotako[bot]")}`;
+      }
+      return JSON.stringify([issue(7, "body", ["orca:intent"])]);
+    };
+    const count = await dispatchIntentReviews({
+      config: CONFIG, work: TWO, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh, log: (_level, message, fields) => logs.push({ message, fields }),
+    });
+    // The two approvals are a quorum on the joined roster, so no further reviewer is spent, even though the runtime
+    // roster alone sees only one of them.
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    expect(logs.some((line) => line.message === "intent review finished for this revision")).toBe(true);
+    const mismatch = logs.find((line) => line.message === "intent reviewer roster differs from the default branch");
+    expect(mismatch?.fields).toMatchObject({ configuredOnly: ["pia-gotako[bot]"], branchOnly: ["jade-gotako[bot]"] });
   });
 
   test("does not re-review an already approved intent", async () => {
@@ -2036,7 +2111,12 @@ describe("orca:high-priority", () => {
   });
   // The dispatcher re-reads an issue's labels right before the first enqueue (an owner may have assigned it since
   // the poll); the api read answers "no labels" unless a test wants otherwise.
-  const ghIssues = (list: unknown, api = "[]") => async (args: string[]) => (args[0] === "api" ? api : JSON.stringify(list));
+  const ghIssues = (list: unknown, api = "[]") => async (args: string[]) => {
+    if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+      return (list as Array<{ number: number; title?: string; body?: string }>).map(ownerGrant).join("\n");
+    }
+    return args[0] === "api" ? api : JSON.stringify(list);
+  };
 
   test("the label and its priority are exported", () => {
     expect(HIGH_PRIORITY_LABEL).toBe(HIGH);
@@ -2068,9 +2148,16 @@ describe("orca:high-priority", () => {
     const count = await dispatchApprovedIssues({
       config: { ...CONFIG, repos: ["rfcclub/anima", "rfcclub/other"], maxPerPoll: 1 }, work: WORK,
       store: { listWorks: () => [] }, mesh: sink(enqueued),
-      gh: async (args) => (args[0] === "api" ? "[]" : JSON.stringify(args.includes("rfcclub/other")
-        ? [issue(9, "fast", ["orca:intent", "orca:approved", HIGH])]
-        : [issue(7, "plain")])),
+      gh: async (args) => {
+        if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+          return ownerGrant(issue(9, "fast"));
+        }
+        if (args[0] === "api") return JSON.stringify(
+          args[1]!.endsWith("/9") ? ["orca:intent", "orca:approved", HIGH] : ["orca:intent", "orca:approved"]);
+        return JSON.stringify(args.includes("rfcclub/other")
+          ? [issue(9, "fast", ["orca:intent", "orca:approved", HIGH])]
+          : [issue(7, "plain")]);
+      },
       log: () => {}, now: () => 1_000,
     });
     expect(count).toBe(1);

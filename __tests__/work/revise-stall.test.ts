@@ -15,6 +15,7 @@ import type { WorkGitHub } from "../../src/work/evidence";
 import { acquireWorkLock } from "../../src/work/supervisor";
 import { dispatchApprovedIssues, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
+import { approvedSnapshot, ownerGrantComment } from "../helpers/approved-issue";
 
 const TEST_TIMEOUT_MS = 30_000;
 const BODY = "approved intent body";
@@ -146,9 +147,16 @@ test("[AC-1] parks stalled revising work with revise-stalled event, guards open 
       work: { ...makeWorkCfg(), extraAuthors: [] },
       store,
       mesh: { enqueue: async (job) => { dispatched.push(job); return { id: `start-${dispatched.length}`, state: "queued", createdAt: clock }; } },
-      gh: async (args: string[]) => args[0] === "api"
-        ? JSON.stringify(["orca:approved"])
-        : JSON.stringify([{ number: 99, body: "next approved issue", createdAt: new Date(clock).toISOString(), labels: [{ name: "orca:approved" }] }]),
+      gh: async (args: string[]) => {
+        // The label names no text, so the dispatcher reads the issue's comments for the approval evidence bound to it
+        // (rfcclub/anima#780); the installed workflow records the owner's own hand label that way.
+        if (args[0] === "api" && /\/comments/.test(args[1] ?? "")) {
+          return JSON.stringify({ id: 900, user: { login: "github-actions[bot]" }, body: ownerGrantComment("", "next approved issue") });
+        }
+        return args[0] === "api"
+          ? JSON.stringify(["orca:approved"])
+          : JSON.stringify([{ number: 99, title: "", body: "next approved issue", createdAt: new Date(clock).toISOString(), labels: [{ name: "orca:approved" }] }]);
+      },
       log: () => {},
       now: () => clock,
       reviseStallMs: 1_000,
@@ -246,9 +254,16 @@ test("[AC-1] parks stalled revising work with revise-stalled event, guards open 
       work: { ...makeWorkCfg(), extraAuthors: [] },
       store,
       mesh: { enqueue: async (job) => { dispatched2.push(job); return { id: "start-belt", state: "queued", createdAt: clock }; } },
-      gh: async (args: string[]) => args[0] === "api"
-        ? JSON.stringify(["orca:approved"])
-        : JSON.stringify([{ number: 100, body: "belt and suspenders issue", createdAt: new Date(clock).toISOString(), labels: [{ name: "orca:approved" }] }]),
+      gh: async (args: string[]) => {
+        // The label names no text: the dispatcher reads the issue's comments for the approval evidence bound to it
+        // (rfcclub/anima#780), which the installed workflow records as the owner's own hand grant.
+        if (args[0] === "api" && /\/comments/.test(args[1] ?? "")) {
+          return JSON.stringify({ id: 901, user: { login: "github-actions[bot]" }, body: ownerGrantComment("", "belt and suspenders issue") });
+        }
+        return args[0] === "api"
+          ? JSON.stringify(["orca:approved"])
+          : JSON.stringify([{ number: 100, title: "", body: "belt and suspenders issue", createdAt: new Date(clock).toISOString(), labels: [{ name: "orca:approved" }] }]);
+      },
       log: () => {},
       now: () => clock,
       reviseStallMs: 1_000,
@@ -362,7 +377,7 @@ test("[AC-2] records late reports idempotently across ticks and restarts without
         ready: async () => ({ ok: true as const }),
         run: async () => { executorRuns += 1; return { outcome: "done" as const, iterations: 1, execMs: 1, stopCause: "done" }; },
       } as any,
-      github: { issue: async () => ({ title: "t", body: BODY }) },
+      github: { issue: async () => ({ title: "t", body: BODY }), issueState: async () => approvedSnapshot("t", BODY) },
       heartbeatMs: 10_000,
       collectEvidence: async () => ({ ok: true, url: "u" }),
       config: loadWorkConfig({ author: "finn" }),
@@ -401,7 +416,7 @@ test("[AC-2] records late reports idempotently across ticks and restarts without
     const handler2 = createWorkHandler({
       store,
       executor: { ready: async () => ({ ok: true as const }), run: async () => { executorRuns += 1; return { outcome: "done" as const, iterations: 1, execMs: 1, stopCause: "done" }; } } as any,
-      github: { issue: async () => ({ title: "t", body: BODY }) },
+      github: { issue: async () => ({ title: "t", body: BODY }), issueState: async () => approvedSnapshot("t", BODY) },
       heartbeatMs: 10_000,
       collectEvidence: async () => ({ ok: true, url: "u" }),
       config: loadWorkConfig({ author: "finn" }),
@@ -835,6 +850,8 @@ test("defers claims racing dispatch/admission and refuses unrecorded revise jobs
       },
       github: {
         issue: async () => ({ title: "i", body: BODY }),
+        // The claim-time approval gate reads the snapshot before any session is reserved (rfcclub/anima#780).
+        issueState: async () => approvedSnapshot("i", BODY),
         pullRequest: async () => ({ headSha: prHead, state: "open", merged: false, title: "PR", body: "", author: "jade-gotako[bot]" }),
         diff: async () => "",
         reviews: async () => [],

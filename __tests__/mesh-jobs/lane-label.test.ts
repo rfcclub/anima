@@ -6,6 +6,7 @@ import { join } from "node:path";
 import * as pipeline from "../../src/mesh-jobs/pipeline";
 import { issueDigest, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
+import { intentRevision, ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
 
 let dir: string;
 let path: string;
@@ -64,6 +65,16 @@ async function poll(config: PipelineConfig, listed: unknown[]) {
         const number = Number(args[1]!.split("/").pop());
         return JSON.stringify((listed.find((entry) => entry.number === number)?.labels ?? []).map((label) => label.name));
       }
+      // The approval label names no text, so it is evidence only with the workflow's per-revision record; the
+      // installed workflow records the owner's own hand label as that grant (#780).
+      if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+        const number = Number(/\/issues\/(\d+)\//.exec(args[1] ?? "")?.[1]);
+        const found = listed.find((entry) => entry.number === number) as { title: string; body: string } | undefined;
+        return found ? JSON.stringify({
+          id: 900 + number, user: { login: "github-actions[bot]" }, html_url: "u",
+          body: `By hand.\n\n${ownerGrantLabelMarker(intentRevision(found.title, found.body))}`,
+        }) : "";
+      }
       return JSON.stringify(listed);
     },
     log: () => {},
@@ -99,9 +110,11 @@ describe("dispatchApprovedIssues with laneLabel", () => {
   test("unset: an issue with only the approval label is dispatched and the listing is unchanged", async () => {
     const { numbers, calls } = await poll(CONFIG, [issue(7, ["orca:approved"])]);
     expect(numbers).toEqual([7]);
+    // The listing also reads the title and the author: the approval decision is bound to the exact revision
+    // (title+body) and excludes the intent's author (rfcclub/anima#780).
     expect(calls[0]).toEqual([
       "issue", "list", "--repo", "rfcclub/anima", "--state", "open", "--label", "orca:approved",
-      "--json", "number,body,labels,createdAt", "--limit", "100",
+      "--json", "number,title,body,author,labels,createdAt", "--limit", "100",
     ]);
   });
 
