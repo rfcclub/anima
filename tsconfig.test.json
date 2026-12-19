@@ -13,14 +13,14 @@
     "test/**/*.ts",
     "test/**/*.tsx",
     "packages/*/src/**/*.ts",
-    "packages/*/src/**/*.tsx"
+    "packages/*/src/**/*.tsx",
+    "scripts/test-typecheck-baseline.ts"
   ],
   "exclude": [
     "node_modules",
     "packages/anima-desktop",
     "packages/anima-win-electron",
     "packages/openclaw-adapter-bruno",
-    "scripts",
     "**/target/**",
     "**/dist/**"
   ]
