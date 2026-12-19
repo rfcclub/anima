@@ -114,8 +114,18 @@ function count(diagnostics: Diagnostic[]): Baseline {
 
 function readBaseline(): BaselineFile {
   if (!existsSync(join(ROOT, BASELINE))) throw new RatchetError(`${BASELINE} is missing; run with --update to create it.`);
-  const parsed = JSON.parse(readFileSync(join(ROOT, BASELINE), "utf8")) as BaselineFile;
-  if (typeof parsed.typescript !== "string" || typeof parsed.errors !== "object" || parsed.errors === null) {
+  let parsed: BaselineFile;
+  try {
+    parsed = JSON.parse(readFileSync(join(ROOT, BASELINE), "utf8")) as BaselineFile;
+  } catch (error) {
+    throw new RatchetError(`${BASELINE} could not be read: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (
+    typeof parsed !== "object" ||
+    parsed === null ||
+    typeof parsed.typescript !== "string" ||
+    typeof parsed.config !== "string" ||
+    typeof parsed.errors !== "object" || parsed.errors === null) {
     throw new RatchetError(`${BASELINE} is not in the expected shape (typescript, config, errors).`);
   }
   return parsed;
@@ -145,6 +155,12 @@ function main(): number {
   }
 
   const baseline = readBaseline();
+  if (baseline.config !== CONFIG) {
+    throw new RatchetError(
+      `the baseline was generated from ${baseline.config}, but this script checks ${CONFIG}. ` +
+        `The include set may differ: re-run with --update and treat any change as real.`,
+    );
+  }
   if (baseline.typescript !== typescript) {
     throw new RatchetError(
       `the baseline was generated with TypeScript ${baseline.typescript}, this tree has ${typescript}. ` +
@@ -211,5 +227,6 @@ try {
     process.stderr.write(`test typecheck ratchet could not run: ${error.message}\n`);
     process.exit(2);
   }
-  throw error;
+  process.stderr.write(`test typecheck ratchet could not run: ${error instanceof Error ? error.message : String(error)}\n`);
+  process.exit(2);
 }
