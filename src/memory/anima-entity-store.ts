@@ -7,6 +7,13 @@ import { configureMemoryWal } from "./sqlite-wal";
 import { NO_EGRESS_SCOPES, type StoredScopeMarkers, effectiveScope, isHeldScope } from "./embedding-policy";
 import { addColumnIfMissing, applyMigrations } from "./schema-version";
 import { embeddingEgressDecision } from "./embedding-egress";
+import {
+  type IncomingSynapse,
+  type SynapseImportReport,
+  emptySynapseReport,
+  readSynapseRow,
+  sameSynapsePayload,
+} from "./synapse-row";
 
 /** Current on-disk schema version for the neuron graph (see `schema-version.ts`). */
 const SCHEMA_VERSION = 1;
@@ -991,7 +998,28 @@ export class AnimaEntityStore implements AgentMemoryStore {
     return this.stmt(`SELECT ${columns} FROM neurons ORDER BY created_at DESC LIMIT ? OFFSET ?`).all(limit, offset);
   }
 
-  importAll(neurons: unknown[], synapses: unknown[], merge: boolean): { imported: number; skipped: number; errors: string[] } {
+  /**
+   * Restore a dump into this graph.
+   *
+   * Neurons are written first, then edges, because an edge can only land once
+   * both endpoints exist here. Edges are matched on the natural key
+   * `(source_id, target_id, type)` rather than on their dump id: the id is a
+   * row identifier, the key is the edge. A row whose key is already present is
+   * left untouched — counting it as `skipped` when the payload is identical and
+   * reporting it under `synapses.conflicts` when it is not, never overwriting
+   * an existing edge with a divergent one (#1003).
+   *
+   * There is deliberately no UNIQUE index behind this. Live databases may
+   * already hold duplicate natural keys from before this fix, and adding one
+   * would make `initialize()` fail on their existing rows instead of surfacing
+   * them — so the natural key is enforced here, where a duplicate is a reported
+   * outcome rather than a startup crash.
+   */
+  importAll(
+    neurons: unknown[],
+    edges: unknown[],
+    merge: boolean,
+  ): { imported: number; skipped: number; errors: string[]; synapses: SynapseImportReport } {
     let imported = 0;
     let skipped = 0;
     const errors: string[] = [];
@@ -1008,7 +1036,86 @@ export class AnimaEntityStore implements AgentMemoryStore {
         errors.push(String(e));
       }
     }
-    return { imported, skipped, errors };
+    return { imported, skipped, errors, synapses: this.importSynapses(edges, errors) };
+  }
+
+  /**
+   * Write the edge half of a dump, collecting per-edge failures.
+   *
+   * A single bad edge must not abort the restore: the neurons are already
+   * written by the time this runs, so throwing here would leave a half-applied
+   * graph with no report of what landed (#1003). Every rejected edge gets a
+   * reason in `errors`.
+   *
+   * "Present here" is the right test for an endpoint in *this* backend because
+   * its neuron ids are `crypto.randomUUID()`: a uuid carried by a dump names the
+   * same logical record in every store, so a row already sitting on it is that
+   * record, not a lookalike, and binding the edge to it is correct. The
+   * dedicated store cannot say that — its ids are per-database integers — which
+   * is why it resolves endpoints through its own id map instead.
+   */
+  private importSynapses(edges: unknown[], errors: string[]): SynapseImportReport {
+    const report = emptySynapseReport();
+    const present = (id: string): boolean =>
+      this.stmt("SELECT 1 FROM neurons WHERE id = ?").get(id) !== null;
+    const existing = (edge: IncomingSynapse): { id: string; weight: number; metadata: string } | null =>
+      this.stmt("SELECT id, weight, metadata FROM synapses WHERE source_id = ? AND target_id = ? AND type = ?")
+        .get(edge.sourceId, edge.targetId, edge.type) as { id: string; weight: number; metadata: string } | null;
+
+    for (const raw of edges) {
+      const parsed = readSynapseRow(raw);
+      if (!parsed.ok) {
+        errors.push(`synapse rejected: ${parsed.reason}`);
+        continue;
+      }
+      const edge = parsed.value;
+      try {
+        // Never bind an edge to an endpoint that is not here. Reporting the
+        // missing side is what makes a partial restore visible.
+        const missing = [
+          present(edge.sourceId) ? "" : `source ${edge.sourceId}`,
+          present(edge.targetId) ? "" : `target ${edge.targetId}`,
+        ].filter(Boolean);
+        if (missing.length > 0) {
+          errors.push(`synapse rejected: missing endpoint (${missing.join(" and ")})`);
+          continue;
+        }
+
+        const held = existing(edge);
+        if (held) {
+          if (sameSynapsePayload(held, edge)) {
+            report.skipped++;
+          } else {
+            // Same key, different payload. Overwriting would silently rewrite a
+            // relationship the target already relies on, so this is a conflict
+            // the caller has to resolve.
+            report.conflicts.push({
+              sourceId: edge.sourceId,
+              targetId: edge.targetId,
+              type: edge.type,
+              reason: `existing edge ${held.id} has weight ${held.weight} and different metadata`,
+            });
+          }
+          continue;
+        }
+
+        // Keep the dump's id when it is free, so a later diff can still name the
+        // same edge; fall back to a fresh one when the id is taken by a
+        // different row.
+        const id = edge.id && !this.synapseIdTaken(edge.id) ? edge.id : crypto.randomUUID();
+        this.stmt(
+          "INSERT INTO synapses (id, source_id, target_id, type, weight, metadata) VALUES (?, ?, ?, ?, ?, ?)",
+        ).run(id, edge.sourceId, edge.targetId, edge.type, edge.weight, edge.metadata as SQLQueryBindings);
+        report.imported++;
+      } catch (e) {
+        errors.push(String(e));
+      }
+    }
+    return report;
+  }
+
+  private synapseIdTaken(id: string): boolean {
+    return this.stmt("SELECT 1 FROM synapses WHERE id = ?").get(id) !== null;
   }
 
   /* ------------------------------------------------------------------ */
