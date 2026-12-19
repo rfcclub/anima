@@ -68,12 +68,13 @@ import { readRecoveryTreeGit, readTreeGit } from "./workspace";
 import { buildWorkOrder } from "./work-order";
 import { handoffFileName, readHandoffNote } from "./handoff-note";
 import { createProviderErrorLog, defaultProviderErrorLogPath } from "./provider-error-log";
-import { createWorkProvider, providerErrorText } from "./provider-fallback";
+import { createWorkProvider, legacyFallback, providerErrorText } from "./provider-fallback";
 import {
   LANE_PROVIDERS_ENV,
   filterKnownLaneProviders,
   parseKiroSlotConfig,
   parseLaneProviders,
+  unknownLaneProvider,
   type KiroSlotConfig,
 } from "./lane-providers";
 import { buildKiroOrderPrompt, createKiroAdapter } from "./adapter-kiro";
@@ -294,13 +295,13 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     runner: createContainerRunner(),
     createProvider: async (work) => createWorkProvider({
       work: { provider: work.provider, model: work.model },
-      ...(config.fallback ? { fallback: config.fallback } : {}),
+      ...(legacyFallback(config) ? { fallback: legacyFallback(config)! } : {}),
       create: (cfg) => createProviderForType(cfg as never),
       onFallback: (error) => {
-        log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: config.fallback?.provider, code: error.code });
+        log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: legacyFallback(config)?.provider, code: error.code });
         recordProviderError({ workId: work.workId, provider: work.provider, code: error.code, error: providerErrorText(error) });
       },
-      onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: config.fallback?.provider, error: String(error) }),
+      onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: legacyFallback(config)?.provider, error: String(error) }),
     }),
     treeGit: gitInTree,
     log: (message) => log("info", message),
@@ -322,16 +323,17 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
 
   const executor = createSessionExecutor({
     store, sessionStore, sessionManager, log,
-    // the pinned provider and model; only the configured work fallback answers a turn it cannot (rate limit, quota, server error, timeout)
+    // the pinned provider and model; with no profiles the legacy per-turn fallback may answer a turn it cannot
+    // (rate limit, quota, server error, timeout). In profile mode a turn always runs on the reserved provider's slot.
     createProvider: async (work) => createWorkProvider({
       work: { provider: work.provider, model: work.model },
-      ...(config.fallback ? { fallback: config.fallback } : {}),
+      ...(legacyFallback(config) ? { fallback: legacyFallback(config)! } : {}),
       create: (cfg) => createProviderForType(cfg as never),
       onFallback: (error) => {
-        log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: config.fallback?.provider, code: error.code });
+        log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: legacyFallback(config)?.provider, code: error.code });
         recordProviderError({ workId: work.workId, provider: work.provider, code: error.code, error: providerErrorText(error) });
       },
-      onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: config.fallback?.provider, error: String(error) }),
+      onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: legacyFallback(config)?.provider, error: String(error) }),
     }),
     // A session that follows a classified provider/tool fault runs on the configured fallback (rfcclub/anima#883).
     ...(config.fallback ? { fallbackProvider: async () => ({
@@ -819,6 +821,7 @@ export async function createProductionOrderWorker(input: {
         author: agentName,
         provider: use.provider,
         model: use.model,
+        profile: null,
         state: "running",
         generation: 1,
         branch: workspace.branch,
