@@ -10,6 +10,8 @@ import {
 import { formatUnresolvedThreads } from "../../src/work/order-threads";
 
 const HEAD = "c".repeat(40);
+// Built at runtime so no committed line matches the publish guard's token shape.
+const TOKEN = "ghp_" + "a1b2c3d4e5".repeat(4);
 
 function fake(threads: HostThread[]) {
   const calls: string[] = [];
@@ -22,6 +24,28 @@ function fake(threads: HostThread[]) {
 }
 
 describe("hostHandleThreads (#1130)", () => {
+  test("an outdated thread with a declined entry gets the worker's reply and stays open", async () => {
+    const { actions, calls } = fake([{ thread: "T1", outdated: true, commentId: 11 }]);
+    const text = JSON.stringify([{ thread: "T1", status: "declined", reply: "not needed" }]);
+    const res = await hostHandleThreads({ actions, newHead: HEAD, replyFileText: text });
+    expect(res).toEqual({ ok: true, resolved: [], declined: ["T1"] });
+    expect(calls).toEqual(["reply 11: not needed"]);
+  });
+
+  test("a reply already posted is not posted again, and reply text is redacted", async () => {
+    const { actions, calls } = fake([
+      { thread: "T1", outdated: false, commentId: 11, lastCommentBody: "done" },
+      { thread: "T2", outdated: false, commentId: 12 },
+    ]);
+    const text = JSON.stringify([
+      { thread: "T1", status: "fixed", reply: "done" },
+      { thread: "T2", status: "fixed", reply: `key ${TOKEN} used` },
+    ]);
+    await hostHandleThreads({ actions, newHead: HEAD, replyFileText: text });
+    expect(calls[0]).toBe("resolve T1");
+    expect(calls[1]).not.toContain(TOKEN);
+  });
+
   test("outdated threads get a reply naming the new head and are resolved", async () => {
     const { actions, calls } = fake([{ thread: "T1", outdated: true, commentId: 11 }]);
     const res = await hostHandleThreads({ actions, newHead: HEAD, replyFileText: undefined });

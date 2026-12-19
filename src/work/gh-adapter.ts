@@ -312,14 +312,14 @@ export function ghOrderScannerGitHub(
       const [rawIssues, rawPrs] = await Promise.all([
         run([
           "issue", "list", "--repo", repo, "--state", "open", "--label", approvalLabel,
-          "--json", "number,title,labels", "--limit", String(GH_LIST_LIMIT),
+          "--json", "number,title,labels,comments", "--limit", String(GH_LIST_LIMIT),
         ]),
         run([
           "pr", "list", "--repo", repo, "--state", "open",
           "--json", "number,headRefName,closingIssuesReferences", "--limit", String(GH_LIST_LIMIT),
         ]),
       ]);
-      const issues = JSON.parse(rawIssues) as Array<{ number: number; title?: string; labels?: Array<{ name?: string }> }>;
+      const issues = JSON.parse(rawIssues) as Array<{ number: number; title?: string; labels?: Array<{ name?: string }>; comments?: Array<{ createdAt?: string }> }>;
       const prs = JSON.parse(rawPrs) as Array<{
         number: number; headRefName?: string;
         closingIssuesReferences?: Array<{ number?: number }>;
@@ -342,11 +342,14 @@ export function ghOrderScannerGitHub(
         if (!Array.isArray(item.labels)) throw new Error(`issue labels unreadable: ${repo}#${item.number}`);
         const labels = item.labels.map((l) => String(l?.name ?? "")).filter(Boolean);
         if (labels.some((l) => l.toLowerCase() === "orca:backlog")) continue;
+        const commentTimes = (item.comments ?? []).map((c) => String(c?.createdAt ?? "")).filter((t) => Number.isFinite(Date.parse(t)));
+        const lastCommentAt = commentTimes.sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1);
         out.push({
           repo,
           number: item.number,
           title: item.title,
           labels,
+          ...(lastCommentAt ? { lastCommentAt } : {}),
           hasOpenPr: issuesWithPr.has(item.number),
         });
       }

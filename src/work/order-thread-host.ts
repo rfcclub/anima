@@ -1,9 +1,11 @@
+import { redactSecrets } from "./publish-secrets";
+
 /**
  * Host-side handling of review threads for a headless worker (#1130).
  *
  * A headless worker has no `publish` tool, so it cannot reply to or resolve review threads. After its order ends with
  * a new pull request head, the host does it with the same authenticated actions the in-process agents use:
- * - a thread GitHub marks outdated (the new head changed its code) gets a reply naming the head and is resolved;
+ * - a thread with no worker entry that GitHub marks outdated (the new head changed its code) gets a reply naming the head and is resolved;
  * - any other thread needs an entry in the reply file the worker wrote: `fixed` is replied to and resolved,
  *   `declined` is replied to and left open for the reviewer;
  * - a thread without an entry stays untouched and the order fails naming it.
@@ -11,6 +13,8 @@
  */
 
 export const THREAD_REPLY_FILE = "order-thread-replies.json";
+/** The publisher lists each comment body cut to this many characters. */
+const LISTED_BODY_CHARS = 500;
 export const MAX_THREAD_REPLY_CHARS = 2_000;
 
 export interface ThreadReplyEntry {
@@ -24,6 +28,8 @@ export interface HostThread {
   outdated: boolean;
   /** Database id of the comment a reply goes to (the thread's first comment). */
   commentId: number | null;
+  /** Body of the thread's newest comment (as listed, possibly cut), so a reply already posted is not posted again. */
+  lastCommentBody?: string;
 }
 
 export interface ThreadHostActions {
@@ -92,16 +98,16 @@ export async function hostHandleThreads(input: {
   const missing: string[] = [];
   const short = input.newHead.slice(0, 12);
   for (const thread of threads) {
-    if (thread.outdated) {
+    const entry = entries.get(thread.thread);
+    if (!entry && thread.outdated) {
       plan.push({ thread, body: `The code this thread points at was changed in ${short}.`, resolve: true });
       continue;
     }
-    const entry = entries.get(thread.thread);
     if (!entry) {
       missing.push(thread.thread);
       continue;
     }
-    plan.push({ thread, body: entry.reply, resolve: entry.status === "fixed" });
+    plan.push({ thread, body: redactSecrets(entry.reply), resolve: entry.status === "fixed" });
   }
   if (missing.length > 0) {
     const why = problem ? ` (${problem})` : input.replyFileText === undefined ? " (no reply file)" : "";
@@ -114,7 +120,9 @@ export async function hostHandleThreads(input: {
   const resolved: string[] = [];
   const declined: string[] = [];
   for (const step of plan) {
-    await input.actions.reply(step.thread.commentId!, step.body);
+    // A retry must not post the same reply twice.
+    const alreadyReplied = step.thread.lastCommentBody !== undefined && step.thread.lastCommentBody.trim() === step.body.trim().slice(0, LISTED_BODY_CHARS);
+    if (!alreadyReplied) await input.actions.reply(step.thread.commentId!, step.body);
     if (step.resolve) {
       await input.actions.resolve(step.thread.thread);
       resolved.push(step.thread.thread);
@@ -135,13 +143,18 @@ export function publisherThreadActions(call: (args: Record<string, unknown>) => 
   return {
     async list() {
       const parsed = JSON.parse(await checked({ action: "review_threads" })) as {
-        threads?: Array<{ thread?: string; outdated?: boolean; comments?: Array<{ id?: number }> }>;
+        threads?: Array<{ thread?: string; outdated?: boolean; comments?: Array<{ id?: number; body?: string }> }>;
         truncated?: boolean;
       };
       if (parsed.truncated) throw new Error("review threads were truncated; refusing to handle a partial list");
       return (parsed.threads ?? []).flatMap((t) =>
         typeof t.thread === "string"
-          ? [{ thread: t.thread, outdated: t.outdated === true, commentId: Number.isInteger(t.comments?.[0]?.id) ? t.comments![0]!.id! : null }]
+          ? [{
+              thread: t.thread,
+              outdated: t.outdated === true,
+              commentId: Number.isInteger(t.comments?.[0]?.id) ? t.comments![0]!.id! : null,
+              ...(typeof t.comments?.at(-1)?.body === "string" ? { lastCommentBody: t.comments.at(-1)!.body! } : {}),
+            }]
           : []);
     },
     async reply(commentId, body) {

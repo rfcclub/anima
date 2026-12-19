@@ -987,4 +987,14 @@ describe("repeated worker question (#1130)", () => {
     expect(res.created).toHaveLength(1);
     expect(res.stalledIssues).toHaveLength(0);
   });
+
+  test("a comment newer than both drops counts as an answer and unblocks the issue", async () => {
+    dropWith(7, "May I run rm?");
+    dropWith(7, "May I run rm?");
+    const later = new Date(Date.now() + 60_000).toISOString();
+    gh.issues.set("org/anima", [{ repo: "org/anima", number: 7, labels: ["orca:approved"], lastCommentAt: later }]);
+    const res = await scan();
+    expect(res.created).toHaveLength(1);
+    expect(res.stalledIssues).toHaveLength(0);
+  });
 });

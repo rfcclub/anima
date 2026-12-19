@@ -37,6 +37,8 @@ export interface ApprovedIssueCandidate {
   assignee?: string | null;
   /** True when an open PR already exists for this issue (no `implement` order needed). */
   hasOpenPr?: boolean;
+  /** When the newest comment on the issue was written; an answer to a worker's question lands here. */
+  lastCommentAt?: string;
 }
 
 export interface OpenPrCandidate {
@@ -174,10 +176,13 @@ const NEEDS_PERSON_PREFIX = "dropped: needs a person:";
  * The question when the two newest dropped orders of an issue were both dropped because the worker asked for human
  * approval with the same question; otherwise null. A fresh order would only ask again (#1130).
  */
-export function repeatedWorkerQuestion(dropped: readonly WorkOrder[], issue: number): string | null {
+export function repeatedWorkerQuestion(dropped: readonly WorkOrder[], issue: number, answeredAt?: string): string | null {
+  const answeredMs = answeredAt === undefined ? Number.NaN : Date.parse(answeredAt);
   const mine = dropped
     .map((order, index) => ({ order, index }))
     .filter(({ order }) => order.issue === issue)
+    // A comment newer than a dropped order may answer its question, so that order no longer counts.
+    .filter(({ order }) => !(Number.isFinite(answeredMs) && Date.parse(order.updatedAt) <= answeredMs))
     .sort((a, b) => (a.order.updatedAt < b.order.updatedAt ? -1 : a.order.updatedAt > b.order.updatedAt ? 1 : a.index - b.index))
     .map(({ order }) => order)
     .slice(-2);
@@ -301,7 +306,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           skippedDuplicates += 1;
           continue;
         }
-        const stalled = repeatedWorkerQuestion(deps.queue.list({ state: "dropped", kind: "implement", repo }), issue.number);
+        const stalled = repeatedWorkerQuestion(deps.queue.list({ state: "dropped", kind: "implement", repo }), issue.number, issue.lastCommentAt);
         if (stalled !== null) {
           if (!stalledIssues.some((s) => s.repo === repo && s.issue === issue.number)) {
             stalledIssues.push({ repo, issue: issue.number, question: stalled });
