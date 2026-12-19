@@ -960,3 +960,31 @@ describe("scanWorkOrders (#917)", () => {
     expect(queue.list({ kind: "review", repo: "org/b", state: ["open", "claimed"] })).toHaveLength(0);
   });
 });
+
+describe("repeated worker question (#1130)", () => {
+  const dropWith = (issue: number, question: string) => {
+    const enq = queue.enqueue({ kind: "implement", repo: "org/anima", issue, assignee: null, priority: 0, reviewRound: 0 });
+    queue.drop(enq.order.orderId, `dropped: needs a person: ${question}`);
+  };
+  const scan = () => scanWorkOrders({
+    queue, github: gh, repos: ["org/anima"], knownAgents: new Set(["finn"]),
+  } as never);
+
+  test("two drops with the same question stop new implement orders and flag the issue", async () => {
+    gh.issues.set("org/anima", [{ repo: "org/anima", number: 7, labels: ["orca:approved"] }]);
+    dropWith(7, "May I run rm?");
+    dropWith(7, "may I run rm?");
+    const res = await scan();
+    expect(res.created).toHaveLength(0);
+    expect(res.stalledIssues).toEqual([{ repo: "org/anima", issue: 7, question: "may I run rm?" }]);
+  });
+
+  test("a single drop, or different questions, still get a new order", async () => {
+    gh.issues.set("org/anima", [{ repo: "org/anima", number: 7, labels: ["orca:approved"] }]);
+    dropWith(7, "first question");
+    dropWith(7, "another question");
+    const res = await scan();
+    expect(res.created).toHaveLength(1);
+    expect(res.stalledIssues).toHaveLength(0);
+  });
+});

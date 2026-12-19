@@ -5,7 +5,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { headlessAgent } from "../agents/headless";
 import { AgentLoader } from "../agents/loader";
@@ -77,6 +77,7 @@ import {
   type KiroSlotConfig,
 } from "./lane-providers";
 import { buildKiroOrderPrompt, createKiroAdapter } from "./adapter-kiro";
+import { hostHandleThreads, publisherThreadActions, THREAD_REPLY_FILE } from "./order-thread-host";
 import type { BudgetEvidence, SessionRecord, StopRecord, WorkRecord } from "./store";
 
 export interface ProductionWorkInput {
@@ -578,6 +579,8 @@ export async function createProductionOrderWorker(input: {
   const readOrderFeedback = reviewFeedback(workGithub, config, undefined, actors);
   log("info", "order lane agents", { agents: agents.join(",") });
 
+  // Threads the host left open for the reviewer after a declined reply, per order; the verifier does not count them.
+  const leftOpenThreads = new Map<string, number>();
   const stopTick = startWorkOrderWorkerTick({
     queue,
     agents,
@@ -594,6 +597,7 @@ export async function createProductionOrderWorker(input: {
       readPrReviews: scannerGh.readPrReviews,
       authorActorByAgent: actors,
       git: defaultGitRunner,
+      leftOpenThreads: (orderId) => leftOpenThreads.get(orderId) ?? 0,
     }),
     checkpointCommit: createOrderGitCheckpointCommit(),
     log,
@@ -708,6 +712,7 @@ export async function createProductionOrderWorker(input: {
               failingChecks: context.failingChecks,
               base: context.base,
               handoffNote: order.handoffNote,
+              threadReplyFile: join(workspace.tmp, THREAD_REPLY_FILE),
             }),
           allowedRepos: lane.repos ?? [],
           binary: kiroConfig.binary,
@@ -761,6 +766,31 @@ export async function createProductionOrderWorker(input: {
               orderId: order.orderId,
               error: error instanceof Error ? error.message : String(error),
             });
+          }
+          // The worker cannot answer review threads; the host does, as the pull request author (#1130).
+          if (order.kind === "resolve-review" && order.prNumber !== null && prHead && prHead.toLowerCase() !== (order.prHead ?? "").toLowerCase()) {
+            try {
+              const fb = await scannerGh.readPrFeedback(order.repo, order.prNumber);
+              const actor = Object.entries(actors).find(([agent]) => agent.toLowerCase() === agentName.toLowerCase())?.[1];
+              if (!actor || fb.authorLogin.toLowerCase() !== actor.toLowerCase()) {
+                return { status: "error", reason: `host will not answer review threads on PR #${order.prNumber} as anyone but its author "${fb.authorLogin}"`, credits };
+              }
+              const replyPath = join(workspace.tmp, THREAD_REPLY_FILE);
+              let replyFileText: string | undefined;
+              if (existsSync(replyPath)) {
+                if (statSync(replyPath).size > 256 * 1024) return { status: "error", reason: "the thread reply file is too large", credits };
+                replyFileText = readFileSync(replyPath, "utf8");
+              }
+              const handled = await hostHandleThreads({
+                actions: publisherThreadActions((args) => publisher(kiroEnvelope, args)),
+                newHead: prHead,
+                replyFileText,
+              });
+              if (!handled.ok) return { status: "error", reason: handled.reason, credits };
+              if (handled.declined.length > 0) leftOpenThreads.set(order.orderId, handled.declined.length);
+            } catch (error) {
+              return { status: "error", reason: `host could not answer review threads: ${error instanceof Error ? error.message : String(error)}`, credits };
+            }
           }
           return { status: "done", ...(prHead ? { prHead } : {}), credits };
         }

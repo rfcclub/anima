@@ -126,6 +126,8 @@ export function createOrderDoneVerifier(deps: {
   headWaitMs?: number;
   headPollMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  /** Unresolved threads the host knowingly left open for the reviewer (a declined reply, #1130); they do not fail the order. */
+  leftOpenThreads?: (orderId: string) => number;
 }): NonNullable<RunNextWorkOrderDeps["verifyDone"]> {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const expectedActorFor = (agent: string | null): string | null => {
@@ -192,7 +194,7 @@ export function createOrderDoneVerifier(deps: {
       if (order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
         return { ok: false, reason: `PR #${order.prNumber} head unchanged (${fb.headSha}); push a new commit` };
       }
-      if (fb.unresolvedComments > 0) {
+      if (fb.unresolvedComments > (deps.leftOpenThreads?.(order.orderId) ?? 0)) {
         return {
           ok: false,
           reason: `PR #${order.prNumber} still has ${fb.unresolvedComments} unresolved review thread(s); reply to each one and resolve it`,

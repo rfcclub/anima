@@ -152,7 +152,7 @@ export function ghWorkGitHub(run: GhRunner): WorkGitHub {
       checkRepo(repo);
       if (!Number.isInteger(number) || number <= 0) throw new RangeError(`not a pull request number: ${number}`);
       const [owner, name] = repo.split("/") as [string, string];
-      const fields = "pageInfo{hasNextPage endCursor} nodes{isResolved path line comments(first:1){nodes{body author{login}}} latest:comments(last:20){nodes{createdAt author{login}}}}";
+      const fields = "pageInfo{hasNextPage endCursor} nodes{id isResolved path line comments(first:1){nodes{body author{login}}} latest:comments(last:20){nodes{createdAt author{login}}}}";
       const found: UnresolvedThread[] = [];
       let cursor = "";
       for (let page = 0; page < 20; page++) {
@@ -165,6 +165,7 @@ export function ghWorkGitHub(run: GhRunner): WorkGitHub {
         for (const thread of threads.nodes) {
           if (thread?.isResolved === true) continue;
           found.push({
+            ...(typeof thread.id === "string" ? { id: thread.id } : {}),
             path: String(thread.path ?? ""),
             line: Number.isSafeInteger(thread.line) ? thread.line : null,
             author: String(thread.comments?.nodes?.[0]?.author?.login ?? ""),

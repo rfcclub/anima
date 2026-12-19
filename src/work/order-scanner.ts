@@ -132,6 +132,8 @@ export interface ScanWorkOrdersResult {
   requeued: WorkOrder[];
   /** Pull requests whose finished order did not fix them: flagged for a person, no new order is created. */
   blocked: Array<{ repo: string; prNumber: number; headSha: string }>;
+  /** Issues whose last two implement orders were dropped with the same worker question: no new order, flagged for a person (#1130). */
+  stalledIssues: Array<{ repo: string; issue: number; question: string }>;
   errors: string[];
 }
 
@@ -166,6 +168,28 @@ function normalizeActorMap(actorToAgent: Readonly<Record<string, string>> | unde
   return map;
 }
 
+const NEEDS_PERSON_PREFIX = "dropped: needs a person:";
+
+/**
+ * The question when the two newest dropped orders of an issue were both dropped because the worker asked for human
+ * approval with the same question; otherwise null. A fresh order would only ask again (#1130).
+ */
+export function repeatedWorkerQuestion(dropped: readonly WorkOrder[], issue: number): string | null {
+  const mine = dropped
+    .map((order, index) => ({ order, index }))
+    .filter(({ order }) => order.issue === issue)
+    .sort((a, b) => (a.order.updatedAt < b.order.updatedAt ? -1 : a.order.updatedAt > b.order.updatedAt ? 1 : a.index - b.index))
+    .map(({ order }) => order)
+    .slice(-2);
+  if (mine.length < 2) return null;
+  const questions = mine.map((order) => {
+    const note = (order.handoffNote ?? "").trim();
+    return note.toLowerCase().startsWith(NEEDS_PERSON_PREFIX) ? note.slice(NEEDS_PERSON_PREFIX.length).trim().toLowerCase() : null;
+  });
+  if (questions[0] === null || questions[0] !== questions[1]) return null;
+  return (mine[1]!.handoffNote ?? "").trim().slice(NEEDS_PERSON_PREFIX.length).trim();
+}
+
 /** Runs one deterministic scan pass over all configured repositories with zero model calls. */
 export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWorkOrdersResult> {
   const basePriority = deps.defaultPriority ?? 0;
@@ -187,6 +211,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
   const errors: string[] = [];
   let skippedDuplicates = 0;
   const blocked: ScanWorkOrdersResult["blocked"] = [];
+  const stalledIssues: ScanWorkOrdersResult["stalledIssues"] = [];
   let skippedLegacy = 0;
   const openPrsByRepo = new Map<string, OpenPrCandidate[]>();
 
@@ -274,6 +299,13 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         }
         if (deps.queue.hasActiveOrder({ kind: "implement", repo, issue: issue.number })) {
           skippedDuplicates += 1;
+          continue;
+        }
+        const stalled = repeatedWorkerQuestion(deps.queue.list({ state: "dropped", kind: "implement", repo }), issue.number);
+        if (stalled !== null) {
+          if (!stalledIssues.some((s) => s.repo === repo && s.issue === issue.number)) {
+            stalledIssues.push({ repo, issue: issue.number, question: stalled });
+          }
           continue;
         }
         const rawAssignee =
@@ -679,6 +711,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     dropped,
     requeued,
     blocked,
+    stalledIssues,
     errors,
   };
 }
@@ -713,6 +746,14 @@ export function startWorkOrderScanner(options: StartWorkOrderScannerOptions): ()
           reportedBlocked.add(key);
           options.log?.("error", "work order blocked: a finished order did not fix the pull request, a person must look", {
             repo: item.repo, prNumber: item.prNumber, head: item.headSha,
+          });
+        }
+        for (const item of res.stalledIssues) {
+          const key = `${item.repo}#issue${item.issue}:${item.question}`;
+          if (reportedBlocked.has(key)) continue;
+          reportedBlocked.add(key);
+          options.log?.("error", "work order stopped: two orders for this issue were dropped with the same worker question, a person must answer it", {
+            repo: item.repo, issue: item.issue, question: item.question,
           });
         }
         if (res.created.length > 0 || res.dropped.length > 0 || res.requeued.length > 0 || res.skippedLegacy > 0) {
