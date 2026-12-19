@@ -25,9 +25,9 @@ New table `orders` in the work database (separate from `works`, which stays read
 | parent | id of the order this one continues, for a handoff chain |
 | created_at, updated_at, claimed_at, done_at | timestamps |
 
-Transitions: `open -> claimed` (atomic, by the assignee), `claimed -> done`, `open|claimed -> dropped` (issue closed, PR closed, agent gone, or the order was already taken). A handoff is `claimed -> done` plus a new `open` order whose parent is the old one and whose assignee is the same agent. There is no `blocked` and no `checkpointed`.
+Transitions: `open -> claimed` (atomic, by the assignee), `claimed -> done`, `claimed -> open` (a stale claim is released once; the second time it is dropped), `open|claimed -> dropped` (issue closed, PR closed or merged, agent gone, the head changed so the order is superseded, or the order was already taken; the reason is recorded on the order). A handoff is `claimed -> done` plus a new `open` order whose parent is the old one and whose assignee is the same agent. There is no `blocked` and no `checkpointed`.
 
-`claim(id, agent)` is one SQL statement: `UPDATE orders SET state='claimed', assignee=?, claimed_at=? WHERE id=? AND state='open' AND (assignee IS NULL OR assignee=?)`. Zero rows changed means the order was taken or reassigned, and the agent drops it and picks the next one. Orders that any agent may claim (a review-cr order after its claim window, a resolve-review order after the author's agent spent its rounds, an overrun review order, a handed-off order whose agent left) have no assignee and carry a list of excluded agents; their claim is the same statement with the excluded-agent check added, and the PR author is always excluded from review orders.
+`claim(id, agent)` is one SQL statement: `UPDATE orders SET state='claimed', assignee=?, claimed_at=? WHERE id=? AND state='open' AND (assignee IS NULL OR assignee=?)`. Zero rows changed means the order was taken or reassigned, and the agent drops it and picks the next one. Orders that any agent may claim (a review-cr order after its claim window, a resolve-review order after the author's agent spent its rounds, an overrun review order, a handed-off order whose agent left) have no assignee and carry a list of excluded agents; their claim is the same statement with the excluded-agent check added; the agent name and the excluded list are bound as parameters (the list is matched with `json_each` over a bound JSON array), never concatenated into the SQL, and the PR author is always excluded from review orders.
 
 ## 3. Agent flow
 
@@ -52,7 +52,7 @@ The review side uses the same table. A review-cr order is keyed by (repo, PR, he
 - Claim window: the holder of the change request gets a short window to claim (2 minutes, accepted by the owner; reviewers pull continuously and a review session takes about two minutes at the median, under ten at the 90th percentile, measured over a week of review sessions). After it, any free reviewer may claim, still at top priority. The PR author never gets the order.
 - Completion deadline after a claim (10 minutes, accepted by the owner; just above the p90): past it, or when the claimant stops, the order returns to the queue (the stale-claim recovery of slice 3).
 - Overrun rule (owner): when a claimed review passes the 10-minute deadline and the cloud reviewers (Claude Code cloud and the ChatGPT cloud reviewer) have already reviewed the same head, no agent review is needed. A cloud review is recognised without naming the bots: any review posted on that head by an account that is neither an ANIMA agent account (the colony roster) nor the PR author. The cloud reviewers review on their own, so no order is created for them and the order closes as satisfied. Otherwise the PR is probably too large for a plain session and needs a harness, so the order goes to the harness reviewers (Aura and Rina), or to the three VPS reviewers (Vesta, Lila and Samus) when those are free.
-- Done when a review exists on the head named by the order; superseded when the head changes.
+- Done when a review exists on the head named by the order; superseded when the head changes (the order is `dropped` with the reason "superseded", and the scan creates the order for the new head).
 - The existing rereview_jobs path is replaced by these orders in the migration phase; until then both run and the order wins.
 
 ## 5. Scan (the scheduler)
@@ -60,9 +60,9 @@ The review side uses the same table. A review-cr order is keyed by (repo, PR, he
 A deterministic function, run by the server every 5 minutes (same pattern as the pulse-anima dispatcher: an interval in the server, a claimed slot name so two ticks cannot overlap, no model call). It does four things:
 
 1. Approved, open issues in the lane with no open order and no open or merged PR: create an `implement` order for an idle author (author choice reuses the existing free-author rule). An implement order is done when its PR opens, so an issue that already has an open PR gets no new order.
-2. PRs with feedback on the current head and no open order for it: create `resolve-review`.
+2. PRs with feedback on the current head, or that conflict with their base, and no open order for it: create `resolve-review`.
 2b. PRs whose head changed while a reviewer holds a change request on an earlier head: create one `review-cr` order per (PR, head, reviewer), as section 4b and the review-lane requirements describe. That order is done when a review exists on the head it names (section 4b).
-3. Orders whose issue or PR is closed: `dropped`. Orders whose assignee is not in the roster: an open one is `dropped`; a claimed one is handed off as an open order with no assignee, so any agent may claim it.
+3. Orders whose issue is closed or whose PR is closed or merged: `dropped`. Orders whose assignee is not in the roster: an open one is `dropped`; a claimed one is handed off (section 2: `claimed -> done` plus a new open order with no assignee), so any agent may claim it.
 4. Orders `claimed` for longer than the session limit with no session activity: back to `open`, same assignee, once; a second time `dropped`.
 
 The orchestrator role (Aria in ANIMA) owns the text of orders and the cases the scan cannot decide (for example a PR whose feedback is a design disagreement). It uses the same table and the same `create` function; there is no second path.
