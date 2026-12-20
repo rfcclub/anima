@@ -290,6 +290,14 @@ describe("the handler runs the pinned profile", () => {
     }
   });
 
+  test("a switch target's own cap is enforced even when no profiles table is passed", () => {
+    const s = open();
+    const [a, b] = [51, 52].map((issue) => base(s, { issue, profile: "quick" }).work.workId);
+    const switchTo = { profile: "quick", provider: "beta", model: "beta-2", reason: "test", caps: s.getWork(a!)!.caps, maxConcurrentSessions: 1 };
+    expect(s.reserveSession(a!, { jobId: "j1", claimId: "c1" }, undefined, 0, "start-work", { switchTo }).ok).toBe(true);
+    expect(s.reserveSession(b!, { jobId: "j2", claimId: "c2" }, undefined, 0, "start-work", { switchTo })).toEqual({ ok: false, reason: "profile" });
+  });
+
   test("after N consecutive provider_error sessions the handler reserves the next session on the alternate", async () => {
     const h = harness();
     // session 1 and 2 fail with provider_error; session 3 must run on the alternate

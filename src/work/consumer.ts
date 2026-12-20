@@ -686,7 +686,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     }
     // A declared alternate replaces the pinned pair after N consecutive `provider_error` sessions. Only that cause
     // switches, only once per work, and the switch is an event (recorded with the reservation below).
-    let switchTo: { profile: string; provider: string; model: string; reason: string; caps: WorkCaps } | undefined;
+    let switchTo: { profile: string; provider: string; model: string; reason: string; caps: WorkCaps; maxConcurrentSessions?: number } | undefined;
     let target = pinned;
     if (config.profiles && pinned.alternate !== undefined && pinned.alternateAfter > 0 &&
         store.trailingStopCause(work.workId, "provider_error") >= pinned.alternateAfter &&
@@ -700,6 +700,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         // The session that starts on the alternate runs, and keeps, the alternate's caps (issue #740): the work
         // record carries them from the same transaction, so nothing later reads the old profile's limits.
         switchTo = { profile: target.name, provider: target.provider, model: target.model, caps: target.caps,
+          ...(target.maxConcurrentSessions !== undefined ? { maxConcurrentSessions: target.maxConcurrentSessions } : {}),
           reason: `${pinned.alternateAfter} consecutive provider_error sessions` };
       }
     }

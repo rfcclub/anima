@@ -1028,7 +1028,7 @@ export class WorkStore {
     adapter?: string, graceMs = 0,
     kind: "start-work" | "revise" = "start-work",
     admission: {
-      switchTo?: { profile: string; provider: string; model: string; reason: string; caps: WorkCaps };
+      switchTo?: { profile: string; provider: string; model: string; reason: string; caps: WorkCaps; maxConcurrentSessions?: number };
       profiles?: WorkConfig["profiles"];
       providerCaps?: WorkConfig["providerCaps"];
     } = {},
@@ -1048,8 +1048,9 @@ export class WorkStore {
       }
       const profile = switchTo?.profile ?? w.profile ?? admission.profiles?.defaultProfile ?? null;
       const profiles = admission.profiles?.profiles;
-      const profileCap = profile !== null && profiles && Object.hasOwn(profiles, profile)
-        ? profiles[profile]?.maxConcurrentSessions : undefined;
+      const profileCap = switchTo?.maxConcurrentSessions
+        ?? (profile !== null && profiles && Object.hasOwn(profiles, profile)
+          ? profiles[profile]?.maxConcurrentSessions : undefined);
       if (profileCap !== undefined && profile !== null && this.openSessionsOnProfile(profile) >= profileCap) {
         return { ok: false, reason: "profile" };
       }
