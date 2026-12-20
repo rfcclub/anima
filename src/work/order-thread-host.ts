@@ -82,6 +82,11 @@ export async function hostHandleThreads(input: {
   newHead: string;
   /** The reply file's text, or undefined when the worker wrote none. */
   replyFileText: string | undefined;
+  /**
+   * When true (default) an outdated thread with no entry is answered as already changed in `newHead`. A worker that
+   * changed no code sets this false: its reply file must name every thread it answered (#1137).
+   */
+  autoResolveOutdated?: boolean;
 }): Promise<HostThreadResult> {
   const threads = await input.actions.list();
   if (threads.length === 0) return { ok: true, resolved: [], declined: [] };
@@ -99,7 +104,7 @@ export async function hostHandleThreads(input: {
   const short = input.newHead.slice(0, 12);
   for (const thread of threads) {
     const entry = entries.get(thread.thread);
-    if (!entry && thread.outdated) {
+    if (!entry && thread.outdated && input.autoResolveOutdated !== false) {
       plan.push({ thread, body: `The code this thread points at was changed in ${short}.`, resolve: true });
       continue;
     }

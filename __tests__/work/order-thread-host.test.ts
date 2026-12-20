@@ -101,6 +101,22 @@ describe("hostHandleThreads (#1130)", () => {
     expect(calls).toEqual([]);
   });
 
+  test("without a new head an outdated thread with no entry is not auto-resolved (#1137)", async () => {
+    const { actions, calls } = fake([{ thread: "T1", outdated: true, commentId: 11 }]);
+    const res = await hostHandleThreads({ actions, newHead: HEAD, replyFileText: "[]", autoResolveOutdated: false });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.reason).toContain("T1");
+    expect(calls).toEqual([]);
+  });
+
+  test("without a new head the reply file answers outdated threads and resolves them (#1137)", async () => {
+    const { actions, calls } = fake([{ thread: "T1", outdated: true, commentId: 11 }]);
+    const file = JSON.stringify([{ thread: "T1", status: "fixed", reply: "Already fixed at the current head." }]);
+    const res = await hostHandleThreads({ actions, newHead: HEAD, replyFileText: file, autoResolveOutdated: false });
+    expect(res).toEqual({ ok: true, resolved: ["T1"], declined: [] });
+    expect(calls).toEqual(["reply 11: Already fixed at the current head.", "resolve T1"]);
+  });
+
   test("no unresolved threads is a success without any call", async () => {
     const { actions, calls } = fake([]);
     expect(await hostHandleThreads({ actions, newHead: HEAD, replyFileText: undefined })).toEqual({ ok: true, resolved: [], declined: [] });
