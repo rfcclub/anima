@@ -62,7 +62,7 @@ function fixture(agents: string[]) {
   const commit = (agent: string, message: string, sign: boolean) => {
     writeFileSync(join(root, "file.txt"), `${message}\n`);
     run(["add", "-A"]);
-    const env = sign ? {
+    const env: Record<string, string> = sign ? {
       GIT_CONFIG_COUNT: "2",
       GIT_CONFIG_KEY_0: "gpg.format", GIT_CONFIG_VALUE_0: "ssh",
       GIT_CONFIG_KEY_1: "user.signingkey", GIT_CONFIG_VALUE_1: keys.get(agent)!,
