@@ -292,6 +292,16 @@ describe("providerErrorText", () => {
     expect(text.length).toBeLessThanOrEqual(300);
   });
 
+  test("keeps file names and clock times, redacts underscore hosts and bare single-label hosts", () => {
+    const keep = ["Error in provider-fallback.ts:42", "Cannot find module 'package.json'", "server error at 12:30:45"];
+    for (const m of keep) expect(providerErrorText(new Error(m))).toBe(m);
+    expect(providerErrorText(new Error("db_master.internal.example"))).toBe("<host>");
+    expect(providerErrorText(new Error("connect ECONNREFUSED REDIS"))).toBe("connect ECONNREFUSED <host>");
+    expect(providerErrorText(new Error("lookup DB_HOST: no such host"))).toBe("lookup <host>: no such host");
+    expect(providerErrorText(new Error("host=redis"))).toBe("host=<host>");
+    expect(providerErrorText(new Error("connect ECONNREFUSED 1:2:3:4:5:6:1.2.3.4"))).toBe("connect ECONNREFUSED <host>");
+  });
+
   test("a very long message is scanned in bounded time, not quadratic backtracking", () => {
     const started = performance.now();
     const text = providerErrorText(new Error("a.".repeat(64000) + " connect ECONNREFUSED gateway.internal.example"));

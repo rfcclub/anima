@@ -20,7 +20,7 @@ export function providerErrorText(error: unknown): string {
 }
 
 // A host name or address as a network error prints it: a dotted DNS name, localhost, or an IPv4 literal.
-const DNS_LABEL = String.raw`[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?`;
+const DNS_LABEL = String.raw`[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?`;
 const DNS_NAME = String.raw`(?:${DNS_LABEL}\.)+[a-z]{2,24}`;
 const IPV4 = String.raw`(?:\d{1,3}\.){3}\d{1,3}`;
 const PORT = String.raw`\d{1,5}`;
@@ -33,6 +33,9 @@ const FIELD_NAMES = new Set([
   "index", "offset", "attempt", "retry", "step", "version", "timeout", "ttl", "port", "id", "ms", "row",
   "retry-after", "upstream", "limit", "remaining", "reset", "http", "http_status", "elapsed", "duration",
 ]);
+/** Extensions that make a dotted name a file or module, "provider-fallback.ts:42", "package.json", rather than a host. */
+const FILE_EXTENSIONS = new Set(["ts", "tsx", "jsx", "js", "mjs", "cjs", "json", "yml", "yaml", "toml", "txt", "log", "css", "html", "java", "lock"]);
+const isFileName = (name: string): boolean => FILE_EXTENSIONS.has(name.slice(name.lastIndexOf(".") + 1).toLowerCase());
 /** A header or field that carries a rate-limit number, "x-ratelimit-remaining-tokens:0", which diagnoses throttling. */
 const isFieldName = (name: string): boolean => {
   if (FIELD_NAMES.has(name) || /^(?:x-)?rate-?limit/.test(name) || /^retry-after/.test(name)) return true;
@@ -52,9 +55,9 @@ const DIAGNOSTIC_WORDS = new Set([
   "unavailable", "unreachable", "unresolved", "use", "while",
 ]);
 /** A one-label host after an errno or "lookup": "connect ECONNREFUSED redis", "lookup redis: no such host". An errno itself is not a host. */
-const SINGLE_LABEL_HOST = /\b((?:connect\s+)?E[A-Z_]{3,}\s+|lookup\s+)(?!E[A-Z_]{3,}\b)([a-z_][a-z0-9_-]{0,62})(?=[\s:,;)]|$)/g;
+const SINGLE_LABEL_HOST = /\b((?:connect\s+)?E[A-Z_]{3,}\s+|[Ll][Oo][Oo][Kk][Uu][Pp]\s+|[Hh][Oo][Ss][Tt](?:[Nn][Aa][Mm][Ee])?[=:]\s*)(?!E[A-Z_]{3,}\b)([A-Za-z_][A-Za-z0-9_-]{0,62})(?=[\s:,;)]|$)/g;
 /** A bare IPv6 literal in the form Node prints it, "::" compression or all eight groups, so a clock time is never taken for an address. */
-const BARE_IPV6 = /(?<![\w:.])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:\.\d{1,3}){0,3}(?:%\w+)?(?![\w:]|\.\w)/gi;
+const BARE_IPV6 = /(?<![\w:.])(?:[0-9a-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f]{0,4})(?:%\w+)?(?![\w:]|\.\w)/gi;
 
 /**
  * Replaces URLs, IP literals, the host a network error names and host:port tokens. The scan is bounded first:
@@ -64,13 +67,16 @@ function redactEndpoints(text: string): string {
   return (text.length > 4000 ? text.slice(0, 4000) : text)
     .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")
     .replace(/\[[0-9a-f:.]*:[0-9a-f:.]*(?:%\w+)?\](?::\d{1,5})?/gi, "<host>")
-    .replace(BARE_IPV6, (m) => (m.includes("::") || m.split(":").length === 8 ? "<host>" : m))
+    .replace(BARE_IPV6, (m) => (m.includes("::") || m.split(":").length === 8 || (m.split(":").length === 7 && m.includes(".")) ? "<host>" : m))
     .replace(new RegExp(String.raw`(?<!\bversion\s|\bv)\b${IPV4}(?::${PORT})?(?!\w|\.\w)`, "gi"), "<host>")
     .replace(/\bgetaddrinfo\s+(?:E[A-Z_]+\s+)?[^\s,;)"']+/g, (m) => (/\s(?:E[A-Z_]+|<host>)$/.test(m) ? m : m.replace(/[^\s,;)"']+$/, "<host>")))
     .replace(new RegExp(String.raw`(?:${HOST_INTRO})+${NAMED_HOST}(?::${PORT})?`, "gi"), (m) => m.replace(new RegExp(String.raw`${NAMED_HOST}(?::${PORT})?$`, "i"), "<host>"))
-    .replace(new RegExp(String.raw`\b(?:${DNS_NAME}|localhost|[a-z][a-z0-9-]{0,62}):${PORT}\b`, "gi"), (m) => (isFieldName(m.slice(0, m.lastIndexOf(":")).toLowerCase()) ? m : "<host>"))
+    .replace(new RegExp(String.raw`\b(?:${DNS_NAME}|localhost|[a-z][a-z0-9-]{0,62}):${PORT}\b`, "gi"), (m) => {
+      const name = m.slice(0, m.lastIndexOf(":"));
+      return isFieldName(name.toLowerCase()) || isFileName(name) ? m : "<host>";
+    })
     // A dotted name names a host wherever it stands, "unable to reach cache.internal.example": no keyword or port needed.
-    .replace(new RegExp(String.raw`\b${DNS_NAME}\b`, "gi"), "<host>")
+    .replace(new RegExp(String.raw`\b${DNS_NAME}\b`, "gi"), (m) => (isFileName(m) ? m : "<host>"))
     .replace(SINGLE_LABEL_HOST, (_m, intro: string, word: string) => (DIAGNOSTIC_WORDS.has(word.toLowerCase()) ? _m : `${intro}<host>`));
 }
 
