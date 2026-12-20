@@ -657,3 +657,23 @@ test("an open session from before the profile columns is backfilled from its wor
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("an open session of a legacy work counts against the default profile", () => {
+  const root = mkdtempSync(join(tmpdir(), "provider-profiles-legacy-"));
+  const path = join(root, "work.db");
+  try {
+    const first = WorkStore.open(path, { rootBase: root });
+    const work = base(first, { issue: 91 }).work;
+    expect(first.reserveSession(work.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, "start-work", { profiles: PROFILES }).ok).toBe(true);
+    first.close();
+    const raw = new Database(path);
+    raw.run("UPDATE work_sessions SET profile = NULL, provider = NULL; UPDATE works SET profile = NULL");
+    raw.close();
+    const upgraded = WorkStore.open(path, { rootBase: root });
+    expect(upgraded.openSessionsOnProfile("steady", "steady")).toBe(1);
+    expect(upgraded.openSessionsOnProfile("quick", "steady")).toBe(0);
+    upgraded.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

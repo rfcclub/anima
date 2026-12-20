@@ -1001,10 +1001,11 @@ export class WorkStore {
    * Open sessions on a profile, derived from the session rows (issue #740): a crash can leave a row open but can
    * never leave a separate counter that disagrees with them.
    */
-  openSessionsOnProfile(profile: string): number {
+  openSessionsOnProfile(profile: string, defaultProfile?: string): number {
+    // A session open before the migration whose work is legacy has no profile: it ran on the default profile.
     const row = this.db
-      .query("SELECT COUNT(*) AS n FROM work_sessions WHERE profile = ? AND ended_at IS NULL")
-      .get(profile) as { n: number };
+      .query("SELECT COUNT(*) AS n FROM work_sessions WHERE (profile = ? OR (profile IS NULL AND ? = ?)) AND ended_at IS NULL")
+      .get(profile, profile, defaultProfile ?? null) as { n: number };
     return row.n;
   }
 
@@ -1055,7 +1056,7 @@ export class WorkStore {
       const profileCap = switchTo?.maxConcurrentSessions
         ?? (profile !== null && profiles && Object.hasOwn(profiles, profile)
           ? profiles[profile]?.maxConcurrentSessions : undefined);
-      if (profileCap !== undefined && profile !== null && this.openSessionsOnProfile(profile) >= profileCap) {
+      if (profileCap !== undefined && profile !== null && this.openSessionsOnProfile(profile, admission.profiles?.defaultProfile) >= profileCap) {
         return { ok: false, reason: "profile" };
       }
       const provider = switchTo?.provider ?? w.provider;

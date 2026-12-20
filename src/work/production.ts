@@ -335,7 +335,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
       onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: legacyFallback(config)?.provider, error: String(error) }),
     }),
     // A session that follows a classified provider/tool fault runs on the configured fallback (rfcclub/anima#883).
-    ...(config.fallback ? { fallbackProvider: async () => ({
+    ...(config.fallback && legacyFallback(config) ? { fallbackProvider: async () => ({
       provider: await createProviderForType({ type: config.fallback!.provider, model: config.fallback!.model } as never),
       model: config.fallback!.model,
       type: config.fallback!.provider,
