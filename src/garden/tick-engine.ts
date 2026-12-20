@@ -204,7 +204,7 @@ export class TickEngine {
       expected: "done",
       actionRef: task.id,
     };
-    const written = await this.appendAudit(audit, createDecisionRecord({
+    const written = await this.appendAudit(audit, () => createDecisionRecord({
       id: decisionId,
       timestamp: now(),
       agentId,
@@ -246,7 +246,7 @@ export class TickEngine {
     const outcomeEventIds = result.events
       .filter((event) => OUTCOME_EVENT_TYPES.has(event.type))
       .map((event) => event.id);
-    await this.appendAudit(audit, createDecisionOutcome({
+    await this.appendAudit(audit, () => createDecisionOutcome({
       id: nextId(),
       timestamp: now(),
       agentId,
@@ -280,7 +280,7 @@ export class TickEngine {
     if (!decision) return;
     const now = this.options.now ?? (() => new Date().toISOString());
     const nextId = this.options.id ?? (() => crypto.randomUUID());
-    await this.appendAudit(audit, createDecisionOutcome({
+    await this.appendAudit(audit, () => createDecisionOutcome({
       id: nextId(),
       timestamp: now(),
       agentId,
@@ -306,7 +306,7 @@ export class TickEngine {
    * Returns false when the audit event itself could not be written. */
   private async appendAudit(
     audit: AuditTally,
-    event: GardenEvent,
+    build: () => GardenEvent,
     failure: {
       agentId: string;
       instanceId: string;
@@ -316,18 +316,24 @@ export class TickEngine {
     },
   ): Promise<boolean> {
     try {
-      await this.store.append(event);
+      // Built inside the try: validation errors are audit failures, not tick failures.
+      await this.store.append(build());
       return true;
     } catch (error) {
       audit.failures += 1;
       const now = this.options.now ?? (() => new Date().toISOString());
       const nextId = this.options.id ?? (() => crypto.randomUUID());
-      const surfaced = await this.surface(createDecisionRecordFailure({
-        id: nextId(),
-        timestamp: now(),
-        ...failure,
-        error: errorText(error),
-      }));
+      let surfaced = false;
+      try {
+        surfaced = await this.surface(createDecisionRecordFailure({
+          id: nextId(),
+          timestamp: now(),
+          ...failure,
+          error: errorText(error),
+        }));
+      } catch {
+        surfaced = false;
+      }
       if (!surfaced) audit.lost += 1;
       return false;
     }

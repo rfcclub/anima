@@ -210,7 +210,9 @@ export interface DecisionReport {
 /**
  * Reads the pilot window off the existing event log and pairs decisions with
  * outcomes. A malformed or incomplete audit row is reported as an issue rather
- * than thrown, so one bad line cannot hide the rest of the window.
+ * than thrown, so one bad decision-audit line cannot hide the rest of the
+ * window. Only decision-audit lines that parse as JSON get this treatment; any
+ * other malformed line (or a truncated one) still makes the store read throw.
  */
 export function buildDecisionReport(events: GardenEvent[]): DecisionReport {
   const issues: DecisionReportIssue[] = [];
@@ -218,6 +220,7 @@ export function buildDecisionReport(events: GardenEvent[]): DecisionReport {
   for (const event of events) {
     if (event.type !== "DECISION_RECORDED") continue;
     try {
+      validateEnvelope(event);
       validateDecisionPayload("DECISION_RECORDED", event.payload);
       records.push(event as GardenEvent<DecisionRecordPayload>);
     } catch (error) {
@@ -234,6 +237,7 @@ export function buildDecisionReport(events: GardenEvent[]): DecisionReport {
   for (const event of events) {
     if (event.type !== "DECISION_OUTCOME") continue;
     try {
+      validateEnvelope(event);
       validateDecisionPayload("DECISION_OUTCOME", event.payload);
     } catch (error) {
       issues.push({
@@ -336,6 +340,16 @@ function decisionIdOf(event: GardenEvent): string {
     return payload.decisionId;
   }
   return event.id;
+}
+
+/** Audit rows carried through the tolerant read may lack envelope fields. */
+function validateEnvelope(event: GardenEvent): void {
+  for (const field of ["id", "project", "agentId"] as const) {
+    const value = (event as unknown as Record<string, unknown>)[field];
+    if (typeof value !== "string" || value.trim() === "") {
+      throw new Error(`audit row has no ${field}`);
+    }
+  }
 }
 
 function checkOutcomeLink(

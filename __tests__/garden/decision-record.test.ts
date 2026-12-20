@@ -393,6 +393,15 @@ describe("report read boundary", () => {
     expect(report.totals).toMatchObject({ decisions: 2, withOutcome: 0, pending: 2, invalid: 1 });
   });
 
+  test("rejects audit rows without a project instead of linking them", () => {
+    const report = buildDecisionReport([
+      decisionEvent({ project: undefined } as Partial<GardenEvent>),
+      outcomeEvent({ project: undefined } as Partial<GardenEvent>),
+    ]);
+    expect(report.rows).toHaveLength(0);
+    expect(report.issues.map((issue) => issue.kind)).toEqual(["invalid-record", "invalid-outcome"]);
+  });
+
   test("bytesPerDecision ignores rows the read boundary rejects", () => {
     const good = [decisionEvent(), outcomeEvent()];
     const base = buildDecisionReport(good).totals.bytesPerDecision;
