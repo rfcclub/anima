@@ -240,7 +240,7 @@ export function laneMismatch(workLane: unknown, claimerLane: unknown): string | 
  * never spends the work's wall time or session allowance, and the work's `maxSessions` does not bound it.
  */
 export interface ProvidedCaps {
-  /** How often the session must push a checkpoint; the loss from a sudden stop is bounded by this. */
+  /** How often the session is asked to push a checkpoint (advisory, capped at maxSilentMs). The host enforces only maxSilentMs, which bounds the loss from a sudden stop. */
   checkpointEveryMs: number;
   /** How long the host waits for any sign of the session before treating it as silent and ending it. */
   maxSilentMs: number;

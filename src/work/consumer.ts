@@ -108,7 +108,7 @@ export interface ProvidedSessionInput {
    * generation. A refusal leaves the previous accepted checkpoint in place.
    */
   checkpoint: (note: string) => Promise<ProvidedCheckpointResult>;
-  /** How often the agent should checkpoint. */
+  /** How often the agent should checkpoint; advisory, never above the maximum silent time, which is what the host enforces. */
   checkpointEveryMs: number;
   /** Host-issued capability: the only publishing route the agent has. */
   capability: ProvidedCapability;
@@ -818,25 +818,31 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     // all the host needs to end the session and hand it back.
     const stopGraceMs = Math.max(0, deps.providedStopGraceMs ?? 10_000);
     restartSilence();
-    const driver = runner({
-      work, session, claim: { id: claim.id, jobId: job.id }, signal: controller.signal,
-      checkpoint, checkpointEveryMs: providedCaps.checkpointEveryMs, capability,
-      ...(previous ? { resume: { head: previous.head, note: previous.note } } : {}),
-    });
-    // A late failure is not this handler's: it is reported by the race below or dropped after the host stopped waiting.
-    driver.catch(() => {});
-    const endedByHost = new Promise<"stopped">((resolve) => {
-      const stop = () => {
-        // Let the process exit while the host waits: the wait is bounded by the timer either way.
-        const timer = setTimeout(() => resolve("stopped"), stopGraceMs) as unknown as { unref?: () => void };
-        timer.unref?.();
-      };
-      if (controller.signal.aborted) stop();
-      else controller.signal.addEventListener("abort", stop, { once: true });
-    });
     let end: ProvidedSessionEnd;
     let hostStopped = false;
     try {
+      // A synchronous throw is a failed session like a rejection: it ends below, with the cleanup in `finally`.
+      let driver: ReturnType<typeof runner>;
+      try {
+        driver = runner({
+          work, session, claim: { id: claim.id, jobId: job.id }, signal: controller.signal,
+          checkpoint, checkpointEveryMs: Math.min(providedCaps.checkpointEveryMs, providedCaps.maxSilentMs), capability,
+          ...(previous ? { resume: { head: previous.head, note: previous.note } } : {}),
+        });
+      } catch (error) {
+        driver = Promise.reject(error);
+      }
+      // A late failure is not this handler's: it is reported by the race below or dropped after the host stopped waiting.
+      driver.catch(() => {});
+      const endedByHost = new Promise<"stopped">((resolve) => {
+        const stop = () => {
+          // Let the process exit while the host waits: the wait is bounded by the timer either way.
+          const timer = setTimeout(() => resolve("stopped"), stopGraceMs) as unknown as { unref?: () => void };
+          timer.unref?.();
+        };
+        if (controller.signal.aborted) stop();
+        else controller.signal.addEventListener("abort", stop, { once: true });
+      });
       const settled = await Promise.race([
         driver.then((result) => ({ result }), (error) => ({
           result: { cause: "blocked", finalNote: `provided session failed: ${error instanceof Error ? error.message : String(error)}` } as ProvidedSessionEnd,
