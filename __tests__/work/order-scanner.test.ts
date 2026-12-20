@@ -538,7 +538,9 @@ describe("scanWorkOrders (#917)", () => {
     const openReviews = queue.list({ kind: "review", state: "open" });
     expect(openReviews).toHaveLength(2);
     expect(first.created.filter((o) => o.kind === "review")).toHaveLength(2);
-    expect(openReviews.every((o) => o.prNumber === 501 && o.prHead === HEAD1 && o.excludedAgents.includes("carin"))).toBe(true);
+    expect(openReviews.every((o) => o.prNumber === 501 && o.prHead === HEAD1)).toBe(true);
+    // Every review order is assigned to a named reviewer; the PR author (carin) is never assigned.
+    expect(openReviews.map((o) => o.assignee).sort()).toEqual(["miriam", "samus"]);
     // Author of PR #501 (carin) cannot pull review orders for PR #501; samus and miriam can.
     expect(queue.pullAndClaim("carin", "review")).toBeNull();
     expect(queue.pullAndClaim("samus", "review")?.prNumber).toBe(501);
@@ -605,7 +607,7 @@ describe("scanWorkOrders (#917)", () => {
     });
   });
 
-  test("replaces a finished general slot when a COMMENTED review counted, and excludes that reviewer (#935)", async () => {
+  test("assigns the remaining slot to another reviewer when a COMMENTED review counted (#935)", async () => {
     gh.prs.set("org/anima", [
       { repo: "org/anima", number: 603, headSha: HEAD2, authorLogin: "finn-bot", state: "open", merged: false, labels: [] },
     ]);
@@ -628,11 +630,10 @@ describe("scanWorkOrders (#917)", () => {
     await scanWorkOrders(deps);
     const open = queue.list({ kind: "review", state: "open" }).filter((o) => o.prNumber === 603);
     expect(open).toHaveLength(1);
-    expect(open[0]!.assignee).toBeNull();
-    expect(open[0]!.excludedAgents).toContain("carin");
+    expect(open[0]!.assignee).toBe("samus");
   });
 
-  test("claimed general slots keep their round reserved and open slots refresh exclusions after a review lands (#935)", async () => {
+  test("claimed slots are kept and a reviewer who reviewed the current head gets no new order (#935)", async () => {
     gh.prs.set("org/anima", [
       { repo: "org/anima", number: 604, headSha: HEAD2, authorLogin: "finn-bot", state: "open", merged: false, labels: [] },
     ]);
@@ -652,30 +653,37 @@ describe("scanWorkOrders (#917)", () => {
     } as never;
 
     await scanWorkOrders(deps);
-    // 3 general slots (rounds 0, 1, 2). Claim slot 0 by samus.
+    // Three required slots, each assigned to a different reviewer.
+    const initial = queue.list({ kind: "review", state: "open" }).filter((o) => o.prNumber === 604);
+    expect(initial.map((o) => o.assignee).sort()).toEqual(["carin", "miriam", "samus"]);
+    // Claim samus's order.
     const claimedSlot0 = queue.pullAndClaim("samus", "review");
     expect(claimedSlot0?.assignee).toBe("samus");
     expect(claimedSlot0?.reviewRound).toBe(0);
 
-    // Drop an open slot and rescan while samus holds slot 0: must never collide on round 0.
-    const openSlot = queue.list({ kind: "review", state: "open" }).find((o) => o.prNumber === 604 && o.assignee === null)!;
+    // Drop an open order and rescan while samus holds his claim: the dropped slot is reassigned to its reviewer only.
+    const openSlot = queue.list({ kind: "review", state: "open" }).find((o) => o.prNumber === 604)!;
+    const droppedAssignee = openSlot.assignee;
     queue.drop(openSlot.orderId, "dropped: slot test");
     await scanWorkOrders(deps);
     const active = queue.list({ kind: "review", state: ["open", "claimed"] }).filter((o) => o.prNumber === 604);
     expect(active).toHaveLength(3);
-    expect(active.some((o) => o.assignee === null && o.reviewRound === 1)).toBe(true);
+    expect(active.map((o) => o.assignee).sort()).toEqual(["carin", "miriam", "samus"]);
+    expect(active.filter((o) => o.state === "open").some((o) => o.assignee === droppedAssignee)).toBe(true);
+    expect(active.every((o) => o.reviewRound === 0)).toBe(true);
 
-    // When carin submits a review on HEAD2 externally, the remaining still-open general slot updates its excludedAgents to include carin.
+    // When carin submits a review on HEAD2 externally, carin's open order is dropped and not recreated.
     gh.reviews.set("org/anima#604", [
       { id: 2, state: "APPROVED", commitId: HEAD2, authorLogin: "carin-bot", authorType: "Bot", url: "", submittedAt: "2026-12-18T00:05:00Z", body: "lgtm" },
     ]);
     await scanWorkOrders(deps);
-    const stillOpen = queue.list({ kind: "review", state: "open" }).find((o) => o.prNumber === 604 && o.assignee === null)!;
-    expect(stillOpen.excludedAgents).toContain("carin");
+    const stillOpen = queue.list({ kind: "review", state: ["open", "claimed"] }).filter((o) => o.prNumber === 604);
+    expect(stillOpen.some((o) => o.assignee === "carin")).toBe(false);
+    expect(stillOpen).toHaveLength(2);
     expect(queue.pullAndClaim("carin", "review")).toBeNull();
   });
 
-  test("reuses completed general review slot rounds instead of growing reviewRound monotonically (#935)", async () => {
+  test("assigns one order per required reviewer and recreates a dropped slot for its reviewer at round 0 (#935)", async () => {
     gh.prs.set("org/anima", [
       { repo: "org/anima", number: 605, headSha: HEAD2, authorLogin: "finn-bot", state: "open", merged: false, labels: [] },
     ]);
@@ -690,25 +698,25 @@ describe("scanWorkOrders (#917)", () => {
         { agent: "carin", login: "carin-bot" },
         { agent: "samus", login: "samus-bot" },
       ],
-      requiredReviews: 1,
+      requiredReviews: 2,
     } as never;
 
     await scanWorkOrders(deps);
-    const firstSlot = queue.pullAndClaim("carin", "review")!;
-    expect(firstSlot.reviewRound).toBe(0);
-    expect(queue.complete(firstSlot.orderId, "carin").ok).toBe(true);
+    const open = queue.list({ kind: "review", state: "open" }).filter((o) => o.prNumber === 605);
+    expect(open).toHaveLength(2);
+    expect(open.map((o) => o.assignee).sort()).toEqual(["carin", "samus"]);
+    expect(open.every((o) => o.reviewRound === 0)).toBe(true);
 
-    // Without an active open/claimed slot on HEAD2, a replacement general slot reuses round 0.
+    // A second scan creates no duplicates while both orders are active.
     const second = await scanWorkOrders(deps);
-    expect(second.created).toHaveLength(1);
-    expect(second.created[0]!.reviewRound).toBe(0);
+    expect(second.created).toHaveLength(0);
 
-    const secondSlot = queue.pullAndClaim("samus", "review")!;
-    expect(secondSlot.reviewRound).toBe(0);
-    expect(queue.complete(secondSlot.orderId, "samus").ok).toBe(true);
-
+    // A dropped slot comes back for the reviewer who no longer has an active order on this head.
+    const samusOrder = open.find((o) => o.assignee === "samus")!;
+    queue.drop(samusOrder.orderId, "dropped: slot test");
     const third = await scanWorkOrders(deps);
     expect(third.created).toHaveLength(1);
+    expect(third.created[0]!.assignee).toBe("samus");
     expect(third.created[0]!.reviewRound).toBe(0);
   });
 
@@ -748,8 +756,8 @@ describe("scanWorkOrders (#917)", () => {
     expect(res.dropped.some((o) => o.orderId === targetedBefore!.orderId)).toBe(true);
     const activeAfter = queue.list({ kind: "review", state: ["open", "claimed"] }).filter((o) => o.prNumber === 606);
     expect(activeAfter).toHaveLength(1);
-    expect(activeAfter[0]!.assignee).toBeNull();
-    expect(activeAfter[0]!.excludedAgents).toContain("miriam");
+    expect(activeAfter[0]!.assignee).toBe("carin");
+    expect(queue.pullAndClaim("miriam", "review")).toBeNull();
   });
 
   test("trims excess open general slots and keeps skippedDuplicates at 0 when neededGeneral is zero (#935)", async () => {

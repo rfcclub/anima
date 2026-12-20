@@ -7,7 +7,7 @@ import type { GitHubReader, PullRequestReview } from "../../src/mesh-jobs/consum
 import type { ReviewInfo } from "../../src/work/evidence";
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import type { OpenPrCandidate, PrFeedbackSummary } from "../../src/work/order-scanner";
-import { createReviewOrderWorkerTick } from "../../src/work/review-order-worker";
+import { createReviewOrderWorkerTick, isTransientReviewFailure } from "../../src/work/review-order-worker";
 
 const HEAD1 = "1".repeat(40);
 const HEAD2 = "2".repeat(40);
@@ -329,5 +329,64 @@ describe("createReviewOrderWorkerTick (#935 slice 4)", () => {
 
     expect(turnRan).toBe(false);
     expect(queue.get(rev.orderId)?.state).toBe("dropped");
+  });
+});
+
+describe("review order provider chain and transient failures", () => {
+  test("classifies gateway pages and closed sockets as transient, a missing review is not", () => {
+    expect(isTransientReviewFailure("anima talk exited 1: ... <title>524: A timeout occurred</title> ... cf-footer-ip")).toBe(true);
+    expect(isTransientReviewFailure("anima talk exited 1: The socket connection was closed unexpectedly.")).toBe(true);
+    expect(isTransientReviewFailure("anima talk exited 1: fetch failed ECONNRESET")).toBe(true);
+    expect(isTransientReviewFailure("anima talk exited 1: Concurrency limit reached: 4 of 4")).toBe(true);
+    expect(isTransientReviewFailure("no-review-written")).toBe(false);
+    expect(isTransientReviewFailure("review-not-posted")).toBe(false);
+  });
+
+  test("omits provider/model when the worker has no explicit override so the CLI uses the agent's own chain", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "anima-review-worker-"));
+    const repoDir = makeRepo(dir);
+    const queue = WorkOrderQueue.open(join(dir, "orders.db"));
+    try {
+      const rev = queue.enqueue({
+        kind: "review", repo: "org/repo", prNumber: 47, prHead: HEAD1, assignee: "carin",
+      }).order;
+      const seen: Array<{ provider?: string; model?: string }> = [];
+      let scannerReviews: ReviewInfo[] = [];
+      const stop = await createReviewOrderWorkerTick({
+        config: makeConfig(repoDir),
+        queue,
+        workRootBase: join(dir, "work-root"),
+        intervalMs: 60_000,
+        runOnStart: true,
+        log: () => {},
+        github: {
+          pullRequest: async () => ({ headSha: HEAD1, baseRef: "master", state: "open", merged: false, title: "Change", body: "Closes #10", author: "finn-bot" }),
+          diff: async () => "diff --git a/a.ts b/a.ts\n+export const x = 1;\n",
+          issue: async () => ({ title: "Intent", body: "Body", labels: [] }),
+          reviews: async () => [],
+          repositoryVisibility: async () => "public",
+        },
+        listOpenPrs: async () => [{ repo: "org/repo", number: 47, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false }],
+        readPrFeedback: async () => ({ headSha: HEAD1, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 }),
+        readPrReviews: async () => scannerReviews,
+        postReview: async ({ agent, body }) => {
+          const now = new Date(Date.now() + 1000).toISOString();
+          scannerReviews = [{ id: 1, state: "APPROVED", commitId: HEAD1, authorLogin: `${agent}-bot`, authorType: "Bot", url: "", submittedAt: now, body }];
+        },
+        runTurn: async ({ provider, model }) => {
+          seen.push({ provider, model });
+          return { finalText: "Reviewer: carin\nAPPROVE\nNo findings" };
+        },
+      });
+      for (let i = 0; i < 80 && queue.get(rev.orderId)?.state !== "done"; i++) await Bun.sleep(15);
+      await stop();
+      expect(seen).toHaveLength(1);
+      expect(seen[0]!.provider).toBeUndefined();
+      expect(seen[0]!.model).toBeUndefined();
+      expect(queue.get(rev.orderId)?.state).toBe("done");
+    } finally {
+      queue.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

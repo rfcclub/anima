@@ -13,6 +13,7 @@ import { reviewerMarker } from "./pr-review-team";
 import { reviewVerdictRetainer } from "./verdict-retain";
 import { reviewLoadGuard, type ReviewLoadGuard } from "./review-limits";
 import { WorkStore } from "../work/store";
+import { redactSecrets } from "../work/publish-secrets";
 
 /**
  * Where a review tree clones from: the work loop's `cloneUrl` when it is configured, else the repository's GitHub
@@ -115,7 +116,16 @@ export function cliTurnRunner(cliPath = join(process.env.HOME ?? "~", ".anima", 
       : new Response(proc.stderr).text();
     const stdoutOutput = profile === "review" && proc.stdout ? new Response(proc.stdout).text() : Promise.resolve("");
     const [stderr, stdout, code] = await Promise.all([stderrOutput, stdoutOutput, proc.exited]);
-    if (code !== 0) throw new Error(`anima talk exited ${code}: ${stderr.trim().slice(-200)}`);
+    if (code !== 0) {
+      // Keep the start of the child's error (the status line or page title names the failure) as well as the tail, so
+      // a page returned instead of a model answer can be told apart from a rate limit or a refusal.
+      const clean = redactSecrets(stderr.replace(/\s+/g, " ").trim());
+      const title = /<title>([^<]{1,200})<\/title>/i.exec(stderr)?.[1]?.replace(/\s+/g, " ").trim();
+      const excerpt = clean.length > 600
+        ? `${clean.slice(0, 300)}${title ? ` … title: ${title}` : ""} … ${clean.slice(-200)}`
+        : clean;
+      throw new Error(`anima talk exited ${code}: ${excerpt}`);
+    }
     // The child frames its answer with one newline; the review itself is kept exactly as the agent wrote it, with
     // its own whitespace, so the host never edits review content before posting it (#725).
     if (profile === "review") return { finalText: reviewStdoutText(stdout) };
@@ -331,7 +341,8 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
             knownAgents: new Set(lane.agents),
             labelAgents: lane.authors,
             actorToAgent,
-            reviewers: work.reviewers.map((r) => ({ agent: r.agent, login: r.login })),
+            // Only pool reviewers are assigned; a reviewer outside the pool is never offered review orders.
+            reviewers: work.reviewers.filter((r) => r.pool !== false).map((r) => ({ agent: r.agent, login: r.login })),
             requiredReviews: work.reviewersPerPullRequestCap,
             staleClaimTimeoutMs: computeStaleClaimTimeoutMs(work.caps?.sessionWallMs ?? DEFAULT_CAPS.sessionWallMs),
             log,

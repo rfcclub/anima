@@ -415,6 +415,17 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
   }
 
   // 3. Scan `reviewRepos` (defaulting to `repos`) for review orders (#935).
+  // Active review orders per reviewer across the whole lane, so new assignments go to the least-loaded reviewer.
+  const laneReviewLoad = new Map<string, number>();
+  if (configuredReviewers.length > 0) {
+    for (const o of deps.queue.list({ state: ["open", "claimed"], kind: "review" })) {
+      if (o.assignee) laneReviewLoad.set(o.assignee.toLowerCase(), (laneReviewLoad.get(o.assignee.toLowerCase()) ?? 0) + 1);
+    }
+  }
+  const adjustReviewLoad = (agent: string, delta: number): void => {
+    const key = agent.toLowerCase();
+    laneReviewLoad.set(key, Math.max(0, (laneReviewLoad.get(key) ?? 0) + delta));
+  };
   const reviewReposList = [...new Set(deps.reviewRepos ?? deps.repos)];
   for (const repo of reviewReposList) {
     let openPrs = openPrsByRepo.get(repo) ?? null;
@@ -435,7 +446,25 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     if (configuredReviewers.length > 0) {
       const activeReviews = deps.queue.list({ state: ["open", "claimed"], kind: "review", repo });
       for (const pr of openPrs) {
+        if (pr.state !== "open" || pr.merged) continue;
         const headLower = pr.headSha.toLowerCase();
+        const prOrders = activeReviews.filter((o) => o.prNumber === pr.number && !droppedIds.has(o.orderId));
+        const dropOrder = (order: WorkOrder, note: string): void => {
+          const res = deps.queue.drop(order.orderId, note);
+          if (res.ok) {
+            dropped.push(res.order);
+            droppedIds.add(order.orderId);
+            if (order.assignee) adjustReviewLoad(order.assignee, -1);
+          }
+        };
+        if (pr.isDraft === true) {
+          for (const o of prOrders) if (!droppedIds.has(o.orderId)) dropOrder(o, "dropped: pull request is draft");
+          continue;
+        }
+        for (const o of prOrders) {
+          if (droppedIds.has(o.orderId)) continue;
+          if (!o.prHead || o.prHead.toLowerCase() !== headLower) dropOrder(o, "dropped: pull request head changed");
+        }
         const beforeCutoff =
           deps.reviewNotBefore !== undefined &&
           (!pr.createdAt || !Number.isFinite(Date.parse(pr.createdAt)) || Date.parse(pr.createdAt) < deps.reviewNotBefore);
@@ -443,188 +472,142 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           deps.reviewAssignee !== undefined &&
           (!Array.isArray(pr.assignees) ||
             !pr.assignees.some((a) => a.toLowerCase() === deps.reviewAssignee!.toLowerCase()));
-        for (const order of activeReviews) {
-          if (droppedIds.has(order.orderId) || order.prNumber !== pr.number) continue;
-          const staleHead = !order.prHead || order.prHead.toLowerCase() !== headLower;
-          const outOfScopeOpen = (beforeCutoff || wrongAssignee) && order.state === "open";
-          if (pr.isDraft === true || staleHead || outOfScopeOpen) {
-            const reason = pr.isDraft
-              ? "dropped: pull request is draft"
-              : staleHead
-                ? "dropped: pull request head changed"
-                : "dropped: pull request outside review scope";
-            const res = deps.queue.drop(order.orderId, reason);
+        if (beforeCutoff || wrongAssignee) {
+          for (const o of prOrders) if (!droppedIds.has(o.orderId)) dropOrder(o, "dropped: pull request outside review scope");
+          continue;
+        }
+
+        const authorLoginLower = pr.authorLogin.trim().toLowerCase();
+        const authorFromActor = actorMap.get(authorLoginLower);
+        const eligible = configuredReviewers.filter((r) =>
+          r.login.toLowerCase() !== authorLoginLower
+          && !(authorFromActor && r.agent.toLowerCase() === authorFromActor.toLowerCase()));
+        const eligibleByAgent = new Map(eligible.map((r) => [r.agent.toLowerCase(), r]));
+        if (eligible.length === 0) {
+          for (const o of prOrders) if (!droppedIds.has(o.orderId)) dropOrder(o, "dropped: assignee is not an eligible reviewer on this pull request");
+          continue;
+        }
+
+        let reviews: ReviewInfo[] = [];
+        if (deps.github.readPrReviews) {
+          try {
+            reviews = await deps.github.readPrReviews(repo, pr.number);
+          } catch (error) {
+            errors.push(`readPrReviews(${repo}#${pr.number}): ${error instanceof Error ? error.message : String(error)}`);
+            continue;
+          }
+        }
+
+        // Reviewers who already submitted a counted review on this head (matches the verifier, which also accepts COMMENTED).
+        const reviewedAgents = new Set<string>();
+        for (const rev of reviews) {
+          if (rev.commitId.toLowerCase() !== headLower) continue;
+          const revState = rev.state.toUpperCase();
+          if (revState === "PENDING" || revState === "DISMISSED") continue;
+          const loginLower = rev.authorLogin.trim().toLowerCase();
+          if (!loginLower || loginLower === authorLoginLower) continue;
+          const agent = reviewerLoginToAgent.get(loginLower);
+          if (agent) reviewedAgents.add(agent.toLowerCase());
+        }
+        for (const o of prOrders) {
+          if (droppedIds.has(o.orderId)) continue;
+          if (o.assignee === null || o.assignee.trim() === "" || !eligibleByAgent.has(o.assignee.toLowerCase())) {
+            dropOrder(o, "dropped: assignee is not an eligible reviewer on this pull request");
+          }
+        }
+        for (const o of prOrders) {
+          if (droppedIds.has(o.orderId)) continue;
+          if (o.assignee !== null && reviewedAgents.has(o.assignee.toLowerCase())) {
+            dropOrder(o, "dropped: reviewer already reviewed current head");
+          }
+        }
+        const remaining = prOrders.filter((o) => !droppedIds.has(o.orderId));
+        const activeAgents = new Set<string>();
+        for (const o of remaining) {
+          if (o.assignee && eligibleByAgent.has(o.assignee.toLowerCase())) activeAgents.add(o.assignee.toLowerCase());
+        }
+        const reviewedCount = () => [...reviewedAgents].filter((a) => eligibleByAgent.has(a)).length;
+        const coveredCount = () => {
+          let n = reviewedCount();
+          for (const a of activeAgents) if (!reviewedAgents.has(a)) n += 1;
+          return n;
+        };
+        const targetTotal = Math.min(
+          Math.max(0, deps.requiredReviews ?? Math.min(2, eligible.length)),
+          eligible.length,
+        );
+        let excess = coveredCount() - targetTotal;
+        if (excess > 0) {
+          const droppable = remaining
+            .filter((o) => o.state === "open" && o.assignee !== null && eligibleByAgent.has(o.assignee.toLowerCase()) && !reviewedAgents.has(o.assignee.toLowerCase()))
+            .sort((a, b) => b.reviewRound - a.reviewRound || (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
+          for (const extra of droppable) {
+            if (excess <= 0) break;
+            const res = deps.queue.drop(extra.orderId, "dropped: review slot no longer needed");
             if (res.ok) {
               dropped.push(res.order);
-              droppedIds.add(order.orderId);
+              droppedIds.add(extra.orderId);
+              activeAgents.delete(extra.assignee!.toLowerCase());
+              adjustReviewLoad(extra.assignee!, -1);
+              excess -= 1;
             }
           }
         }
-        if (pr.state !== "open" || pr.merged || pr.isDraft === true || beforeCutoff || wrongAssignee) continue;
-
-          const authorLoginLower = pr.authorLogin.trim().toLowerCase();
-          const excludedSet = new Set<string>();
-          const authorFromActor = actorMap.get(authorLoginLower);
-          if (authorFromActor) excludedSet.add(authorFromActor);
-          for (const r of configuredReviewers) {
-            if (r.login.toLowerCase() === authorLoginLower) excludedSet.add(r.agent);
+        let need = targetTotal - coveredCount();
+        if (need <= 0) {
+          if (remaining.length > 0) skippedDuplicates += Math.min(remaining.length, Math.max(0, targetTotal - reviewedCount()));
+          continue;
+        }
+        const assignOrder = (reviewer: { agent: string; login: string }, priority: number): boolean => {
+          const enq = deps.queue.enqueue({
+            kind: "review",
+            repo,
+            prNumber: pr.number,
+            prHead: pr.headSha,
+            reviewRound: 0,
+            assignee: reviewer.agent,
+            priority,
+          });
+          if (!enq.created) {
+            skippedDuplicates += 1;
+            return false;
           }
-          const excludedAgents = [...excludedSet];
-          const eligibleReviewers = configuredReviewers.filter((r) => r.login.toLowerCase() !== authorLoginLower);
-          if (eligibleReviewers.length === 0) continue;
-
-          let reviews: ReviewInfo[] = [];
-          if (deps.github.readPrReviews) {
-            try {
-              reviews = await deps.github.readPrReviews(repo, pr.number);
-            } catch (error) {
-              errors.push(`readPrReviews(${repo}#${pr.number}): ${error instanceof Error ? error.message : String(error)}`);
-              continue;
-            }
-          }
-
-          // Reviewers who already submitted a counted review on this head (matches the verifier, which also accepts COMMENTED).
-          const reviewedOnHead = new Set<string>();
-          for (const rev of reviews) {
-            if (rev.commitId.toLowerCase() !== headLower) continue;
-            const revState = rev.state.toUpperCase();
-            if (revState === "PENDING" || revState === "DISMISSED") continue;
-            const loginLower = rev.authorLogin.toLowerCase();
-            if (!reviewerLoginToAgent.has(loginLower) || loginLower === authorLoginLower) continue;
-            reviewedOnHead.add(loginLower);
-          }
-          const reviewedAgents = new Set<string>();
-          for (const login of reviewedOnHead) {
-            const agent = reviewerLoginToAgent.get(login);
-            if (agent) reviewedAgents.add(agent.toLowerCase());
-          }
-
-          const headOrders = deps.queue
-            .list({ kind: "review", repo })
-            .filter(
-              (o) =>
-                o.prNumber === pr.number &&
-                o.prHead?.toLowerCase() === headLower &&
-                o.state !== "dropped",
-            );
-
-          // Pre-assign standing CHANGES_REQUESTED holders on earlier heads before general review slots (#935).
-          const standingCr = standingOnEarlierHeads(reviews, {
-            head: pr.headSha,
-            authorActor: pr.authorLogin,
-            reviewerLogins,
-          }).filter((entry) => entry.state.toUpperCase() === "CHANGES_REQUESTED");
-          const isTargetedOrder = (o: WorkOrder): boolean => o.uniqueKey.includes(":assignee:");
-          for (const o of headOrders) {
-            if (
-              !droppedIds.has(o.orderId) &&
-              isTargetedOrder(o) &&
-              o.state === "open" &&
-              o.assignee !== null &&
-              reviewedAgents.has(o.assignee.toLowerCase())
-            ) {
-              const res = deps.queue.drop(o.orderId, "dropped: reviewer already reviewed current head");
-              if (res.ok) {
-                dropped.push(res.order);
-                droppedIds.add(o.orderId);
-              }
-            }
-          }
-          const activeHeadOrders = headOrders.filter((o) => !droppedIds.has(o.orderId));
-          const targetedAgents = new Set<string>();
-          for (const o of activeHeadOrders) {
-            if (isTargetedOrder(o) && o.assignee !== null) targetedAgents.add(o.assignee.toLowerCase());
-          }
-          for (const cr of standingCr) {
-            const crAgent = reviewerLoginToAgent.get(cr.login.toLowerCase());
-            if (!crAgent || excludedSet.has(crAgent) || reviewedAgents.has(crAgent.toLowerCase())) continue;
-            if (targetedAgents.has(crAgent.toLowerCase())) {
-              skippedDuplicates += 1;
-              continue;
-            }
-            const enq = deps.queue.enqueue({
-              kind: "review",
-              repo,
-              prNumber: pr.number,
-              prHead: pr.headSha,
-              reviewRound: 0,
-              assignee: crAgent,
-              excludedAgents,
-              priority: REVIEW_CR_PRIORITY,
-            });
-            if (enq.created) {
-              created.push(enq.order);
-              activeHeadOrders.push(enq.order);
-              targetedAgents.add(crAgent.toLowerCase());
-            } else {
-              skippedDuplicates += 1;
-            }
-          }
-
-          const targetTotal = Math.min(
-            Math.max(0, deps.requiredReviews ?? Math.min(2, eligibleReviewers.length)),
-            eligibleReviewers.length,
-          );
-          // Only unfinished targeted orders count, and never for an agent whose review is already counted.
-          const targetedOnHead = activeHeadOrders.filter(
-            (o) =>
-              isTargetedOrder(o) &&
-              o.assignee !== null &&
-              (o.state === "open" || o.state === "claimed") &&
-              !reviewedAgents.has(o.assignee.toLowerCase()),
-          ).length;
-          // Identify general slots by key (`!isTargetedOrder`); only open/claimed slots hold active uniqueness.
-          const existingGeneral = activeHeadOrders.filter(
-            (o) => !isTargetedOrder(o) && (o.state === "open" || o.state === "claimed"),
-          );
-          const neededGeneral = Math.max(0, targetTotal - reviewedOnHead.size - targetedOnHead);
-          let activeGeneralCount = existingGeneral.length;
-          if (activeGeneralCount > neededGeneral) {
-            const excessOpen = existingGeneral
-              .filter((o) => o.state === "open" && o.assignee === null)
-              .sort((a, b) => b.reviewRound - a.reviewRound);
-            for (const extra of excessOpen) {
-              if (activeGeneralCount <= neededGeneral) break;
-              const res = deps.queue.drop(extra.orderId, "dropped: review slot no longer needed");
-              if (res.ok) {
-                dropped.push(res.order);
-                droppedIds.add(extra.orderId);
-                activeGeneralCount -= 1;
-              }
-            }
-          }
-          const remainingGeneral = existingGeneral.filter((o) => !droppedIds.has(o.orderId));
-          const generalExcluded = [...new Set([...excludedAgents, ...reviewedAgents])];
-          // Refresh exclusions on still-open general slots so already-counted reviewers cannot claim another slot.
-          for (const openSlot of remainingGeneral) {
-            if (openSlot.state === "open" && openSlot.assignee === null) {
-              deps.queue.setExcludedAgents(openSlot.orderId, generalExcluded);
-            }
-          }
-          const usedGeneralRounds = new Set(remainingGeneral.map((o) => o.reviewRound));
-          let nextSlot = 0;
-          for (let i = remainingGeneral.length; i < neededGeneral; i++) {
-            while (usedGeneralRounds.has(nextSlot)) nextSlot += 1;
-            usedGeneralRounds.add(nextSlot);
-            const enq = deps.queue.enqueue({
-              kind: "review",
-              repo,
-              prNumber: pr.number,
-              prHead: pr.headSha,
-              reviewRound: nextSlot,
-              assignee: null,
-              excludedAgents: generalExcluded,
-              priority: priorityFromLabels(pr.labels, basePriority),
-            });
-            if (enq.created) {
-              created.push(enq.order);
-            } else {
-              skippedDuplicates += 1;
-            }
-          }
-          if (neededGeneral > 0 && remainingGeneral.length > 0) {
-            skippedDuplicates += Math.min(remainingGeneral.length, neededGeneral);
-          }
+          created.push(enq.order);
+          activeAgents.add(reviewer.agent.toLowerCase());
+          adjustReviewLoad(reviewer.agent, 1);
+          need -= 1;
+          return true;
+        };
+        // Reviewers who asked for changes on an earlier head still hold the pull request: their re-review is assigned first.
+        const standingCr = standingOnEarlierHeads(reviews, {
+          head: pr.headSha,
+          authorActor: pr.authorLogin,
+          reviewerLogins,
+        }).filter((entry) => entry.state.toUpperCase() === "CHANGES_REQUESTED");
+        for (const cr of standingCr) {
+          if (need <= 0) break;
+          const agent = reviewerLoginToAgent.get(cr.login.trim().toLowerCase());
+          if (!agent) continue;
+          const key = agent.toLowerCase();
+          if (!eligibleByAgent.has(key) || reviewedAgents.has(key) || activeAgents.has(key)) continue;
+          assignOrder(eligibleByAgent.get(key)!, REVIEW_CR_PRIORITY);
+        }
+        // Every remaining slot goes to a named reviewer: the least-loaded eligible one, ties rotated by PR number.
+        const rotation = pr.number % Math.max(1, eligible.length);
+        while (need > 0) {
+          const candidates = eligible
+            .map((reviewer, index) => ({ reviewer, index, key: reviewer.agent.toLowerCase() }))
+            .filter((c) => !reviewedAgents.has(c.key) && !activeAgents.has(c.key));
+          if (candidates.length === 0) break;
+          candidates.sort((a, b) => {
+            const la = laneReviewLoad.get(a.key) ?? 0;
+            const lb = laneReviewLoad.get(b.key) ?? 0;
+            if (la !== lb) return la - lb;
+            return ((a.index - rotation + eligible.length) % eligible.length)
+              - ((b.index - rotation + eligible.length) % eligible.length);
+          });
+          if (!assignOrder(candidates[0]!.reviewer, priorityFromLabels(pr.labels, basePriority))) break;
+        }
       }
     }
 

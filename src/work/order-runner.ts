@@ -44,6 +44,7 @@ export interface OrderExecutionContext {
 export type OrderSessionOutcome =
   | { status: "done"; prNumber?: number; prHead?: string; credits?: WorkOrderCredits; cancelled?: boolean }
   | { status: "limit"; agentNote?: string; reason?: string; credits?: WorkOrderCredits; cancelled?: boolean }
+  | { status: "retry"; reason: string; retryAfterMs: number; credits?: WorkOrderCredits; cancelled?: boolean }
   | { status: "error"; reason: string; credits?: WorkOrderCredits; cancelled?: boolean };
 
 export interface OrderCheckpointResult {
@@ -390,6 +391,48 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
     }
 
     if (takenOver()) return superseded();
+
+    // A transient provider failure leaves the review undone: put a fresh order for the same reviewer and head at the
+    // queue with a short back-off instead of waiting for the next scan (bounded retries per head).
+    if (outcome.status === "retry") {
+      if (takenOver()) return superseded();
+      const reason = outcome.reason?.trim() || "transient failure";
+      const dropped = deps.queue.drop(
+        order.orderId,
+        `dropped: retry after ${reason}`,
+        credits !== undefined ? { credits } : undefined,
+      );
+      let deferred: WorkOrder | null = null;
+      if (order.kind === "review" && order.prHead && order.prNumber !== null && order.reviewRound < 4) {
+        const notBefore = new Date(Date.now() + Math.max(1_000, outcome.retryAfterMs)).toISOString();
+        const enq = deps.queue.enqueue({
+          kind: "review",
+          repo: order.repo,
+          prNumber: order.prNumber,
+          prHead: order.prHead,
+          reviewRound: order.reviewRound + 1,
+          assignee: order.assignee,
+          priority: order.priority,
+          notBefore,
+        });
+        if (enq.created) deferred = enq.order;
+      }
+      const cleanup =
+        deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
+      deps.log?.("info", "review order deferred after transient failure", {
+        orderId: order.orderId,
+        nextOrderId: deferred?.orderId ?? null,
+        reason,
+        agent: deps.agent,
+        retryAfterMs: outcome.retryAfterMs,
+      });
+      return {
+        status: "dropped",
+        order: dropped.ok ? (dropped.order ?? order) : order,
+        reason,
+        ...(cleanup ? { cleanup } : {}),
+      };
+    }
 
     if (outcome.status === "limit") {
       // Read-only review orders produce no branch progress; drop on limit instead of looping un-checkpointed retries.
