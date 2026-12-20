@@ -580,6 +580,28 @@ describe("the provided lease", () => {
     expect(handoff?.detail).toMatchObject({ leaseLost: true, note: "before the loss" });
   });
 
+  test("a lost lease before any checkpoint records an interrupted session and leaves the work reservable", async () => {
+    providedWork();
+    const jobs = new FakeJobs();
+    jobs.heartbeatError = new LeaseLostError(409, "lease lost");
+    const { consumer } = build({
+      jobs,
+      runner: async (input) => {
+        await new Promise<void>((resolve) => input.signal.addEventListener("abort", () => resolve(), { once: true }));
+        return { cause: "done" };
+      },
+    });
+    jobs.queued.push(workJob());
+    const tick = consumer.tick();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await tick;
+    expect(store.getWork("wabc1234ef0")!.state).toBe("checkpointed");
+    expect(store.openProvidedSession("wabc1234ef0")).toBe(false);
+    const db = (store as unknown as { db: { query: (sql: string) => { get: (...a: unknown[]) => unknown } } }).db;
+    const row = db.query("SELECT stop_cause AS c FROM work_sessions WHERE work_id = ?").get("wabc1234ef0") as { c: string };
+    expect(row.c).toBe("interrupted");
+  });
+
   test("a lost lease records no handoff when the work already moved to a new generation", async () => {
     providedWork();
     const jobs = new FakeJobs();
