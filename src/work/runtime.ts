@@ -79,6 +79,12 @@ export interface WorkRuntimeDeps {
   issueClaims?: IssueClaimPort;
   /** When true (`orderMode === "active"`), skips legacy crash/checkpoint recovery (#917) and revise rounds (#983). */
   skipLegacyRecovery?: boolean;
+  /**
+   * Set when the dispatcher works in assignee mode (#686): that dispatcher applies no review gate, because the owner's
+   * assignment is the instruction, so the claim must not refuse the start for a missing approval label either
+   * (rfcclub/anima#780 review). Absent keeps the label-mode claim-time gate.
+   */
+  skipApprovalGate?: boolean;
   log: ConsumerLog;
   now?: () => number;
 }
@@ -195,6 +201,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     github: deps.github,
     // A start is admitted only for the revision an independent quorum approved (rfcclub/anima#780).
     intentReviewers: config.reviewers.map((reviewer) => reviewer.login),
+    ...(deps.skipApprovalGate ? { skipApprovalGate: true } : {}),
     heartbeatMs: deps.heartbeatMs,
     collectEvidence: (workId, options) => reconciler.collectEvidence(workId, options),
     findPublishedPr: async (repo, branch) => (await deps.workGithub.findPullRequest(repo, branch)) !== null,

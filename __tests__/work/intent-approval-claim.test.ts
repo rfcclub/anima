@@ -65,7 +65,7 @@ function job(): MeshJob {
   } as MeshJob;
 }
 
-function handlerFor(states: IssueState[], executor = new IdleExecutor()) {
+function handlerFor(states: IssueState[], executor = new IdleExecutor(), extra: { skipApprovalGate?: boolean } = {}) {
   let index = 0;
   const github: GitHubReader = {
     async pullRequest() { return { headSha: "a".repeat(40), state: "open", merged: false, title: "PR", body: "", author: "author" }; },
@@ -77,6 +77,7 @@ function handlerFor(states: IssueState[], executor = new IdleExecutor()) {
   const handler = createWorkHandler({
     store, executor, github, heartbeatMs: 10, now: () => 1_000_000,
     intentReviewers: REVIEWERS, approvalLabel: APPROVAL,
+    ...(extra.skipApprovalGate ? { skipApprovalGate: true } : {}),
     collectEvidence: async () => ({ ok: false, reason: "no pull request" }),
     log: (_l, m, f) => console.log("LOG", m, JSON.stringify(f ?? {})),
   });
@@ -153,4 +154,17 @@ test("a reader without the issue snapshot hands the claim back: an unproven appr
   expect(outcome).toEqual({ kind: "release", reason: "approval evidence read failed" });
   expect(executor.ran).toBe(0);
   expect(store.getWork("wabc1234ef0")?.state).not.toBe("blocked");
+});
+
+test("an assignee-mode start is not refused for a missing approval label (#780 review)", async () => {
+  // The dispatcher applies no review gate in assignee mode: the owner's assignment of the lane account is the
+  // instruction, so the issue may carry neither the approval label nor its evidence. The claim must not refuse it.
+  const assigned: IssueState = {
+    title: TITLE, body: BODY, labels: [], authorLogin: "rfcclub", comments: [],
+  };
+  const { handler, executor } = handlerFor([assigned], new IdleExecutor(), { skipApprovalGate: true });
+  const outcome = await handler.run({ worker: "finn", claim, job: job(), jobs: { pending: async () => 0 } as never });
+  expect(executor.ran).toBe(1);
+  expect(outcome).not.toEqual({ kind: "report", report: { outcome: "failed" } });
+  expect(store.getWork("wabc1234ef0")!.blockedReason).not.toBe("approval changed");
 });

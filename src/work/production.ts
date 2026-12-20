@@ -91,6 +91,11 @@ export interface ProductionWorkInput {
    * busy set, read lazily because the consumer is built after the runtime. Absent means nobody is busy.
    */
   busyAgents?: () => Iterable<string> | Promise<Iterable<string>>;
+  /**
+   * Set when the dispatcher works in assignee mode: it applies no review gate there, so the work handler's claim-time
+   * approval gate must not apply either (#780 review). Absent keeps the label-mode gate.
+   */
+  skipApprovalGate?: boolean;
   log: ConsumerLog;
 }
 
@@ -422,6 +427,8 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     // The evidence a refused session's budget request carries: the handoff note and the head its agent stopped on.
     budgetEvidence: (work) => budgetEvidenceFromHandoff(store, work),
     ...(input.busyAgents ? { busyAgents: input.busyAgents } : {}),
+    // The claim applies the same review gate the dispatcher did; assignee mode has none on either side (#780 review).
+    ...(input.skipApprovalGate ? { skipApprovalGate: true } : {}),
     publishFallback, treeRead: gitInTree, checkpointCommit,
     ...(notify ? { notify } : {}),
     ...(budgetNotify && config.budgetOwnerMeshId ? { budgetNotice: { target: config.budgetOwnerMeshId, notify: budgetNotify } } : {}),

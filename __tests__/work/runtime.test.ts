@@ -373,3 +373,54 @@ test("the runtime hands the configured stall limit to the reconciler, which park
   expect(store.getWork(w.workId)!.state).toBe("blocked");
   store.close();
 });
+
+test("assignee mode's runtime forwards the skipped claim-time gate to the handler (#780 review)", async () => {
+  // The dispatcher applies no review gate in assignee mode, so the work handler it feeds must not either: an assigned
+  // issue carries no approval label, and the label-mode gate would block every assignee-mode start as "approval changed".
+  const { mkdtempSync, realpathSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { issueDigest12 } = await import("../../src/work/approval");
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "work-gate-skip-")));
+  const store = WorkStore.open(":memory:", { rootBase: root });
+  try {
+    for (const skipApprovalGate of [true, false]) {
+      const w = store.createWork({
+        repo: "a/x", issue: 4, approvedDigest: issueDigest12("b"), config: loadWorkConfig({ author: "finn" }),
+      }).work;
+      let ran = 0;
+      const { handler } = buildWorkRuntime(config, {
+        ...fakes(store),
+        ...(skipApprovalGate ? { skipApprovalGate: true } : {}),
+        // No approval evidence at all: no label, no owner grant, no quorum.
+        github: {
+          issue: async () => ({ title: "t", body: "b" }),
+          issueState: async () => ({ title: "t", body: "b", labels: [], authorLogin: "author", comments: [] }),
+          pullRequest: async () => { throw new Error("x"); }, diff: async () => "", reviews: async () => [],
+        },
+        executor: {
+          ready: () => ({ ok: true as const }),
+          runSession: async () => { ran += 1; return { stopCause: "max_reached", iterations: 1, execMs: 1, cessation: "proven" as const }; },
+        },
+      } as never);
+      const job = {
+        id: "job-a", type: "start-work", slots: 1, state: "queued", claims: [], eligible: ["finn-anima-1@mac"],
+        target: { repo: "a/x", kind: "issue", number: 4 }, workRef: `${w.workId}.${w.approvedDigest.slice(0, 12)}`,
+        createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+      };
+      const claim = { id: "claim-a", jobId: "job-a" };
+      await handler.run({ worker: "finn", claim, job, jobs: { pending: async () => 0 } } as never);
+      if (skipApprovalGate) {
+        // The skipped gate spends a session despite the missing label.
+        expect(ran).toBe(1);
+      } else {
+        // Without the skip the same start is refused: the gate is only bypassed when the dispatcher bypassed it.
+        expect(ran).toBe(0);
+        expect(store.getWork(w.workId)).toMatchObject({ state: "blocked", blockedReason: "approval changed" });
+      }
+    }
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

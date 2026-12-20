@@ -86,6 +86,13 @@ export interface WorkHandlerDeps {
   intentReviewers?: string[];
   /** The label the workflow applies and withdraws; defaults to `APPROVAL_LABEL`. */
   approvalLabel?: string;
+  /**
+   * Whether the claim-time approval gate is skipped because an assignee-mode dispatcher enqueued this job. In assignee
+   * mode the owner's own assignment is the instruction, so the dispatcher applies no review gate there (see
+   * `dispatchApprovedIssues`); the claim must agree, or every assignee-mode start is blocked as "approval changed".
+   * Defaults to false: a label-mode start must still carry approval evidence for the revision read at claim time.
+   */
+  skipApprovalGate?: boolean;
   heartbeatMs: number;
   /**
    * How long one heartbeat request may stay unanswered before the lease is treated as lost (fail closed). Defaults
@@ -510,15 +517,19 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       remoteReadSucceeded(work.workId, "issue lookup");
       // The approval is bound to the revision that was approved, not to the body digest alone (rfcclub/anima#780):
       // the work reference names the reviewed title+body, and the issue must still carry approval evidence for
-      // exactly that revision. An edit between enqueue and claim therefore starts nothing.
-      const approval = await revisionApproval(deps, work, issue);
-      if (approval === "unavailable") {
-        // A failed read of the evidence is not a verdict on the approval: hand the claim back, as for any other
-        // transient failure, and let the bound turn a reader that never answers into a block with the cause.
-        return releaseAfterFailure(work.workId, "approval evidence read", "the issue snapshot could not be read");
+      // exactly that revision. An edit between enqueue and claim therefore starts nothing. An assignee-mode start is
+      // exempt, because the dispatcher applies no review gate there either: the owner's assignment of the lane
+      // account is the instruction, and there is no approval label to read (#780 review).
+      if (!deps.skipApprovalGate) {
+        const approval = await revisionApproval(deps, work, issue);
+        if (approval === "unavailable") {
+          // A failed read of the evidence is not a verdict on the approval: hand the claim back, as for any other
+          // transient failure, and let the bound turn a reader that never answers into a block with the cause.
+          return releaseAfterFailure(work.workId, "approval evidence read", "the issue snapshot could not be read");
+        }
+        remoteReadSucceeded(work.workId, "approval evidence read");
+        if (approval === "not-approved") return block(work.workId, "approval changed");
       }
-      remoteReadSucceeded(work.workId, "approval evidence read");
-      if (approval === "not-approved") return block(work.workId, "approval changed");
       if (store.observeApproval(work.workId, issueDigest12(issue.body)) === "blocked") {
         const blocked = store.getWork(work.workId);
         scheduleClaimRelease(work.workId);
