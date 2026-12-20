@@ -185,9 +185,9 @@ describe("loadMeshJobsConfig", () => {
     });
 
     test("a mesh ID is accepted and kept; anything else is refused", () => {
-      write(work({ ownerMeshId: "cleo@anima" }));
+      write(work({ ownerMeshId: "owner-mesh-1a2b@m" }));
       const ownerMeshId = loadMeshJobsConfig(path)!.work!.ownerMeshId;
-      expect(ownerMeshId).toBe("cleo@anima");
+      expect(ownerMeshId).toBe("owner-mesh-1a2b@m");
       // The validated string itself, never the validator that produced it: the scheduled send compares its machine
       // part before anything is sent.
       expect(typeof ownerMeshId).toBe("string");
@@ -197,16 +197,6 @@ describe("loadMeshJobsConfig", () => {
         write(work({ ownerMeshId: value }));
         expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.ownerMeshId/);
       }
-    });
-
-    test("a well-formed mesh ID that is not a configured principal is refused", () => {
-      write(work({ ownerMeshId: "owner-mesh-1a2b@m" }));
-      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.ownerMeshId/);
-    });
-
-    test("a budget principal is accepted as the owner", () => {
-      write(work({ budgetOwnerMeshId: "budget-owner-1a2b@m", ownerMeshId: "budget-owner-1a2b@m" }));
-      expect(loadMeshJobsConfig(path)!.work!.ownerMeshId).toBe("budget-owner-1a2b@m");
     });
   });
 

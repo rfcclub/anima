@@ -21,8 +21,8 @@ export interface LaneReportJobDeps {
   dbPath: string;
   /** Disk marker of the last day it fired; one per lane. */
   markerPath: string;
-  /** Delivers the formatted report to the owner. A throw is logged and the slot is not retried that day. */
-  send: (text: string) => Promise<void>;
+  /** Delivers the formatted report to the owner; resolves false when the report was kept local and nothing was sent. A throw is logged and the slot is not retried that day. */
+  send: (text: string) => Promise<boolean | void>;
   /** Local hour the report goes out; defaults to 09:00. */
   hour?: number;
   /** The window the report covers; the whole record when omitted. */
@@ -40,7 +40,7 @@ export async function runLaneReportIfDue(deps: LaneReportJobDeps): Promise<boole
   try {
     if (!(await fireDailyIfDue(deps.markerPath, deps.hour ?? 9, deps.now))) return false;
     const report = readLaneReport(deps.dbPath, deps.range ?? {});
-    await deps.send(formatLaneReport(report));
+    if ((await deps.send(formatLaneReport(report))) === false) return false;
     log("info", "work lane report sent to the owner", {
       sessions: report.perAdapter.reduce((sum, row) => sum + row.sessions, 0),
     });

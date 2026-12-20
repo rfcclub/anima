@@ -63,6 +63,14 @@ test("at its hour the report is sent with the stored aggregates, once per day", 
   expect(sent).toHaveLength(1);
 });
 
+test("a report the sender kept local is not logged or returned as delivered", async () => {
+  seedSession("loop");
+  const logs: string[] = [];
+  const done = await runLaneReportIfDue({ dbPath, markerPath, send: async () => false, now: AT_9, log: (level: string, message: string) => logs.push(`${level} ${message}`) });
+  expect(done).toBe(false);
+  expect(logs).not.toContain("info work lane report sent to the owner");
+});
+
 test("outside its hour nothing is sent", async () => {
   seedSession("loop");
   const sent: string[] = [];

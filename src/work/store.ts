@@ -2430,7 +2430,9 @@ export class WorkStore {
       if (decision.kind === "blocked") {
         if (expected.state === "blocked" && expected.blockedReason === decision.reason) {
           // The same block is written once per tick, but a work already closed stays closed.
-          if (pr.state === "closed" && !pr.merged) this.recordClosedOutcome(expected.workId, decision.reason);
+          if (pr.state === "closed" && !pr.merged && this.getOutcomeTelemetry(expected.workId)?.state !== "closed") {
+            this.recordClosedOutcome(expected.workId, decision.reason);
+          }
           return true;
         }
         this.setState(expected.workId, "blocked", decision.reason);

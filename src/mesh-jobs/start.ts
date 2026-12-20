@@ -275,7 +275,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
     const timers: Array<ReturnType<typeof setInterval>> = [];
     // homedir(), not process.env.HOME: an unset HOME must not write the marker into a literal "~" directory.
     const markerPath = join(homedir(), ".anima", "staging", ".work-lane-report.json");
-    const sendLaneReport = async (text: string): Promise<void> => {
+    const sendLaneReport = async (text: string): Promise<boolean> => {
       // The report is this machine's work telemetry and never leaves the machine. A recipient that does not resolve
       // to the lane's own machine keeps the report on the local log, whatever the config says: `ownerMeshId` is an
       // operator field and a syntactically valid mesh ID says nothing about where it is enrolled.
@@ -286,11 +286,12 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
         } else {
           log("info", "work lane telemetry report", { report: text });
         }
-        return;
+        return false;
       }
       const { runMeshTool } = await import("../mesh-a2a/agent-tools");
       const answer = await runMeshTool("mesh_send", { to: owner, content: text }, work.enqueuer);
       if (answer.startsWith("Error")) throw new Error(answer.slice(0, 200));
+      return true;
     };
     let stopped = false;
     let stopPipeline: (() => void) | null = null;
