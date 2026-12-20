@@ -63,17 +63,20 @@ export class JsonlGardenEventStore {
  * pilot window; it is carried through unvalidated so `buildDecisionReport` can
  * report it as an issue. Every other event type keeps the strict boundary. */
 function parseEvent(line: string): GardenEvent {
-  const parsed = JSON.parse(line) as GardenEvent;
+  let parsed: GardenEvent | undefined;
   try {
+    parsed = JSON.parse(line) as GardenEvent;
     return createGardenEvent(parsed);
   } catch (error) {
-    if (isDecisionAuditType(parsed?.type)) return parsed;
+    if (parsed && isDecisionAuditType(parsed.type)) return parsed;
     throw error;
   }
 }
 
+const DECISION_AUDIT_TYPES = new Set(["DECISION_RECORDED", "DECISION_OUTCOME", "DECISION_RECORD_FAILED"]);
+
 function isDecisionAuditType(type: unknown): type is string {
-  return typeof type === "string" && type.startsWith("DECISION_");
+  return typeof type === "string" && DECISION_AUDIT_TYPES.has(type);
 }
 
 function isMissingFile(error: unknown): boolean {

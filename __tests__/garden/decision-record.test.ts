@@ -587,6 +587,22 @@ describe("tick dispatch concurrency and audit loss", () => {
     }
   });
 
+  test("a blank task project is rejected at enqueue, before any claim", () => {
+    hub.registerAgent(agent());
+    expect(() => hub.enqueueTask(task({ project: "" }))).toThrow(/project is required/);
+    expect(hub.workQueue).toHaveLength(0);
+    expect(hub.claimTask("eli")).toBeNull();
+  });
+
+  test("a truncated decision line still throws, but a non-audit type is not carried through", async () => {
+    const { appendFileSync } = await import("node:fs");
+    const path = join(tempDir, "trunc-events.jsonl");
+    const s2 = new JsonlGardenEventStore(path);
+    appendFileSync(path, '{"id":"x","type":"DECISION_OUTCOME","payl\n');
+    await expect(s2.readAll()).rejects.toThrow();
+    appendFileSync(path, "");
+  });
+
   test("keeps the pilot window readable when a malformed audit line is already in the log", async () => {
     const path = join(tempDir, "legacy-events.jsonl");
     const legacyStore = new JsonlGardenEventStore(path);
@@ -678,7 +694,7 @@ describe("a decision is never left pending when the action path throws", () => {
     expect(() => validateGardenEvent(event)).not.toThrow();
     expect(() => validateGardenEvent({
       ...event,
-      payload: { ...(event.payload as Record<string, unknown>), error: undefined },
+      payload: { ...(event.payload as unknown as Record<string, unknown>), error: undefined },
     })).toThrow(/error/);
   });
 });

@@ -51,6 +51,11 @@ export class GardenHub {
   }
 
   enqueueTask(task: WorkTask): void {
+    // Reject at the door: a blank project would only fail after the task was
+    // claimed and charged, at the audit and event boundaries.
+    if (typeof task.project !== "string" || task.project.trim().length === 0) {
+      throw new Error("project is required");
+    }
     this.workQueue.push({ ...task, events: [...task.events] });
   }
 
