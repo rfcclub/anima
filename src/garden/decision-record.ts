@@ -243,7 +243,8 @@ export function buildDecisionReport(events: GardenEvent[]): DecisionReport {
       });
       continue;
     }
-    const payload = event.payload as DecisionOutcomePayload;
+    const outcomeEvent = event as GardenEvent<DecisionOutcomePayload>;
+    const payload = outcomeEvent.payload;
     const record = recordByDecisionId.get(payload.decisionId);
     if (!record) {
       issues.push({
@@ -253,13 +254,13 @@ export function buildDecisionReport(events: GardenEvent[]): DecisionReport {
       });
       continue;
     }
-    const linkProblem = checkOutcomeLink(event, payload, record);
+    const linkProblem = checkOutcomeLink(outcomeEvent, payload, record);
     if (linkProblem) {
       issues.push({ kind: "unlinked-outcome", decisionId: payload.decisionId, detail: linkProblem });
       continue;
     }
     const bucket = outcomes.get(payload.decisionId) ?? [];
-    bucket.push(event as GardenEvent<DecisionOutcomePayload>);
+    bucket.push(outcomeEvent);
     outcomes.set(payload.decisionId, bucket);
   }
 
