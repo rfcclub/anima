@@ -923,6 +923,29 @@ describe("review budget and duplicate guard", () => {
       }
     });
 
+    test("a legacy approval marker with our login in the workflow's box blocks a new verdict", async () => {
+      // Before per-reviewer records the approval was a `by:` marker inside the workflow's shared box, so the comment
+      // belongs to the workflow, not to us; it is still our approval of this revision and must not be reviewed twice.
+      route("GET", /\/issues\/299\/comments/, [{ id: 42, user: { login: "github-actions[bot]" }, body: `<!-- orca-approve -->\n- [x] Approve\n\n${approval(R1, BOT)}`, created_at: ago(500) }]);
+      expect(await comment("A fresh objection")).toContain("verdict already recorded");
+      expect(posted()).toBe(0);
+      expect(await approve()).toContain("verdict already recorded");
+      expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+    });
+
+    test("a legacy marker for another revision or another login, or outside the workflow's box, does not block", async () => {
+      for (const earlier of [
+        { user: { login: "github-actions[bot]" }, body: `<!-- orca-approve -->\n- [x] Approve\n\n${approval(R2, BOT)}` },
+        { user: { login: "github-actions[bot]" }, body: `<!-- orca-approve -->\n- [x] Approve\n\n${approval(R1, "pia-gotako[bot]")}` },
+        // A lookalike box by another account: the public marker text is no evidence of a decision.
+        { user: { login: "someone-else" }, body: `<!-- orca-approve -->\n- [x] Approve\n\n${approval(R1, BOT)}` },
+      ]) {
+        budgets.begin("cleo", { repo: "rfcclub/anima", issue: 299, revision: R1 }); // a fresh turn each time
+        route("GET", /\/issues\/299\/comments/, [{ id: 42, ...earlier, created_at: ago(500) }]);
+        expect(await comment(`A verdict on the new revision ${earlier.body.length}`)).toContain("ok");
+      }
+    });
+
     test("another account's comment carrying our marker is not our recorded approval", async () => {
       route("GET", /\/issues\/299\/comments/, [{ id: 99, user: { login: "someone-else" }, body: `Approved.\n\n<!-- anima-approval:${R1} -->`, created_at: ago(5) }]);
       expect(await comment("An honest objection")).toContain("ok");

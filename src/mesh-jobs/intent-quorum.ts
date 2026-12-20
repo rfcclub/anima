@@ -27,6 +27,15 @@ export const INTENT_QUORUM = 2;
 
 const LEGACY_APPROVAL_BY = /<!--\s*anima-review-approval:([0-9a-f]+)\s+by:(\S+)\s*-->/g;
 
+/**
+ * The logins named by legacy `by:` approval markers for `revision` in one comment. Before per-reviewer records, an
+ * approval was a marker with the reviewer's login inside the workflow's shared box; the quorum and the review tool's
+ * "already recorded" check both read it, so a decision written that way keeps counting for the revision it names.
+ */
+export function legacyApprovalLogins(body: string, revision: string): string[] {
+  return [...body.matchAll(LEGACY_APPROVAL_BY)].filter((match) => match[1] === revision).map((match) => match[2]!);
+}
+
 /** Hidden marker the tool appends to an intent-review verdict comment: which revision it was written for. */
 export const revisionMarker = (revision: string): string => `<!-- anima-review-rev:${revision} -->`;
 /** A reviewer's own approval of `revision` (written into that reviewer's own comment). */
@@ -69,8 +78,8 @@ interface DecisionEntry {
 function commentVerdict(comment: IntentComment, revision: string): "approved" | "objection" | null {
   if (isApprovalBox(comment)) return null;
   if (!comment.author.trim()) return null;
-  const legacy = [...comment.body.matchAll(LEGACY_APPROVAL_BY)].some(
-    (match) => match[1] === revision && match[2]!.toLowerCase() === comment.author.trim().toLowerCase(),
+  const legacy = legacyApprovalLogins(comment.body, revision).some(
+    (login) => login.toLowerCase() === comment.author.trim().toLowerCase(),
   );
   if (comment.body.includes(approvalMarker(revision)) || legacy) return "approved";
   if (comment.body.includes(noteMarker(revision))) return null;
@@ -87,8 +96,8 @@ function decisionEntries(comments: readonly IntentComment[], revision: string): 
   const out: DecisionEntry[] = [];
   for (const comment of comments) {
     if (isApprovalBox(comment)) {
-      for (const match of comment.body.matchAll(LEGACY_APPROVAL_BY)) {
-        if (match[1] === revision) out.push({ author: match[2]!, verdict: "approved", comment });
+      for (const login of legacyApprovalLogins(comment.body, revision)) {
+        out.push({ author: login, verdict: "approved", comment });
       }
       continue;
     }

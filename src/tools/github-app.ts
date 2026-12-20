@@ -8,7 +8,7 @@ import { canonicalize, isPathInside } from "./policy-enforcer";
 import { deniedGithubAction } from "./github-actions";
 import { reviewBudgets, type RefusalReason, type ReviewBudgets } from "./review-budget";
 import { parseReviewHead, REVIEW_HEAD_ENV } from "./review-head";
-import { APPROVAL_BOX_MARKER, approvalMarker, APPROVAL_LABEL, intentRevision, noteMarker, objectionMarker, revisionMarker, WORKFLOW_LOGIN } from "../mesh-jobs/intent-quorum";
+import { APPROVAL_BOX_MARKER, approvalMarker, APPROVAL_LABEL, intentRevision, legacyApprovalLogins, noteMarker, objectionMarker, revisionMarker, WORKFLOW_LOGIN } from "../mesh-jobs/intent-quorum";
 import { reviewEventForBody, type ReviewEvent } from "../mesh-jobs/review-text";
 
 export interface GithubDeps {
@@ -339,7 +339,14 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
           if ([approvalMarker(revision), objectionMarker(revision)].some((marker) => body.includes(marker))) return true;
           return body.includes(revisionMarker(revision)) && !body.includes(noteMarker(revision));
         };
-        if (earlier.some(isOwnVerdict)) return true;
+        // Before per-reviewer records, an approval was a legacy `by:` marker with our login, written into the
+        // workflow's shared box, so it is on a comment GitHub attributes to the workflow, not to us. It is still our
+        // approval of this revision: it must be refused exactly like one of our own comments, or a retried turn would
+        // review twice. Only the workflow's box counts, since anyone can post a lookalike with a public marker.
+        const isLegacyOwnApproval = (c: { user?: { login?: string }; body?: string }): boolean =>
+          c.user?.login === WORKFLOW_LOGIN
+          && legacyApprovalLogins(String(c.body ?? ""), revision).some((login) => login.toLowerCase() === ownLogin.toLowerCase());
+        if (earlier.some((c) => isOwnVerdict(c) || isLegacyOwnApproval(c))) return true;
         if (earlier.length < 100) return false;
         if (page >= MAX_DUPLICATE_PAGES) throw new ToolError("Error: could not verify earlier comments (too many comments); nothing written", "unverifiable");
       }
