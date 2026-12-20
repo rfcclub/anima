@@ -686,6 +686,8 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     let pinned: ReturnType<typeof profileFor>;
     try {
       pinned = work.profile === null ? profileFor(config) : profileFor(config, work.profile);
+      // A legacy work (no profile) was never pinned to the default profile, so the default's alternate must not move it.
+      if (work.profile === null) { const { alternate: _drop, ...rest } = pinned; pinned = { ...rest, alternateAfter: 0 }; }
     } catch (error) {
       return blockWork(work.workId, `pinned profile is not configured: ${error instanceof Error ? error.message : String(error)}`);
     }

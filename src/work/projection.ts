@@ -68,7 +68,7 @@ export interface ProjectionOptions {
 const DETAIL_KEYS = new Set([
   "state", "reason", "no", "stopCause", "iterations", "execMs", "number", "head", "steps", "stale", "type",
   "approvals", "repo", "issue", "author", "jobId", "jobIds", "deadlineMs", "chargedMs", "outcome", "reviews",
-  "profile", "provider", "model", "source",
+  "profile", "provider", "model", "source", "from", "to",
   // A tool call's result (rfcclub/anima#883): which tool, whether it worked, and how long it took. Never its output.
   "tool", "durationMs",
 ]);

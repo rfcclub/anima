@@ -189,9 +189,9 @@ export interface WorkConfigInput {
 }
 
 /** The issue label that names a profile at creation time: `profile:<name>`. */
-export const PROFILE_LABEL = /^profile:([a-z0-9][a-z0-9_-]*)$/;
+export const PROFILE_LABEL = /^profile:(.*)$/s;
 
-/** The profile name an issue's labels request, or null when no label names one. An unknown name is the caller's to refuse. */
+/** The profile name an issue's labels request, or null when no label has the `profile:` prefix. Any text after the prefix is returned as is, so a malformed name never resolves and the caller blocks it. */
 export function profileNameFromLabels(labels: readonly string[] | null | undefined): string | null {
   if (!Array.isArray(labels)) return null;
   for (const label of labels) {

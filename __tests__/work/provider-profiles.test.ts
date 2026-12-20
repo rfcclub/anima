@@ -59,6 +59,12 @@ describe("profile configuration", () => {
     expect(profileNameFromLabels(["orca:approved", "profile:quick"])).toBe("quick");
     expect(profileNameFromLabels(["orca:approved"])).toBeNull();
     expect(profileNameFromLabels([])).toBeNull();
+    // A malformed profile: label is still a request, so profileFor refuses it and the work blocks.
+    for (const bad of ["profile:Quick", "profile:cheap.v2", "profile:quick ", "profile:"]) {
+      const name = profileNameFromLabels([bad]);
+      expect(name).not.toBeNull();
+      expect(() => profileFor(loadWorkConfig({ profiles: PROFILES }), name)).toThrow(/unknown work profile/);
+    }
   });
 
   test("an alternate that is not a configured profile and an unknown default are refused", () => {
