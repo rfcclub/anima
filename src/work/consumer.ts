@@ -19,6 +19,7 @@ import type { IssueClaimPort } from "./issue-claims";
 import { LIMIT_BLOCK_REASON, REVISE_STALLED_REASON, type SessionRecord, type StopRecord, type WorkRecord, type WorkStore } from "./store";
 import type { HostCheckpointCommit } from "./publish-checkpoint";
 import { cleanExceptExcluded, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_COMMITTING, LIMIT_CHECKPOINT_PENDING, LIMIT_CHECKPOINT_REFUSED, type StopInput } from "./stops";
+import type { SessionTelemetryInput } from "./telemetry";
 import { acquireWorkLock, assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 
 /** A heartbeat request got no answer within its timeout. */
@@ -134,6 +135,11 @@ export interface WorkHandlerDeps {
   /** Writes the session's stop record (rfcclub/anima#238 AC-8). Absent keeps the old behavior. */
   recordStop?: (input: StopInput) => unknown;
   /**
+   * Writes the session's telemetry record (rfcclub/anima#715). Called once per ended session; it must never throw
+   * and never change the outcome, so a failure only shows up in the log.
+   */
+  recordSessionTelemetry?: (input: SessionTelemetryInput) => unknown;
+  /**
    * Commits what a start-work left uncommitted when it stops at a work limit, on the work's own branch
    * (rfcclub/anima#682). It never pushes and never opens a pull request. Absent keeps the old behavior.
    */
@@ -166,10 +172,54 @@ const failed: WorkOutcome = { kind: "report", report: { outcome: "failed" } };
 
 /** GitHub's own answer for an issue number that does not exist. Anything vaguer (a 404 for a missing permission, a missing binary, DNS) may pass and is not proof. */
 const ISSUE_GONE = /could not resolve to an issue or pull request with the number/i;
-/** Consecutive releases for one job after a temporary issue-lookup failure (about two hours at the default backoff) before the claim is reported failed. */
+/** GitHub's own answer for a pull request number that does not exist; anything vaguer may be an outage in disguise. */
+const PR_GONE = /could not resolve to a pull ?request with the number/i;
+/**
+ * Positive-match list of texts that indicate a transport-level failure. Only these are retried as transient remote
+ * reads; an unrecognised error is a verdict on the work, not an outage (rfcclub/anima#426). A permanent condition
+ * that happens to match one of these strings would be released up to `MAX_TRANSIENT_RELEASES` times and then blocked.
+ */
+const TRANSIENT_ERROR_PATTERNS = [
+  // A failed connection to any host: gh words this with the API base it was pointed at, so a GHES host must match too.
+  /error connecting to \S/i,
+  /getaddrinfo/i,
+  /ENOTFOUND/i,
+  /EAI_AGAIN/i,
+  /ECONNREFUSED/i,
+  /ECONNRESET/i,
+  /ETIMEDOUT/i,
+  /ENETUNREACH/i,
+  /socket hang up/i,
+  // A deadline kill, worded either by the gh runner (`gh pr view timed out after 60000ms`) or by a transport.
+  /timed out(?: after \d+\s*ms)?/i,
+  // A gh killed by SIGTERM: 143 is the death a deadline produces, worded as an exit when the text is all we have.
+  /exited 143\b/i,
+  // A GitHub 5xx, as gh prints it (`gh: Server Error (HTTP 502)`).
+  /HTTP 50\d/i,
+  /gh: Server Error/i,
+  // GitHub's rate limit answer, which is a 403 but an outage in practice: the same call succeeds after the window.
+  /API rate limit exceeded/i,
+  /secondary rate limit/i,
+];
+function isTransientRemoteError(text: string): boolean {
+  return TRANSIENT_ERROR_PATTERNS.some((re) => re.test(text));
+}
+/**
+ * Consecutive releases for one work after a temporary remote failure (about two hours at the default backoff) before the
+ * claim is reported failed. A transient outage and a permanent misconfiguration (a mistyped API base URL, a service that
+ * never listens) look the same at the transport layer, so only the count separates them: after the bound the work is
+ * blocked with the cause instead of being released forever (rfcclub/anima#426 review).
+ */
 const MAX_TRANSIENT_RELEASES = 240;
-const LOOKUP_RETRY_EVENT = "issue-lookup-retry";
-const LOOKUP_RECOVERED_EVENT = "issue-lookup-recovered";
+const TRANSIENT_RELEASE_EVENT = "remote-lookup-retry";
+const TRANSIENT_RELEASE_RECOVERED_EVENT = "remote-lookup-recovered";
+/**
+ * How many times the evidence check is re-read in place after a finished session before the round gives up. The session
+ * already ran and was charged, so a failed read must never release the claim: the next claim would start a new agent
+ * turn over work that is already published (rfcclub/anima#426 review). Re-reading the evidence is the whole retry.
+ */
+const MAX_EVIDENCE_ATTEMPTS = 3;
+const EVIDENCE_RETRY_BACKOFF_MS = 250;
 
 /**
  * Whether a trusted stop left work that the host checkpoint should commit (rfcclub/anima#682): a dirty tree holding
@@ -256,13 +306,16 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     };
     return { block, scheduleClaimRelease };
   };
-
-  /** Consecutive temporary lookup failures recorded for this work since the last successful lookup. */
-  const lookupRetries = (workId: string): number => store.countEventsSince(workId, LOOKUP_RETRY_EVENT, LOOKUP_RECOVERED_EVENT);
+  /**
+   * Consecutive failures of one remote read of a work, kept in the work's own events so the count survives a restart of
+   * the service. The event kind carries the operation: a lookup that answers must not reset the count of a different
+   * read that keeps failing, or a permanent misconfiguration would be released forever (rfcclub/anima#426 review).
+   */
+  const transientRetries = (workId: string, what: string): number =>
+    store.countEventsSince(workId, `${TRANSIENT_RELEASE_EVENT}:${what}`, `${TRANSIENT_RELEASE_RECOVERED_EVENT}:${what}`);
 
   const hasRevisingPr = (worker: string): boolean => store.listWorks().some((record) =>
     record.prNumber !== null && record.author === worker && (record.state === "revising" || record.state === "running"));
-
   const handler: WorkJobHandler = {
     shouldDefer(worker, job) {
       if (job.type !== "start-work" || !authors.has(worker)) return false;
@@ -273,6 +326,32 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     async run({ worker, claim, job, jobs }): Promise<WorkOutcome> {
       const pendingReleases: Promise<void>[] = [];
       const { block, scheduleClaimRelease } = makeRunBlock(pendingReleases);
+      /**
+       * A read of GitHub that failed before any session was reserved is an outage, not a verdict on the work: release
+       * the claim so the same job runs after the backoff. Only such pre-session reads may be retried this way; the same
+       * error after a session is reserved must not release anything, because the next claim would repeat work the agent
+       * already did (rfcclub/anima#426 review).
+       */
+      const releaseAfterRemoteFailure = (workId: string, what: string, error: unknown): WorkOutcome => {
+        const text = errorText(error);
+        const tries = transientRetries(workId, what) + 1;
+        if (tries > MAX_TRANSIENT_RELEASES) {
+          // A transient outage heals; a permanent misconfiguration (a mistyped API base URL, a service that never
+          // listens) does not. The two are indistinguishable at the transport layer, so the count separates them: the
+          // work is blocked with the cause instead of being released and reclaimed forever, every backoff interval.
+          log("error", `${what} kept failing; blocking the work`, { workId, tries, error: text.slice(0, 200) });
+          return block(workId, `${what} kept failing`);
+        }
+        store.appendEvent(workId, `${TRANSIENT_RELEASE_EVENT}:${what}`, { jobId: job.id, tries, what });
+        log("info", `${what} failed; releasing the claim`, { workId, tries, error: text.slice(0, 200) });
+        return { kind: "release", reason: `${what} failed` };
+      };
+      /** This remote read answered: its consecutive-failure count starts over. */
+      const remoteReadSucceeded = (workId: string, what: string): void => {
+        if (transientRetries(workId, what) > 0) {
+          store.appendEvent(workId, `${TRANSIENT_RELEASE_RECOVERED_EVENT}:${what}`, { jobId: job.id, what });
+        }
+      };
       try {
       const ref = parseWorkRef(job.workRef);
       if (!ref) {
@@ -378,20 +457,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           return block(work.workId, "issue no longer exists");
         }
         // A temporary failure (network, rate limit, GitHub outage) is not a verdict on the work: hand the claim back
-        // so the same job can be claimed again after the backoff, for about two hours of outage; after that the work is blocked with the cause.
-        // The count is kept in the work's own events so it survives a restart of the service.
-        const tries = lookupRetries(work.workId) + 1;
-        if (tries <= MAX_TRANSIENT_RELEASES) {
-          store.appendEvent(work.workId, LOOKUP_RETRY_EVENT, { jobId: job.id, tries });
-          log("info", "issue lookup failed; releasing the claim", { workId: work.workId, tries, error: text.slice(0, 200) });
-          return { kind: "release" };
-        }
-        log("error", "issue lookup kept failing; blocking the work", { workId: work.workId, tries, error: text.slice(0, 200) });
-        // The claim is reported failed and the queue will not offer the job to this worker again, so the work must
-        // not stay queued with no way to run: it is blocked with the cause and an edit of the issue starts a new one.
-        return block(work.workId, "issue lookup kept failing");
+        // so the same job can be claimed again after the backoff. The count is kept in the work's own events, so it
+        // survives a restart of the service, and after the bound the work blocks with the cause rather than retrying.
+        // A blocked work with this reason is not queued with no way to run: an edit of the issue starts a new one.
+        return releaseAfterRemoteFailure(work.workId, "issue lookup", error);
       }
-      if (lookupRetries(work.workId) > 0) store.appendEvent(work.workId, LOOKUP_RECOVERED_EVENT, { jobId: job.id });
+      remoteReadSucceeded(work.workId, "issue lookup");
       if (store.observeApproval(work.workId, issueDigest12(issue.body)) === "blocked") {
         const blocked = store.getWork(work.workId);
         scheduleClaimRelease(work.workId);
@@ -423,7 +494,25 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       }
       try {
         if (job.type === "revise") {
-          const pr = await deps.github.pullRequest(work.repo, job.target.number);
+          let pr: Awaited<ReturnType<typeof deps.github.pullRequest>>;
+          try {
+            pr = await deps.github.pullRequest(work.repo, job.target.number);
+          } catch (error) {
+            const text = errorText(error);
+            // A number GitHub says does not exist is a verdict on the job, not an outage.
+            if (PR_GONE.test(text)) {
+              log("info", "revision refused: the pull request no longer exists", { workId: work.workId });
+              return failed;
+            }
+            // Only a transport-level failure is an outage; any other error is a verdict on the job (a rejected
+            // request, a bug in the reader) and is reported failed, as before (rfcclub/anima#426 review).
+            if (!isTransientRemoteError(text)) {
+              log("error", "pull request lookup failed; reporting the claim failed", { workId: work.workId, error: text.slice(0, 200) });
+              return failed;
+            }
+            return releaseAfterRemoteFailure(work.workId, "pull request lookup", error);
+          }
+          remoteReadSucceeded(work.workId, "pull request lookup");
           const current = store.getWork(work.workId);
           if (!current || current.state === "blocked" || current.state === "accepted" ||
               checkRevisionMatch(current) !== "match" || pr.state !== "open" || pr.merged !== false ||
@@ -431,7 +520,18 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
             log("info", "revision refused: work or live PR state or head changed", { workId: work.workId });
             return failed;
           }
-          const feedback = await deps.validateRevision?.(current);
+          let feedback: Awaited<ReturnType<NonNullable<typeof deps.validateRevision>>> | undefined;
+          try {
+            feedback = await deps.validateRevision?.(current);
+          } catch (error) {
+            const text = errorText(error);
+            if (!isTransientRemoteError(text)) {
+              log("error", "revision feedback check failed; reporting the claim failed", { workId: work.workId, error: text.slice(0, 200) });
+              return failed;
+            }
+            return releaseAfterRemoteFailure(work.workId, "revision feedback check", error);
+          }
+          remoteReadSucceeded(work.workId, "revision feedback check");
           if (feedback && !feedback.ok) {
             log("info", "revision refused: review feedback changed", { workId: work.workId, reason: feedback.reason });
             return failed;
@@ -531,12 +631,14 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       const continuation = deps.continuation?.(work) ?? { ok: false as const, reason: "continuation check unavailable" };
       if (!continuation.ok) return blockWork(work.workId, continuation.reason);
     }
+    // What this session is for, kept for the telemetry record (rfcclub/anima#715).
+    const kind = job.type === "revise" ? "revise" : "start-work";
     // A refused reservation files the budget request with the evidence the agent collected, so the person (or the
     // automatic rule) decides on what was actually done, never on an estimate (#776).
     const evidence = deps.budgetEvidence?.(work);
     const startHead = deps.readStartHead?.(work) ?? null;
     const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id, head: startHead, ...(evidence ? { evidence } : {}) },
-      adapter, executor.handoffGraceMs ?? 0, job.type === "revise" ? "revise" : "start-work");
+      adapter, executor.handoffGraceMs ?? 0, kind);
     if (!reserved.ok) {
       log("info", "no session reserved", { workId: work.workId, reason: reserved.reason });
       // A spent agent budget leaves the work in its non-terminal state and files a request; the job is released so a
@@ -558,6 +660,19 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         log("error", "work stop record failed", { workId: work.workId, error: error instanceof Error ? error.message : String(error) });
         blockWork(work.workId, "stop record could not be written");
         return false;
+      }
+    };
+
+    // Telemetry never blocks the session: the recorder logs and swallows its own failures.
+    const writeTelemetry = (): void => {
+      if (!deps.recordSessionTelemetry) return;
+      const closed = store.getSession(reserved.session.sessionId) ?? reserved.session;
+      try {
+        deps.recordSessionTelemetry({
+          work, session: closed, adapter, kind, model: work.model,
+        });
+      } catch (error) {
+        log("error", "work session telemetry failed", { workId: work.workId, error: error instanceof Error ? error.message : String(error) });
       }
     };
 
@@ -622,6 +737,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       clearTimeout(deadline);
       await settle();
       store.closeSession(reserved.session.sessionId, { iterations: work.caps.maxIterationsPerSession, execMs: reserved.deadlineMs, stopCause: "executor-error" });
+      writeTelemetry();
       const recorded = writeStop({ stopCause: "executor-error", cessation: "unproven", cessationCheck: "executor-error" });
       // Cessation is unknown, so the work stays blocked here whatever else happened; but when the lease is gone
       // (the abort may be why the executor failed) the claim is no longer ours to report on.
@@ -640,6 +756,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       result = { ...result, stopCause: "deadline" };
     }
     store.closeSession(reserved.session.sessionId, { iterations: result.iterations, execMs: result.execMs, stopCause: result.stopCause });
+    writeTelemetry();
     const closedWork = store.getWork(work.workId);
     // A revise on an open pull request has no limit that ends the work (#712): sessionWallMs bounds one session and
     // consecutive rounds without a new head bound the work. Its session end is still terminal for the host publish,
@@ -696,6 +813,25 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       if (leaseLost || error instanceof LeaseLostError) return { kind: "lease-lost" };
       if (error instanceof StaleGenerationError) return failed;
       return null;
+    };
+    /**
+     * The evidence check, re-read in place when it throws. A thrown check is a remote failure, not a verdict on the work
+     * (which is an `{ ok: false }` answer), and the session that produced it has already run: retrying the read is the
+     * only correct reaction, never a new session (rfcclub/anima#426 review). A guard failure aborts immediately.
+     */
+    const collectEvidenceRetrying = async (options: { revise: boolean; expectHead?: string }): Promise<Evidence> => {
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          return await deps.collectEvidence(work.workId, { ...options, guard: settledGuard });
+        } catch (error) {
+          if (fenced(error)) throw error;
+          if (attempt >= MAX_EVIDENCE_ATTEMPTS) throw error;
+          log("info", "evidence check failed; reading it again in place", {
+            workId: work.workId, attempt, error: errorText(error).slice(0, 200),
+          });
+          await Bun.sleep(EVIDENCE_RETRY_BACKOFF_MS * attempt);
+        }
+      }
     };
     // When a session ends with the agent's budget spent and no pull request, the work is unfinished: its request is
     // filed now and it waits in its non-terminal state instead of being blocked (rfcclub/anima#776).
@@ -842,8 +978,8 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         await settle();
         if (leaseLost) return { kind: "lease-lost" };
         if (fallback.published) {
-          const evidence = await deps.collectEvidence(work.workId, {
-            revise: isRevise, guard: settledGuard, ...(fallback.pushedSha ? { expectHead: fallback.pushedSha } : {}),
+          const evidence = await collectEvidenceRetrying({
+            revise: isRevise, ...(fallback.pushedSha ? { expectHead: fallback.pushedSha } : {}),
           });
           // The answer may have come after the lease or generation went: neither a block nor a report is ours then.
           await settledGuard();
@@ -977,7 +1113,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
               sessionId: reserved.session.sessionId, number: work.prNumber, head: work.prHead,
             });
             // The evidence cause is kept after the dirty-tree reason: the operator must not lose why nothing verified.
-            const evidence = await deps.collectEvidence(work.workId, { revise: true, guard: settledGuard }).catch((error) => {
+            const evidence = await collectEvidenceRetrying({ revise: true }).catch((error) => {
               if (fenced(error)) throw error;
               return { ok: false as const, reason: errorText(error) };
             });
@@ -992,7 +1128,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         }
         try {
           await settledGuard();
-          const evidence = await deps.collectEvidence(work.workId, { revise: isRevise, guard: settledGuard });
+          const evidence = await collectEvidenceRetrying({ revise: isRevise });
           await settledGuard(); // the answer may have come after the lease or generation went
           if (!evidence.ok) {
             return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);

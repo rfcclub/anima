@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { RecallResult } from "../identity-runtime/host-session";
 import type { SensitiveGuard } from "./sensitive-terms";
 import { acquireRecallGuard } from "./recall-guard";
+import { ORIENTATION_BUDGET_CHARS } from "./orientation";
 
 export type DuplicateFilter = (candidates: string[], recent: string[], signal?: AbortSignal) => Promise<boolean[]>;
 export interface DedupOptions {
@@ -14,8 +15,10 @@ export interface DedupOptions {
   now?: () => number;
 }
 interface SeenState { version: 1; updatedAt: number; hashes: string[]; recent: Array<{ hash: string; text: string }> }
-interface Item { kind: "runtime" | "hindsight" | "local"; body: string; heading: string; original: string; hash: string; normalized: string }
-export interface RecallSources { runtime: RecallResult[]; hindsight: string[]; local: string[]; hindsightLabel?: string }
+/** One orientation head: its text plus the stable key that identifies it across turns. */
+export interface OrientationEntry { key: string; text: string }
+interface Item { kind: "runtime" | "hindsight" | "local" | "orientation"; body: string; heading: string; original: string; hash: string; normalized: string }
+export interface RecallSources { runtime: RecallResult[]; hindsight: string[]; local: string[]; orientation?: OrientationEntry[]; orientationBudgetChars?: number; hindsightLabel?: string }
 const TTL = 2 * 86400000;
 const HASH = /^[a-f0-9]{64}$/;
 const SESSION = /^[A-Za-z0-9_-]{1,128}$/;
@@ -39,6 +42,16 @@ function item(kind: Item["kind"], body: string, heading = "", original = body): 
   if (!normalized || /^\(no results\)$/i.test(normalized)) return undefined;
   return { kind, body: body.trim(), heading, original, normalized, hash: createHash("sha256").update(normalized).digest("hex") };
 }
+/**
+ * An orientation head keyed by its own stable, namespaced key rather than by the
+ * rendered text. The same head keeps one key while its budget share or freshness
+ * caveat changes, so it is not re-injected as if it were new.
+ */
+function orientationItem(entry: OrientationEntry): Item | undefined {
+  const base = item("orientation", entry.text);
+  if (!base) return undefined;
+  return { ...base, hash: createHash("sha256").update(entry.key).digest("hex") };
+}
 function candidates(sources: RecallSources): Item[] {
   const out: Array<Item | undefined> = [];
   for (const result of sources.runtime) {
@@ -53,10 +66,23 @@ function candidates(sources: RecallSources): Item[] {
   }
   for (const body of sources.hindsight) out.push(item("hindsight", body));
   for (const body of sources.local) out.push(item("local", body));
+  for (const entry of sources.orientation ?? []) out.push(orientationItem(entry));
   return out.filter((entry): entry is Item => !!entry);
 }
-function render(items: Item[], label?: string): { parts: string[]; emitted: Item[] } {
+function render(items: Item[], label?: string, orientationBudgetChars = ORIENTATION_BUDGET_CHARS): { parts: string[]; emitted: Item[] } {
   const parts: string[] = [], emitted: Item[] = [];
+  const orientation: Item[] = [];
+  let remaining = orientationBudgetChars;
+  for (const entry of items.filter(i => i.kind === "orientation")) {
+    const cost = entry.body.length + (orientation.length > 0 ? 2 : 0);
+    if (cost > remaining) continue;
+    orientation.push(entry);
+    remaining -= cost;
+  }
+  if (orientation.length) {
+    parts.push(`PROJECT ORIENTATION (first turn naming this project; check the source before relying on it):\n${orientation.map(i => i.body).join("\n\n")}`);
+    emitted.push(...orientation);
+  }
   let runtime = "";
   for (const entry of items.filter(i => i.kind === "runtime")) {
     const prefix = `${runtime ? "\n\n" : ""}## ${entry.heading}\n`;
@@ -120,7 +146,9 @@ export async function deduplicateRecall(sessionId: unknown, sources: RecallSourc
     state.recent = state.recent.filter(r => guard.ready && !guard.isSensitive(r.text));
     const known = new Set(state.hashes);
     const unseen = candidates(sources).filter(entry => { if (known.has(entry.hash)) return false; known.add(entry.hash); return true; });
-    const remote = unseen.filter(shortPublicItem);
+    // Orientation heads are unique per project and content-keyed; never let the
+    // semantic decision layer drop one as a paraphrase of an unrelated memory.
+    const remote = unseen.filter(entry => entry.kind !== "orientation" && shortPublicItem(entry));
     let duplicates: boolean[] = remote.map(() => false);
     const cap = Math.min(MAX_DECISION_ITEMS, options.maxDecisionCandidates ?? MAX_DECISION_ITEMS);
     const deadline = Math.min(2000, options.deadlineMs ?? 2000);
@@ -136,7 +164,7 @@ export async function deduplicateRecall(sessionId: unknown, sources: RecallSourc
       finally { clearTimeout(timer); }
     }
     const dropped = new Set(remote.filter((_, i) => duplicates[i]).map(i => i.hash));
-    const rendered = render(unseen.filter(i => !dropped.has(i.hash)), sources.hindsightLabel);
+    const rendered = render(unseen.filter(i => !dropped.has(i.hash)), sources.hindsightLabel, sources.orientationBudgetChars);
     for (const entry of rendered.emitted) {
       state.hashes.push(entry.hash);
       if (shortPublicItem(entry)) state.recent.push({ hash: entry.hash, text: entry.normalized });

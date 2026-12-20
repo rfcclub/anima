@@ -6,9 +6,7 @@
   "types": "dist/index.d.ts",
   "files": ["dist"],
   "scripts": {
-    "build": "tsc",
-    "test": "vitest run",
-    "test:watch": "vitest"
+    "prepack": "bun -e \"const { existsSync } = require('node:fs'); if (!existsSync('dist/index.js')) { console.error('dist/ is missing: run bun run --cwd packages/context-engine build and copy its dist/ into this staging folder before packing or publishing'); process.exit(1); }\""
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

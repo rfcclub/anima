@@ -6,57 +6,37 @@ ANIMA is a multi-agent runtime that hosts persistent AI agents, each with indepe
 
 ## Architecture Layers
 
-```
-┌─────────────────────────────────────────────────────┐
-│                   Channels                          │
-│   CLI (src/cli.ts)  │  HTTP (src/server.ts)         │
-│   Telegram          │  Web UI (src/ui/)             │
-└──────────────────────┬──────────────────────────────┘
-                       │
-┌──────────────────────▼──────────────────────────────┐
-│                  Agent Session                       │
-│   src/agents/session.ts                              │
-│   - Mode enforcement (plan/edit/auto)                │
-│   - Tool gating (canUseTool)                         │
-│   - Auto-guard wrappers (audit + notification)       │
-└──────────────────────┬──────────────────────────────┘
-                       │
-┌──────────────────────▼──────────────────────────────┐
-│                 Provider Router                      │
-│   src/providers/router.ts                            │
-│   - Mode-based routing (task mode → model)           │
-│   - Fallback chain on failure                        │
-│   - Cached provider instances                        │
-└──────────────────────┬──────────────────────────────┘
-                       │
-┌──────────────────────▼──────────────────────────────┐
-│                   Providers                          │
-│   Claude (SDK) │ Gemini │ OpenAI-compatible          │
-│   src/providers/anthropic.ts                         │
-│   src/providers/gemini.ts                            │
-│   src/providers/openai-compat.ts                     │
-└──────────────────────┬──────────────────────────────┘
-                       │
-┌──────────────────────▼──────────────────────────────┐
-│                    Memory                            │
-│   src/memory/jsonl-store.ts                          │
-│   - One JSONL file per agent per day                 │
-│   - Append-only with recovery on corruption          │
-│   - Compaction via src/session/compactor.ts          │
-└─────────────────────────────────────────────────────┘
-```
+The room runtime provides identity, memory and session continuity. An optional
+work control plane coordinates repository work over GitHub and Colony Mesh.
+A room conversation is not a work order, and dispatch is not execution or
+review evidence.
+
+- **Interfaces:** CLI, HTTP, UI and channel adapters route interactions to rooms.
+- **Runtime:** Room configuration, identity loading, session execution, tool
+  policy and provider routing determine what runs and under which constraints.
+- **Persistence and recall:** [Session storage](MEMORY.md) uses SQLite for turn
+  history and compaction. JSONL is used in some event and transcript paths, not
+  as the sole memory store. Recall adapters and backends are separate from
+  session persistence.
+- **Optional work control plane:** The Mesh pipeline discovers and dispatches
+  repository jobs. The work store persists lifecycle, session and outbox state;
+  the reconciler uses GitHub PR and review evidence to advance or hold work.
+  Colony Mesh carries jobs to workers; GitHub supplies repository evidence.
 
 ## Module Map
 
-| Directory | Purpose |
-|-----------|---------|
-| `src/agents/` | Agent lifecycle: loading, system prompt building, session execution |
-| `src/config/` | Room configuration types, YAML loading, validation |
-| `src/meeting/` | Meeting room (file-based agent-to-agent communication) and mail daemon |
-| `src/memory/` | JSONL event store — append-only, per-agent, per-day |
-| `src/providers/` | Provider interface, Claude/Gemini/OpenAI-compat implementations, registry, mode router |
-| `src/session/` | Session state, compaction, session manager |
-| `src/ui/` | Agent Town Web UI — React SPA with Bun HTML imports |
+This is a map of responsibilities, not a complete directory listing.
+
+| Area | Source areas under src/ | Responsibility |
+| --- | --- | --- |
+| Interfaces | cli.ts, server.ts, api, channels, ui, web-chat | Entry points and user-facing transports |
+| Room execution | config, agents, session, providers, tools, security | Configuration, execution, routing and tool policy |
+| Identity and continuity | identity, identity-runtime, substrate, continuity | Identity, durable home and session continuity |
+| Memory and reflection | memory, dream, narrative | Session memory, recall, reflection and narrative |
+| Coordination | agora, mesh-a2a, meeting, garden | Events, inter-agent communication and Garden integration |
+| Repository work | work, mesh-jobs, review-loop | Durable work state, dispatch and review automation |
+
+See the [documentation map](README.md) for current guides and design context.
 
 ## Data Flow
 

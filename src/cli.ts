@@ -40,6 +40,7 @@ import { MailChecker } from "./meeting/daemon";
 import { CartridgeRegistry } from "./cartridge/registry";
 import { buildHeadlessPromptParts, headlessCacheKey } from "./cartridge/headless-profile";
 import { readReviewTree, reviewTurnPolicy } from "./mesh-jobs/review-policy";
+import { applyGithubProfileEnv, GITHUB_PROFILE_ENV } from "./tools/github-actions";
 import { reviewRound, reviewThread, type ReviewRound } from "./mesh-jobs/review-thread";
 import { runCartridgeCli } from "./cartridge/cli";
 import { runSkillsCli } from "./skills/cli";
@@ -139,6 +140,19 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
       }
       const { WorkStore } = await import("./work/store");
       const { gitInRecoveryTree } = await import("./work/production");
+      if (rest[0] === "telemetry") {
+        // The lane report (rfcclub/anima#715): per adapter, per author and per model over a window.
+        const { readLaneReport, formatLaneReport } = await import("./work/telemetry");
+        const { resolveWorkDbPath } = await import("./work/store");
+        const flags = parseArgs(rest.slice(1));
+        const range = {
+          ...(typeof flags.flags.since === "string" ? { since: flags.flags.since } : {}),
+          ...(typeof flags.flags.until === "string" ? { until: flags.flags.until } : {}),
+        };
+        const report = readLaneReport(resolveWorkDbPath(), range);
+        process.stdout.write(flags.flags.json === true ? `${JSON.stringify(report, null, 2)}\n` : formatLaneReport(report));
+        return;
+      }
       if (rest[0] === "retry-revise") {
         const { parseRetryRevisionArgs, runRetryRevisionCommand } = await import("./work/retry-revise");
         // Parse before opening the store or spawning `gh`: a malformed invocation must not touch either.
@@ -175,6 +189,37 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
           for (const waiting of report.waitingWorks) {
             process.stdout.write(`waiting ${waiting.workId} (${waiting.agent}): ${waiting.reason}\n`);
           }
+        } finally {
+          store.close();
+        }
+        return;
+      }
+      if (rest[0] === "status") {
+        // One read for the orchestrator (rfcclub/anima#801): the slots, every blocked work with its raise status and
+        // the candidates the owner can approve from. It never starts or approves anything.
+        const { defaultPipelineConfigPath, loadPipelineConfig } = await import("./mesh-jobs/pipeline");
+        const { defaultMeshJobsConfigPath, loadMeshJobsConfig } = await import("./mesh-jobs/config");
+        const { spawnGh } = await import("./mesh-jobs/github");
+        const { formatLaneStatus, laneStatus } = await import("./mesh-jobs/lane-status");
+        const { gitInTree } = await import("./work/production");
+        const pipeline = loadPipelineConfig(defaultPipelineConfigPath());
+        const work = loadMeshJobsConfig(defaultMeshJobsConfigPath())?.work;
+        if (!pipeline || !work) throw new Error("work status refused: the pipeline and work loop must be configured");
+        const store = WorkStore.open();
+        try {
+          // The author pool and the tree reader are the same ones the dispatcher uses, so a candidate marked `lane` is
+          // one the dispatcher takes on its own, never a retry it would refuse (rfcclub/anima#801 review).
+          const status = await laneStatus({
+            store, work, readTree: gitInTree, maxStartRedispatch: pipeline.maxStartRedispatch,
+            repos: pipeline.repos, gh: spawnGh(),
+            issueLabel: pipeline.issueLabel, intentLabel: pipeline.intentLabel, parkedLabel: pipeline.parkedLabel,
+            // The dispatcher's own bounds, so this one caller does not read against the defaults (rfcclub/anima#801
+            // review): the same stall window it counts slots with, and the same start gates it applies.
+            ...(pipeline.laneLabel === undefined ? {} : { laneLabel: pipeline.laneLabel }),
+            reviseStallMs: work.reviseStallMs, notBefore: pipeline.notBefore,
+            ...(pipeline.dispatchMode === undefined ? {} : { dispatchMode: pipeline.dispatchMode }),
+          });
+          process.stdout.write(`${formatLaneStatus(status)}\n`);
         } finally {
           store.close();
         }
@@ -253,7 +298,14 @@ async function talk(args: ParsedArgs): Promise<void> {
       const roomDir = join(process.env.ANIMA_ROOMS_DIR ?? join(process.env.HOME ?? "~", ".anima", "rooms"), agentName);
       return headlessAgent({ name: config.identity.name, label: config.identity.label }, { ...config, policy }, roomDir);
     })()
-    : await loader.load(agentName);
+    : await (async () => {
+      // A job that names its session profile in the environment (#280) gets that profile's GitHub action allowlist,
+      // so an intent-review turn can approve or comment and nothing else. The child is where the tool runs.
+      const loaded = await loader.load(agentName);
+      const policy = applyGithubProfileEnv(loaded.config.policy, process.env[GITHUB_PROFILE_ENV]);
+      if (policy === loaded.config.policy) return loaded;
+      return { ...loaded, config: { ...loaded.config, policy } };
+    })();
   // A review turn's tools resolve repository-relative paths inside the checkout of the reviewed head (#725), so
   // `read src/x.ts` there reads the code under review instead of the agent's room. Ordinary talk keeps the room.
   const turnCwd = reviewTree ?? agent.roomDir;
@@ -1181,6 +1233,7 @@ function usage(): never {
     '  anima mode [chatting|programming|image|private|philosophy|creative]',
     '  anima status',
     '  anima budget approve <agent> <usd>',
+    '  anima work telemetry [--since <ISO>] [--until <ISO>] [--json]',
     '  anima work recover <workId> --base <full SHA> [--caps key=value ...] [--quarantine <path> ...]',
     '  anima work budget list [--agent <agent>]',
     '  Budget decisions use /work-budget in the authenticated Mesh work-loop inbox.',

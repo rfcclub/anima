@@ -7,6 +7,7 @@ import { WorkOrderQueue } from "../../src/work/order-queue";
 import {
   cleanupFinishedOrderWorktrees,
   prepareOrderWorkspace,
+  saveOrderCommit,
   sharedObjectStorePath,
   sharedPackageStorePath,
   startWorkOrderBackops,
@@ -200,6 +201,55 @@ describe("order-workspace & Backops cleanup (#917)", () => {
     expect(forcedClean.errors).toEqual([]);
     expect(forcedClean.removed).toEqual([revOrd.orderId]);
     expect(existsSync(ws.root)).toBe(false);
+  });
+
+  hostTest("saveOrderCommit moves a branch that an older worktree has checked out (#1114)", () => {
+    const o = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 90, assignee: "finn" }).order;
+    const ws = prepareOrderWorkspace({ workRootBase, orderId: o.orderId, repo: "org/anima", source: originDir, branch: "work/x" });
+    gitIn(ws.tree, ["config", "user.name", "T"]);
+    gitIn(ws.tree, ["config", "user.email", "t@example.invalid"]);
+    writeFileSync(join(ws.tree, "NEW.txt"), "n\n", "utf-8");
+    gitIn(ws.tree, ["add", "NEW.txt"]);
+    gitIn(ws.tree, ["commit", "-m", "progress"]);
+    const sha = gitIn(ws.tree, ["rev-parse", "HEAD"]);
+    const store = ws.sharedObjectStore;
+    gitIn(store, ["branch", "work/x", "master"]);
+    gitIn(store, ["worktree", "add", join(dir, "legacy"), "work/x"]);
+    const saved = saveOrderCommit({ sharedObjectStore: store, root: ws.root, home: ws.home, ref: "refs/heads/work/x" });
+    expect(saved.err).toBe("");
+    expect(saved.ok).toBe(true);
+    expect(gitIn(store, ["rev-parse", "refs/heads/work/x"])).toBe(sha);
+  });
+
+  hostTest("cleanup detaches a finished tree it cannot delete (#1114)", () => {
+    const o = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 91, assignee: "finn" }).order;
+    const ws = prepareOrderWorkspace({ workRootBase, orderId: o.orderId, repo: "org/anima", source: originDir, branch: "work/y" });
+    queue.claim(o.orderId, "finn");
+    queue.complete(o.orderId, "finn", { prNumber: 5, prHead: "a".repeat(40) });
+    writeFileSync(join(ws.tree, "README.md"), "edited\n", "utf-8");
+    const res = cleanupFinishedOrderWorktrees({ queue, workRootBase });
+    expect(res.errors.length).toBe(1);
+    expect(existsSync(ws.tree)).toBe(true);
+    expect(Bun.spawnSync(["git", "symbolic-ref", "-q", "HEAD"], { cwd: ws.tree }).exitCode).not.toBe(0);
+    expect(readFileSync(join(ws.tree, "README.md"), "utf-8")).toBe("edited\n");
+  });
+
+  hostTest("cleanup detaches an older-layout tree registered in the shared store (#1114)", () => {
+    const o = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 92, assignee: "finn" }).order;
+    // A current order creates the shared store; the older order's tree is a worktree of that store.
+    prepareOrderWorkspace({ workRootBase, orderId: o.orderId, repo: "org/anima", source: originDir, branch: "work/seed" });
+    const store = sharedObjectStorePath(workRootBase, "org/anima");
+    const legacy = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 93, assignee: "finn" }).order;
+    const legacyTree = join(workRootBase, "orders", legacy.orderId, "tree");
+    gitIn(store, ["branch", "work/z", "master"]);
+    gitIn(store, ["worktree", "add", legacyTree, "work/z"]);
+    queue.claim(legacy.orderId, "finn");
+    queue.complete(legacy.orderId, "finn", { prNumber: 6, prHead: "b".repeat(40) });
+    writeFileSync(join(legacyTree, "README.md"), "edited\n", "utf-8");
+    cleanupFinishedOrderWorktrees({ queue, workRootBase });
+    expect(existsSync(legacyTree)).toBe(true);
+    expect(gitIn(store, ["worktree", "list", "--porcelain"])).not.toContain("branch refs/heads/work/z");
+    expect(readFileSync(join(legacyTree, "README.md"), "utf-8")).toBe("edited\n");
   });
 
   hostTest("archives unpushed commits to archive/order-<id> before removal and skips archive when already on remote", async () => {
