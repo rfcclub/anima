@@ -492,7 +492,7 @@ describe("lane boundaries", () => {
 });
 
 describe("the provided lease", () => {
-  test("a lost lease ends the session without a handoff, leaving the work to its new owner", async () => {
+  test("a lost lease ends the session and records a handoff event while the generation still owns the work", async () => {
     providedWork();
     const jobs = new FakeJobs();
     jobs.heartbeatError = new LeaseLostError(409, "lease lost");
