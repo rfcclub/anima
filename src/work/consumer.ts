@@ -425,9 +425,8 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
             repo: job.target.repo, issue: job.target.number, approvedDigest: ref.digest, config: { ...config, author: worker }, workId: ref.workId,
             blockedReason: `unknown profile label: profile:${requested}`,
           });
-          if (created.created) store.setState(created.work.workId, "blocked", `unknown profile label: profile:${requested}`);
           log("info", "work blocked: unknown profile label", { workId: ref.workId, profile: requested });
-          return failed;
+          return block(created.work.workId, `unknown profile label: profile:${requested}`);
         }
         if (created.refused) {
           log("info", "work refused", { reason: created.refused, workId: created.work.workId });
