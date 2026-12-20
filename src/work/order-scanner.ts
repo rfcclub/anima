@@ -515,13 +515,13 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         }
         for (const o of prOrders) {
           if (droppedIds.has(o.orderId)) continue;
-          if (o.assignee === null || o.assignee.trim() === "" || !eligibleByAgent.has(o.assignee.toLowerCase())) {
+          if (typeof o.assignee !== "string" || o.assignee.trim() === "" || !eligibleByAgent.has(o.assignee.toLowerCase())) {
             dropOrder(o, "dropped: assignee is not an eligible reviewer on this pull request");
           }
         }
         for (const o of prOrders) {
           if (droppedIds.has(o.orderId)) continue;
-          if (o.assignee !== null && reviewedAgents.has(o.assignee.toLowerCase())) {
+          if (typeof o.assignee === "string" && reviewedAgents.has(o.assignee.toLowerCase())) {
             dropOrder(o, "dropped: reviewer already reviewed current head");
           }
         }
@@ -550,7 +550,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         let excess = coveredCount() - targetTotal;
         if (excess > 0) {
           const droppable = remaining
-            .filter((o) => o.state === "open" && o.assignee !== null && eligibleByAgent.has(o.assignee.toLowerCase()) && !reviewedAgents.has(o.assignee.toLowerCase()))
+            .filter((o) => o.state === "open" && typeof o.assignee === "string" && eligibleByAgent.has(o.assignee.toLowerCase()) && !reviewedAgents.has(o.assignee.toLowerCase()))
             // Withdraw the newest open slots first (never a claimed one), after any open retry orders.
             .sort((a, b) => b.reviewRound - a.reviewRound || (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
           for (const extra of droppable) {

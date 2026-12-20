@@ -332,6 +332,23 @@ describe("review retry settlement", () => {
     expect(res.status).toBe("dropped");
     expect(queue.list({ kind: "review", state: ["open", "claimed"] }).filter((o) => o.prNumber === 81)).toHaveLength(0);
   });
+
+  hostTest("does not enqueue a retry round for a reviewer already exhausted on the head", async () => {
+    const head = "a".repeat(40);
+    const spent = queue.enqueue({ kind: "review", repo: "org/anima", prNumber: 82, prHead: head, reviewRound: 4, assignee: "finn" }).order;
+    queue.drop(spent.orderId, "dropped: retry after HTTP 502");
+    queue.enqueue({ kind: "review", repo: "org/anima", prNumber: 82, prHead: head, reviewRound: 1, assignee: "finn" });
+    const res = await runNextWorkOrder({
+      agent: "finn",
+      lane: "review",
+      queue,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      runSession: async () => ({ status: "retry", reason: "HTTP 502", retryAfterMs: 1_000 }),
+    });
+    expect(res.status).toBe("dropped");
+    expect(queue.list({ kind: "review", state: ["open", "claimed"] }).filter((o) => o.prNumber === 82)).toHaveLength(0);
+  });
 });
 
 describe("a claim another process took over", () => {

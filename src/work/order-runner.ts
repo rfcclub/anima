@@ -402,8 +402,17 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
         `dropped: retry after ${reason}`,
         credits !== undefined ? { credits } : undefined,
       );
+      const retryCapSpent = order.kind === "review"
+        && order.assignee !== null
+        && order.prHead !== null
+        && order.prNumber !== null
+        && deps.queue.reviewRetriesExhaustedByAgent({
+          repo: order.repo,
+          prNumber: order.prNumber,
+          prHead: order.prHead,
+        }).has(order.assignee.toLowerCase());
       let deferred: WorkOrder | null = null;
-      if (dropped.ok && order.kind === "review" && order.prHead && order.prNumber !== null && order.reviewRound < REVIEW_RETRY_MAX_ROUND) {
+      if (dropped.ok && !retryCapSpent && order.kind === "review" && order.prHead && order.prNumber !== null && order.reviewRound < REVIEW_RETRY_MAX_ROUND) {
         const notBefore = new Date(Date.now() + Math.max(1_000, outcome.retryAfterMs)).toISOString();
         const enq = deps.queue.enqueue({
           kind: "review",
