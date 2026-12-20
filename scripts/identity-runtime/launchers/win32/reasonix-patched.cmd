@@ -12,9 +12,8 @@ type "%AGENT_IDENTITY_FILE%" >nul 2>&1
 if errorlevel 1 goto :unreadable
 for %%I in ("%AGENT_IDENTITY_FILE%") do if %%~zI==0 goto :empty
 set "REASONIX_APPENDIX_FILE=%AGENT_IDENTITY_FILE%"
-rem An empty REASONIXIA_BIN can be defined, so treat it like an unset one and fall back to reasonix.
+rem An empty variable cannot exist on Windows, so an empty REASONIXIA_BIN is the same as an unset one and falls back to reasonix.
 if not defined REASONIXIA_BIN set "REASONIXIA_BIN=reasonix"
-if "%REASONIXIA_BIN%"=="" set "REASONIXIA_BIN=reasonix"
 "%REASONIXIA_BIN%" %*
 exit /b %ERRORLEVEL%
 
@@ -23,7 +22,6 @@ rem so a quote or & in it cannot run anything while it is checked. The main body
 :check
 setlocal enabledelayedexpansion
 if not defined AGENT_NAME goto :checknoname
-if "!AGENT_NAME!"=="" goto :checknoname
 rem The name must be a safe roster name. set | findstr reads it through a pipe, so nothing in the value is parsed as a command.
 set AGENT_NAME | findstr /r /c:"^AGENT_NAME=[A-Za-z0-9][A-Za-z0-9_-]*$" >nul
 if errorlevel 1 goto :checkbadname
@@ -33,16 +31,17 @@ rem Reject cmd metacharacters and percent signs first: the suffix pattern alone 
 rem No double quote appears inside a findstr pattern here, because cmd has no backslash escape and a quote would end the argument.
 set AGENT_IDENTITY_FILE | findstr /r /c:"^AGENT_IDENTITY_FILE=.*[&|<>%%]" >nul
 if not errorlevel 1 goto :checkbadidentity
-set "ID_NOQUOTE=!AGENT_IDENTITY_FILE:"=!"
-if not "!ID_NOQUOTE!"=="!AGENT_IDENTITY_FILE!" goto :checkbadidentity
+rem A double quote cannot be written in a findstr pattern or compared inside quotes, so allow only printable ASCII except the quote (space ! and # to ~).
+set AGENT_IDENTITY_FILE | findstr /r /c:"^AGENT_IDENTITY_FILE=[ !#-~]*$" >nul
+if errorlevel 1 goto :checkbadidentity
 set AGENT_IDENTITY_FILE | findstr /i /r /c:"^AGENT_IDENTITY_FILE=.*\\\.agent-runtime\\%AGENT_NAME%\\CORE_IDENTITY\.md$" >nul
 if errorlevel 1 goto :checkbadidentity
 rem The binary is invoked quoted, so only a quote or a percent sign can break out of it.
 if not defined REASONIXIA_BIN goto :checkok
 set REASONIXIA_BIN | findstr /r /c:"^REASONIXIA_BIN=.*[%%]" >nul
 if not errorlevel 1 goto :checkbadbin
-set "BIN_NOQUOTE=!REASONIXIA_BIN:"=!"
-if not "!BIN_NOQUOTE!"=="!REASONIXIA_BIN!" goto :checkbadbin
+set REASONIXIA_BIN | findstr /r /c:"^REASONIXIA_BIN=[ !#-~]*$" >nul
+if errorlevel 1 goto :checkbadbin
 :checkok
 endlocal
 exit /b 0

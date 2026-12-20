@@ -116,14 +116,13 @@ describe("reasonix-patched.cmd (static, any platform)", () => {
     expect(text).toMatch(/findstr \/r \/c:"\^REASONIXIA_BIN=\.\*\[%%\]"/);
     // cmd metacharacters are rejected before the suffix check, which alone accepts any prefix.
     expect(text).toMatch(/findstr \/r \/c:"\^AGENT_IDENTITY_FILE=\.\*\[&\|<>%%\]"/);
-    // A quote is checked by delayed expansion, never by a backslash-escaped quote in a findstr pattern (cmd has no such escape).
-    expect(text).toContain('if not "!ID_NOQUOTE!"=="!AGENT_IDENTITY_FILE!" goto :checkbadidentity');
-    expect(text).toContain('if not "!BIN_NOQUOTE!"=="!REASONIXIA_BIN!" goto :checkbadbin');
+    // A quote is rejected by a whitelist class that omits it (space, ! and # to ~), never by a quoted comparison or a backslash-escaped quote.
+    expect(text).toContain('/c:"^AGENT_IDENTITY_FILE=[ !#-~]*$"');
+    expect(text).toContain('/c:"^REASONIXIA_BIN=[ !#-~]*$"');
     expect(text).not.toMatch(/findstr[^\r\n]*\\"/);
-    expect(text).not.toMatch(/if "%AGENT_IDENTITY_FILE%"==""/);
-    // After validation REASONIXIA_BIN has no quote or percent sign, so this comparison is safe and covers an empty value.
-    expect(text).toContain('if "%REASONIXIA_BIN%"=="" set "REASONIXIA_BIN=reasonix"');
-    expect(text).toContain('if "!AGENT_NAME!"=="" goto :checknoname');
+    expect(text).not.toContain("NOQUOTE");
+    // No expanded value sits inside quotes in an if comparison.
+    expect(text).not.toMatch(/if (not )?"[!%](AGENT_NAME|AGENT_IDENTITY_FILE|REASONIXIA_BIN)[!%]"==/);
     expect(text.indexOf("AGENT_IDENTITY_FILE=.*[")).toBeLessThan(text.indexOf("findstr /i /r"));
     // The identity check runs before the file is read.
     expect(text.indexOf("call :check")).toBeLessThan(text.indexOf('type "%AGENT_IDENTITY_FILE%"'));
