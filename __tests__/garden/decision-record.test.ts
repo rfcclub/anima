@@ -393,6 +393,13 @@ describe("report read boundary", () => {
     expect(report.totals).toMatchObject({ decisions: 2, withOutcome: 0, pending: 2, invalid: 1 });
   });
 
+  test("bytesPerDecision ignores rows the read boundary rejects", () => {
+    const good = [decisionEvent(), outcomeEvent()];
+    const base = buildDecisionReport(good).totals.bytesPerDecision;
+    const bad = outcomeEvent({ id: "d-bad", payload: { decisionId: "d-1", actionRef: "task-1", expected: "done", actual: "done" } });
+    expect(buildDecisionReport([...good, bad]).totals.bytesPerDecision).toBe(base);
+  });
+
   test("reports an incomplete outcome link as an issue instead of losing the window", () => {
     const events = [
       decisionEvent(),
@@ -612,13 +619,6 @@ describe("tick dispatch concurrency and audit loss", () => {
     expect(events).toHaveLength(1);
     expect(JSON.stringify(events[0].payload).length).toBeGreaterThan(0);
     expect(buildDecisionReport(events).totals.invalid).toBe(1);
-  });
-
-  test("bytesPerDecision ignores rows the read boundary rejects", () => {
-    const good = [decisionEvent(), outcomeEvent()];
-    const base = buildDecisionReport(good).totals.bytesPerDecision;
-    const bad = outcomeEvent({ id: "d-bad", payload: { decisionId: "d-1", actionRef: "task-1", expected: "done", actual: "done" } });
-    expect(buildDecisionReport([...good, bad]).totals.bytesPerDecision).toBe(base);
   });
 
   test("keeps the pilot window readable when a malformed audit line is already in the log", async () => {
