@@ -301,14 +301,17 @@ export function buildDecisionReport(events: GardenEvent[]): DecisionReport {
 
   const withOutcome = rows.filter((row) => row.actual !== null).length;
   const matched = rows.filter((row) => row.matchesExpectation === true).length;
-  const accounted = events.filter(
-    (event) => event.type === "DECISION_RECORDED" || event.type === "DECISION_OUTCOME",
-  );
-  const bytes = accounted.reduce(
-    (sum, event) => sum + new TextEncoder().encode(JSON.stringify(event) + "\n").length,
-    0,
-  );
-  const denominator = rows.length > 0 ? rows.length : accounted.length > 0 ? 1 : 0;
+  // Cost per accepted decision: its record row plus the outcome row used for it.
+  // Rejected rows are not counted.
+  const encoder = new TextEncoder();
+  const lineBytes = (event: GardenEvent) => encoder.encode(JSON.stringify(event) + "\n").length;
+  let bytes = 0;
+  for (const event of records) {
+    bytes += lineBytes(event);
+    const used = outcomes.get(event.payload.decisionId)?.[0];
+    if (used) bytes += lineBytes(used);
+  }
+  const denominator = rows.length;
 
   return {
     rows,

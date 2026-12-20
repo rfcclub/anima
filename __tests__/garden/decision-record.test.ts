@@ -603,6 +603,24 @@ describe("tick dispatch concurrency and audit loss", () => {
     appendFileSync(path, "");
   });
 
+  test("an audit row with no payload is read with an empty payload and reported invalid", async () => {
+    const path = join(tempDir, "nopayload-events.jsonl");
+    const { appendFileSync } = await import("node:fs");
+    const { payload: _drop, ...bare } = { ...DECISION_BASE, id: "d-nop", type: "DECISION_OUTCOME", payload: {} };
+    appendFileSync(path, JSON.stringify(bare) + "\n");
+    const events = await new JsonlGardenEventStore(path).readAll({});
+    expect(events).toHaveLength(1);
+    expect(JSON.stringify(events[0].payload).length).toBeGreaterThan(0);
+    expect(buildDecisionReport(events).totals.invalid).toBe(1);
+  });
+
+  test("bytesPerDecision ignores rows the read boundary rejects", () => {
+    const good = [decisionEvent(), outcomeEvent()];
+    const base = buildDecisionReport(good).totals.bytesPerDecision;
+    const bad = outcomeEvent({ id: "d-bad", payload: { decisionId: "d-1", actionRef: "task-1", expected: "done", actual: "done" } });
+    expect(buildDecisionReport([...good, bad]).totals.bytesPerDecision).toBe(base);
+  });
+
   test("keeps the pilot window readable when a malformed audit line is already in the log", async () => {
     const path = join(tempDir, "legacy-events.jsonl");
     const legacyStore = new JsonlGardenEventStore(path);

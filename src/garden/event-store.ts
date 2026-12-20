@@ -68,7 +68,11 @@ function parseEvent(line: string): GardenEvent {
     parsed = JSON.parse(line) as GardenEvent;
     return createGardenEvent(parsed);
   } catch (error) {
-    if (parsed && isDecisionAuditType(parsed.type)) return parsed;
+    if (parsed && isDecisionAuditType(parsed.type)) {
+      // Readers such as the reflection engine stringify `payload`; keep it defined.
+      const payload = (parsed as { payload?: unknown }).payload;
+      return payload && typeof payload === "object" ? parsed : ({ ...parsed, payload: {} } as GardenEvent);
+    }
     throw error;
   }
 }
