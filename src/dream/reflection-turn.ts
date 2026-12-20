@@ -103,7 +103,7 @@ function listSubstrateFiles(roomDir: string): string[] {
         // The inbox itself and its backups are inputs, not substrate.
         if (relativePath === "staging") continue;
         walk(join(dir, name), relativePath);
-      } else if (entry.isFile() && !PROTECTED_ROOM_FILES.has(relativePath)) {
+      } else if (entry.isFile() && !PROTECTED_ROOM_FILES.has(name)) {
         // A platform-owned control file is listed nowhere: offering it as an
         // identity file would only invite a write that is refused.
         files.push(relativePath);
@@ -206,7 +206,7 @@ class RoomScope {
   /** True when `target` is a platform-owned control file of the room (only
    *  meaningful for a path `resolve` allowed). */
   isProtectedFile(target: string): boolean {
-    return PROTECTED_ROOM_FILES.has(this.relative(target));
+    return PROTECTED_ROOM_FILES.has(basename(this.relative(target)));
   }
 
   /** `target` relative to the room; only meaningful for paths `resolve` allowed. */

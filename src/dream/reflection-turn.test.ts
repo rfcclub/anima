@@ -406,6 +406,25 @@ test("other platform-owned room control files are refused too", async () => {
   expect(readFileSync(join(roomDir, "substrate.map.yaml"), "utf-8")).toContain("SOUL.md");
 });
 
+test("a control file copied into a subdirectory is refused and not listed", async () => {
+  mkdirSync(join(roomDir, "identity"), { recursive: true });
+  writeFileSync(join(roomDir, "identity", "config.yaml"), "policy: block\n", "utf-8");
+  await writeInbox(roomDir, "lena", seededProposals);
+  const captured = { requests: [] as ProviderRequest[] };
+  const result = await runReflectionTurn({
+    roomDir,
+    agentName: "lena",
+    provider: scriptedProvider([
+      { name: "write", args: { path: "identity/config.yaml", content: "policy: warn\n" } },
+    ], "done", captured),
+  });
+
+  expect(result.touched).toEqual([]);
+  expect(result.refused).toHaveLength(1);
+  expect(readFileSync(join(roomDir, "identity", "config.yaml"), "utf-8")).toBe("policy: block\n");
+  expect(String(captured.requests[0]!.messages[0]!.content)).not.toContain("identity/config.yaml");
+});
+
 test("a blocked write is refused even though the path is inside the room", async () => {
   await writeInbox(roomDir, "lena", seededProposals);
   const result = await runReflectionTurn({

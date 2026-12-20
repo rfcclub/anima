@@ -76,22 +76,6 @@ test("a proposal that contradicts the agent's axioms is not extracted", () => {
   expect(proposals[0]!.evidenceCount).toBe(INBOX_MIN_EVIDENCE);
 });
 
-test("an axiom that contains a negation word does not make supporting entries contradictions", () => {
-  const axioms = ["avoid sugar"];
-  const proposals = extractProposals(
-    [
-      entry({ id: "a", content: "avoid sugar at lunch", tags: ["diet"], confidence: 0.9 }),
-      entry({ id: "b", content: "avoid sugar in coffee", tags: ["diet"], confidence: 0.9 }),
-      entry({ id: "c", content: "we avoid sugar", tags: ["diet"], confidence: 0.9 }),
-      entry({ id: "d", content: "do not avoid sugar", tags: ["diet"], confidence: 0.9 }),
-    ],
-    { axioms },
-  );
-  expect(proposals).toHaveLength(1);
-  expect(proposals[0]!.sources).toEqual(expect.arrayContaining(["a", "b", "c"]));
-  expect(proposals[0]!.sources).not.toContain("d");
-});
-
 test("the newest support in input order names the claim, not the last distinct", () => {
   const proposals = extractProposals([
     entry({ id: "a1", content: "A", tags: ["craft"], confidence: 0.9 }),

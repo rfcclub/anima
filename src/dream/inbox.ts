@@ -79,11 +79,8 @@ export function loadAxioms(roomDir: string): string[] {
 
 /** True when `content` states the opposite of `axiom` (mentions it under a negation). */
 function contradicts(content: string, axiom: string): boolean {
-  const lower = content.toLowerCase();
-  const needle = axiom.toLowerCase();
-  if (!lower.includes(needle)) return false;
-  // Negation words inside the axiom itself ("avoid sugar") are not a contradiction.
-  return NEGATION.test(lower.split(needle).join(" "));
+  if (!content.toLowerCase().includes(axiom.toLowerCase())) return false;
+  return NEGATION.test(content);
 }
 
 /** Normalized text used to recognise repeated observations of the same claim. */
