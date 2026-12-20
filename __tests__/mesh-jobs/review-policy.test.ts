@@ -87,6 +87,11 @@ describe("reviewTurnPolicy (#725)", () => {
     expect(plain.readOnlyRoots ?? []).toEqual([]);
     expect(plain.allowedTools).toEqual(["anima_github", "read"]);
   });
+
+  test("the review turn carries the review-only GitHub allowlist (#280)", () => {
+    const plain = reviewTurnPolicy({ allowedRoots: [room], allowedTools: ["anima_github", "read"] }, undefined);
+    expect(plain.allowedGithubActions).toEqual(["review", "review_threads"]);
+  });
 });
 
 describe("a checkout nested inside an allowed root (rfcclub/anima#729 review)", () => {

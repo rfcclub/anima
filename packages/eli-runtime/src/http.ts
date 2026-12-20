@@ -1,7 +1,15 @@
 import { EliRuntime, type EliRecallInput, type EliRememberInput, type JoinEliInput } from "./runtime";
+import { assertConfidentialServiceTransport } from "../../identity-runtime/src/listener-transport.ts";
 import { privateTransportSecurity, type SecurityProvider } from "./security";
 
 export function startEliRuntimeHttp(runtime: EliRuntime, host: string, port: number, security: SecurityProvider = privateTransportSecurity): ReturnType<typeof Bun.serve> {
+  // This wrapper re-exports the shared bearer policy, so it owes the same transport guard: a
+  // bearer credential is the identity, and a plaintext routable bind would let it be replayed.
+  // The wrapper serves plaintext only, so a bearer policy may bind loopback and nothing else.
+  assertConfidentialServiceTransport({
+    hostname: host,
+    bearerServiceAdmission: security.requiresConfidentialTransport === true,
+  });
   return Bun.serve({
     hostname: host,
     port,

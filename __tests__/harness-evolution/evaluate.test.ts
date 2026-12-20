@@ -480,6 +480,12 @@ describe("negative tests", () => {
       expect(bundle.accepted).toBe(false);
       expect(bundle.reasons).toContain("hook_failure");
     }
+    // Missing hooks (undefined/null) must refuse as hook_failure rather than defaulting to {}.
+    for (const missing of [undefined, null]) {
+      const bundle = evaluate({ hooks: missing as unknown as HarnessHooks });
+      expect(bundle.accepted).toBe(false);
+      expect(bundle.reasons).toContain("hook_failure");
+    }
   });
 
   test("a hook set that cannot even be read is a hook_failure, never an evaluator crash", () => {

@@ -1435,6 +1435,30 @@
       ]
     },
     {
+      "id": "reflection-room-backup-namespace",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of the canonical room path, first 12 hex characters (48 bits)",
+      "purpose": "Names the backup directory for one reflection room so rooms with the same base name do not share backups",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the room's backup files",
+      "trustBoundary": "none: a local directory name inside the agent's own data, never compared for authorization",
+      "retention": "the directory name on disk",
+      "externalConstraints": "none: no other service depends on its shape",
+      "rotation": "not a secret; the value changes only if the room path changes",
+      "owner": "src/dream",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "truncatedDigest": "correlation",
+      "file": "src/dream/reflection-turn.ts",
+      "symbols": [
+        "RoomScope.constructor"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
       "id": "mesh-work-id-random",
       "category": "random-correlation",
       "algorithm": "CSPRNG random bytes (40 bits) rendered as hex into the work id",
@@ -2593,6 +2617,360 @@
       ]
     },
     {
+      "id": "pq-envelope-payload-sha256",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Bind the artifact payload into the envelope, so a re-hashed payload no longer matches what the halves signed",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the envelope that carries it",
+      "trustBoundary": "none: the experiment holds no keys and no caller trusts its output. A verified envelope reports authority 'unproven'; nothing in the ANIMA runtime imports this module",
+      "retention": "memory only; the experiment stores nothing",
+      "externalConstraints": "node:crypto only (OpenSSL on Node, BoringSSL on Bun). Nothing here is a production format and no dependency is added",
+      "rotation": "not applicable: the digest is recomputed from the payload on every build",
+      "owner": "src/experiments/pq (isolated experiment, not production, #771)",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the experiment is not adopted; a production envelope would need a reviewed digest and format decision"
+      ],
+      "file": "src/experiments/pq/envelope.ts",
+      "symbols": [
+        "sha256"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "pq-schemes-module-keybindings",
+      "category": "asymmetric-signature",
+      "algorithm": "Ed25519 through the platform provider (node:crypto); ML-DSA-44/65/87 (FIPS 204) through the platform provider (node:crypto)",
+      "purpose": "Bind the provider's key and verdict functions for both scheme adapters",
+      "keySource": "synthetic key material generated in-process by this experiment; no credential, environment variable or file is read",
+      "lifetime": "one measurement run; the experiment stores nothing",
+      "trustBoundary": "none: the experiment holds no keys and no caller trusts its output. A verified envelope reports authority 'unproven'; nothing in the ANIMA runtime imports this module",
+      "retention": "memory only; the harness prints sizes and timings, never key material",
+      "externalConstraints": "node:crypto only (OpenSSL on Node, BoringSSL on Bun). Nothing here is a production format and no dependency is added",
+      "rotation": "not applicable: the keys are synthetic and thrown away with the process",
+      "owner": "src/experiments/pq (isolated experiment, not production, #771)",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the experiment is not adopted; key custody, rotation and revocation are named as unproven dimensions rather than implemented"
+      ],
+      "file": "src/experiments/pq/schemes.ts",
+      "symbols": [
+        "<module>"
+      ],
+      "apis": [
+        "createPrivateKey",
+        "createPublicKey",
+        "generateKeyPairSync"
+      ]
+    },
+    {
+      "id": "pq-schemes-module-sign",
+      "category": "asymmetric-signature",
+      "algorithm": "Ed25519 through the platform provider (node:crypto); ML-DSA-44/65/87 (FIPS 204) through the platform provider (node:crypto)",
+      "purpose": "Bind the provider's signing function for both scheme adapters",
+      "keySource": "synthetic key material generated in-process by this experiment; no credential, environment variable or file is read",
+      "lifetime": "one measurement run; the experiment stores nothing",
+      "trustBoundary": "none: the experiment holds no keys and no caller trusts its output. A verified envelope reports authority 'unproven'; nothing in the ANIMA runtime imports this module",
+      "retention": "memory only; the harness prints sizes and timings, never key material",
+      "externalConstraints": "node:crypto only (OpenSSL on Node, BoringSSL on Bun). Nothing here is a production format and no dependency is added",
+      "rotation": "not applicable: the keys are synthetic and thrown away with the process",
+      "owner": "src/experiments/pq (isolated experiment, not production, #771)",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the experiment is not adopted; key custody, rotation and revocation are named as unproven dimensions rather than implemented"
+      ],
+      "file": "src/experiments/pq/schemes.ts",
+      "symbols": [
+        "<module>"
+      ],
+      "apis": [
+        "sign"
+      ]
+    },
+    {
+      "id": "pq-schemes-module-verify",
+      "category": "signature-verification",
+      "algorithm": "Ed25519 through the platform provider (node:crypto); ML-DSA-44/65/87 (FIPS 204) through the platform provider (node:crypto)",
+      "purpose": "Bind the provider's verification function for both scheme adapters",
+      "keySource": "synthetic key material generated in-process by this experiment; no credential, environment variable or file is read",
+      "lifetime": "one measurement run; the experiment stores nothing",
+      "trustBoundary": "none: the experiment holds no keys and no caller trusts its output. A verified envelope reports authority 'unproven'; nothing in the ANIMA runtime imports this module",
+      "retention": "memory only; the harness prints sizes and timings, never key material",
+      "externalConstraints": "node:crypto only (OpenSSL on Node, BoringSSL on Bun). Nothing here is a production format and no dependency is added",
+      "rotation": "not applicable: the keys are synthetic and thrown away with the process",
+      "owner": "src/experiments/pq (isolated experiment, not production, #771)",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the experiment is not adopted; key custody, rotation and revocation are named as unproven dimensions rather than implemented"
+      ],
+      "file": "src/experiments/pq/schemes.ts",
+      "symbols": [
+        "<module>"
+      ],
+      "apis": [
+        "verify"
+      ]
+    },
+    {
+      "id": "pq-schemes-ed25519-keypair",
+      "category": "asymmetric-signature",
+      "algorithm": "Ed25519 through the platform provider (node:crypto)",
+      "purpose": "Generate synthetic fixture keys, and probe whether the runtime offers Ed25519 at all",
+      "keySource": "synthetic key material generated in-process by this experiment; no credential, environment variable or file is read",
+      "lifetime": "one measurement run; the experiment stores nothing",
+      "trustBoundary": "none: the experiment holds no keys and no caller trusts its output. A verified envelope reports authority 'unproven'; nothing in the ANIMA runtime imports this module",
+      "retention": "memory only; the harness prints sizes and timings, never key material",
+      "externalConstraints": "node:crypto only (OpenSSL on Node, BoringSSL on Bun). Nothing here is a production format and no dependency is added",
+      "rotation": "not applicable: the keys are synthetic and thrown away with the process",
+      "owner": "src/experiments/pq (isolated experiment, not production, #771)",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the experiment is not adopted; key custody, rotation and revocation are named as unproven dimensions rather than implemented"
+      ],
+      "file": "src/experiments/pq/schemes.ts",
+      "symbols": [
+        "ed25519Scheme"
+      ],
+      "apis": [
+        "generateKeyPairSync",
+        "createPublicKey"
+      ]
+    },
+    {
+      "id": "pq-schemes-ed25519-sign",
+      "category": "asymmetric-signature",
+      "algorithm": "Ed25519 through the platform provider (node:crypto)",
+      "purpose": "Sign the canonical envelope signing input for the classical half of a fixture envelope",
+      "keySource": "synthetic key material generated in-process by this experiment; no credential, environment variable or file is read",
+      "lifetime": "one measurement run; the experiment stores nothing",
+      "trustBoundary": "none: the experiment holds no keys and no caller trusts its output. A verified envelope reports authority 'unproven'; nothing in the ANIMA runtime imports this module",
+      "retention": "memory only; the harness prints sizes and timings, never key material",
+      "externalConstraints": "node:crypto only (OpenSSL on Node, BoringSSL on Bun). Nothing here is a production format and no dependency is added",
+      "rotation": "not applicable: the keys are synthetic and thrown away with the process",
+      "owner": "src/experiments/pq (isolated experiment, not production, #771)",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the experiment is not adopted; key custody, rotation and revocation are named as unproven dimensions rather than implemented"
+      ],
+      "file": "src/experiments/pq/schemes.ts",
+      "symbols": [
+        "ed25519Scheme"
+      ],
+      "apis": [
+        "sign"
+      ]
+    },
+    {
+      "id": "pq-schemes-ed25519-verify",
+      "category": "signature-verification",
+      "algorithm": "Ed25519 through the platform provider (node:crypto)",
+      "purpose": "Verify the classical half of a fixture envelope",
+      "keySource": "synthetic key material generated in-process by this experiment; no credential, environment variable or file is read",
+      "lifetime": "one measurement run; the experiment stores nothing",
+      "trustBoundary": "none: the experiment holds no keys and no caller trusts its output. A verified envelope reports authority 'unproven'; nothing in the ANIMA runtime imports this module",
+      "retention": "memory only; the harness prints sizes and timings, never key material",
+      "externalConstraints": "node:crypto only (OpenSSL on Node, BoringSSL on Bun). Nothing here is a production format and no dependency is added",
+      "rotation": "not applicable: the keys are synthetic and thrown away with the process",
+      "owner": "src/experiments/pq (isolated experiment, not production, #771)",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the experiment is not adopted; key custody, rotation and revocation are named as unproven dimensions rather than implemented"
+      ],
+      "file": "src/experiments/pq/schemes.ts",
+      "symbols": [
+        "ed25519Scheme"
+      ],
+      "apis": [
+        "verify"
+      ]
+    },
+    {
+      "id": "pq-schemes-ed25519-private",
+      "category": "asymmetric-signature",
+      "algorithm": "Ed25519 through the platform provider (node:crypto)",
+      "purpose": "Rebuild a private key from its persisted PKCS#8 DER, because a verifier/relying party re-parses DER per operation",
+      "keySource": "synthetic key material generated in-process by this experiment; no credential, environment variable or file is read",
+      "lifetime": "one measurement run; the experiment stores nothing",
+      "trustBoundary": "none: the experiment holds no keys and no caller trusts its output. A verified envelope reports authority 'unproven'; nothing in the ANIMA runtime imports this module",
+      "retention": "memory only; the harness prints sizes and timings, never key material",
+      "externalConstraints": "node:crypto only (OpenSSL on Node, BoringSSL on Bun). Nothing here is a production format and no dependency is added",
+      "rotation": "not applicable: the keys are synthetic and thrown away with the process",
+      "owner": "src/experiments/pq (isolated experiment, not production, #771)",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the experiment is not adopted; key custody, rotation and revocation are named as unproven dimensions rather than implemented"
+      ],
+      "file": "src/experiments/pq/schemes.ts",
+      "symbols": [
+        "ed25519Scheme.privateFrom"
+      ],
+      "apis": [
+        "createPrivateKey"
+      ]
+    },
+    {
+      "id": "pq-schemes-ed25519-public",
+      "category": "signature-verification",
+      "algorithm": "Ed25519 through the platform provider (node:crypto)",
+      "purpose": "Rebuild a public key from the SPKI DER the trusted-key registry carries",
+      "keySource": "synthetic key material generated in-process by this experiment; no credential, environment variable or file is read",
+      "lifetime": "one measurement run; the experiment stores nothing",
+      "trustBoundary": "none: the experiment holds no keys and no caller trusts its output. A verified envelope reports authority 'unproven'; nothing in the ANIMA runtime imports this module",
+      "retention": "memory only; the harness prints sizes and timings, never key material",
+      "externalConstraints": "node:crypto only (OpenSSL on Node, BoringSSL on Bun). Nothing here is a production format and no dependency is added",
+      "rotation": "not applicable: the keys are synthetic and thrown away with the process",
+      "owner": "src/experiments/pq (isolated experiment, not production, #771)",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the experiment is not adopted; key custody, rotation and revocation are named as unproven dimensions rather than implemented"
+      ],
+      "file": "src/experiments/pq/schemes.ts",
+      "symbols": [
+        "ed25519Scheme.publicFrom"
+      ],
+      "apis": [
+        "createPublicKey"
+      ]
+    },
+    {
+      "id": "pq-schemes-mldsa-keypair",
+      "category": "asymmetric-signature",
+      "algorithm": "ML-DSA-44/65/87 (FIPS 204) through the platform provider (node:crypto)",
+      "purpose": "Generate synthetic ML-DSA fixture keys, and probe whether the provider offers the parameter set at all",
+      "keySource": "synthetic key material generated in-process by this experiment; no credential, environment variable or file is read",
+      "lifetime": "one measurement run; the experiment stores nothing",
+      "trustBoundary": "none: the experiment holds no keys and no caller trusts its output. A verified envelope reports authority 'unproven'; nothing in the ANIMA runtime imports this module",
+      "retention": "memory only; the harness prints sizes and timings, never key material",
+      "externalConstraints": "node:crypto only (OpenSSL on Node, BoringSSL on Bun). Nothing here is a production format and no dependency is added",
+      "rotation": "not applicable: the keys are synthetic and thrown away with the process",
+      "owner": "src/experiments/pq (isolated experiment, not production, #771)",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the experiment is not adopted; key custody, rotation and revocation are named as unproven dimensions rather than implemented"
+      ],
+      "file": "src/experiments/pq/schemes.ts",
+      "symbols": [
+        "mlDsaScheme"
+      ],
+      "apis": [
+        "generateKeyPairSync",
+        "createPublicKey"
+      ]
+    },
+    {
+      "id": "pq-schemes-mldsa-sign",
+      "category": "asymmetric-signature",
+      "algorithm": "ML-DSA-44/65/87 (FIPS 204) through the platform provider (node:crypto)",
+      "purpose": "Sign the canonical envelope signing input for the post-quantum half of a fixture envelope",
+      "keySource": "synthetic key material generated in-process by this experiment; no credential, environment variable or file is read",
+      "lifetime": "one measurement run; the experiment stores nothing",
+      "trustBoundary": "none: the experiment holds no keys and no caller trusts its output. A verified envelope reports authority 'unproven'; nothing in the ANIMA runtime imports this module",
+      "retention": "memory only; the harness prints sizes and timings, never key material",
+      "externalConstraints": "node:crypto only (OpenSSL on Node, BoringSSL on Bun). Nothing here is a production format and no dependency is added",
+      "rotation": "not applicable: the keys are synthetic and thrown away with the process",
+      "owner": "src/experiments/pq (isolated experiment, not production, #771)",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the experiment is not adopted; key custody, rotation and revocation are named as unproven dimensions rather than implemented"
+      ],
+      "file": "src/experiments/pq/schemes.ts",
+      "symbols": [
+        "mlDsaScheme"
+      ],
+      "apis": [
+        "sign"
+      ]
+    },
+    {
+      "id": "pq-schemes-mldsa-verify",
+      "category": "signature-verification",
+      "algorithm": "ML-DSA-44/65/87 (FIPS 204) through the platform provider (node:crypto)",
+      "purpose": "Verify the post-quantum half of a fixture envelope",
+      "keySource": "synthetic key material generated in-process by this experiment; no credential, environment variable or file is read",
+      "lifetime": "one measurement run; the experiment stores nothing",
+      "trustBoundary": "none: the experiment holds no keys and no caller trusts its output. A verified envelope reports authority 'unproven'; nothing in the ANIMA runtime imports this module",
+      "retention": "memory only; the harness prints sizes and timings, never key material",
+      "externalConstraints": "node:crypto only (OpenSSL on Node, BoringSSL on Bun). Nothing here is a production format and no dependency is added",
+      "rotation": "not applicable: the keys are synthetic and thrown away with the process",
+      "owner": "src/experiments/pq (isolated experiment, not production, #771)",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the experiment is not adopted; key custody, rotation and revocation are named as unproven dimensions rather than implemented"
+      ],
+      "file": "src/experiments/pq/schemes.ts",
+      "symbols": [
+        "mlDsaScheme"
+      ],
+      "apis": [
+        "verify"
+      ]
+    },
+    {
+      "id": "pq-schemes-mldsa-private",
+      "category": "asymmetric-signature",
+      "algorithm": "ML-DSA-44/65/87 (FIPS 204) through the platform provider (node:crypto)",
+      "purpose": "Rebuild an ML-DSA private key from the PKCS#8 seed encoding the provider emits",
+      "keySource": "synthetic key material generated in-process by this experiment; no credential, environment variable or file is read",
+      "lifetime": "one measurement run; the experiment stores nothing",
+      "trustBoundary": "none: the experiment holds no keys and no caller trusts its output. A verified envelope reports authority 'unproven'; nothing in the ANIMA runtime imports this module",
+      "retention": "memory only; the harness prints sizes and timings, never key material",
+      "externalConstraints": "node:crypto only (OpenSSL on Node, BoringSSL on Bun). Nothing here is a production format and no dependency is added",
+      "rotation": "not applicable: the keys are synthetic and thrown away with the process",
+      "owner": "src/experiments/pq (isolated experiment, not production, #771)",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the experiment is not adopted; key custody, rotation and revocation are named as unproven dimensions rather than implemented"
+      ],
+      "file": "src/experiments/pq/schemes.ts",
+      "symbols": [
+        "mlDsaScheme.privateFrom"
+      ],
+      "apis": [
+        "createPrivateKey"
+      ]
+    },
+    {
+      "id": "pq-schemes-mldsa-public",
+      "category": "signature-verification",
+      "algorithm": "ML-DSA-44/65/87 (FIPS 204) through the platform provider (node:crypto)",
+      "purpose": "Rebuild an ML-DSA public key from the SPKI DER the trusted-key registry carries",
+      "keySource": "synthetic key material generated in-process by this experiment; no credential, environment variable or file is read",
+      "lifetime": "one measurement run; the experiment stores nothing",
+      "trustBoundary": "none: the experiment holds no keys and no caller trusts its output. A verified envelope reports authority 'unproven'; nothing in the ANIMA runtime imports this module",
+      "retention": "memory only; the harness prints sizes and timings, never key material",
+      "externalConstraints": "node:crypto only (OpenSSL on Node, BoringSSL on Bun). Nothing here is a production format and no dependency is added",
+      "rotation": "not applicable: the keys are synthetic and thrown away with the process",
+      "owner": "src/experiments/pq (isolated experiment, not production, #771)",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the experiment is not adopted; key custody, rotation and revocation are named as unproven dimensions rather than implemented"
+      ],
+      "file": "src/experiments/pq/schemes.ts",
+      "symbols": [
+        "mlDsaScheme.publicFrom"
+      ],
+      "apis": [
+        "createPublicKey"
+      ]
+    },
+    {
       "id": "skill-eval-description-hash",
       "category": "integrity-digest",
       "algorithm": "SHA-256, full 64 hex characters",
@@ -2814,6 +3192,132 @@
         "createPublicKey",
         "verify"
       ]
+    },
+    {
+      "id": "api-token-digest-sha256",
+      "category": "random-credential",
+      "algorithm": "SHA-256 digest of the presented token, compared with timingSafeEqual so neither content nor length leaks",
+      "purpose": "Hash a presented token or session id so the comparison is length-independent",
+      "keySource": "ANIMA_API_TOKEN from the operator environment; the session cookie holds only an unguessable in-memory session id",
+      "lifetime": "the process, plus the 1 h lifetime of a login session",
+      "trustBoundary": "the core and Web UI `/api/*` surfaces; a valid token speaks for the whole colony",
+      "retention": "no token or session id is persisted or logged",
+      "externalConstraints": "the token is a bearer capability shared by the SPA login, the CLI and remote clients; TLS is the proxy's or the tailnet's job",
+      "rotation": "restart the server with a new ANIMA_API_TOKEN; every session cookie dies with the process",
+      "owner": "src/api-auth",
+      "impact": "high",
+      "urgency": "P2",
+      "unknowns": [
+        "token entropy is set by whoever configures ANIMA_API_TOKEN; the constant-time comparison does not make a weak token safe"
+      ],
+      "file": "src/api-auth.ts",
+      "symbols": [
+        "digest"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "api-token-timingSafeEqual",
+      "category": "random-credential",
+      "algorithm": "SHA-256 digest of the presented token, compared with timingSafeEqual so neither content nor length leaks",
+      "purpose": "Constant-time comparison of a presented token or session id against its digest",
+      "keySource": "ANIMA_API_TOKEN from the operator environment; the session cookie holds only an unguessable in-memory session id",
+      "lifetime": "the process, plus the 1 h lifetime of a login session",
+      "trustBoundary": "the core and Web UI `/api/*` surfaces; a valid token speaks for the whole colony",
+      "retention": "no token or session id is persisted or logged",
+      "externalConstraints": "the token is a bearer capability shared by the SPA login, the CLI and remote clients; TLS is the proxy's or the tailnet's job",
+      "rotation": "restart the server with a new ANIMA_API_TOKEN; every session cookie dies with the process",
+      "owner": "src/api-auth",
+      "impact": "high",
+      "urgency": "P2",
+      "unknowns": [
+        "token entropy is set by whoever configures ANIMA_API_TOKEN; the constant-time comparison does not make a weak token safe"
+      ],
+      "file": "src/api-auth.ts",
+      "symbols": [
+        "sameSecret"
+      ],
+      "apis": [
+        "timingSafeEqual"
+      ]
+    },
+    {
+      "id": "api-session-cookie-randomBytes",
+      "category": "random-credential",
+      "algorithm": "32 random bytes from the platform CSPRNG, base64url",
+      "purpose": "The unguessable SPA session id set by POST /api/login as an HttpOnly; SameSite=Strict cookie so EventSource keeps working",
+      "keySource": "generated in memory per login; nothing is derived from ANIMA_API_TOKEN",
+      "lifetime": "1 hour, at most 16 concurrent sessions",
+      "trustBoundary": "a same-origin browser session; the cookie alone admits /api/* requests, so it is a bearer capability",
+      "retention": "in-memory map only; no cookie value is logged",
+      "externalConstraints": "the cookie is HttpOnly; SameSite=Strict and Secure only when ANIMA_API_COOKIE_SECURE=1 (or true), because the default transport is plain HTTP on loopback; TLS is a proxy's or tailnet's job",
+      "rotation": "log in again; POST /api/logout drops the session, and a restart drops all of them",
+      "owner": "src/api-auth",
+      "impact": "moderate",
+      "urgency": "P2",
+      "unknowns": [
+        "a remote deployment over plain HTTP would expose the cookie on the wire; terminate TLS at a proxy or Tailscale and set ANIMA_API_COOKIE_SECURE=1"
+      ],
+      "file": "src/api-auth.ts",
+      "symbols": [
+        "ApiAuth.login"
+      ],
+      "apis": [
+        "randomBytes"
+      ]
+    },
+    {
+      "id": "service-principal-token-timingSafeEqual",
+      "category": "constant-time-comparison",
+      "algorithm": "SHA-256 of both the presented and each configured service token to a fixed length, then compared in constant time",
+      "purpose": "Map a bearer token to one configured service principal. The constant-time claim covers the digest comparison only; every principal is compared so timing does not depend on how many exist",
+      "keySource": "service principal tokens from the identity runtime configuration",
+      "lifetime": "until the token is changed in configuration",
+      "trustBoundary": "the identity runtime HTTP surface: a valid token acts as its service principal",
+      "retention": "held in memory; never logged, only digests are compared",
+      "externalConstraints": "none declared in code: no rate limit on rejected requests",
+      "unknowns": [
+        "how tokens are minted and whether their entropy is enforced",
+        "duplicate tokens across principals are not rejected at parse time"
+      ],
+      "symbols": [
+        "servicePrincipalTenantSecurity.principalFor"
+      ],
+      "apis": [
+        "timingSafeEqual"
+      ],
+      "rotation": "change the configured service principal token and restart the identity runtime",
+      "owner": "packages/identity-runtime",
+      "impact": "high",
+      "urgency": "P3",
+      "file": "packages/identity-runtime/src/tenant-security.ts"
+    },
+    {
+      "id": "service-principal-token-sha256-digest",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256 of a bearer token to a fixed-length value",
+      "purpose": "Reduce tokens to equal-length digests so they can be compared in constant time. It is not stored or sent",
+      "keySource": "no key; the input is a service principal token",
+      "lifetime": "one comparison",
+      "trustBoundary": "inside the identity runtime process",
+      "retention": "digest is transient and never logged",
+      "externalConstraints": "none",
+      "unknowns": [
+        "none known"
+      ],
+      "symbols": [
+        "digest"
+      ],
+      "apis": [
+        "createHash"
+      ],
+      "rotation": "change the configured service principal token and restart the identity runtime",
+      "owner": "packages/identity-runtime",
+      "impact": "high",
+      "urgency": "P3",
+      "file": "packages/identity-runtime/src/tenant-security.ts"
     }
   ]
 }

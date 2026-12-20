@@ -8,6 +8,29 @@ export { ThreadStore } from "./thread-store";
 export { AnimaEntityStore } from "./anima-entity-store";
 export type { Neuron, Synapse, SearchResult } from "./anima-entity-store";
 
+// Retention policy and embedding egress decision
+export {
+  DEFAULT_RETENTION,
+  RETENTION_EXEMPT_SCOPES,
+  daysAgo,
+  previewMemoryRetention,
+  runMemoryRetention,
+} from "./retention";
+export type {
+  RetentionFailure,
+  RetentionPolicy,
+  RetentionReport,
+  RunRetentionOptions,
+} from "./retention";
+export {
+  NO_EGRESS_SCOPES,
+  effectiveScope,
+  isHeldScope,
+  mayLeaveMachine,
+  storedScopeMarkers,
+} from "./embedding-policy";
+export type { ResolvedScopeMarkers, StoredScopeMarkers } from "./embedding-policy";
+
 // Cross-session memory contracts
 export type {
   AgentMemoryEntry,
