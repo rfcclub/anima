@@ -244,9 +244,30 @@ function canonicalConfigPath(path: string): string | undefined {
  * An include that Git would read but that lies outside the scratch git dir is refused rather than read: the
  * fixture must not depend on (and the harness must not touch) an operator's real configuration.
  */
+/**
+ * Join Git's backslash-newline continuations before any parsing: a line that ends in an odd number of
+ * backslashes (an even number is escaped backslashes) loses the last one and continues on the next line,
+ * and the next line's leading whitespace is kept, as Git keeps it.
+ */
+function joinContinuations(text: string): string[] {
+  const joined: string[] = [];
+  let current = "";
+  for (const line of text.split(/\r?\n/)) {
+    const trailing = /\\+$/.exec(line)?.[0].length ?? 0;
+    if (trailing % 2 === 1) {
+      current += line.slice(0, -1);
+      continue;
+    }
+    joined.push(current + line);
+    current = "";
+  }
+  if (current) joined.push(current);
+  return joined;
+}
+
 function configDefinesRemote(text: string, baseDir: string, gitDir: string, visited: Set<string>, depth: number): boolean {
   let section = "";
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of joinContinuations(text)) {
     const header = configSection(line);
     if (header) {
       section = header;

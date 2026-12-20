@@ -281,6 +281,30 @@ describe("work-adapter-scratch entrypoint", () => {
     }
   });
 
+  for (const [name, config] of [
+    ["an unquoted include path split by a backslash continuation", "path = extra\\\n.conf"],
+    ["a quoted include path split by a backslash continuation", "path = \"extra\\\n.conf\""],
+    ["an include path with whitespace before a continuation", "path = extra \\\n    .conf"],
+  ] as const) {
+    test(`${name} is followed the way Git follows it`, async () => {
+      const root = fixture();
+      let runs = 0;
+      try {
+        const file = name.includes("whitespace") ? "extra     .conf" : "extra.conf";
+        writeFileSync(join(root, "git", file), "[remote \"origin\"]\n  url = https://example.invalid/repo.git\n");
+        writeFileSync(join(root, "git", "config"), `[core]\n  bare = false\n[include]\n  ${config}\n`);
+        const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+          root, live: true,
+          execute: async () => { runs++; return [...passingChecks]; },
+        }));
+        expect(result.outcome).toBe("not run");
+        expect(runs).toBe(0);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+
   test("an unquoted include path keeps a literal backslash", async () => {
     const root = fixture();
     let runs = 0;
