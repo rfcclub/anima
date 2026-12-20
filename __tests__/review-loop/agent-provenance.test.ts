@@ -127,6 +127,11 @@ describe("AP-4 cross-agent review", () => {
   test("a human maintainer approving satisfies the check", () => {
     expect(review({ approvals: [{ login: "maintainer", state: "APPROVED" }] })).toEqual({ ok: true, required: true, problems: [] });
   });
+  test("a standing CHANGES_REQUESTED blocks even with an approval", () => {
+    const value = review({ approvals: [{ login: "eli[bot]", state: "APPROVED" }, { login: "maintainer", state: "CHANGES_REQUESTED" }] });
+    expect(value.ok).toBe(false);
+    expect(value.problems).toEqual(["changes_requested"]);
+  });
   test("no approval fails", () => {
     expect(review({ approvals: [] }).problems).toContain("approval_missing");
   });

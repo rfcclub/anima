@@ -173,6 +173,7 @@ export function auditAgentReview(facts: ReviewFacts): AgentReviewAudit {
   const approvers = facts.approvals
     .filter(approval => approval.state === "APPROVED")
     .map(approval => approval.login.toLowerCase());
+  if (facts.approvals.some(approval => approval.state === "CHANGES_REQUESTED")) problems.add("changes_requested");
   const human = approvers.some(login => maintainers.has(login));
   if (agent) {
     const owners = new Set(Object.entries(facts.apps)

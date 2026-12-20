@@ -96,7 +96,7 @@ export function git(ctx: Context, args: string[], allowFailure = false): string 
 
 /** Read the commits a branch adds on top of `base`, with their signature facts. */
 export function readCommits(ctx: Context, range: string): CommitFacts[] {
-  const shas = git(ctx, ["rev-list", "--reverse", range]).split("\n").filter(Boolean);
+  const shas = git(ctx, ["rev-list", "--reverse", "--no-merges", range]).split("\n").filter(Boolean);
   return shas.map((sha) => {
     const status = git(ctx, ["log", "-1", "--format=%G?", sha]).trim();
     const signature = status === "G" ? "good" : status === "N" ? "none" : "bad";

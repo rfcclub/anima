@@ -104,16 +104,17 @@ jobs:
           gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" \
             --jq '.[] | .filename, (.previous_filename // empty)' \
             | jq -R . | jq -s . > "$RUNNER_TEMP/agent-provenance/paths.json"
-          # One aggregated collection for all pages, latest review per reviewer, and only an approval
-          # of this exact head counts: an approval of an earlier revision is not a verdict on this one.
+          # One aggregated collection for all pages, latest verdict (not comment) per reviewer, and only a verdict
+          # on this exact head counts, so a block of this head stays visible: an approval of an earlier revision is not a verdict on this one.
           # `gh` refuses to slurp and filter in one invocation, so collect the raw pages, then aggregate.
           gh api --paginate --slurp "repos/$REPO/pulls/$PR/reviews?per_page=100" \
             > "$RUNNER_TEMP/agent-provenance/reviews-pages.json"
           jq '(add // [])
+              | map(select(.commit_id == env.HEAD_SHA
+                  and (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED")))
               | sort_by(.submitted_at)
               | group_by(.user.login)
               | map(.[-1])
-              | map(select(.state == "APPROVED" and .commit_id == env.HEAD_SHA))
               | map({login: .user.login, state})' \
             "$RUNNER_TEMP/agent-provenance/reviews-pages.json" \
             > "$RUNNER_TEMP/agent-provenance/reviews.json"

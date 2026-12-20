@@ -13,7 +13,7 @@ GitHub App deliberately does not have.
 | Job | Rule |
 |-----|------|
 | `signers` | The committed `allowed_signers` is exactly what the `data/agent-signers.json` committed beside it renders. A rotated, added, removed or malformed entry, or a registry edit that did not regenerate the file, fails. |
-| `provenance` | Every commit a `<agent>/*` branch adds has the `Agent: <agent>` trailer of the branch's agent and a good signature from that agent's registered key. Verification trusts the registry render, never the `allowed_signers` copy the pull request carries. |
+| `provenance` | Every non-merge commit a `<agent>/*` branch adds has the `Agent: <agent>` trailer of the branch's agent and a good signature from that agent's registered key. Verification trusts the registry render, never the `allowed_signers` copy the pull request carries. |
 | `review` | A pull request from `<agent>/*` is approved by a different agent or by a human maintainer. A protected path (`.github/`, policy, secrets configuration) always needs a human maintainer, on any branch, including a `work/` lane. Only an `APPROVED` review of the exact head counts. |
 | `secret-scan` | The commits the pull request publishes pass the repository's own `scripts/publish-guard.ts`. |
 
@@ -89,7 +89,7 @@ state until step 2 is done for that agent.
 `unsigned`, `bad_signature`, `foreign_key`, `agent_trailer_missing`,
 `agent_trailer_mismatch` or `key_unregistered`.
 
-`review` reports `approval_missing` (no qualifying approval) and
+`review` reports `approval_missing` (no qualifying approval), `changes_requested` (a reviewer's latest non-comment verdict on this exact head is CHANGES_REQUESTED) and
 `human_approval_missing` (a protected path needs a maintainer approval).
 
 Re-run either check locally:

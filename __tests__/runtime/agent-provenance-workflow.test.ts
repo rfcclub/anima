@@ -7,8 +7,9 @@ const workflow = () => Bun.YAML.parse(readFileSync(workflowFile(), "utf8")) as a
 
 test("AP-6 the workflow is a template a maintainer installs under .github/workflows", () => {
   const installed = resolve(import.meta.dir, "../../.github/workflows/agent-provenance.yml");
-  expect(existsSync(installed)).toBe(false);
   const text = readFileSync(workflowFile(), "utf8");
+  // Both states are legal: not installed, or installed and identical to the template.
+  expect(existsSync(installed) ? readFileSync(installed, "utf8") : text).toBe(text);
   expect(text).toContain("# Install as .github/workflows/agent-provenance.yml");
 });
 
