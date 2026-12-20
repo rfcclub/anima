@@ -922,8 +922,13 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
 
       const sameGeneration = store.getWork(work.workId)?.generation === generation;
       // Only record the handoff while this run's generation still owns the work; otherwise it already moved on.
+      // A session that ended before its first checkpoint leaves the work "running"; return it to the queue state.
+      const requeueIfRunning = (): void => {
+        if (store.getWork(work.workId)?.state === "running") store.setState(work.workId, "checkpointed");
+      };
       const recordLeaseLostHandoff = (): WorkOutcome => {
         if (store.getWork(work.workId)?.generation === generation) {
+          requeueIfRunning();
           store.appendEvent(work.workId, "provided-handoff", {
             sessionId: session.sessionId, cause, leaseLost: true,
             ...(checkpointed ? { head: checkpointed.head, note: checkpointed.note, seq: checkpointed.seq } : {}),
@@ -969,6 +974,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         ...(checkpointed ? { head: checkpointed.head, note: checkpointed.note, seq: checkpointed.seq } : {}),
         ...(finalNote ? { finalNote } : {}),
       });
+      requeueIfRunning();
       log("info", "provided work handed back at its last checkpoint", {
         workId: work.workId, cause, ...(checkpointed ? { head: checkpointed.head } : {}),
       });
