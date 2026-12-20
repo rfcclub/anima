@@ -22,6 +22,7 @@ export interface MemoryCandidate {
   confidence: number;
   /** Where the entry came from; platform bookkeeping is excluded by source too. */
   source?: string;
+  /** ISO time the entry was recorded; names the newest entry of a group. */
   createdAt?: string;
 }
 
@@ -115,6 +116,20 @@ function isExcluded(entry: MemoryCandidate): boolean {
   return entry.source !== undefined && EXCLUDED_SOURCES.has(entry.source);
 }
 
+function newestEntry(entries: readonly MemoryCandidate[]): MemoryCandidate {
+  let best = entries[entries.length - 1]!;
+  let bestTime = Date.parse(best.createdAt ?? "");
+  for (const entry of entries) {
+    const time = Date.parse(entry.createdAt ?? "");
+    if (Number.isNaN(time)) continue;
+    if (Number.isNaN(bestTime) || time >= bestTime) {
+      best = entry;
+      bestTime = time;
+    }
+  }
+  return best;
+}
+
 /** Group by tag; the newest entry of a surviving group names the claim.
  *
  *  A tag group is only a starting point. Entries that contradict the agent's
@@ -143,10 +158,9 @@ export function extractProposals(
   for (const [tag, group] of groups) {
     const unopposed = group.filter((entry) => !axioms.some((axiom) => contradicts(entry.content, axiom)));
     // Repeated observations of the same claim collapse to one piece of
-    // evidence, but the claim itself is named by the newest surviving entry in
-    // input order, not by the dedupe map's last value. For input A, B, A′ the
-    // dedupe map keeps A (newest copy) first, so its last value would be B; the
-    // run's last entry is A′, which is what the agent most recently noticed.
+    // evidence. The claim is named by the entry with the latest `createdAt`;
+    // input order (store.bootstrap() is not chronological) only breaks ties
+    // and covers entries that carry no timestamp.
     const byClaim = new Map<string, MemoryCandidate>();
     for (const entry of unopposed) byClaim.set(claimKey(entry.content), entry);
     const supported = [...byClaim.values()];
@@ -155,7 +169,7 @@ export function extractProposals(
     if (supported.length < INBOX_MIN_EVIDENCE) continue;
     const confidence = supported.reduce((sum, entry) => sum + entry.confidence, 0) / supported.length;
     if (confidence < INBOX_MIN_CONFIDENCE) continue;
-    const newest = unopposed[unopposed.length - 1]!;
+    const newest = newestEntry(unopposed);
     proposals.push({
       claim: clipLine(newest.content),
       tags: [tag],

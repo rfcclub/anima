@@ -76,20 +76,26 @@ test("a proposal that contradicts the agent's axioms is not extracted", () => {
   expect(proposals[0]!.evidenceCount).toBe(INBOX_MIN_EVIDENCE);
 });
 
-test("the newest support in input order names the claim, not the last distinct", () => {
+test("the entry with the latest createdAt names the claim, whatever the input order", () => {
+  const proposals = extractProposals([
+    // Input order is deliberately not chronological, like store.bootstrap().
+    entry({ id: "b1", content: "B", tags: ["craft"], confidence: 0.9, createdAt: "2026-12-20T00:00:00.000Z" }),
+    entry({ id: "a1", content: "A", tags: ["craft"], confidence: 0.9, createdAt: "2026-12-10T00:00:00.000Z" }),
+    entry({ id: "c1", content: "C", tags: ["craft"], confidence: 0.9, createdAt: "2026-12-12T00:00:00.000Z" }),
+    entry({ id: "a2", content: "A", tags: ["craft"], confidence: 0.9, createdAt: "2026-12-11T00:00:00.000Z" }),
+  ]);
+
+  expect(proposals).toHaveLength(1);
+  expect(proposals[0]!.claim).toBe("B");
+});
+
+test("without timestamps the last entry in input order names the claim", () => {
   const proposals = extractProposals([
     entry({ id: "a1", content: "A", tags: ["craft"], confidence: 0.9 }),
     entry({ id: "b1", content: "B", tags: ["craft"], confidence: 0.9 }),
     entry({ id: "c1", content: "C", tags: ["craft"], confidence: 0.9 }),
-    // A is observed again last: it contributes no extra support, but it is the
-    // newest thing the agent noticed and so names the claim. The dedupe map is
-    // keyed by claim, so its last value would be B, not A.
-    entry({ id: "a2", content: "A", tags: ["craft"], confidence: 0.9 }),
   ]);
-
-  expect(proposals).toHaveLength(1);
-  expect(proposals[0]!.sources).toEqual(["a2", "b1", "c1"]);
-  expect(proposals[0]!.claim).toBe("A");
+  expect(proposals[0]!.claim).toBe("C");
 });
 
 test("writes INBOX.md into staging and reads it back", async () => {
