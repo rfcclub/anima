@@ -101,9 +101,10 @@ The report is a *reader*, so it must not throw on a log it did not write. A
 missing or malformed audit row is carried through the store's read boundary
 unvalidated and reported as an `issue` line (`invalid-record`, `invalid-outcome`,
 `unlinked-outcome`, `duplicate-outcome`) instead of aborting the window. An
-outcome only counts when its `project` and `actionRef` match the decision it
-claims; two outcome rows for one decision are reported as a conflict (the first
-is used) rather than silently taking the last.
+outcome only counts when its `project`, `actionRef` and `agentId` match the
+decision it claims, so a stale or hand-written outcome cannot be attributed to
+another agent; two outcome rows for one decision are reported as a conflict (the
+first is used) rather than silently taking the last.
 
 ## 5. Recording failure
 

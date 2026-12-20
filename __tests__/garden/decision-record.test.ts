@@ -421,6 +421,20 @@ describe("report read boundary", () => {
     expect(report.totals).toMatchObject({ pending: 1, invalid: 0 });
   });
 
+  test("rejects an outcome written by a different agent than the decision", () => {
+    const events = [
+      decisionEvent(),
+      outcomeEvent({ id: "d-other-agent", agentId: "ada" }),
+    ];
+
+    const report = buildDecisionReport(events);
+
+    expect(report.rows[0].actual).toBeNull();
+    expect(report.issues.map((issue) => issue.kind)).toEqual(["unlinked-outcome"]);
+    expect(report.issues[0].detail).toContain("agentId");
+    expect(report.totals).toMatchObject({ pending: 1, invalid: 0 });
+  });
+
   test("accepts an outcome that cites the existing outcome event ids", () => {
     const verify = {
       ...DECISION_BASE,

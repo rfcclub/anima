@@ -346,6 +346,9 @@ function checkOutcomeLink(
   if (payload.actionRef !== record.payload.actionRef) {
     return `outcome actionRef ${payload.actionRef} does not match decision actionRef ${record.payload.actionRef}`;
   }
+  if (outcome.agentId !== record.payload.agentId) {
+    return `outcome agentId ${outcome.agentId} does not match decision agentId ${record.payload.agentId}`;
+  }
   return null;
 }
 
