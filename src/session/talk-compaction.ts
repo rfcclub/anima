@@ -53,7 +53,11 @@ export interface TalkCompactionDecision {
   predictedPostTurnTokens: number;
 }
 
-/** The arithmetic rule: both the pre-turn and the predicted post-turn size must exceed T. */
+/**
+ * The arithmetic rule: both the pre-turn and the predicted post-turn size must exceed T.
+ * Reference form for tests: the request path decides in `decideCompaction` (castle-compaction.ts), which is
+ * authoritative in production and applies this same both-sides rule. Keep the two in step.
+ */
 export function decideTalkCompaction(input: {
   turns: TurnRecord[];
   summary?: string;
