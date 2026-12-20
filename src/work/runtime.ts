@@ -93,10 +93,8 @@ function recordRecoveredTelemetry(
   store: WorkStore,
   record: (input: SessionTelemetryInput) => SessionTelemetry | null,
   sessions: Array<{ workId: string; sessionId: string; no: number }>,
-  done: Set<string>,
 ): void {
   for (const session of sessions) {
-    if (done.has(session.sessionId)) continue;
     const work = store.getWork(session.workId);
     const closed = store.getSession(session.sessionId);
     if (!work || !closed || !closed.endedAt) continue;
@@ -143,7 +141,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     }
   }
   try {
-    recordRecoveredTelemetry(deps.store, recordTelemetry, recoveredSessions, new Set());
+    recordRecoveredTelemetry(deps.store, recordTelemetry, recoveredSessions);
   } catch (error) {
     deps.log("error", "recovered session telemetry failed", { error: error instanceof Error ? error.message : String(error) });
   }

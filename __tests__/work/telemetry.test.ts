@@ -262,6 +262,19 @@ describe("a session leaves exactly one telemetry record (AC-1, AC-4)", () => {
     expect(store.getSessionTelemetry(reserved.session.sessionId)).toMatchObject({ openedPr: true, updatedPr: true });
   });
 
+  test("a new pull request after a recovery is opened, not updated", () => {
+    const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK }).work;
+    const record = createSessionTelemetryRecorder({ store });
+    store.recordPullRequest(WORK, { number: 12, head: HEAD, url: "https://github.com/rfcclub/anima/pull/12" });
+    const reserved = store.reserveSession(WORK, { jobId: "j", claimId: "c1" }, "loop");
+    if (!reserved.ok) throw new Error(reserved.reason);
+    store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 1, stopCause: "done" });
+    record({ work, session: store.getSession(reserved.session.sessionId)!, adapter: "loop", kind: "start-work" });
+
+    store.recordPullRequest(WORK, { number: 13, head: HEAD, url: "https://github.com/rfcclub/anima/pull/13" });
+    expect(store.getSessionTelemetry(reserved.session.sessionId)).toMatchObject({ openedPr: true, updatedPr: false });
+  });
+
   test("marking an update alone never raises the opened flag", () => {
     const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK }).work;
     const record = createSessionTelemetryRecorder({ store });
@@ -487,6 +500,15 @@ describe("a work leaves one current outcome record (AC-2)", () => {
     const report = readLaneReport(dbPath);
     expect(report.outcomes).toMatchObject({ accepted: 0, blocked: 0, closed: 1 });
     expect(report.perAuthor.find((a) => a.key === "finn")!.works).toBe(1);
+  });
+
+  test("a work that recovers from a closed pull request is no longer reported closed", () => {
+    store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK });
+    store.setState(WORK, "blocked", "pull request closed without merge");
+    expect(store.recordClosedOutcome(WORK, "pull request closed without merge")).toBe(true);
+    expect(store.getOutcomeTelemetry(WORK)).toMatchObject({ state: "closed" });
+    store.setState(WORK, "running");
+    expect(store.getOutcomeTelemetry(WORK)).toBeNull();
   });
 
   test("an outcome record that cannot be written is logged and the work transition stands", () => {

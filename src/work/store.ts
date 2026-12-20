@@ -1138,12 +1138,12 @@ export class WorkStore {
   }
 
   /**
-   * Removes the outcome row of a work that is running again. A `closed` row is final (the pull request closed
-   * without merge) and is kept: only a stale `blocked` snapshot is cleared by a recovery. Never throws.
+   * Removes the outcome row of a work that is running again. A stale `blocked` snapshot and a `closed` row
+   * (its pull request closed without merge) are both cleared by a recovery; an `accepted` row is never touched. Never throws.
    */
   private clearOutcome(workId: string): void {
     try {
-      this.db.run("DELETE FROM work_outcomes WHERE work_id = ? AND state = 'blocked'", [workId]);
+      this.db.run("DELETE FROM work_outcomes WHERE work_id = ? AND state IN ('blocked', 'closed')", [workId]);
     } catch (error) {
       this.logTelemetryFailure("work outcome telemetry could not be cleared", workId, error);
     }
@@ -2450,7 +2450,7 @@ export class WorkStore {
   }
 
   recordPullRequest(workId: string, pr: { number: number; head: string; url: string }): void {
-    const hadPullRequest = this.getWork(workId)?.prNumber != null;
+    const hadPullRequest = this.getWork(workId)?.prNumber === pr.number;
     this.db.run("UPDATE works SET pr_number = ?, pr_head = ?, pr_url = ?, updated_at = ? WHERE work_id = ?", [pr.number, pr.head, pr.url, this.stamp(), workId]);
     this.writeEvent(workId, "pull-request", { number: pr.number, head: pr.head });
     // The session that just ended published this pull request: its telemetry record says so. A missing record is not
