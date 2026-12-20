@@ -593,3 +593,19 @@ test("two rooms with the same base name never share a backup directory", async (
     rmSync(parentB, { recursive: true, force: true });
   }
 });
+
+test("an audit note stored by the reflection turn yields no proposals when it is bootstrapped back", async () => {
+  await writeInbox(roomDir, "lena", seededProposals);
+  const { store, calls } = makeMemoryStoreSpy();
+  await runReflectionTurn({ roomDir, agentName: "lena", memoryStore: store, provider: scriptedProvider([]) });
+  expect(calls.length).toBe(1);
+
+  // Repeat the real note enough times to pass any evidence threshold, so only
+  // the source exclusion can be what keeps it out.
+  const bootstrapped = [1, 2, 3, 4].map((n) => ({
+    ...calls[0]!,
+    id: `audit-${n}`,
+    content: `${calls[0]!.content} (${n})`,
+  }));
+  expect(extractProposals(bootstrapped)).toEqual([]);
+});

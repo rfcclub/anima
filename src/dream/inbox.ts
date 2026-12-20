@@ -108,6 +108,8 @@ export function extractProposals(
   const axioms = options.axioms ?? [];
   const groups = new Map<string, MemoryCandidate[]>();
   for (const entry of entries) {
+    // First tag wins: tags are ordered most specific first, and each entry must
+    // support exactly one proposal so multi-tag entries are not counted twice.
     const tag = entry.tags[0];
     if (!tag || isExcluded(entry)) continue;
     const group = groups.get(tag);
