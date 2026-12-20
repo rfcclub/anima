@@ -720,6 +720,8 @@ export async function createProductionOrderWorker(input: {
           author: agentName,
           provider: lane.provider,
           model: lane.model,
+          // An order session has no work store row and is never pinned to a provider profile; the lane names its pair.
+          profile: null,
           state: "running",
           generation: 1,
           branch: workspace.branch,
@@ -743,6 +745,9 @@ export async function createProductionOrderWorker(input: {
           jobId: order.orderId,
           claimId: order.orderId,
           generation: 1,
+          // A kiro order session is not pinned to a profile; its provider plan is the lane's slot (issue #740).
+          profile: null,
+          provider: lane.provider,
           deadlineMs: wallMs,
           graceMs: 0,
           heldMs: 0,
