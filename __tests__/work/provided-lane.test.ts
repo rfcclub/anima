@@ -264,6 +264,25 @@ describe("a provided claimer carries the work", () => {
     expect(store.getWork("wabc1234ef0")!.state).toBe("checkpointed");
   });
 
+  test("a head pushed while the session is aborted mid-push is still recorded, so the next claimer resumes from it", async () => {
+    providedWork();
+    const { jobs, consumer } = build({
+      caps: { maxSilentMs: 20 },
+      publish: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        return { ok: true as const, head: HEAD_1 };
+      },
+      runner: async (input) => {
+        await input.checkpoint("pushed during abort");
+        await new Promise<void>((resolve) => input.signal.addEventListener("abort", () => resolve(), { once: true }));
+        return { cause: "blocked" };
+      },
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(store.listCheckpoints("wabc1234ef0").map((c) => c.head)).toEqual([HEAD_1]);
+  });
+
   test("a checkpoint the host cannot verify is not acknowledged, and the earlier accepted checkpoint stands", async () => {
     providedWork();
     let second: ProvidedCheckpointResult | null = null;

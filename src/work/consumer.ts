@@ -826,8 +826,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         return published;
       }
       // The session may have been fenced off while the push was in flight: a head the host can no longer own is not
-      // acknowledged, and the earlier checkpoint stands.
-      if (ended || controller.signal.aborted) return { ok: false, reason: "session is over" };
+      // acknowledged, and the earlier checkpoint stands. An abort alone (lease, silence) does not drop a head the push
+      // already moved on the remote: the generation fence below decides ownership, and only a closed session is refused.
+      if (ended) return { ok: false, reason: "session is over" };
       if (store.getWork(work.workId)?.generation !== generation) return { ok: false, reason: "the fence refused this checkpoint" };
       const recorded = store.recordCheckpoint({
         workId: work.workId, sessionId: session.sessionId, generation, head: published.head, note,
