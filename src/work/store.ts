@@ -1364,11 +1364,12 @@ export class WorkStore {
    * Open sessions on a profile, derived from the session rows (issue #740): a crash can leave a row open but can
    * never leave a separate counter that disagrees with them.
    */
-  openSessionsOnProfile(profile: string, defaultProfile?: string): number {
-    // A session open before the migration whose work is legacy has no profile: it ran on the default profile.
+  openSessionsOnProfile(profile: string, defaultProfile?: string, defaultProvider?: string): number {
+    // A session with no profile belongs to a legacy work: it counts on the default profile only when it ran on that
+    // profile's provider, the same rule reserveSession applies to a legacy work.
     const row = this.db
-      .query("SELECT COUNT(*) AS n FROM work_sessions WHERE (profile = ? OR (profile IS NULL AND ? = ?)) AND ended_at IS NULL")
-      .get(profile, profile, defaultProfile ?? null) as { n: number };
+      .query("SELECT COUNT(*) AS n FROM work_sessions WHERE (profile = ? OR (profile IS NULL AND ? = ? AND provider = ?)) AND ended_at IS NULL")
+      .get(profile, profile, defaultProfile ?? null, defaultProvider ?? null) as { n: number };
     return row.n;
   }
 
@@ -1399,6 +1400,8 @@ export class WorkStore {
       switchTo?: { profile: string; provider: string; model: string; reason: string; caps: WorkCaps; maxConcurrentSessions?: number };
       profiles?: WorkConfig["profiles"];
       providerCaps?: WorkConfig["providerCaps"];
+      /** The pair and caps of the profile now configured under the work's label (see the unresolved-label repin below). */
+      repin?: { provider: string; model: string; caps: WorkCaps };
     } = {},
   ): ReserveResult {
     return this.db.transaction((): ReserveResult => {
@@ -1406,6 +1409,18 @@ export class WorkStore {
       if (!w) return { ok: false, reason: "no-work" };
       if (!RESERVABLE.has(w.state)) return { ok: false, reason: "state" };
       let switchTo = admission.switchTo;
+      // A work created blocked for an unknown label holds the default pair beside that label and has no
+      // profile-pinned event. Once the label is configured, the first session pins it: the stored pair, caps and the
+      // session row then match the profile the summary shows.
+      let pinnedNow: { provider: string; model: string; caps: WorkCaps } | undefined;
+      if (admission.repin && !switchTo && w.profile !== null && admission.profiles
+        && Object.hasOwn(admission.profiles.profiles, w.profile)
+        && !this.db.query("SELECT 1 AS one FROM work_events WHERE work_id = ? AND kind IN ('profile-pinned','profile-switch') LIMIT 1").get(workId)) {
+        pinnedNow = admission.repin;
+        this.db.run("UPDATE works SET provider = ?, model = ?, caps_json = ?, updated_at = ? WHERE work_id = ?",
+          [pinnedNow.provider, pinnedNow.model, JSON.stringify(pinnedNow.caps), this.stamp(), workId]);
+        this.writeEvent(workId, "profile-pinned", { profile: w.profile, provider: pinnedNow.provider, model: pinnedNow.model, source: "issue-label" });
+      }
       // The caller decides the switch outside this transaction; two claims can both read "no switch yet" and
       // both pass one here. The switch is once per work, so it is re-checked where the write happens: a work
       // that already switched keeps the pair it moved to, whatever this caller computed.
@@ -1416,23 +1431,24 @@ export class WorkStore {
       }
       // A legacy work (no profile) counts against the default profile only when it runs on that profile's provider.
       const dp = admission.profiles?.defaultProfile;
-      const legacyDefault = dp !== undefined && admission.profiles?.profiles[dp]?.provider === w.provider ? dp : null;
+      const workProvider = pinnedNow?.provider ?? w.provider;
+      const legacyDefault = dp !== undefined && admission.profiles?.profiles[dp]?.provider === workProvider ? dp : null;
       const profile = switchTo?.profile ?? w.profile ?? legacyDefault;
       const profiles = admission.profiles?.profiles;
       const profileCap = switchTo?.maxConcurrentSessions
         ?? (profile !== null && profiles && Object.hasOwn(profiles, profile)
           ? profiles[profile]?.maxConcurrentSessions : undefined);
-      if (profileCap !== undefined && profile !== null && this.openSessionsOnProfile(profile, admission.profiles?.defaultProfile) >= profileCap) {
+      if (profileCap !== undefined && profile !== null && this.openSessionsOnProfile(profile, admission.profiles?.defaultProfile, dp !== undefined ? admission.profiles?.profiles[dp]?.provider : undefined) >= profileCap) {
         return { ok: false, reason: "profile" };
       }
-      const provider = switchTo?.provider ?? w.provider;
+      const provider = switchTo?.provider ?? workProvider;
       const providerCap = admission.providerCaps && Object.hasOwn(admission.providerCaps, provider)
         ? admission.providerCaps[provider]?.maxConcurrentSessions : undefined;
       if (providerCap !== undefined && this.openSessionsOnProvider(provider) >= providerCap) {
         return { ok: false, reason: "provider" };
       }
       // Capacity checks do not spend budget. A switch takes the alternate's session bounds, not a new grant.
-      const caps = switchTo?.caps ?? w.caps;
+      const caps = switchTo?.caps ?? pinnedNow?.caps ?? w.caps;
       const revise = kind === "revise" || w.prNumber !== null;
       if (revise) {
         const stalled = this.countEventsSince(workId, "revise-round-stalled", "pull-request");

@@ -720,7 +720,8 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     const startHead = deps.readStartHead?.(work) ?? null;
     const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id, head: startHead, ...(evidence ? { evidence } : {}) },
       adapter, executor.handoffGraceMs ?? 0, kind,
-      { switchTo, profiles: config.profiles, providerCaps: config.providerCaps });
+      { switchTo, profiles: config.profiles, providerCaps: config.providerCaps,
+        ...(work.profile !== null ? { repin: { provider: pinned.provider, model: pinned.model, caps: pinned.caps } } : {}) });
     if (!reserved.ok) {
       log("info", "no session reserved", { workId: work.workId, reason: reserved.reason });
       // A spent agent budget leaves the work in its non-terminal state and files a request; the job is released so a

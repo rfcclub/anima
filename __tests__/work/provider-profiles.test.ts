@@ -128,6 +128,25 @@ describe("assignment at creation", () => {
     });
   });
 
+  test("a work blocked for an unknown label is pinned to that profile's pair once it is configured", () => {
+    const s = open();
+    const w = s.createWork({
+      repo: "example/repo", issue: 92, approvedDigest: "a".repeat(12), config: configWithProfiles(), profile: "later",
+      blockedReason: "unknown profile label: profile:later",
+    }).work;
+    expect(w.profile).toBe("later");
+    const profiles: WorkProfiles = { ...PROFILES, profiles: { ...PROFILES.profiles,
+      later: { provider: "gamma", model: "gamma-3", caps: { maxStalledRounds: 4, maxIterationsPerSession: 6, sessionWallMs: 20_000 } } } };
+    const pinned = profileFor({ ...configWithProfiles(), profiles }, "later");
+    (s as unknown as { db: Database }).db.run("UPDATE works SET state = 'queued', blocked_reason = NULL WHERE work_id = ?", [w.workId]);
+    const r = s.reserveSession(w.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, "start-work",
+      { profiles, repin: { provider: pinned.provider, model: pinned.model, caps: pinned.caps } });
+    expect(r.ok).toBe(true);
+    const after = s.getWork(w.workId)!;
+    expect({ provider: after.provider, model: after.model }).toEqual({ provider: "gamma", model: "gamma-3" });
+    expect(s.openSessionsOnProvider("gamma")).toBe(1);
+  });
+
   test("an empty profile label blocks the work with the named reason instead of throwing", () => {
     const s = open();
     const w = s.createWork({
@@ -688,8 +707,10 @@ test("an open session of a legacy work counts against the default profile", () =
     raw.run("UPDATE work_sessions SET profile = NULL, provider = NULL; UPDATE works SET profile = NULL");
     raw.close();
     const upgraded = WorkStore.open(path, { rootBase: root });
-    expect(upgraded.openSessionsOnProfile("steady", "steady")).toBe(1);
-    expect(upgraded.openSessionsOnProfile("quick", "steady")).toBe(0);
+    expect(upgraded.openSessionsOnProfile("steady", "steady", "alpha")).toBe(1);
+    // a legacy session on another provider is not a default-profile session
+    expect(upgraded.openSessionsOnProfile("steady", "steady", "beta")).toBe(0);
+    expect(upgraded.openSessionsOnProfile("quick", "steady", "alpha")).toBe(0);
     upgraded.close();
   } finally {
     rmSync(root, { recursive: true, force: true });
