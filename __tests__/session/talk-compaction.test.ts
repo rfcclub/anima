@@ -109,7 +109,7 @@ test("a growing talk session compacts once per crossing and every turn's prompt 
   }
 
   // One compaction per crossing, never a second one while the same turns are unchanged: T is 15,000, each turn
-  // adds 2,000 and a compaction keeps the newer half of the turns (8,000 tokens after the first)
+  // adds 2,000 and a compaction keeps the newest 10 messages (10,000 tokens here)
   // and the stored summary plus the reply estimate count toward T, so crossings fall every third turn after the first.
   expect(compactions).toEqual([8, 11, 14, 17, 20, 23]);
   expect(summaries).toBe(compactions.length);

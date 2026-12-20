@@ -309,7 +309,7 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
       compactThreshold: configThreshold ?? 60000,
       // Only a value the room actually named counts as an override of the talk path's window-derived T; the
       // 60,000 default above is not one, so an explicit 60000 stays distinguishable from an absent key.
-      ...(configThreshold === undefined ? {} : { compactThresholdExplicit: true }),
+      ...(configThreshold === undefined || !(configThreshold > 0) ? {} : { compactThresholdExplicit: true }),
       maxTokens: readNumber(session, "session.maxTokens"),
       contextWindow: readNumber(session, "session.contextWindow"),
       substrateViewMaxTokens: readNumber(session, "session.substrateViewMaxTokens"),

@@ -952,7 +952,7 @@ export async function handleTalk(
   // Built inside the room lock (see the factory below), so a send that queued behind another reads the turns after
   // that one has finished, and the compaction runs under the lock too. Speaker resolution above is done first,
   // so an absent owner or an empty room never triggers a compaction.
-  async function* makeRunStream(signal: AbortSignal): AsyncGenerator<ProviderChunk> {
+  const makeRunStream = async function* (signal: AbortSignal): AsyncGenerator<ProviderChunk> {
     const plan = talkCompaction(sessionStore, {
       sessionId, incomingMessage: body.message ?? "",
       session: agent?.config.session ?? DEFAULT_TALK_SESSION,
@@ -986,7 +986,7 @@ export async function handleTalk(
       priorSummary: history.summary,
       priorHistoryTokenBudget: history.budget,
     });
-  }
+  };
 
   const userMessage = body.message!;
   // Wrap generator to persist turns and ingest into context engine after stream completes.

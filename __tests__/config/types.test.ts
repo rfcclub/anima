@@ -232,6 +232,8 @@ boot:
     expect(explicitDefault.session.compactThresholdExplicit).toBe(true);
 
     expect(loadRoomConfig(base("  compactThreshold: 30000")).session.compactThresholdExplicit).toBe(true);
+    // A non-positive value is never honoured by the talk trigger, so it is not reported as an override.
+    expect(loadRoomConfig(base("  compactThreshold: 0")).session.compactThresholdExplicit).toBeUndefined();
   });
 });
 
