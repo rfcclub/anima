@@ -323,3 +323,17 @@ test("contradicts respects word boundaries, clause scoping, double negation, and
   expect(selfNegAxiom).toHaveLength(1);
   expect(selfNegAxiom[0]!.sources).toEqual(["a", "b", "c"]);
 });
+
+test("a negation separated from the axiom by a comma interjection still contradicts", () => {
+  for (const negated of ["never, ever share memory freely", "do not, under any circumstances, share memory freely", "never \u2014 ever \u2014 share memory freely"]) {
+    const proposals = extractProposals(
+      [
+        entry({ id: "a", content: negated, confidence: 0.9 }),
+        entry({ id: "b", content: "share memory freely in sessions", confidence: 0.9 }),
+        entry({ id: "c", content: "we share memory freely with peers", confidence: 0.9 }),
+      ],
+      { axioms: ["share memory freely"] },
+    );
+    expect(proposals).toEqual([]);
+  }
+});

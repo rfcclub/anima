@@ -61,7 +61,12 @@ const NEGATION =
 /** Phrases like "never forget to <axiom>" affirm rather than negate the following clause. */
 const AFFIRMING_DOUBLE_NEGATION =
   /\b(?:never|not|do(?:es)?|cannot|(?:do|does|must|should|would|could)(?:n['\u2019]?t|nt))\s+forget\s+to\b/gi;
-const CLAUSE_SEPARATORS = [".", "!", "?", "\n", ";", ":", ",", "\u2014", "--"] as const;
+const CLAUSE_SEPARATORS = [".", "!", "?", "\n", ";", ":"] as const;
+/** Softer breaks: a short run of words before one is an interjection that still
+ *  belongs to the clause ("never, ever ...", "do not, under any circumstances, ..."). */
+const SOFT_SEPARATOR = /,|\u2014|--/g;
+/** Longest run of words, between soft breaks, treated as an interjection. */
+const INTERJECTION_MAX_WORDS = 4;
 const WORD_CHAR = /[\p{L}\p{N}_]/u;
 /** Characters either side of an axiom phrase searched for a negation. */
 const NEGATION_WINDOW = 40;
@@ -134,7 +139,21 @@ function contradicts(content: string, axiom: string): boolean {
         const idx = lower.indexOf(sep, end);
         if (idx !== -1) clauseEnd = Math.min(clauseEnd, idx);
       }
-      const from = Math.max(clauseStart, at - NEGATION_WINDOW);
+      // Soft breaks split the clause, but short segments just before the axiom
+      // are interjections, so a negation behind them still applies.
+      // Text after the axiom stops at the first soft break (", not only when asked").
+      const softAfter = lower.slice(end, clauseEnd).search(SOFT_SEPARATOR);
+      if (softAfter !== -1) clauseEnd = end + softAfter;
+      const left = lower.slice(clauseStart, at);
+      // starts[i] is where segment i begins in `left`.
+      const starts = [0, ...[...left.matchAll(SOFT_SEPARATOR)].map((m) => m.index! + m[0].length)];
+      let softStart = starts[starts.length - 1]!;
+      for (let i = starts.length - 2; i >= 0; i--) {
+        const segment = left.slice(starts[i], starts[i + 1]);
+        if (segment.trim().split(/\s+/).filter(Boolean).length > INTERJECTION_MAX_WORDS) break;
+        softStart = starts[i]!;
+      }
+      const from = Math.max(clauseStart + softStart, at - NEGATION_WINDOW);
       const to = Math.min(clauseEnd, end + NEGATION_WINDOW);
       const surrounding = `${content.slice(from, at)} ${content.slice(end, to)}`
         .replace(AFFIRMING_DOUBLE_NEGATION, " ");
