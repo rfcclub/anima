@@ -513,4 +513,25 @@ describe("the provided lease", () => {
     const handoff = store.listEvents("wabc1234ef0").find((event) => event.kind === "provided-handoff");
     expect(handoff?.detail).toMatchObject({ leaseLost: true, note: "before the loss" });
   });
+
+  test("a lost lease records no handoff when the work already moved to a new generation", async () => {
+    providedWork();
+    const jobs = new FakeJobs();
+    jobs.heartbeatError = new LeaseLostError(409, "lease lost");
+    const { consumer } = build({
+      jobs,
+      runner: async (input) => {
+        (store as unknown as { db: { run: (sql: string, params: unknown[]) => void } }).db.run(
+          "UPDATE works SET generation = generation + 1 WHERE work_id = ?", ["wabc1234ef0"],
+        );
+        await new Promise<void>((resolve) => input.signal.addEventListener("abort", () => resolve(), { once: true }));
+        return { cause: "done" };
+      },
+    });
+    jobs.queued.push(workJob());
+    const tick = consumer.tick();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await tick;
+    expect(store.listEvents("wabc1234ef0").find((event) => event.kind === "provided-handoff")).toBeUndefined();
+  });
 });
