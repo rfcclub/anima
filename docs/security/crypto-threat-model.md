@@ -21,7 +21,7 @@ error, and so is a digest truncated below 64 bits whose intended role is not dec
 check could not run and must never be read as "covered". Findings print a file, a line and a redacted snippet:
 never a key, a token or a stored digest.
 
-At the time of writing the scanner sees **162 uses across 88 files, all 162 classified by 135
+At the time of writing the scanner sees **163 uses across 89 files, all 163 classified by 136
 catalog entries**; the majority are low-impact random identifiers. Two groups — `issueDigest` and `issueDigest12` — are
 the truncated approval gate described below, and they stay visible as warnings on every run.
 

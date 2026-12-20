@@ -160,6 +160,15 @@ export const ML_DSA_SEED_PKCS8_TAIL = "04228020";
 /** The standardized FIPS 204 parameter set names this experiment recognises. */
 export const ML_DSA_NAMES: ReadonlySet<string> = new Set(Object.keys(ML_DSA_PARAMETERS) as MlDsaName[]);
 
+/**
+ * `generateKeyPairSync` narrowed to the FIPS 204 labels. The pinned `@types/node` (22.x) predates
+ * ML-DSA, so its overloads reject these names even though the provider accepts them at runtime
+ * (OpenSSL 3.5+, which is what `available()` probes for). The cast stays at the call sites inside
+ * `mlDsaScheme` rather than on the import, so the calls still read as `generateKeyPairSync` uses in
+ * the crypto inventory.
+ */
+type MlDsaKeyPairGenerator = (type: MlDsaName) => { publicKey: KeyObject; privateKey: KeyObject };
+
 /** FIPS 204 ML-DSA through the platform provider; `available()` is false before OpenSSL 3.5. */
 export function mlDsaScheme(name: MlDsaName = "ml-dsa-65"): SignatureScheme {
   const parameters = ML_DSA_PARAMETERS[name]!;
@@ -175,15 +184,15 @@ export function mlDsaScheme(name: MlDsaName = "ml-dsa-65"): SignatureScheme {
     signatureBytes: parameters.signatureBytes,
     available: memoizeProbe(() => {
       try {
-        generateKeyPairSync(name);
+        (generateKeyPairSync as unknown as MlDsaKeyPairGenerator)(name);
         return true;
       } catch {
         return false;
       }
     }),
     generate: () => {
-      const { publicKey, privateKey } = generateKeyPairSync(name);
-      return checkedKeyPair(privateKey as KeyObject, publicKey as KeyObject, parameters);
+      const { publicKey, privateKey } = (generateKeyPairSync as unknown as MlDsaKeyPairGenerator)(name);
+      return checkedKeyPair(privateKey, publicKey, parameters);
     },
     sign: (privateKey, message) => new Uint8Array(nodeSign(null, der(message), privateFrom(privateKey))),
     verify: (publicKey, message, signature) => nodeVerify(null, der(message), publicFrom(publicKey), der(signature)),

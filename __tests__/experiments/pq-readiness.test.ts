@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createPrivateKey, generateKeyPairSync } from "node:crypto";
+import { createPrivateKey } from "node:crypto";
 
 import {
   ED25519_VECTORS,
@@ -206,8 +206,9 @@ describe("RR-5 the ML-DSA seed encoding matches the provider's own output", () =
   const hasMlDsa = mlDsaScheme("ml-dsa-65").available();
 
   test.skipIf(!hasMlDsa)("a generated PKCS#8 key carries the pinned seed tail", () => {
-    const { privateKey } = generateKeyPairSync("ml-dsa-65");
-    const der = privateKey.export({ type: "pkcs8", format: "der" }) as Buffer;
+    // The adapter's own PKCS#8 export of a provider-generated key: same bytes `generateKeyPairSync`
+    // would hand back, without repeating the FIPS 204 narrowing the pinned `@types/node` lacks.
+    const der = Buffer.from(mlDsaScheme("ml-dsa-65").generate().privateKey);
     // The tail is located, not assumed at a magic offset: the AlgorithmIdentifier is 18 bytes
     // here (ML-DSA PKCS#8 wraps the seed directly), so this keeps the assertion honest about the
     // provider's framing instead of encoding a second guess about the DER chain.
