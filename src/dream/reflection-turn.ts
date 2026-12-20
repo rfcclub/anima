@@ -509,8 +509,12 @@ function isSafeRegexSource(pattern: string): boolean {
     if (ch === "(") { groups.push({ quantified: false }); continue; }
     if (ch === "|" && groups.length > 0) { groups[groups.length - 1]!.quantified = true; continue; }
     if (ch === "?" && pattern[i - 1] !== "(") {
-      // An optional atom is a quantifier too: `(a?){26}b` backtracks exponentially.
-      if (groups.length > 0) groups[groups.length - 1]!.quantified = true;
+      // An optional atom is a quantifier too: `(a?){26}b` and a bare `a?a?a?...b`
+      // both backtrack exponentially. A lazy marker (`a+?`) adds no new branch.
+      if (!/[*+?}]/.test(pattern[i - 1] ?? "")) {
+        if (++unbounded > MAX_UNBOUNDED_QUANTIFIERS) return false;
+        if (groups.length > 0) groups[groups.length - 1]!.quantified = true;
+      }
       continue;
     }
     if (ch === "*" || ch === "+" || ch === "{") {

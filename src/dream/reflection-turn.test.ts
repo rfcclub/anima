@@ -624,6 +624,18 @@ test("grep refuses a pattern that can backtrack without bound and returns quickl
   expect(tool).not.toContain("notes.md:");
 });
 
+test("grep refuses repeated bare optional atoms and returns quickly", async () => {
+  await writeInbox(roomDir, "lena", seededProposals);
+  writeFileSync(join(roomDir, "notes.md"), `${"a".repeat(28)}\n`, "utf-8");
+  const captured: { requests: ProviderRequest[] } = { requests: [] };
+  const provider = scriptedProvider([{ name: "grep", args: { pattern: `${"a?".repeat(26)}b`, path: "." } }], "done", captured);
+  const started = Date.now();
+  await runReflectionTurn({ roomDir, agentName: "lena", provider });
+  expect(Date.now() - started).toBeLessThan(2_000);
+  const tool = captured.requests.flatMap((r) => r.messages).filter((m) => m.role === "tool").map((m) => String(m.content)).join("\n");
+  expect(tool).toContain("refusing grep pattern");
+});
+
 test("grep refuses an optional group under a counted repetition and returns quickly", async () => {
   await writeInbox(roomDir, "lena", seededProposals);
   writeFileSync(join(roomDir, "notes.md"), `${"a".repeat(25)}\n`, "utf-8");
