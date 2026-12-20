@@ -1,0 +1,21 @@
+scenarios:
+  - scenario: reviewer-prompts-carry-a-compact-writing-standard-both-reviewer-prompts-include-the-standard-once
+    test: __tests__/mesh-jobs/review-message.test.ts
+    assertion: both reviewer prompts carry the humanizer-derived standard exactly once
+    status: passing
+  - scenario: reviewer-prompts-carry-a-compact-writing-standard-the-standard-covers-the-strongest-tells
+    test: __tests__/mesh-jobs/review-message.test.ts
+    assertion: the standard covers the strongest humanizer tells without overriding the verdict
+    status: passing
+  - scenario: reviewer-prompts-carry-a-compact-writing-standard-the-standard-stays-small-and-single-sourced
+    test: __tests__/mesh-jobs/review-message.test.ts
+    assertion: both reviewer prompts carry the humanizer-derived standard exactly once
+    status: passing
+  - scenario: existing-review-contract-remains-authoritative-review-format-limits-remain-present
+    test: __tests__/mesh-jobs/review-message.test.ts
+    assertion: the writing standard leaves the existing review contract in place
+    status: passing
+  - scenario: existing-review-contract-remains-authoritative-intent-review-rules-remain-present
+    test: __tests__/mesh-jobs/review-message.test.ts
+    assertion: the writing standard leaves the existing review contract in place
+    status: passing

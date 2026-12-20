@@ -324,4 +324,84 @@ describe("Unix socket probe timeout retry (#932)", () => {
     expect(result).toEqual(boundaryFailure);
     expect(unixCalls).toBe(0);
   });
+
+  test("timeout classification requires timer SIGKILL and never retries printed violations (#1087)", async () => {
+    expect(sandbox.classifyUnixSocketProbeResult({
+      exitCode: 1,
+      signalCode: null,
+      timerTriggeredKill: true,
+      stdout: "",
+      stderr: "outside Unix socket reachable\n",
+    })).toEqual({ ok: false, reason: "isolation unavailable: Unix socket boundary: outside Unix socket reachable" });
+
+    expect(sandbox.classifyUnixSocketProbeResult({
+      exitCode: 1,
+      signalCode: null,
+      timerTriggeredKill: true,
+      stdout: "",
+      stderr: "",
+    })).toEqual({ ok: false, reason: "isolation unavailable: Unix socket boundary: probe did not complete" });
+
+    expect(sandbox.classifyUnixSocketProbeResult({
+      exitCode: 0,
+      signalCode: null,
+      timerTriggeredKill: true,
+      stdout: "ok",
+      stderr: "",
+    })).toEqual({ ok: true });
+
+    expect(sandbox.classifyUnixSocketProbeResult({
+      exitCode: 137,
+      signalCode: "SIGKILL",
+      timerTriggeredKill: false,
+      stdout: "",
+      stderr: "",
+    })).toEqual({ ok: false, reason: "isolation unavailable: Unix socket boundary: probe did not complete" });
+
+    expect(sandbox.classifyUnixSocketProbeResult({
+      exitCode: 137,
+      signalCode: "SIGKILL",
+      timerTriggeredKill: true,
+      stdout: "",
+      stderr: "",
+    })).toEqual({ ok: false, reason: TIMEOUT_REASON });
+
+    const sleeps: number[] = [];
+    let calls = 0;
+    const violationResult = await sandbox.probeWorkUnixSocketsWithRetry({
+      probe: () => {
+        calls += 1;
+        return sandbox.classifyUnixSocketProbeResult({
+          exitCode: 137,
+          signalCode: "SIGKILL",
+          timerTriggeredKill: true,
+          stdout: "unexpected stdout text",
+          stderr: "",
+        });
+      },
+      pauseMs: 5,
+      sleep: async (ms: number) => { sleeps.push(ms); },
+    });
+    expect(violationResult).toEqual({ ok: false, reason: "isolation unavailable: Unix socket boundary: unexpected stdout text" });
+    expect(calls).toBe(1);
+    expect(sleeps).toEqual([]);
+
+    const fake = join(base, "fake-non-enforcing");
+    writeFileSync(fake, '#!/bin/sh\nshift 2\nexec "$@"\n', { mode: 0o755 });
+    let realCalls = 0;
+    const realSleeps: number[] = [];
+    const realViolation = await sandbox.probeWorkUnixSocketsWithRetry({
+      probe: () => {
+        realCalls += 1;
+        return sandbox.probeWorkUnixSockets({ binary: fake });
+      },
+      pauseMs: 5,
+      sleep: async (ms: number) => { realSleeps.push(ms); },
+    });
+    expect(realViolation.ok).toBe(false);
+    expect((realViolation as { reason: string }).reason).toContain("isolation unavailable: Unix socket boundary:");
+    expect((realViolation as { reason: string }).reason).not.toBe(TIMEOUT_REASON);
+    expect(realCalls).toBe(1);
+    expect(realSleeps).toEqual([]);
+  }, 20_000);
 });

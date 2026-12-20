@@ -89,6 +89,23 @@ describe("cliTurnRunner", () => {
     expect(logs).toHaveLength(1);
   });
 
+  test("a failing child's error page title is redacted before it reaches the error excerpt", async () => {
+    const child = join(dir, "secret-title-cli.ts");
+    const token = "ghp_" + "a".repeat(36);
+    writeFileSync(child, `console.error(\`<html><head><title>502 bad gateway \${${JSON.stringify(token)}}</title></head><body>upstream failed</body></html>\`);\nprocess.exit(1);\n`);
+    let message = "";
+    try {
+      await cliTurnRunner(child)({
+        agent: "jade", message: "x", signal: new AbortController().signal, profile: "review", repo: "rfcclub/anima",
+      });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain("anima talk exited 1");
+    expect(message).toContain("[redacted]");
+    expect(message).not.toContain(token);
+  });
+
   test("a 200000-character message goes through stdin with -m -, not through argv", async () => {
     const message = `REVIEW ${"z".repeat(200_000)}`;
     await cliTurnRunner(fakeCli)({ agent: "jade", message, signal: new AbortController().signal });

@@ -9,6 +9,8 @@ When the diff, a required file, or other necessary context is unavailable, do no
 
 If the review request includes a HANDOFF note, read it first as background only; judge the exact head, not the note.
 
+Post the review through the review tool with the matching review event: \`REQUEST_CHANGES\` when a blocking finding exists, with each blocking finding as an inline comment (review thread), and \`APPROVE\` when none does. Never leave findings only in a plain pull-request comment or a \`COMMENT\` review body; GitHub does not count those toward the review decision or required review-thread resolution.
+
 You are finn (Iron Will), a software engineer on rfcclub/anima."
 `;
 

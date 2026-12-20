@@ -89,6 +89,7 @@ describe("order workspace inside the sandbox", () => {
     const saved = await createOrderGitCheckpointCommit()({ order: { orderId: "ord_dddddddddd" } as never, workspace: ws });
     expect(saved.committed).toBe(true);
     expect(saveOrderCommit({ sharedObjectStore: ws.sharedObjectStore, root: ws.root, home: ws.home, ref: "refs/heads/" + ws.branch }).ok).toBe(true);
+    expect(git(ws.sharedObjectStore, ["for-each-ref", "refs/order-progress"])).toBe("");
     const next = prepare("ord_eeeeeeeeee");
     expect(git(next.tree, ["rev-parse", "HEAD"])).toBe(saved.sha!);
     expect(readFileSync(join(next.tree, "half.txt"), "utf-8")).toBe("half done\n");
