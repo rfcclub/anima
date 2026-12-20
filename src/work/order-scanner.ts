@@ -522,16 +522,17 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           }
         }
         const remaining = prOrders.filter((o) => !droppedIds.has(o.orderId));
-        const activeAgents = new Set<string>();
-        for (const o of remaining) {
-          if (o.assignee && eligibleByAgent.has(o.assignee.toLowerCase())) activeAgents.add(o.assignee.toLowerCase());
-        }
         // A reviewer whose transient-failure retries on this head already hit the cap is not assigned again here.
         const exhaustedAgents = deps.queue.reviewRetriesExhaustedByAgent({
           repo,
           prNumber: pr.number,
           prHead: pr.headSha,
         });
+        const activeAgents = new Set<string>();
+        for (const o of remaining) {
+          const key = o.assignee?.toLowerCase();
+          if (key && eligibleByAgent.has(key) && !exhaustedAgents.has(key)) activeAgents.add(key);
+        }
         const reviewedCount = () => [...reviewedAgents].filter((a) => eligibleByAgent.has(a)).length;
         const coveredCount = () => {
           let n = reviewedCount();
@@ -612,7 +613,15 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
             return ((a.index - rotation + eligible.length) % eligible.length)
               - ((b.index - rotation + eligible.length) % eligible.length);
           });
-          if (!assignOrder(candidates[0]!.reviewer, priorityFromLabels(pr.labels, basePriority))) break;
+          const priority = priorityFromLabels(pr.labels, basePriority);
+          let assigned = false;
+          for (const candidate of candidates) {
+            if (assignOrder(candidate.reviewer, priority)) {
+              assigned = true;
+              break;
+            }
+          }
+          if (!assigned) break;
         }
       }
     }

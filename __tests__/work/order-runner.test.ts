@@ -315,6 +315,25 @@ describe("a review order starts only on the current pull request head", () => {
   });
 });
 
+describe("review retry settlement", () => {
+  hostTest("a transient retry does not enqueue a duplicate when dropping the claimed order fails", async () => {
+    queue.enqueue({ kind: "review", repo: "org/anima", prNumber: 81, prHead: "a".repeat(40), assignee: "finn" });
+    const res = await runNextWorkOrder({
+      agent: "finn",
+      lane: "review",
+      queue,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      runSession: async ({ order }) => {
+        queue.drop(order.orderId, "dropped: concurrent settlement");
+        return { status: "retry", reason: "HTTP 502", retryAfterMs: 1_000 };
+      },
+    });
+    expect(res.status).toBe("dropped");
+    expect(queue.list({ kind: "review", state: ["open", "claimed"] }).filter((o) => o.prNumber === 81)).toHaveLength(0);
+  });
+});
+
 describe("a claim another process took over", () => {
   hostTest("the claim is renewed while the order's context is still being resolved", async () => {
     const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 70, assignee: "finn" }).order;

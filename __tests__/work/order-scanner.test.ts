@@ -911,6 +911,63 @@ describe("scanWorkOrders (#917)", () => {
     expect(fresh.map((o) => o.assignee).sort()).toEqual(["miriam", "samus"]);
   });
 
+  test("does not let an active order for an exhausted reviewer fill a coverage slot", async () => {
+    gh.prs.set("org/anima", [
+      { repo: "org/anima", number: 609, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false },
+    ]);
+    gh.feedback.set("org/anima#609", { headSha: HEAD1, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+    for (let round = 0; round <= 4; round++) {
+      const ord = queue.enqueue({ kind: "review", repo: "org/anima", prNumber: 609, prHead: HEAD1, reviewRound: round, assignee: "miriam" }).order;
+      queue.drop(ord.orderId, "dropped: retry after Concurrency limit reached");
+    }
+    // A concurrent scan/runner race can leave an active order for miriam on the same head.
+    queue.enqueue({ kind: "review", repo: "org/anima", prNumber: 609, prHead: HEAD1, reviewRound: 0, assignee: "miriam" });
+    queue.enqueue({ kind: "review", repo: "org/anima", prNumber: 609, prHead: HEAD1, reviewRound: 0, assignee: "samus" });
+    const deps = {
+      queue, github: gh, repos: ["org/anima"], knownAgents: new Set(["finn"]),
+      actorToAgent: { "finn-bot": "finn", "miriam-bot": "miriam", "samus-bot": "samus", "carin-bot": "carin" },
+      reviewers: [
+        { agent: "miriam", login: "miriam-bot" },
+        { agent: "samus", login: "samus-bot" },
+        { agent: "carin", login: "carin-bot" },
+      ],
+      requiredReviews: 2,
+    };
+    const scan = await scanWorkOrders(deps as never);
+    expect(scan.created.filter((o) => o.kind === "review" && o.prNumber === 609).map((o) => o.assignee)).toEqual(["carin"]);
+  });
+
+  test("tries the next eligible reviewer when a review enqueue loses a duplicate race", async () => {
+    gh.prs.set("org/anima", [
+      { repo: "org/anima", number: 610, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false },
+    ]);
+    gh.feedback.set("org/anima#610", { headSha: HEAD1, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+    const deps = {
+      queue, github: gh, repos: ["org/anima"], knownAgents: new Set(["finn"]),
+      actorToAgent: { "finn-bot": "finn", "carin-bot": "carin", "samus-bot": "samus" },
+      reviewers: [{ agent: "carin", login: "carin-bot" }, { agent: "samus", login: "samus-bot" }],
+      requiredReviews: 1,
+    };
+    const original = queue.enqueue.bind(queue);
+    let swallowed = false;
+    queue.enqueue = ((input: Parameters<typeof queue.enqueue>[0]) => {
+      if (!swallowed && input.kind === "review") {
+        swallowed = true;
+        return { created: false } as ReturnType<typeof queue.enqueue>;
+      }
+      return original(input);
+    }) as typeof queue.enqueue;
+    try {
+      const scan = await scanWorkOrders(deps as never);
+      const open = queue.list({ kind: "review", state: ["open", "claimed"] }).filter((o) => o.prNumber === 610);
+      expect(open).toHaveLength(1);
+      expect(scan.created.filter((o) => o.kind === "review" && o.prNumber === 610)).toHaveLength(1);
+      expect(scan.skippedDuplicates).toBe(1);
+    } finally {
+      queue.enqueue = original;
+    }
+  });
+
   test("honors reviewNotBefore and reviewAssignee gating and drops out-of-scope open review orders (#935)", async () => {
     const cutoff = Date.parse("2026-12-18T01:00:00Z");
     gh.prs.set("org/anima", [

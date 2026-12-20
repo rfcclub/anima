@@ -403,7 +403,7 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
         credits !== undefined ? { credits } : undefined,
       );
       let deferred: WorkOrder | null = null;
-      if (order.kind === "review" && order.prHead && order.prNumber !== null && order.reviewRound < REVIEW_RETRY_MAX_ROUND) {
+      if (dropped.ok && order.kind === "review" && order.prHead && order.prNumber !== null && order.reviewRound < REVIEW_RETRY_MAX_ROUND) {
         const notBefore = new Date(Date.now() + Math.max(1_000, outcome.retryAfterMs)).toISOString();
         const enq = deps.queue.enqueue({
           kind: "review",

@@ -120,7 +120,8 @@ export function cliTurnRunner(cliPath = join(process.env.HOME ?? "~", ".anima", 
       // Keep the start of the child's error (the status line or page title names the failure) as well as the tail, so
       // a page returned instead of a model answer can be told apart from a rate limit or a refusal.
       const clean = redactSecrets(stderr.replace(/\s+/g, " ").trim());
-      const title = /<title>([^<]{1,200})<\/title>/i.exec(stderr)?.[1]?.replace(/\s+/g, " ").trim();
+      const rawTitle = /<title>([^<]{1,200})<\/title>/i.exec(stderr)?.[1]?.replace(/\s+/g, " ").trim();
+      const title = rawTitle ? redactSecrets(rawTitle) : undefined;
       const excerpt = clean.length > 600
         ? `${clean.slice(0, 300)}${title ? ` … title: ${title}` : ""} … ${clean.slice(-200)}`
         : clean;

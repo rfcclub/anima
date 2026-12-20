@@ -342,6 +342,7 @@ describe("review order provider chain and transient failures", () => {
     expect(isTransientReviewFailure("anima talk exited 1: status 503: upstream error")).toBe(true);
     expect(isTransientReviewFailure("anima talk exited 1: statusCode=524")).toBe(true);
     expect(isTransientReviewFailure("anima talk exited 1: request timed out")).toBe(true);
+    expect(isTransientReviewFailure("anima talk exited 1: timeout after 30s")).toBe(true);
     expect(isTransientReviewFailure("no-review-written")).toBe(false);
     expect(isTransientReviewFailure("review-not-posted")).toBe(false);
     // Bare numbers and non-transport wording must not send a permanent failure down the retry path.

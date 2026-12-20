@@ -40,7 +40,7 @@ const TRANSIENT_HTTP_STATUS = new RegExp(
   "i",
 );
 const TRANSIENT_REVIEW_FAILURE =
-  /concurrency limit reached|concurrency_limit_exceeded|rate[ _-]?limit(?:ed|error)?|too many requests|overloaded|try again later|bad gateway|service unavailable|gateway time-?out|a timeout occurred|socket connection was closed|connection closed unexpectedly|fetch failed|ECONNRESET|ETIMEDOUT|cloudflare|error-footer|cf-footer|<html[\s>]|\b(?:request|connection|connect|socket|read|operation|upstream|gateway|fetch|headers|body|tls|ssl)\s+(?:timed out|timeout)\b|\btimeout (?:exceeded|after \d)/i;
+  /concurrency limit reached|concurrency_limit_exceeded|rate[ _-]?limit(?:ed|error)?|too many requests|overloaded|try again later|bad gateway|service unavailable|gateway time-?out|a timeout occurred|socket connection was closed|connection closed unexpectedly|fetch failed|ECONNRESET|ETIMEDOUT|cloudflare|error-footer|cf-footer|<html[\s>]|\b(?:request|connection|connect|socket|read|operation|upstream|gateway|fetch|headers|body|tls|ssl)\s+(?:timed out|timeout)\b|\btimeout (?:exceeded|after \d+)/i;
 
 export function isTransientReviewFailure(message: string): boolean {
   return TRANSIENT_REVIEW_FAILURE.test(message) || TRANSIENT_HTTP_STATUS.test(message);
