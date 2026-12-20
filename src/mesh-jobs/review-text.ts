@@ -7,7 +7,17 @@
 /** The verdict a review text carries; the three GitHub review events. */
 export type ReviewEvent = "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
 
-const VERDICTS = new Set<string>(["APPROVE", "REQUEST_CHANGES", "COMMENT"]);
+/**
+ * One verdict line: a standalone verdict word, optionally written as `Verdict: <word>` (with optional markdown
+ * emphasis), which is how reviewer agents format the first line after their signature. Prose with a verdict word
+ * inside it never matches.
+ */
+const VERDICT_LINE = /^(?:\*\*|__)?(?:[Vv]erdict\s*:\s*)?(?:\*\*|__)?\s*(APPROVE|REQUEST_CHANGES|COMMENT)\s*(?:\*\*|__)?\s*$/;
+
+function parseVerdictLine(line: string): ReviewEvent | null {
+  const match = VERDICT_LINE.exec(line.trim());
+  return match ? (match[1] as ReviewEvent) : null;
+}
 
 /**
  * The review the agent wrote as plain text, if it is one this job may post: a first line
@@ -31,13 +41,31 @@ export function parseReviewText(text: string | undefined, agent: string): { even
   const signatureAt = lines.indexOf(firstContent);
   const verdictAt = lines.findIndex((line, index) => index > signatureAt && line.trim() !== "");
   if (verdictAt === -1) return null;
-  const verdict = lines[verdictAt]!.trim();
-  if (!VERDICTS.has(verdict)) return null;
+  const verdict = parseVerdictLine(lines[verdictAt]!);
+  if (!verdict) return null;
   // A further standalone verdict line naming a different event makes the text ambiguous, so it is refused rather
   // than guessed at; repeating the same verdict is the same event.
-  const others = lines.slice(verdictAt + 1).map((line) => line.trim()).filter((line) => VERDICTS.has(line) && line !== verdict);
+  const others = lines.slice(verdictAt + 1).map(parseVerdictLine).filter((other): other is ReviewEvent => other !== null && other !== verdict);
   if (others.length > 0) return null;
-  return { event: verdict as ReviewEvent, body: text };
+  return { event: verdict, body: text };
+}
+
+/**
+ * The GitHub review event a reviewer's body actually asks for. GitHub treats a COMMENTED review as non-blocking,
+ * so a review that declares a REQUEST_CHANGES verdict in its prescribed verdict line must be posted as
+ * REQUEST_CHANGES rather than COMMENT (or APPROVE). The body text itself is never altered.
+ */
+export function reviewEventForBody(event: ReviewEvent, body: string): ReviewEvent {
+  if (event === "REQUEST_CHANGES") return event;
+  const lines = body.split("\n");
+  const firstContentAt = lines.findIndex((line) => line.trim() !== "");
+  if (firstContentAt < 0) return event;
+  const hasReviewerLine = /^\s*reviewer\s*:/i.test(lines[firstContentAt]!);
+  const verdictAt = hasReviewerLine
+    ? lines.findIndex((line, index) => index > firstContentAt && line.trim() !== "")
+    : firstContentAt;
+  if (verdictAt < 0 || parseVerdictLine(lines[verdictAt]!) !== "REQUEST_CHANGES") return event;
+  return "REQUEST_CHANGES";
 }
 
 /**
