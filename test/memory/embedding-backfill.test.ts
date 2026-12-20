@@ -3,7 +3,9 @@ import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
+import { Database } from "bun:sqlite";
 import { AnimaEntityStore } from "../../src/memory/anima-entity-store";
+import { runMemoryRetention } from "../../src/memory/retention";
 
 let dir: string;
 let store: AnimaEntityStore;
@@ -105,5 +107,65 @@ describe("backfill survives a provider failure on one neuron", () => {
     } finally {
       console.error = original;
     }
+  });
+
+  test("unreadable metadata and confidentiality flags stay held on write, backfill, update, and retention (#1113)", async () => {
+    const double = withEmbeddings(store);
+    const sent: string[] = [];
+    double.embeddingsAvailable = true;
+    double.generateEmbedding = async (text: string) => {
+      sent.push(text);
+      return [0.1, 0.2, 0.3];
+    };
+
+    const db = new Database(join(dir, "entity.db"));
+    const corruptId = crypto.randomUUID();
+    const now = new Date().toISOString();
+    try {
+      db.query(
+        "INSERT INTO neurons (id, type, content, scope, metadata, access_count, created_at, updated_at) VALUES (?,?,?,?,?,0,?,?)",
+      ).run(corruptId, "fact", "unclassified corrupt note", null, "{not json", now, now);
+    } finally {
+      db.close();
+    }
+
+    // Write-time remember with confidentiality boolean must stay local.
+    const confidentialEntry = await store.remember({
+      content: "therapy notes",
+      scope: "fact",
+      tags: [],
+      confidence: 0.9,
+      source: "t",
+      metadata: { confidential: true },
+    });
+    const noEgressEntry = await store.remember({
+      content: "locked secret",
+      scope: "fact",
+      tags: [],
+      confidence: 0.9,
+      source: "t",
+      metadata: { no_egress: true },
+    });
+    await store.flushEmbeddings();
+    expect(sent).toEqual([]);
+
+    // Updating content or trying to flip confidential:false must still hold the row.
+    store.updateNeuron(confidentialEntry.id, "updated therapy notes", { confidential: false });
+    await store.flushEmbeddings();
+    expect(sent).toEqual([]);
+    expect(store.getNeuron(confidentialEntry.id)?.content).toBe("updated therapy notes");
+    expect(store.getNeuron(confidentialEntry.id)?.metadata.confidential).toBe(true);
+
+    // Hourly backfill must skip both the unreadable blob and confidential rows.
+    const filled = await store.backfillEmbeddings();
+    expect(filled).toEqual([]);
+    expect(sent).toEqual([]);
+    expect(store.getEmbedding(corruptId)).toBeNull();
+    expect(store.getEmbedding(confidentialEntry.id)).toBeNull();
+    expect(store.getEmbedding(noEgressEntry.id)).toBeNull();
+
+    // Retention sweep finds no leaked embeddings to delete.
+    const report = await runMemoryRetention({ sessionStores: [], memoryStores: [store], now: Date.now() });
+    expect(report.embeddings).toBe(0);
   });
 });
