@@ -457,11 +457,6 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         log("info", "work job is not for this worker", { agent: worker, author: config.author, claimId: claim.id });
         return failed;
       }
-      // A provided work never takes a revise job: refuse it here, before any provided path narrows `job.type`.
-      if (claimerLane === "provided" && job.type === "revise") {
-        log("info", "revision refused: a provided work does not take a revise job", { agent: worker, claimId: claim.id });
-        return failed;
-      }
       // A host with no provided transport creates no provided work: it could never run it and would claim it forever.
       if (claimerLane === "provided" && (!deps.providedSession || !deps.providedCapability)) {
         log("info", "provided work left for a host that runs provided sessions", { agent: worker, claimId: claim.id });
@@ -473,6 +468,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       if (existing && laneMismatch(existing.lane, claimerLane)) {
         log("info", "work job is for another lane kind", { agent: worker, workId: existing.workId, lane: existing.lane, claimer: claimerLane, claimId: claim.id });
         return { kind: "release" };
+      }
+      // A provided work never takes a revise job. Checked after the lane check, so a provided claimer offered an anima
+      // work's revise job leaves it for an anima claimer instead of failing it.
+      if (claimerLane === "provided" && job.type === "revise" && existing?.lane === "provided") {
+        log("info", "revision refused: a provided work does not take a revise job", { agent: worker, claimId: claim.id });
+        return failed;
       }
       // Another listed author owns this anima work: leave the job for it, reporting this worker's claim failed so Mesh
       // never offers this job to this worker again while the job stays queued for its pinned author (rfcclub/anima#716).
@@ -797,7 +798,14 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     // there, under this session's generation. Only an acknowledged head is recorded, so every head a next claimer is
     // told to resume at is one the host can open. When the acknowledgement fails the earlier checkpoint stands.
     let ended = false;
-    const checkpoint = async (rawNote: string): Promise<ProvidedCheckpointResult> => {
+    let checkpointChain: Promise<unknown> = Promise.resolve();
+    const checkpoint = (rawNote: string): Promise<ProvidedCheckpointResult> => {
+      // One checkpoint at a time: the fence check, the push and the record of one never interleave with another's.
+      const run = checkpointChain.then(() => checkpointOnce(rawNote));
+      checkpointChain = run.catch(() => {});
+      return run;
+    };
+    const checkpointOnce = async (rawNote: string): Promise<ProvidedCheckpointResult> => {
       if (ended || controller.signal.aborted) return { ok: false, reason: "session is over" };
       // Validate the untrusted note before the publisher moves the branch: the store would refuse it only afterwards.
       const note = typeof rawNote === "string" ? rawNote.trim() : "";
@@ -820,6 +828,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       // The session may have been fenced off while the push was in flight: a head the host can no longer own is not
       // acknowledged, and the earlier checkpoint stands.
       if (ended || controller.signal.aborted) return { ok: false, reason: "session is over" };
+      if (store.getWork(work.workId)?.generation !== generation) return { ok: false, reason: "the fence refused this checkpoint" };
       const recorded = store.recordCheckpoint({
         workId: work.workId, sessionId: session.sessionId, generation, head: published.head, note,
       });
@@ -920,7 +929,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       if (!sameGeneration) return failed;
 
       if (cause === "done" && !finalPublished) {
-        return blockWork(work.workId, "provided agent reported done but its final checkpoint could not be published");
+        // Keep the driver's end state: the next claimer would otherwise resume from an older checkpoint with no record of it.
+        if (finalNote) store.appendEvent(work.workId, "provided-handoff", { sessionId: session.sessionId, cause, finalNote, ...(checkpointed ? { head: checkpointed.head, note: checkpointed.note, seq: checkpointed.seq } : {}) });
+        return blockWork(work.workId, `provided agent reported done but its final checkpoint could not be published${finalNote ? `: ${finalNote}` : ""}`);
       }
       if (cause === "done") {
         try {

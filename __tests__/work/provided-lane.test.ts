@@ -307,6 +307,7 @@ describe("a provided claimer carries the work", () => {
 
   test("an explicit null provided cap is rejected, not defaulted", () => {
     expect(() => parseProvidedCaps({ maxSilentMs: null as unknown as number })).toThrow(RangeError);
+    for (const bad of [123, true, "x", [] as unknown, null]) expect(() => parseProvidedCaps(bad as never)).toThrow(RangeError);
   });
 
   test("a driver that never settles after the host stops it does not hold the work", async () => {

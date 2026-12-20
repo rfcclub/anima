@@ -258,6 +258,9 @@ const PROVIDED_CAP_KEYS = Object.keys(DEFAULT_PROVIDED_CAPS) as Array<keyof Prov
 
 /** Validates provided caps; a missing, non-finite or non-positive limit is rejected, never defaulted. */
 export function parseProvidedCaps(input: Partial<ProvidedCaps> = {}): ProvidedCaps {
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    throw new RangeError("provided caps must be an object");
+  }
   for (const key of Object.keys(input)) {
     if (!(PROVIDED_CAP_KEYS as string[]).includes(key)) throw new RangeError(`unknown provided cap ${key}`);
   }
