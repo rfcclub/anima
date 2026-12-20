@@ -196,9 +196,10 @@ describe("reconciler acceptance", () => {
     await reconciler.tick();
     expect(store.getWork(workId)!.state).toBe("blocked");
     expect(store.getWork(workId)!.blockedReason).toContain("closed without merge");
-    // The work is over: one outcome record, marked closed rather than a recoverable blocked snapshot.
+    // The work is over: one outcome record, marked closed rather than a recoverable blocked snapshot. The reason
+    // is the bounded code, not the blocked reason with its pull request number (see `boundedReason`).
     expect(store.getOutcomeTelemetry(workId)).toMatchObject({
-      state: "closed", reason: "pull request #12 closed without merge",
+      state: "closed", reason: "pull request closed without merge",
     });
   });
 
