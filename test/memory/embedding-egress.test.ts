@@ -45,6 +45,16 @@ describe("embedding egress decision", () => {
 
   test("an explicit confidentiality marker is not eligible", () => {
     expect(embeddingEgressDecision({ scope: "fact", metadata: { confidential: true } }).eligible).toBe(false);
+    expect(embeddingEgressDecision({ scope: "fact", metadata: { private: true } }).eligible).toBe(false);
+    expect(embeddingEgressDecision({ scope: "fact", metadata: { locked: true } }).eligible).toBe(false);
+    expect(embeddingEgressDecision({ scope: "fact", metadata: { no_egress: true } }).eligible).toBe(false);
+  });
+
+  test("an unreadable metadata string is not eligible", () => {
+    expect(embeddingEgressDecision({ scope: null, type: "fact", metadata: "{not json" })).toEqual({
+      eligible: false,
+      reason: "metadata:unreadable",
+    });
   });
 
   test("an ordinary writable scope is eligible", () => {

@@ -17,6 +17,29 @@ export function containerCommand(input: VmStartInput, image: string, socket: str
 
 const OUTPUT_LIMIT = 128 * 1024;
 
+/**
+ * The session gateway's own TCP port, proven to be one before anything is started.
+ *
+ * A URL parses `:0` and an omitted port just fine, and `Number("")` is `0`: handed to `connect`, either one means "any
+ * port" rather than the session's listener, and the relay pump would run against a port nobody chose. So the failing
+ * branch throws here — before a socket, a home directory or a VM exists — and nothing downstream can proceed without a
+ * port that passed this check.
+ */
+export function assertGatewayUrl(url: string): { port: number } {
+  let gateway: URL;
+  try {
+    gateway = new URL(url);
+  } catch {
+    throw new Error("invalid session gateway");
+  }
+  const port = Number(gateway.port);
+  if (gateway.protocol !== "http:" || gateway.hostname !== "127.0.0.1"
+    || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("invalid session gateway");
+  }
+  return { port };
+}
+
 /** The published relay must have an owner-only parent, regardless of TMPDIR. */
 export function assertPrivateSocketDir(path: string): void {
   const stat = lstatSync(path);
@@ -57,10 +80,9 @@ export function createContainerRunner(options: { binary?: string; image?: string
       if (!isAbsolute(input.root) || realpathSync(input.root) !== input.root) throw new Error("work root must be a canonical absolute path");
       const imageCheck = await control(["image", "inspect", image]);
       if (imageCheck.code !== 0) throw new Error(`worker image ${image} is unavailable: ${imageCheck.err.trim().slice(0, 200)}`);
-      const gateway = new URL(input.gatewayUrl);
-      if (gateway.protocol !== "http:" || gateway.hostname !== "127.0.0.1" || !gateway.port) {
-        throw new Error("invalid session gateway");
-      }
+      // The only port the relay pump may ever connect to: proven here, so no failing branch downstream can run with a
+      // port that means "any port" or nothing at all.
+      const gateway = assertGatewayUrl(input.gatewayUrl);
       const homeRoot = join(input.root, "home");
       if (lstatSync(homeRoot).isSymbolicLink() || !lstatSync(homeRoot).isDirectory()) throw new Error("unsafe work home");
       const home = mkdtempSync(join(homeRoot, ".low-session-"));
@@ -129,7 +151,7 @@ export function createContainerRunner(options: { binary?: string; image?: string
         // idle TCP connections, while the VM may retain its half in the relay queue.
         upstream.once("data", (first) => {
           upstream.pause();
-          downstream = connect({ host: "127.0.0.1", port: Number(gateway.port) });
+          downstream = connect({ host: "127.0.0.1", port: gateway.port });
           sockets.add(downstream);
           downstream.on("error", retry).on("close", retry);
           downstream.write(first);
