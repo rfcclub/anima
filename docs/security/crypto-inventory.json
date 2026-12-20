@@ -1071,7 +1071,7 @@
       "id": "uuid-src-garden-tick-engine-ts",
       "category": "random-correlation",
       "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
-      "purpose": "A garden tick action id",
+      "purpose": "A garden tick action id, or the id of a decision-audit row written at the tick dispatch",
       "keySource": "no key material (no key is involved)",
       "lifetime": "the row or message that carries it",
       "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
@@ -1084,6 +1084,7 @@
       "unknowns": [],
       "file": "src/garden/tick-engine.ts",
       "symbols": [
+        "TickEngine",
         "TickEngine.emitTickAction"
       ],
       "apis": [
@@ -3279,8 +3280,7 @@
       "retention": "held in memory; never logged, only digests are compared",
       "externalConstraints": "none declared in code: no rate limit on rejected requests",
       "unknowns": [
-        "how tokens are minted and whether their entropy is enforced",
-        "duplicate tokens across principals are not rejected at parse time"
+        "how tokens are minted and whether their entropy is enforced"
       ],
       "symbols": [
         "servicePrincipalTenantSecurity.principalFor"

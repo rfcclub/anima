@@ -31,6 +31,21 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * A provider or gateway failure that leaves the review undone without saying anything about the pull request:
+ * rate/concurrency limits, gateway pages, 5xx responses and closed sockets. Re-queued for the same reviewer.
+ */
+const TRANSIENT_HTTP_STATUS = new RegExp(
+  "\\b(?:http(?:\\/\\d(?:\\.\\d)?)?(?:\\s+status)?|status(?:[ _-]?code)?|response(?:\\s+status)?|error(?:\\s+code)?)\\s*[:=]?\\s*(?:429|500|502|503|504|520|521|522|523|524|525|526)\\b",
+  "i",
+);
+const TRANSIENT_REVIEW_FAILURE =
+  /concurrency limit reached|concurrency_limit_exceeded|rate[ _-]?limit(?:ed|error)?|too many requests|overloaded|try again later|bad gateway|service unavailable|gateway time-?out|a timeout occurred|socket connection was closed|connection closed unexpectedly|fetch failed|ECONNRESET|ETIMEDOUT|cloudflare|error-footer|cf-footer|<html[\s>]|\b(?:request|connection|connect|socket|read|operation|upstream|gateway|fetch|headers|body|tls|ssl)\s+(?:timed out|timeout)\b|\btimeout (?:exceeded|after \d+)/i;
+
+export function isTransientReviewFailure(message: string): boolean {
+  return TRANSIENT_REVIEW_FAILURE.test(message) || TRANSIENT_HTTP_STATUS.test(message);
+}
+
 function reviewRoundNumber(reviews: PullRequestReview[], headSha: string): number {
   const earlier = reviews.filter(
     (review) => review.authorType === "Bot" && Boolean(review.body?.trim()) && !sameHead(review.commitId, headSha),
@@ -241,9 +256,9 @@ export async function createReviewOrderWorkerTick(
           readable: Boolean(tree),
           ...(impact ? { impact } : {}),
         });
-        const useModel =
-          workerModel.get(agentName) ??
-          (config.provider && config.model ? { provider: config.provider, model: config.model } : {});
+        // No forced provider/model: without an explicit per-worker override the turn runs through the reviewer's
+        // own configured provider chain (the work config's default provider timed out on real review prompts).
+        const useModel = workerModel.get(agentName) ?? {};
         const turnAc = new AbortController();
         const onOuterAbort = () => turnAc.abort();
         if (signal.aborted) turnAc.abort();
@@ -318,7 +333,13 @@ export async function createReviewOrderWorkerTick(
       }
 
       if (timedOut) return { status: "limit", reason: "turn-timeout" };
-      if (turnError) return { status: "error", reason: redactSecrets(errorText(turnError)) };
+      if (turnError) {
+        const message = redactSecrets(errorText(turnError));
+        if (isTransientReviewFailure(message)) {
+          return { status: "retry", reason: message.slice(0, 300), retryAfterMs: 45_000 };
+        }
+        return { status: "error", reason: message };
+      }
 
       const written = parseReviewText(finalText, agentName);
       if (!written) {
