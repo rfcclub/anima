@@ -162,6 +162,9 @@ function renderProposals(proposals: readonly InboxProposal[]): string {
         `- tags: ${proposal.tags.join(", ")}`,
         `- confidence: ${proposal.confidence}`,
         `- evidence: ${proposal.evidenceCount}`,
+        ...(proposal.supporting?.length
+          ? [`- supporting: ${JSON.stringify(proposal.supporting)}`]
+          : []),
         `- sources: ${proposal.sources.join(", ")}`,
       ].join("\n"),
     )

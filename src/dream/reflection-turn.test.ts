@@ -883,3 +883,22 @@ test("a mount link that differs from the recorded substrate is not trusted", asy
     rmSync(other, { recursive: true, force: true });
   }
 });
+
+test("the judging prompt shows every supporting entry, not only the claim", async () => {
+  const proposals = extractProposals(
+    ["A1 the sky is green", "A2 I like tea", "A3 ships sail at dawn"].map((content, i) => ({
+      id: `s${i}`,
+      content,
+      tags: ["craft"],
+      confidence: 0.9,
+      source: "test",
+      createdAt: new Date(2026, 0, 1 + i).toISOString(),
+    })) as never,
+  );
+  await writeInbox(roomDir, "lena", proposals);
+  const captured = { requests: [] as ProviderRequest[] };
+  await runReflectionTurn({ roomDir, agentName: "lena", provider: scriptedProvider([], "ok", captured) });
+  const prompt = JSON.stringify(captured.requests[0]!.messages);
+  expect(prompt).toContain("A1 the sky is green");
+  expect(prompt).toContain("A2 I like tea");
+});

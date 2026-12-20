@@ -243,3 +243,22 @@ test("contractions and cannot count as negation near an axiom", () => {
     expect(proposals.length).toBe(0);
   }
 });
+
+test("ordinary words ending like a contraction stem are not negation", () => {
+  const axioms = ["write short notes"];
+  for (const word of ["dot", "hast", "ist", "aret", "weret"]) {
+    const proposals = extractProposals(
+      ["a", "b", "c"].map((id) => entry({ id, content: `I write short notes; just a ${word} ${id}`, confidence: 0.9 })),
+      { axioms },
+    );
+    expect(proposals.length).toBe(1);
+  }
+});
+
+test("a pipe inside a supporting entry survives the round trip", async () => {
+  const texts = ["a | b is how I pipe", "I keep notes short", "I cite the file, not the row"];
+  const proposals = extractProposals(texts.map((content, i) => entry({ id: `p${i}`, content, confidence: 0.9 })));
+  await writeInbox(roomDir, "tester", proposals);
+  const back = await readInbox(roomDir);
+  expect(back![0]!.supporting).toEqual(texts);
+});

@@ -57,9 +57,23 @@ export const EXCLUDED_TAGS: ReadonlySet<string> = new Set(["reflection-audit"]);
 export const EXCLUDED_SOURCES: ReadonlySet<string> = new Set(["reflection-turn"]);
 
 const NEGATION =
-  /\b(never|not|no longer|stop|avoid|cannot|(?:do|does|did|is|are|was|were|has|have|had|can|could|should|would|must|won|wouldn|shouldn|couldn|isn|aren|wasn|weren|hasn|haven|hadn|doesn|didn|don|ain)['\u2019]?t)\b/i;
+  /\b(never|not|no longer|stop|avoid|cannot|(?:do|does|did|is|are|was|were|has|have|had|can|could|should|would|must|won|wouldn|shouldn|couldn|isn|aren|wasn|weren|hasn|haven|hadn|doesn|didn|don|ain)['\u2019]t|dont|doesnt|didnt|isnt|arent|wasnt|werent|hasnt|havent|hadnt|shouldnt|wouldnt|couldnt)\b/i;
 /** Characters either side of an axiom phrase searched for a negation. */
 const NEGATION_WINDOW = 40;
+
+/** Supporting entries are stored as a one-line JSON array, so a pipe or comma
+ *  inside an entry survives the round trip. */
+function parseSupporting(value: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((item): item is string => typeof item === "string").map((t) => t.trim()).filter(Boolean);
+    }
+  } catch {
+    // fall through to the legacy delimiter format
+  }
+  return value.split(" | ").map((text) => text.trim()).filter(Boolean);
+}
 
 function clipLine(text: string, max = 240): string {
   const oneLine = text.replace(/\s+/g, " ").trim();
@@ -207,7 +221,7 @@ export function renderInbox(agentName: string, proposals: readonly InboxProposal
       `- evidence: ${proposal.evidenceCount}`,
       `- sources: ${proposal.sources.join(", ")}`,
       ...(proposal.supporting?.length
-        ? [`- supporting: ${proposal.supporting.map((text) => clipLine(text, 120)).join(" | ")}`]
+        ? [`- supporting: ${JSON.stringify(proposal.supporting.map((text) => clipLine(text, 120)))}`]
         : []),
       "",
     );
@@ -280,7 +294,7 @@ export async function readInbox(roomDir: string): Promise<InboxProposal[] | unde
         current.evidenceCount = Number(value);
         break;
       case "supporting":
-        current.supporting = value!.split(" | ").map((text) => text.trim()).filter(Boolean);
+        current.supporting = parseSupporting(value!);
         break;
       case "sources":
         current.sources = value!.split(",").map((source) => source.trim()).filter(Boolean);
