@@ -18,11 +18,35 @@ import {
 import { RuntimeEventStore } from "../../../src/identity-runtime/contract/runtime-events.ts";
 import { assertMeshInstallationHint, type MeshEnrollmentPort, type MeshEnrollmentResult, type MeshInstallationHint, type MeshSendInput } from "./mesh-enrollment.ts";
 import { StaticServiceContinuity, staticJoinResult } from "./service-continuity.ts";
+import { buildPathRewriter, rewriteProjectionPaths, type SubstrateFile, type SubstrateLoaderPort, type SubstrateMappingEntry } from "../../../src/identity-runtime/substrate-load.ts";
 import type { TenantCaller } from "./tenant-security.ts";
 import { tenantInstanceId } from "./tenant-instance-id.ts";
 import { TenantMutationOutbox } from "./tenant-mutation-outbox.ts";
 
 const DEFAULT_LEASE_TTL_MS = 30 * 60 * 1000;
+
+/**
+ * The substrate scopes one lease may read. This is an explicit per-lease
+ * opt-in, deliberately independent of the compile's recall scopes: file
+ * loading is a separate capability, and a tenant that does not grant it gets
+ * none (default deny). A granted scope the loader's map does not declare
+ * simply matches no file, so it cannot widen access either.
+ */
+function explicitSubstrateReadScopes(granted: readonly string[] | undefined): string[] {
+  return [...new Set(granted ?? [])];
+}
+
+/** A malformed or legacy session row grants nothing rather than failing open. */
+function parseSubstrateReadScopes(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((scope): scope is string => typeof scope === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
 
 /** Omitted kind means a compiled model agent, which is what every pre-existing definition is. */
 function resolveTenantKind(tenant: TenantRuntimeTenant): TenantKind {
@@ -125,6 +149,18 @@ export interface TenantRuntimeTenant {
   mesh?: TenantMeshRegistrationPort;
   platform?: string;
   recallPolicy?: TenantDirectRecallPolicy;
+  /**
+   * On-demand substrate loading, authorised by the tenant's own join session.
+   * Absent means this tenant exposes no substrate over the network.
+   */
+  substrateLoader?: SubstrateLoaderPort;
+  /**
+   * Substrate-map scopes this tenant is willing to serve files from. The set
+   * is captured into each lease at join, so widening it later never widens a
+   * lease that already exists. Absent means none: a tenant with a loader but
+   * no explicit grant serves no file at all (default deny).
+   */
+  substrateReadScopes?: readonly string[];
   /** Required for, and only meaningful on, a `"service"` tenant. */
   serviceAdmission?: ServiceTenantAdmission;
 }
@@ -238,6 +274,17 @@ export interface TenantDirectRecallInput {
   since?: string;
 }
 
+/** No `path` lists the virtual mapping; a `path` loads that one declared file. */
+export interface TenantSubstrateLoadInput {
+  /** The agent named in the request path; it must be the session's own agent. */
+  agentId: string;
+  leaseId: string;
+  clientId: string;
+  sessionToken: string;
+  stateHash: string;
+  path?: string;
+}
+
 export interface TenantRoomReadInput extends Omit<TenantDirectRecallInput, "query"> {
   placeId: string;
   conversationId: string;
@@ -254,6 +301,8 @@ interface TenantSession {
   clientId: string;
   sessionToken: string;
   grantId: string;
+  /** Substrate scopes this lease may read; empty means no substrate access. */
+  substrateReadScopes: string[];
 }
 
 /**
@@ -289,6 +338,7 @@ export class TenantIdentityRuntime {
       "CREATE TABLE IF NOT EXISTS identity_runtime_sessions (" +
         "lease_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, " +
         "client_id TEXT NOT NULL, session_token TEXT NOT NULL, grant_id TEXT NOT NULL, " +
+        "substrate_read_scopes_json TEXT NOT NULL DEFAULT '[]', " +
         "kind TEXT NOT NULL DEFAULT 'agent')",
     );
     // Databases created before the service kind existed gain the column without rewriting rows:
@@ -297,6 +347,13 @@ export class TenantIdentityRuntime {
       Array<{ name: string }>;
     if (!columns.some((column) => column.name === "kind")) {
       this.sessions.run("ALTER TABLE identity_runtime_sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'agent'");
+    }
+    // Sessions minted before substrate loading existed have no read grant: the empty
+    // default is exactly the default-deny behaviour those leases were admitted with.
+    if (!columns.some((column) => column.name === "substrate_read_scopes_json")) {
+      this.sessions.run(
+        "ALTER TABLE identity_runtime_sessions ADD COLUMN substrate_read_scopes_json TEXT NOT NULL DEFAULT '[]'",
+      );
     }
     for (const [agentId, tenant] of options.tenants) {
       if (resolveTenantKind(tenant) !== "service") continue;
@@ -337,6 +394,13 @@ export class TenantIdentityRuntime {
     if (resolveTenantKind(tenant) === "service") assertServiceJoin(tenant.serviceAdmission, input);
 
     const now = this.now();
+    // The lease's substrate read grant is fixed here, from the tenant's explicit
+    // opt-in, independently of the compile's recall scopes. It is captured once
+    // so the advertised capability and the stored grant cannot disagree.
+    // The loader owns its root, so loading and path rewriting share one source of truth.
+    const substrateReadScopes = tenant.substrateLoader
+      ? explicitSubstrateReadScopes(tenant.substrateReadScopes)
+      : [];
     // One explicit branch at the single place a compiled identity would be produced. A service
     // tenant never reaches the continuity port; everything after this point is shared, so a service
     // still goes through lease minting, session storage and Mesh registration.
@@ -348,7 +412,18 @@ export class TenantIdentityRuntime {
         message: input.message,
         cartridgeOverride: input.cartridgeOverride,
         hostContext: input.hostContext,
+        // Host capability, not client input: the compiled core only advertises
+        // the loader when this join can actually reach one.
+        substrateLoading: substrateReadScopes.length > 0,
       } satisfies ActiveJoinIntent);
+    if (tenant.substrateLoader) {
+      const substrateRoot = tenant.substrateLoader.root();
+      const rewriter = await buildPathRewriter(tenant.substrateLoader, agentId, substrateRoot, substrateReadScopes);
+      remote.projection = {
+        ...remote.projection,
+        prompt: rewriteProjectionPaths(remote.projection.prompt, rewriter, substrateRoot),
+      };
+    }
     const narrowed = narrowProjectionGrant(remote.grant, {
       identity: agentId,
       surfaceId: input.surfaceId,
@@ -382,10 +457,16 @@ export class TenantIdentityRuntime {
       expiresAt: Math.min(now + this.leaseTtlMs, narrowed.expiresAt),
     });
     const sessionToken = this.id();
+    // Persist exactly the grant the compile was told about; an empty grant is
+    // the default-deny state for a tenant that did not opt in.
     this.sessions.run(
       "INSERT INTO identity_runtime_sessions " +
-        "(lease_id, agent_id, client_id, session_token, grant_id, kind) VALUES (?, ?, ?, ?, ?, ?)",
-      [lease.leaseId, agentId, input.clientId, sessionToken, narrowed.grantId, resolveTenantKind(tenant)],
+        "(lease_id, agent_id, client_id, session_token, grant_id, substrate_read_scopes_json, kind) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [
+        lease.leaseId, agentId, input.clientId, sessionToken, narrowed.grantId,
+        JSON.stringify(substrateReadScopes), resolveTenantKind(tenant),
+      ],
     );
 
     const registeredInstanceId = tenantInstanceId(agentId, input.surfaceId);
@@ -523,6 +604,27 @@ export class TenantIdentityRuntime {
 
   async directRecall(input: TenantDirectRecallInput): Promise<unknown> {
     return this.logged("directRecall", { agentId: this.agentIdForLease(input.leaseId), leaseId: input.leaseId, clientId: input.clientId }, () => this.directRecallInternal(input));
+  }
+
+  /**
+   * The agent's own substrate: with no path the virtual mapping (declared files
+   * only, never a real path), with a virtual id that one file after a
+   * containment check. Admission is the join session's, so a token minted for
+   * one tenant can never read another's substrate; the lease's own substrate
+   * read grant further bounds every scope the loader may list or serve.
+   */
+  async loadSubstrate(input: TenantSubstrateLoadInput): Promise<SubstrateMappingEntry[] | SubstrateFile> {
+    return this.logged("loadSubstrate", { agentId: this.agentIdForLease(input.leaseId), leaseId: input.leaseId, clientId: input.clientId }, async () => {
+      const { lease, session, tenant } = this.authorize(input);
+      // The path names the substrate being asked for; a session of another tenant is refused
+      // exactly like a forged session, so a token only ever reads its own agent's substrate.
+      if (input.agentId !== session.agentId) throw new Error("runtime session is unavailable");
+      if (input.stateHash !== lease.baseManifest.stateHash) throw new Error("substrate-load stateHash is stale");
+      const loader = tenant.substrateLoader;
+      if (!loader) throw new Error("tenant substrate loader is unavailable");
+      const granted = session.substrateReadScopes;
+      return input.path === undefined ? loader.mapping(granted) : loader.load(input.path, granted);
+    });
   }
 
   async readRoom(input: TenantRoomReadInput) {
@@ -682,9 +784,10 @@ export class TenantIdentityRuntime {
     }
     const session = this.sessions.query(
       "SELECT lease_id AS leaseId, agent_id AS agentId, client_id AS clientId, " +
-        "session_token AS sessionToken, grant_id AS grantId " +
+        "session_token AS sessionToken, grant_id AS grantId, " +
+        "substrate_read_scopes_json AS substrateReadScopesJson " +
         "FROM identity_runtime_sessions WHERE lease_id = ?",
-    ).get(input.leaseId) as TenantSession | null;
+    ).get(input.leaseId) as (Omit<TenantSession, "substrateReadScopes"> & { substrateReadScopesJson: string }) | null;
     if (
       !session
       || session.agentId !== lease.agentId
@@ -693,7 +796,11 @@ export class TenantIdentityRuntime {
     ) {
       throw new Error("runtime session is unavailable");
     }
-    return { lease, session, tenant: this.tenant(session.agentId) };
+    return {
+      lease,
+      session: { ...session, substrateReadScopes: parseSubstrateReadScopes(session.substrateReadScopesJson) },
+      tenant: this.tenant(session.agentId),
+    };
   }
 
   private tenant(agentId: string): TenantRuntimeTenant {
