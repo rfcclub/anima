@@ -80,6 +80,11 @@ export interface ReflectionTurnOptions {
    *  a copy stored beside the room would sit among the agent rooms the sweep
    *  scans, where a later run could mistake it for one and write into it. */
   backupRoot?: string;
+  /** The substrate directory recorded for this room's agent. When set, the room's
+   *  `mount` link is honoured only if it resolves to exactly this directory; a
+   *  link that points elsewhere is ignored, so one agent cannot be pointed at
+   *  another agent's identity files. */
+  expectedSubstrate?: string;
 }
 
 export interface ReflectionTurnResult {
@@ -222,7 +227,7 @@ function isProtectedRoomFile(name: string): boolean {
   return PROTECTED_ROOM_FILES.has(name.toLowerCase());
 }
 /** Directories the platform owns at the room root (memory store files, mounts). */
-const PROTECTED_ROOM_DIRS: ReadonlySet<string> = new Set(["memory", "mount"]);
+const PROTECTED_ROOM_DIRS: ReadonlySet<string> = new Set(["memory", "mount", "genesis"]);
 function isProtectedRoomDir(relativePath: string): boolean {
   return PROTECTED_ROOM_DIRS.has(relativePath.toLowerCase());
 }
@@ -238,12 +243,16 @@ function isStoreFile(name: string): boolean {
 const PROTECTED_ROOM_FILES_TEXT = [...PROTECTED_ROOM_FILES].join(", ");
 
 /** The canonical substrate directory behind the room's `mount` symlink, if any. */
-function resolveSubstrate(roomDir: string, root: string): string | undefined {
+function resolveSubstrate(roomDir: string, root: string, expected?: string): string | undefined {
   const mount = join(roomDir, "mount");
   try {
     if (!lstatSync(mount).isSymbolicLink()) return undefined;
     const target = canonicalize(mount);
     if (!statSync(target).isDirectory() || isPathInside(root, target)) return undefined;
+    if (expected !== undefined && canonicalize(expected) !== target) {
+      console.warn(`reflection: mount link of room ${basename(root)} does not match its recorded substrate; ignoring it`);
+      return undefined;
+    }
     return target;
   } catch {
     return undefined;
@@ -264,11 +273,11 @@ class RoomScope {
    *  part of the identity scope. Undefined when `mount` is absent or a real dir. */
   readonly substrate: string | undefined;
 
-  constructor(roomDir: string) {
+  constructor(roomDir: string, expectedSubstrate?: string) {
     this.root = canonicalize(roomDir);
     this.name = basename(this.root);
     this.id = `${this.name}-${createHash("sha256").update(this.root).digest("hex").slice(0, 12)}`;
-    this.substrate = resolveSubstrate(roomDir, this.root);
+    this.substrate = resolveSubstrate(roomDir, this.root, expectedSubstrate);
   }
 
   /** True when a canonical path is inside the room or its linked substrate. */
@@ -305,9 +314,13 @@ class RoomScope {
     }
     if (isStoreFile(basename(target))) return true;
     if (this.substrate !== undefined && isPathInside(this.substrate, target)) {
-      // The substrate is the agent's own; only the platform control files at
-      // its root keep the guard.
-      return dirname(target) === this.substrate && isProtectedRoomFile(basename(target));
+      // The substrate keeps the same guards as the room root: control files at
+      // its root, and the platform-owned directories (memory, mount, genesis)
+      // under their substrate-relative names, so a path through the mount prefix
+      // is no easier to write than the same file named from the room root.
+      if (dirname(target) === this.substrate && isProtectedRoomFile(basename(target))) return true;
+      const inner = relative(this.substrate, target).split(/[\\/]/)[0] ?? "";
+      return isProtectedRoomDir(inner);
     }
     if (dirname(target) === this.root && isProtectedRoomFile(basename(target))) return true;
     const first = relative(this.root, target).split(/[\\/]/)[0] ?? "";
@@ -488,7 +501,9 @@ async function scopedRead(scope: RoomScope, path: string, offset?: unknown, limi
   return clipOutput(slice);
 }
 
-const MAX_UNBOUNDED_QUANTIFIERS = 2;
+const MAX_UNBOUNDED_QUANTIFIERS = 3;
+/** Sequential optional atoms (`a?a?a?...b`) backtrack exponentially in their count. */
+const MAX_OPTIONAL_ATOMS = 8;
 
 /** A model-supplied pattern runs in an unattended turn and JavaScript regexes
  *  cannot be interrupted, so a pattern that can backtrack without bound is
@@ -500,6 +515,7 @@ function isSafeRegexSource(pattern: string): boolean {
   if (/\\[1-9]|\\k</.test(pattern)) return false;
   const groups: { quantified: boolean }[] = [];
   let unbounded = 0;
+  let optionals = 0;
   let inClass = false;
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i];
@@ -512,7 +528,9 @@ function isSafeRegexSource(pattern: string): boolean {
       // An optional atom is a quantifier too: `(a?){26}b` and a bare `a?a?a?...b`
       // both backtrack exponentially. A lazy marker (`a+?`) adds no new branch.
       if (!/[*+?}]/.test(pattern[i - 1] ?? "")) {
-        if (++unbounded > MAX_UNBOUNDED_QUANTIFIERS) return false;
+        // A single optional atom has two branches and cannot blow up alone; only a
+        // long run of them, or a repetition around one, can.
+        if (++optionals > MAX_OPTIONAL_ATOMS) return false;
         if (groups.length > 0) groups[groups.length - 1]!.quantified = true;
       }
       continue;
@@ -526,7 +544,7 @@ function isSafeRegexSource(pattern: string): boolean {
     if (ch === ")") {
       const group = groups.pop();
       const next = pattern[i + 1];
-      if (group?.quantified && (next === "*" || next === "+" || next === "{" || next === "?")) return false;
+      if (group?.quantified && (next === "*" || next === "+" || next === "{")) return false;
       if (group?.quantified && groups.length > 0) groups[groups.length - 1]!.quantified = true;
     }
   }
@@ -639,7 +657,7 @@ export async function runReflectionTurn(options: ReflectionTurnOptions): Promise
   const now = options.now?.() ?? new Date();
   const result: ReflectionTurnResult = { judged: false, touched: [], backups: [], refused: [], note: "" };
 
-  const scope = new RoomScope(roomDir);
+  const scope = new RoomScope(roomDir, options.expectedSubstrate);
   // The inbox is always this room's own staging/INBOX.md. A symlink there must
   // not lead the read to a file outside the room.
   const inboxPath = join(scope.root, "staging", "INBOX.md");

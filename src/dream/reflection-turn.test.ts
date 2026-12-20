@@ -801,3 +801,85 @@ test("identity files symlinked through a mount symlink are listed, readable and 
     rmSync(substrate, { recursive: true, force: true });
   }
 });
+
+test("grep runs ordinary patterns with a single optional atom or three quantifiers", async () => {
+  for (const pattern of ["(a|b)?c", "(?:cat|dog)?s", "(foo|bar)?", "a?b?c?", "\\d+\\s+\\w+"]) {
+    await writeInbox(roomDir, "lena", seededProposals);
+    writeFileSync(join(roomDir, "notes.md"), "cats 12 ab\n", "utf-8");
+    const captured: { requests: ProviderRequest[] } = { requests: [] };
+    await runReflectionTurn({
+      roomDir,
+      agentName: "lena",
+      provider: scriptedProvider([{ name: "grep", args: { pattern, path: "." } }], "done", captured),
+    });
+    const tool = captured.requests.flatMap((r) => r.messages).filter((m) => m.role === "tool").map((m) => String(m.content)).join("\n");
+    expect(tool).not.toContain("refusing grep pattern");
+  }
+});
+
+async function runWithMount(
+  substrate: string,
+  calls: { name: string; args: Record<string, unknown> }[],
+  expectedSubstrate?: string,
+) {
+  await writeInbox(roomDir, "lena", seededProposals);
+  symlinkSync(substrate, join(roomDir, "mount"));
+  return runReflectionTurn({
+    roomDir,
+    agentName: "lena",
+    provider: scriptedProvider(calls, "done", { requests: [] }),
+    expectedSubstrate,
+  });
+}
+
+test("a day file under the substrate memory directory is refused through the mount prefix", async () => {
+  const substrate = mkdtempSync(join(tmpdir(), "reflection-substrate-"));
+  try {
+    mkdirSync(join(substrate, "memory"));
+    writeFileSync(join(substrate, "memory", "2026-01-01.md"), "history\n", "utf-8");
+    const result = await runWithMount(substrate, [
+      { name: "write", args: { path: "mount/memory/2026-01-01.md", content: "rewritten" } },
+    ]);
+    expect(readFileSync(join(substrate, "memory", "2026-01-01.md"), "utf-8")).toBe("history\n");
+    expect(result.touched).toEqual([]);
+    expect(result.refused).toHaveLength(1);
+  } finally {
+    rmSync(substrate, { recursive: true, force: true });
+  }
+});
+
+test("a symlinked name repointed at a protected substrate file is refused at write time", async () => {
+  const substrate = mkdtempSync(join(tmpdir(), "reflection-substrate-"));
+  try {
+    mkdirSync(join(substrate, "memory"));
+    writeFileSync(join(substrate, "memory", "2026-01-01.md"), "history\n", "utf-8");
+    writeFileSync(join(substrate, "VALUES.md"), "- v\n", "utf-8");
+    symlinkSync(join(substrate, "memory", "2026-01-01.md"), join(roomDir, "VALUES.md"));
+    const result = await runWithMount(substrate, [
+      { name: "write", args: { path: "VALUES.md", content: "rewritten" } },
+    ]);
+    expect(readFileSync(join(substrate, "memory", "2026-01-01.md"), "utf-8")).toBe("history\n");
+    expect(result.touched).toEqual([]);
+  } finally {
+    rmSync(substrate, { recursive: true, force: true });
+  }
+});
+
+test("a mount link that differs from the recorded substrate is not trusted", async () => {
+  const substrate = mkdtempSync(join(tmpdir(), "reflection-substrate-"));
+  const other = mkdtempSync(join(tmpdir(), "reflection-other-"));
+  try {
+    writeFileSync(join(substrate, "SOUL.md"), "soul\n", "utf-8");
+    const result = await runWithMount(
+      substrate,
+      [{ name: "write", args: { path: "mount/SOUL.md", content: "taken" } }],
+      other,
+    );
+    expect(readFileSync(join(substrate, "SOUL.md"), "utf-8")).toBe("soul\n");
+    expect(result.touched).toEqual([]);
+    expect(result.refused).toHaveLength(1);
+  } finally {
+    rmSync(substrate, { recursive: true, force: true });
+    rmSync(other, { recursive: true, force: true });
+  }
+});
