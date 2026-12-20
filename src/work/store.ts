@@ -1113,6 +1113,9 @@ export class WorkStore {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           workId, input.repo, input.issue, input.approvedDigest.toLowerCase(),
+          // The stored profile name is NULL unless a profiles map is configured: `profileFor` calls the host-wide pair
+          // "default", but that placeholder is not a configured profile name and is never stored. A legacy work is
+          // therefore resolved through `profileFor(config, null)`, exactly like a work pinned to the default profile.
           input.config.author, profile.provider, profile.model, unresolvedLabel ?? (input.config.profiles ? profile.name : null),
           input.config.walker?.provider ?? null, input.config.walker?.model ?? null,
           input.blockedReason ? "blocked" : "queued", input.blockedReason ?? null,
@@ -1364,12 +1367,20 @@ export class WorkStore {
    * Open sessions on a profile, derived from the session rows (issue #740): a crash can leave a row open but can
    * never leave a separate counter that disagrees with them.
    */
-  openSessionsOnProfile(profile: string, defaultProfile?: string, defaultProvider?: string): number {
-    // A session with no profile belongs to a legacy work: it counts on the default profile only when it ran on that
-    // profile's provider, the same rule reserveSession applies to a legacy work.
-    const row = this.db
-      .query("SELECT COUNT(*) AS n FROM work_sessions WHERE (profile = ? OR (profile IS NULL AND ? = ? AND provider = ?)) AND ended_at IS NULL")
-      .get(profile, profile, defaultProfile ?? null, defaultProvider ?? null) as { n: number };
+  openSessionsOnProfile(profile: string, profiles?: WorkConfig["profiles"]): number {
+    // A session with no profile belongs to a legacy work, which was never pinned to a profile. It counts on the
+    // DEFAULT profile only, and only when it ran on that profile's provider (the rule reserveSession applies to a
+    // legacy work). The default is read from `profiles` here rather than passed by the caller, so a legacy session
+    // can never be counted against a profile it did not run on.
+    const legacyProvider = profiles !== undefined && profile === profiles.defaultProfile
+      ? profiles.profiles[profiles.defaultProfile]?.provider : undefined;
+    const row = (legacyProvider !== undefined
+      ? this.db
+        .query("SELECT COUNT(*) AS n FROM work_sessions WHERE ended_at IS NULL AND (profile = ? OR (profile IS NULL AND provider = ?))")
+        .get(profile, legacyProvider)
+      : this.db
+        .query("SELECT COUNT(*) AS n FROM work_sessions WHERE ended_at IS NULL AND profile = ?")
+        .get(profile)) as { n: number };
     return row.n;
   }
 
@@ -1438,7 +1449,7 @@ export class WorkStore {
       const profileCap = switchTo?.maxConcurrentSessions
         ?? (profile !== null && profiles && Object.hasOwn(profiles, profile)
           ? profiles[profile]?.maxConcurrentSessions : undefined);
-      if (profileCap !== undefined && profile !== null && this.openSessionsOnProfile(profile, admission.profiles?.defaultProfile, dp !== undefined ? admission.profiles?.profiles[dp]?.provider : undefined) >= profileCap) {
+      if (profileCap !== undefined && profile !== null && this.openSessionsOnProfile(profile, admission.profiles) >= profileCap) {
         return { ok: false, reason: "profile" };
       }
       const provider = switchTo?.provider ?? workProvider;

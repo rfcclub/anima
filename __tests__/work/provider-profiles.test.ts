@@ -192,6 +192,19 @@ describe("assignment at creation", () => {
     expect(w.profile).toBeNull();
     expect(s.listEvents(w.workId).some((e) => e.kind === "profile-pinned")).toBe(false);
   });
+
+  test("the placeholder name of a profile-less config is never the stored profile", () => {
+    const config = loadWorkConfig({});
+    // `profileFor` names the host-wide pair "default", but that name is a placeholder, never a configured profile:
+    // it is never stored, so no code may compare `works.profile` against it.
+    expect(profileFor(config).name).toBe("default");
+    expect(Object.hasOwn(config.profiles ?? {}, "default")).toBe(false);
+    const s = open();
+    const w = s.createWork({ repo: "example/repo", issue: 3, approvedDigest: "c".repeat(12), config }).work;
+    expect(w.profile).toBeNull();
+    // the pair of such a work resolves the same way a legacy work's does, whether the profile is read as null or omitted
+    expect(profileFor(config, w.profile ?? null)).toEqual(profileFor(config));
+  });
 });
 
 describe("per-profile concurrency and the alternate switch", () => {
@@ -707,10 +720,14 @@ test("an open session of a legacy work counts against the default profile", () =
     raw.run("UPDATE work_sessions SET profile = NULL, provider = NULL; UPDATE works SET profile = NULL");
     raw.close();
     const upgraded = WorkStore.open(path, { rootBase: root });
-    expect(upgraded.openSessionsOnProfile("steady", "steady", "alpha")).toBe(1);
-    // a legacy session on another provider is not a default-profile session
-    expect(upgraded.openSessionsOnProfile("steady", "steady", "beta")).toBe(0);
-    expect(upgraded.openSessionsOnProfile("quick", "steady", "alpha")).toBe(0);
+    // the default profile counts the legacy session, because the session ran on the default profile's provider
+    expect(upgraded.openSessionsOnProfile("steady", PROFILES)).toBe(1);
+    // a profile that is not the default never counts a legacy session, whatever provider it ran on
+    expect(upgraded.openSessionsOnProfile("quick", PROFILES)).toBe(0);
+    // the default is read from the profiles map, never from the caller: reinterpreting another profile as "default"
+    // cannot make a legacy session count against it
+    expect(upgraded.openSessionsOnProfile("quick",
+      { defaultProfile: "quick", profiles: PROFILES.profiles })).toBe(0);
     upgraded.close();
   } finally {
     rmSync(root, { recursive: true, force: true });

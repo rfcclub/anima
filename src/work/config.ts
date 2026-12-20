@@ -279,6 +279,11 @@ function checkProviderCaps(value: unknown): Record<string, WorkProviderCaps> {
 /**
  * The profile a work is pinned to. With no profiles configured the host-wide pair is the default and every work
  * keeps today's behaviour. An unknown label name is refused, never silently replaced by the default.
+ *
+ * The `name` of a config without a `profiles` map is the placeholder `"default"`, which is NOT the stored profile
+ * name: `works.profile` stays NULL for every such work (see `WorkStore.createWork`), because a stored name must
+ * always name a configured profile. Code deciding which profile a work runs on therefore reads the pair through
+ * `profileFor(config, work.profile ?? null)` and never compares a stored profile name with `profileFor(config).name`.
  */
 export function profileFor(config: WorkConfig, name?: string | null): {
   name: string;
