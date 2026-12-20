@@ -451,6 +451,11 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         log("info", "work job is not for this worker", { agent: worker, author: config.author, claimId: claim.id });
         return failed;
       }
+      // A provided work never takes a revise job: refuse it here, before any provided path narrows `job.type`.
+      if (claimerLane === "provided" && job.type === "revise") {
+        log("info", "revision refused: a provided work does not take a revise job", { agent: worker, claimId: claim.id });
+        return failed;
+      }
       // A host with no provided transport creates no provided work: it could never run it and would claim it forever.
       if (claimerLane === "provided" && (!deps.providedSession || !deps.providedCapability)) {
         log("info", "provided work left for a host that runs provided sessions", { agent: worker, claimId: claim.id });

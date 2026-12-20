@@ -395,8 +395,11 @@ describe("a provided session the host lost", () => {
       head: HEAD_1, note: "done: parser. next: tests.",
     })).not.toBeNull();
 
+    const budgetBefore = store.agentBudget(work.author);
     const recovered = store.recoverOpenSessions();
     expect(recovered.map((session) => session.sessionId)).toEqual([reserved.session.sessionId]);
+    // Recovery skips settleBudget for a provided session: the agent's budget is untouched.
+    expect(store.agentBudget(work.author)).toEqual(budgetBefore);
     const after = store.getWork(work.workId)!;
     expect(after.sessionsUsed).toBe(0);
     expect(after.execMsUsed).toBe(0);
