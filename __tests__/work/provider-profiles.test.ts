@@ -128,6 +128,15 @@ describe("assignment at creation", () => {
     });
   });
 
+  test("an empty profile label blocks the work with the named reason instead of throwing", () => {
+    const s = open();
+    const w = s.createWork({
+      repo: "example/repo", issue: 92, approvedDigest: "a".repeat(12), config: configWithProfiles(),
+      profile: "", blockedReason: "unknown profile label: profile:",
+    }).work;
+    expect({ state: w.state, reason: w.blockedReason }).toEqual({ state: "blocked", reason: "unknown profile label: profile:" });
+  });
+
   test("an unknown profile label leaves the work blocked with the named reason, not a generic failure", async () => {
     const store = open();
     const handler = createWorkHandler({

@@ -1103,7 +1103,7 @@ export class WorkStore {
       try {
         profile = profileFor(input.config, input.profile ?? null);
       } catch (error) {
-        if (!input.blockedReason || !input.profile || !(error instanceof RangeError) || !/^unknown work profile /.test(error.message)) throw error;
+        if (!input.blockedReason || input.profile == null || !(error instanceof RangeError) || !/^unknown work profile /.test(error.message)) throw error;
         profile = profileFor(input.config, null);
         unresolvedLabel = input.profile;
       }
@@ -1414,7 +1414,10 @@ export class WorkStore {
         .get(workId)) {
         switchTo = undefined;
       }
-      const profile = switchTo?.profile ?? w.profile ?? admission.profiles?.defaultProfile ?? null;
+      // A legacy work (no profile) counts against the default profile only when it runs on that profile's provider.
+      const dp = admission.profiles?.defaultProfile;
+      const legacyDefault = dp !== undefined && admission.profiles?.profiles[dp]?.provider === w.provider ? dp : null;
+      const profile = switchTo?.profile ?? w.profile ?? legacyDefault;
       const profiles = admission.profiles?.profiles;
       const profileCap = switchTo?.maxConcurrentSessions
         ?? (profile !== null && profiles && Object.hasOwn(profiles, profile)
