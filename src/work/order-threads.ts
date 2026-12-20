@@ -1,5 +1,7 @@
 /** One unresolved review thread, reduced to what an agent needs to act on it. */
 export interface UnresolvedThread {
+  /** GitHub's id of the thread; the reply file names a thread by it. */
+  id?: string;
   path: string;
   line: number | null;
   author: string;
@@ -22,7 +24,8 @@ export function formatUnresolvedThreads(threads: readonly UnresolvedThread[]): s
     const where = thread.line === null ? thread.path : `${thread.path}:${thread.line}`;
     const body = thread.body.slice(0, MAX_BODY_CHARS);
     const cut = thread.body.length > body.length ? "\n[comment truncated]" : "";
-    lines.push(`- ${where} (${thread.author}):\n${body}${cut}`);
+    const tag = thread.id ? ` [thread ${thread.id}]` : "";
+    lines.push(`- ${where}${tag} (${thread.author}):\n${body}${cut}`);
   }
   if (threads.length > MAX_THREADS) lines.push(`[thread list truncated: ${threads.length - MAX_THREADS} more]`);
   return lines.join("\n");

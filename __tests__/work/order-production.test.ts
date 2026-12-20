@@ -167,15 +167,16 @@ describe("order-production & cutover config (#917)", () => {
     expect(missingPr.ok).toBe(false);
 
     const rrSame = queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 65, prHead: "a".repeat(40), assignee: "finn" }).order;
-    const unchanged = await verify({ order: rrSame, workspace: ws, outcome: { status: "done" } });
-    expect(unchanged.ok).toBe(false);
+    // A check with nothing left to resolve passes on the current head: the PR check loop re-queues it (#1135).
+    const clean = await verify({ order: rrSame, workspace: ws, outcome: { status: "done" } });
+    expect(clean).toEqual({ ok: true, prNumber: 65, prHead: "a".repeat(40), noop: true });
 
     const rrWrongAuthor = queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 67, prHead: "a".repeat(40), assignee: "finn" }).order;
     expect((await verify({ order: rrWrongAuthor, workspace: ws, outcome: { status: "done" } })).ok).toBe(false);
 
     const rrMoved = queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 66, prHead: "a".repeat(40), assignee: "finn" }).order;
     const moved = await verify({ order: rrMoved, workspace: ws, outcome: { status: "done" } });
-    expect(moved).toEqual({ ok: true, prNumber: 66, prHead: "b".repeat(40) });
+    expect(moved).toEqual({ ok: true, prNumber: 66, prHead: "b".repeat(40), noop: true });
   });
 
   test("review orders fail closed without a review reader or reviewer identity, and ignore dismissed reviews", async () => {
@@ -424,14 +425,14 @@ describe("createOrderDoneVerifier head wait", () => {
 
   test("waits until GitHub shows the staged commit", async () => {
     const t = mk(["a".repeat(40), "a".repeat(40), "c".repeat(40)], "c".repeat(40));
-    expect(await t.verify({ order, workspace: ws, outcome: { status: "done" } } as never)).toEqual({ ok: true, prNumber: 1, prHead: "c".repeat(40) });
+    expect(await t.verify({ order, workspace: ws, outcome: { status: "done" } } as never)).toEqual({ ok: true, prNumber: 1, prHead: "c".repeat(40), noop: true });
     expect(t.sleeps).toEqual([10_000, 10_000]);
   });
 
-  test("a truly empty order is still dropped", async () => {
+  test("a clean check on the current head passes without polling", async () => {
     const t = mk(["a".repeat(40)], "a".repeat(40));
     const r = await t.verify({ order, workspace: ws, outcome: { status: "done" } } as never);
-    expect(r.ok).toBe(false);
+    expect(r).toEqual({ ok: true, prNumber: 1, prHead: "a".repeat(40), noop: true });
     expect(t.sleeps).toEqual([]);
   });
 

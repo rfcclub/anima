@@ -271,6 +271,7 @@ describe("core listener policy covers the real dispatcher", () => {
     ["POST", "/ai/v1/messages"],
     ["POST", "/ai/v1/chat/completions"],
     ["GET", "/status"],
+    ["GET", "/agents"],
     ["POST", "/internal/continuity/eli/compile"],
     ["POST", "/dream"],
     ["POST", "/colony/reflect"],
