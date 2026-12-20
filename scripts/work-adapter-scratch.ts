@@ -124,7 +124,8 @@ const MAX_CONFIG_INCLUDE_DEPTH = 10;
 
 /** True when `child` is `parent` itself or lies below it; both sides must already be absolute. */
 function isUnder(parent: string, child: string): boolean {
-  return child === parent || child.startsWith(`${parent}${sep}`);
+  const prefix = parent.endsWith(sep) ? parent : `${parent}${sep}`;
+  return child === parent || child.startsWith(prefix);
 }
 
 /**
