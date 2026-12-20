@@ -4,3 +4,4 @@ home-path __tests__/work/execution-trace.test.ts # Redaction fixtures: the curre
 home-path __tests__/shared-knowledge/knowledge-index.test.ts # Earlier commits on this change used a literal home fixture path; the current head builds it from parts, which only a history rewrite would remove.
 non-english docs-site/adr/0004-post-quantum-readiness.md # The micro sign in "us" timings: earlier commits on this change wrote microseconds with U+00B5, the current head spells it out, and only a history rewrite would remove the old blobs.
 home-path scripts/retire-pulse-launchagent.test.ts # Earlier commits on this change used literal home fixture paths; the current head uses ~/ paths, which only a history rewrite would remove.
+home-path commit 7e0c6180 # The merge commit message names the local clone directory. It was already pushed and the branch cannot be rewritten (a force push is refused), so only a history rewrite would remove it.
