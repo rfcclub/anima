@@ -73,8 +73,11 @@ export function servicePrincipalTenantSecurity(
       throw new Error("service principal is not configured: " + principal.principalId);
     }
   }
+  // Precompute per-principal digests once at construction so requests never re-hash configured tokens.
+  const expectedDigests: Array<readonly [principalId: string, tokenDigest: Buffer]> = [];
   for (const [principalId, token] of tokens) {
     if (!principalId || !token) throw new Error("service principal and token are required");
+    expectedDigests.push([principalId, digest(token)]);
   }
   const principalFor = (request: Request): string | undefined => {
     const header = request.headers.get("authorization");
@@ -84,15 +87,15 @@ export function servicePrincipalTenantSecurity(
     // Compare against every configured principal so neither the timing nor the result depends on
     // how many principals exist (or on their order).
     let match: string | undefined;
-    for (const [principalId, token] of tokens) {
-      if (timingSafeEqual(digest(token), presentedDigest) && match === undefined) match = principalId;
+    for (const [principalId, expectedDigest] of expectedDigests) {
+      if (timingSafeEqual(expectedDigest, presentedDigest) && match === undefined) match = principalId;
     }
     return match;
   };
   return {
     // A bearer credential is only confidential over TLS or loopback; the listener enforces that
     // before it binds. No configured principal means no bearer is authenticated here.
-    requiresConfidentialTransport: tokens.size > 0,
+    requiresConfidentialTransport: expectedDigests.length > 0,
     // The listener's network placement is unchanged: it still admits agent traffic as before.
     // What changes is that a service join now needs a principal this boundary can name, and the
     // runtime refuses it otherwise. Rejecting every request here would silently break agent
