@@ -930,6 +930,13 @@ describe("intent review dispatch", () => {
     expect(intentRevision("title", "body")).toBe(
       createHash("sha256").update("title\nbody").digest("hex").slice(0, 12),
     );
+    // It is a hash of the arguments, not a constant: a fixed value would still match the one above for this input,
+    // but the dispatcher would then never agree with the tool on any other revision (#783 review).
+    expect(intentRevision("title", "body edited")).not.toBe(intentRevision("title", "body"));
+    expect(intentRevision("other title", "body")).not.toBe(intentRevision("title", "body"));
+    expect(intentRevision("title", "body edited")).toBe(
+      createHash("sha256").update("title\nbody edited").digest("hex").slice(0, 12),
+    );
   });
 
   test("enqueues one review-intent job for an unapproved intent", async () => {
