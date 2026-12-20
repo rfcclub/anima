@@ -113,26 +113,35 @@ Each phase merges on its own and leaves the lane working.
 - Should `review` orders (reviewing someone else's PR) live in the same table, or stay on the mesh review queue for now? The draft keeps them out of scope for phases 1-3.
 - The depth cap and the retry cap are guesses; set them from the first week of data.
 
-## 12. Rules as they run today (2026-12-19)
+## 12. Rules as they run today (2026-12-20)
 
 This section replaces the earlier text where they differ. It describes what the scanner, the queue and the host verification do now, not a plan.
 
-### Review rounds
+### PR check loop (#1135, owner 2026-12-20)
 
-- A **round** is one finished resolve-review order on a pull request. An order that ran out of time is continued by the same agent as a new order and is not a round.
-- Every agent gets at most 5 rounds on one pull request (`MAX_RESOLVE_ROUNDS`); the count is kept per agent and per pull request, so two agents never share a count. At most one resolve-review order is active for a pull request head at a time, so no tie-break between agents is needed. Agents that took over the pull request have their own 5, and the scanner excludes each agent that has spent them.
-- When the author's agent has used its rounds, the next resolve-review order is created open to any other agent: the scanner records the spent agents as excluded for that order. Only when no agent is left is the pull request flagged for a person.
-- After a finished order the scanner opens the next one only when something is new: feedback written after the previous order, or a conflict with the base. A pull request waiting for its re-review is not flagged.
-- A pull request that cannot merge because it conflicts with its base gets an order too, even when it has no open review.
+- Every open pull request whose author maps to a known agent and that does not carry the `hold` label keeps **exactly one active check order** (`resolve-review`). When a check settles, the runner queues the next check order at the tail of the queue (`reviewRound` + 1). The scan fills the gap when a pull request has no active order (first check, or after a crash or a dropped order).
+- A check order inspects the pull request and ends in one of:
+  - nothing to resolve and no approval: the check passes and the next check order is queued with a backoff (`notBefore` = 5 minutes, `CHECK_NOOP_BACKOFF_MS`), so a pull request waiting for its reviewer does not spend a session every cycle;
+  - review without approval: resolve the review, commit, push and resolve the threads; the next check order is queued;
+  - out of time: HANDOFF, the replacement order carries the handoff note and continues the check;
+  - review and approvals: resolve, push and resolve the threads; the next check order is queued, because the push can invalidate the approval;
+  - approved on the current head with nothing left to resolve and every check green (`checksGreen`, re-read from GitHub: pending checks and a failed check read are not green): the host merges under the merge rule (one approval from someone other than the author on the final head, CI green, zero unresolved threads), the check ends and no next check order is queued; the worker takes the next work order. When a check is not green the merge is not attempted and the next check order follows with the no-op backoff.
+- A pull request the owner holds (`hold` label) is terminal for the loop: the verifier checks the label itself, does not merge and reports the order terminal; the scan also withdraws an open check order for a held pull request.
+- There is no per-agent round cap (`MAX_RESOLVE_ROUNDS` is gone) and the scan never flags a pull request for a person: the check loop keeps cycling until the pull request merges, is closed or is labelled `hold`.
+- A check whose session pushed nothing and found a clean head passes without needing a head change. A standing change request, an unresolved review thread, a conflict with the base or a failing check still requires a pushed head that fixes it.
+- A pull request that cannot merge because it conflicts with its base, or has a failing check, gets a check order like every other open pull request.
 - A pull request with the `hold` label is skipped entirely: no order, and it is not flagged.
 
 ### Handoff chains
 
-The handoff chain depth cap still applies (`DEFAULT_MAX_HANDOFF_DEPTH = 5`): an order that would exceed it is dropped with the reason "handoff depth cap" and no continuation is created. This is separate from review rounds, which count finished orders on a pull request.
+The handoff chain depth cap (`DEFAULT_MAX_HANDOFF_DEPTH = 5`) applies to implement orders: an implement order that would exceed it is dropped with the reason "handoff depth cap" and no continuation is created. Resolve-review check orders continue through HANDOFF without the cap so the loop does not stop before merge.
 
 ### Host verification of a resolve-review order
 
-After the session the host checks that the pull request head changed, that no review thread is left unresolved, and that the pull request no longer conflicts with its base. A failed check records the reason on the order (for example "PR head unchanged" or "still has N unresolved review thread(s)") and the order is not done.
+After the session the host reads the pull request feedback:
+- a merged (or closed) pull request ends the loop (the order is done and the runner queues no next check);
+- a check with something left to resolve (change request, unresolved thread, conflict, failing check) is done only if the head changed, no review thread is unresolved and the pull request no longer conflicts or fails checks; a failed check records the reason on the order (for example "PR head unchanged" or "still has N unresolved review thread(s)");
+- a clean head passes; when its latest review on the head is an approval from someone other than the author, the host merges the pull request (`gh pr merge --squash --match-head-commit <sha>`) and reports the order merged.
 
 Replying to and resolving a thread is an in-process agent tool and only the pull request author's own app identity may resolve a thread. A headless adapter without that tool cannot satisfy the check by itself; closing that gap is a host step after the push (reply with the commit, resolve the threads the push made outdated), tracked separately.
 

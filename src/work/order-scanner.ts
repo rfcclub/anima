@@ -56,13 +56,6 @@ export interface OpenPrCandidate {
   labels?: string[];
 }
 
-/**
- * How many finished resolve-review rounds one agent gets on a pull request. After that the pull request is handed to a
- * different agent, and only when none is left is it flagged for a person. An order that ran out of time is continued
- * by the same agent and is not a round.
- */
-export const MAX_RESOLVE_ROUNDS = 5;
-
 export interface PrFeedbackSummary {
   headSha: string;
   state: "open" | "closed";
@@ -344,7 +337,11 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
       }
     }
 
-    // 2. Scan open PRs for resolve-review orders.
+    // 2. Scan open PRs for check / resolve-review orders (#1135, owner 2026-12-20).
+    //    Every open pull request keeps exactly one check order. Each check ends by putting the next check order at the
+    //    tail of the queue (order-runner), until the pull request is merged. There is no "something new" gate and no
+    //    per-agent round cap: a check with nothing to resolve still re-queues, and no pull request is flagged for a
+    //    person by this scanner.
     let openPrs: OpenPrCandidate[] | null = null;
     try {
       openPrs = await deps.github.listOpenPrs(repo);
@@ -358,8 +355,18 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
       for (const pr of openPrs) {
         if (pr.state !== "open" || pr.merged) continue;
         openPrSet.add(pr.number);
-        // A pull request the owner holds is left alone: no order, and it is not flagged either.
-        if ((pr.labels ?? []).some((label) => label.toLowerCase() === "hold")) continue;
+        // A pull request the owner holds is left alone: no order, no flag, and an open check order for it is withdrawn.
+        if ((pr.labels ?? []).some((label) => label.toLowerCase() === "hold")) {
+          for (const order of deps.queue.list({ state: ["open"], kind: "resolve-review", repo })) {
+            if (order.prNumber !== pr.number) continue;
+            const res = deps.queue.drop(order.orderId, "dropped: pull request is held");
+            if (res.ok) {
+              dropped.push(res.order);
+              droppedIds.add(order.orderId);
+            }
+          }
+          continue;
+        }
         let feedback: PrFeedbackSummary;
         try {
           feedback = await deps.github.readPrFeedback(repo, pr.number);
@@ -368,67 +375,25 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           continue;
         }
         if (feedback.state !== "open" || feedback.merged) continue;
-        const failingChecks = feedback.failingChecks ?? [];
-        // A pull request that cannot merge needs its author as much as one with a review to answer: without this,
-        // an approved pull request that conflicts with its base or has a failing check would sit with no order forever.
-        if (
-          feedback.changeRequests <= 0
-          && feedback.unresolvedComments <= 0
-          && feedback.conflicting !== true
-          && failingChecks.length === 0
-        ) continue;
 
         const assignee = actorMap.get(feedback.authorLogin.toLowerCase()) ?? null;
         if (!assignee || !knownAgents.has(assignee.toLowerCase())) continue;
 
-        if (deps.queue.hasActiveOrder({
-          kind: "resolve-review",
-          repo,
-          prNumber: pr.number,
-          prHead: feedback.headSha,
-        })) {
+        // Exactly one active check order per pull request, whatever head it names. The runner enqueues the next one
+        // when a check settles; the scan fills the gap for a pull request with no active order (first check, or after
+        // a crashed or dropped order).
+        if (deps.queue.hasActiveOrder({ kind: "resolve-review", repo, prNumber: pr.number })) {
           skippedDuplicates += 1;
           continue;
         }
-
-        // Something new is feedback written since the last order, or a conflict or failing check on a head that has not
-        // already exhausted an order. Feedback without a timestamp counts as old.
-        const rounds = deps.queue.resolveReviewRounds({ repo, prNumber: pr.number, prHead: feedback.headSha });
-        const hasNewWrittenFeedback = Date.parse(feedback.newestFeedbackAt ?? "") > Date.parse(rounds.latestAt ?? "");
-        const somethingNew = hasNewWrittenFeedback
-          || (!rounds.droppedOnHead && (feedback.conflicting === true || failingChecks.length > 0));
-
-        // An agent gets MAX_RESOLVE_ROUNDS rounds on a pull request. When the author's agent has used them, the next
-        // order is open to any agent that has not (it excludes the ones that have); only with none left is the pull
-        // request flagged for a person, and that holds whether or not the reviewer has written again, because no order
-        // can ever be made for it.
-        const spent = Object.entries(deps.queue.resolveReviewRoundsByAgent({ repo, prNumber: pr.number }))
-          .filter(([, count]) => count >= MAX_RESOLVE_ROUNDS)
-          .map(([agent]) => agent);
-        let orderAssignee: string | null = assignee;
-        let excludedAgents: string[] = [];
-        if (spent.includes(assignee.toLowerCase())) {
-          const left = [...knownAgents].filter((agent) => !spent.includes(agent.toLowerCase()));
-          if (left.length === 0) {
-            blocked.push({ repo, prNumber: pr.number, headSha: feedback.headSha });
-            continue;
-          }
-          orderAssignee = null;
-          excludedAgents = spent;
-        }
-
-        // After a finished order only something new earns the next: until then the pull request waits for its
-        // re-review and is not flagged.
-        if (rounds.count > 0 && !somethingNew) continue;
 
         const enq = deps.queue.enqueue({
           kind: "resolve-review",
           repo,
           prNumber: pr.number,
           prHead: feedback.headSha,
-          reviewRound: Math.max(0, feedback.reviewRound),
-          assignee: orderAssignee,
-          ...(excludedAgents.length > 0 ? { excludedAgents } : {}),
+          reviewRound: deps.queue.nextResolveRound({ repo, prNumber: pr.number }),
+          assignee,
           priority: priorityFromLabels(pr.labels, basePriority + 10),
         });
         if (enq.created) created.push(enq.order);
