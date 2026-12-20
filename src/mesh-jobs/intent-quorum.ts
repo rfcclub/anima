@@ -389,8 +389,13 @@ export function workApproved(input: {
   labelled: boolean;
 }): boolean {
   if (!input.labelled) return false;
-  if (ownerVetoed(input.comments, input.revision)) return false;
-  if (ownerGranted(input.comments, input.revision)) return true;
+  // The owner's latest choice for this revision decides: a removal followed by a hand re-apply is a grant, and a grant
+  // followed by a removal is a veto.
+  const ownerLast = labelTransitions(input.comments)
+    .filter((entry) => entry.revision === input.revision && (entry.kind === "grant" || entry.kind === "veto"))
+    .at(-1);
+  if (ownerLast?.kind === "veto") return false;
+  if (ownerLast?.kind === "grant") return true;
   const decision = evaluateRevision(input);
   // One decision rule: an objection standing on this text ends the revision, so it refuses work exactly as it refuses
   // a further reviewer. A label the workflow applied before the reviewer said "not ready" does not outrank the

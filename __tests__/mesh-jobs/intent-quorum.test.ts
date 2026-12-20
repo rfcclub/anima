@@ -379,6 +379,9 @@ describe("intent label: the workflow applies it, a quorum or an owner removes it
     // An owner veto on the revision still refuses it, whatever the quorum says.
     const vetoed = [...requorum, workflowNote(ownerVetoLabelMarker(REV_B))];
     expect(workApproved({ ...input, comments: vetoed, revision: REV_B })).toBe(false);
+    // A hand re-apply after the removal is the owner's latest choice and admits the revision again.
+    const regranted = [...vetoed, workflowNote(ownerGrantLabelMarker(REV_B))];
+    expect(workApproved({ ...input, comments: regranted, revision: REV_B })).toBe(true);
   });
 });
 

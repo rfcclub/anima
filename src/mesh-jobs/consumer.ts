@@ -845,7 +845,7 @@ export class MeshJobConsumer {
     // The record must be this reviewer's own comment about this revision, written at or after the claim.
     const record = decision?.url ? after.comments.find((comment) => comment.url === decision.url) : undefined;
     const recordedAt = record ? Date.parse(record.updatedAt) : NaN;
-    if (!decision || (Number.isFinite(recordedAt) && recordedAt < since)) {
+    if (!decision || !Number.isFinite(recordedAt) || recordedAt < since) {
       this.log("info", "intent review did not record a decision", {
         agent: worker.agent, claimId: claim.id, repo, issue: number, revision,
       });
