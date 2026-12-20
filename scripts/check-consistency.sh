@@ -78,6 +78,10 @@ clear_report() {
   # A destination that is a directory cannot hold a report, so there is no
   # verdict to clear; renaming onto it would move the empty file inside it and
   # leave the stale verdict in place. The write path dies on this shape.
+  # Known edge: the path can still become a directory after this check and before
+  # the mv below, which would then move the empty file inside it. The write path
+  # dies on that shape later, so the run does not report success. Not reachable
+  # in normal use.
   [[ ! -d "$report_canon" ]] || return 0
   dir="$(dirname "$report_canon")"
   if [[ -d "$dir" && -w "$dir" ]]; then
