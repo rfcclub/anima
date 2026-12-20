@@ -111,6 +111,7 @@ function makeAdapterInput(overrides: Partial<WorkerAdapterInput> & { root: strin
   };
   const session: SessionRecord = {
     sessionId: "ses_test_1",
+    kind: "start-work",
     workId: work.workId,
     no: 1,
     jobId: work.workId,
