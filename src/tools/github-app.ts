@@ -160,6 +160,22 @@ function duplicateMatch(override: DuplicateMatch | undefined): DuplicateMatch {
  */
 const REVISION_MARKER_ANY = /<!--\s*anima-review-(?:rev|approval):[0-9a-f]+(?:\s+by:\S+)?\s*-->/g;
 
+/**
+ * Hidden decision markers in text that is not a marker this tool wrote: a model-supplied comment body may quote issue
+ * text, and issue text may contain any marker verbatim. The markers are how a decision is read, so quoted ones are
+ * escaped before the body is posted (see `escapeDecisionMarkers`) and the only markers on the comment are the ones
+ * this tool appends for the revision it actually read (#783 review).
+ */
+const DECISION_MARKER_ANY = /<!--\s*anima-(?:review-rev|review-approval|approval|objection|review-note):[0-9a-f]+(?:\s+by:\S+)?\s*-->/g;
+
+/**
+ * Neutralise marker syntax in a model-supplied body: `<!--` becomes `&lt;!--`, so a quoted marker is displayed as the
+ * text it is and no reader of the comment can take it for a decision. The tool appends the real markers afterwards.
+ */
+export function escapeDecisionMarkers(body: string): string {
+  return body.replace(DECISION_MARKER_ANY, (marker) => `&lt;!--${marker.slice("<!--".length)}`);
+}
+
 const DUPLICATE_WINDOW_ENV = "ANIMA_REVIEW_DUPLICATE_WINDOW_MS";
 /** The duplicate window: the dependency override, else the environment (1 minute to 24 hours), else one hour. */
 function duplicateWindow(override: number | undefined): number {
@@ -385,7 +401,11 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         if (isVerdict && revision && await priorVerdictForRevision(token, n, revision)) throw new ToolError(REVISION_RECORDED(n), "verdict-recorded");
         const cutoff = deps.now() - windowMs;
         const match = duplicateMatch(deps.duplicateMatch);
-        const wanted = normalizeBody(args.body, match);
+        // The body is model-supplied and may quote issue text, so marker syntax in it is neutralised: the only
+        // decision markers on the posted comment are the ones appended below for the revision this turn read
+        // (#783 review). The duplicate check compares what is actually posted.
+        const text = escapeDecisionMarkers(args.body);
+        const wanted = normalizeBody(text, match);
         const since = encodeURIComponent(new Date(cutoff).toISOString());
         for (let page = 1; ; page++) {
           const read = await gh("GET", `/repos/${repo}/issues/${n}/comments?since=${since}&per_page=100&page=${page}`, token);
@@ -406,7 +426,7 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         const markers = revision
           ? `${revisionMarker(revision)}\n${isVerdict ? objectionMarker(revision) : noteMarker(revision)}`
           : "";
-        const out = must(await gh("POST", `/repos/${repo}/issues/${n}/comments`, token, { body: revision ? `${args.body}\n\n${markers}` : args.body }), "issue_comment");
+        const out = must(await gh("POST", `/repos/${repo}/issues/${n}/comments`, token, { body: revision ? `${text}\n\n${markers}` : text }), "issue_comment");
         // An ordinary comment never reserved the verdict (see `admit`), so it neither settles nor releases one.
         if (holdsVerdict) { budgets.commit(agentName); holdsVerdict = false; }
         return finish(true, JSON.stringify({ status: "ok", url: out.html_url }));

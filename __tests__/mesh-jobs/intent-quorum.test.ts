@@ -116,6 +116,26 @@ describe("intent quorum: the objection a reviewer already left still stands", ()
     expect(objection(comments, REV_A, REVIEWERS)).toBeNull();
     expect(reviewerDecision(comments, REV_A, REVIEWERS[0]!)).toBeNull();
   });
+
+  test("a quoted approval marker never turns a not-ready into an approval (#783 review)", () => {
+    // The body of a verdict comment is model-supplied and may quote issue text. A "not ready" comment that happens to
+    // quote an approval marker must stay an objection: the objection marker outranks the approval one.
+    const quoted: IntentComment = {
+      id: 13, author: REVIEWERS[0]!,
+      body: `Not ready: the quoted marker ${approvalMarker(REV_A)} is issue text, not my decision.\n\n${revisionMarker(REV_A)}\n${objectionMarker(REV_A)}`,
+    };
+    expect(reviewerDecision([quoted], REV_A, REVIEWERS[0]!)?.verdict).toBe("objection");
+    expect(approvedLogins([quoted], REV_A)).toEqual([]);
+    expect(objection([quoted], REV_A, REVIEWERS)?.author).toBe(REVIEWERS[0]!);
+  });
+
+  test("a quoted note marker never masks a not-ready (#783 review)", () => {
+    const quoted: IntentComment = {
+      id: 14, author: REVIEWERS[0]!,
+      body: `Not ready: ${noteMarker(REV_A)} is quoted issue text.\n\n${objectionMarker(REV_A)}`,
+    };
+    expect(reviewerDecision([quoted], REV_A, REVIEWERS[0]!)?.verdict).toBe("objection");
+  });
 });
 
 describe("intent quorum: a reviewer's latest word wins (#780 review)", () => {

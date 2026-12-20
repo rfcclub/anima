@@ -74,6 +74,11 @@ interface DecisionEntry {
  * A comment that names this revision and does not say it is an ordinary note (no `noteMarker`) is a "not ready": that
  * is the shape every verdict had before the note marker existed, so this keeps a rejection already on an issue ending
  * its revision instead of spending a second reviewer on it (#780 review).
+ *
+ * A "not ready" marker outranks an approval marker in the same comment (#783 review): the body of a verdict comment is
+ * model-supplied and may quote issue text, so a comment that carries both must never count as an approval. The
+ * objection is read first and the approval last, and an ordinary note is only read when no objection is present, so
+ * neither a quoted approval nor a quoted note can mask a reviewer's "not ready".
  */
 function commentVerdict(comment: IntentComment, revision: string): "approved" | "objection" | null {
   if (isApprovalBox(comment)) return null;
@@ -81,9 +86,10 @@ function commentVerdict(comment: IntentComment, revision: string): "approved" | 
   const legacy = legacyApprovalLogins(comment.body, revision).some(
     (login) => login.toLowerCase() === comment.author.trim().toLowerCase(),
   );
-  if (comment.body.includes(approvalMarker(revision)) || legacy) return "approved";
+  if (comment.body.includes(objectionMarker(revision))) return "objection";
   if (comment.body.includes(noteMarker(revision))) return null;
-  if (comment.body.includes(objectionMarker(revision)) || comment.body.includes(revisionMarker(revision))) return "objection";
+  if (comment.body.includes(revisionMarker(revision))) return "objection";
+  if (comment.body.includes(approvalMarker(revision)) || legacy) return "approved";
   return null;
 }
 
