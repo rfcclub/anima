@@ -81,7 +81,7 @@ import { readExternalSharedRoom } from "./identity-runtime/shared-room-read";
 import { commitExternalSharedRoom } from "./identity-runtime/shared-room-commit";
 import type { AnimaContinuityServiceOptions } from "./identity-runtime/continuity-service";
 import { meterProvider } from "./cost/meter";
-import { coreGuardConfig, startCoreHttpServer, withCoreGuard } from "./core-http";
+import { coreHandler, startCoreHttpServer } from "./core-http";
 
 const port = Number(Bun.env.PORT ?? 3700);
 let activationMode: ReturnType<typeof parseActivationMode> | undefined;
@@ -614,8 +614,20 @@ async function handleMeshNotify(req: Request): Promise<Response> {
   }
 }
 
+/** The token/guard settings the cached request path was built from. */
+let coreRequestKey: string | undefined;
+let coreRequest: ReturnType<typeof coreHandler> | undefined;
+
 export async function handleRequest(req: Request): Promise<Response> {
-  return withCoreGuard(dispatchRequest, coreGuardConfig(port, Bun.env))(req);
+  // One `ApiAuth` per configuration, never one per request: it holds the sessions minted by
+  // `POST /api/login`, so rebuilding it per request would 401 every cookie the SPA had just been
+  // given. Rebuilt only when the token, trusted origins or cookie transport change.
+  const key = `${Bun.env.ANIMA_API_TOKEN ?? ""}\u0000${Bun.env.ANIMA_CORE_ALLOWED_ORIGINS ?? ""}\u0000${Bun.env.ANIMA_API_COOKIE_SECURE ?? ""}`;
+  if (!coreRequest || coreRequestKey !== key) {
+    coreRequest = coreHandler(dispatchRequest, { port, env: Bun.env });
+    coreRequestKey = key;
+  }
+  return coreRequest(req);
 }
 
 async function dispatchRequest(req: Request): Promise<Response> {
@@ -664,8 +676,22 @@ async function dispatchRequest(req: Request): Promise<Response> {
     });
   }
 
+  if (req.method === "GET" && url.pathname === "/api/health") {
+    // Minimal, data-free probe, exempt from the bearer token (api-auth.ts).
+    return json({ status: "ok" });
+  }
+
   if (req.method === "GET" && url.pathname === "/status") {
     return json({ agents: await listAgentStatuses() });
+  }
+
+  if (req.method === "GET" && url.pathname === "/agents") {
+    // Read-only dashboard agent view (rfcclub/anima#1133); same access rules as /status.
+    const { readCurrentOrders, toAgentView } = await import("./api/agents-view");
+    const { resolveWorkDbPath } = await import("./work/store");
+    const orders = readCurrentOrders(resolveWorkDbPath());
+    const statuses = await listAgentStatuses();
+    return json({ agents: statuses.map((agent) => toAgentView(agent, orders.get(agent.name))) });
   }
 
   if (url.pathname.startsWith("/internal/continuity/")) {
@@ -957,15 +983,17 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
     }
   }, 5 * 60 * 1000);
 
-  // Lucid dream sweep cron — weekly, Sunday 1h local (same wall-clock-anchored
+  // Reflection sweep cron — weekly, Sunday 1h local (same wall-clock-anchored
   // fix as deep dream above; was setInterval(fn, 7d) since process start).
-  // Same iterate-all-agents-sequentially pattern as deep dream, but runs
-  // LucidDream with a fixed review prompt instead. This enforces WHEN the
-  // reflection happens — agents were never reliably self-triggering /dream
-  // on their own — without deciding WHAT they do with it; LucidDream still
-  // only writes to staging/dreams/. (requirement: LucidDream runs at 1 AM every week)
+  // Same iterate-all-agents-sequentially pattern as deep dream. Per agent the
+  // sweep first extracts proposals from the memory store into staging/INBOX.md,
+  // then runs an agent turn that judges them and edits its own substrate. This
+  // enforces WHEN the reflection happens — agents were never reliably
+  // self-triggering /dream on their own — without deciding WHAT they keep.
+  // Without a memory store there is nothing to extract, so the legacy free
+  // reflection still runs. (requirement: LucidDream runs at 1 AM every week)
   const LUCID_DREAM_SWEEP_PROMPT =
-    "Read your staging/INBOX.md if it exists, and go through anything waiting there. If it doesn't exist yet, just reflect freely on what you've noticed recently.";
+    "Reflect freely on what you have noticed recently.";
   const lucidDreamSweepMarkerPath = join(roomsDir(), "staging", ".lucid-sweep-schedule.json");
   const lucidDreamSweepCheckTimer = setInterval(async () => {
     try {

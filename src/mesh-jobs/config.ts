@@ -47,6 +47,12 @@ export interface MeshJobsWorkConfig {
    */
   orderMode?: "shadow" | "active";
   /**
+   * Pull-based review order lane cutover mode (#935).
+   * - `shadow` (default): scanner writes review orders beside legacy `dispatchPrReviews`.
+   * - `active`: starts the production review-lane worker and disables `dispatchPrReviews`.
+   */
+  reviewOrderMode?: "shadow" | "active";
+  /**
    * When true, a work that ends at its time or session limit with an uncommitted tree is judged, committed and opened
    * as a draft pull request by the host (rfcclub/anima#305). Off unless the operator sets it.
    */
@@ -97,6 +103,9 @@ export interface MeshJobsWorkConfig {
   /**
    * The mesh ID told once when a lane review job stays unclaimed past both re-review deadlines (rfcclub/anima#730).
    * Absent: the reconciler logs one error instead and nobody is told.
+   * Also where the lane sends its scheduled telemetry report (rfcclub/anima#715). The report is local work telemetry,
+   * so delivery stays on this machine: a recipient on any other machine is refused at the send and the report is
+   * written to the lane log instead. Absent, it goes to the lane log, never over Mesh.
    */
   ownerMeshId?: string;
   /** Dedicated, independently controlled Mesh installations authorized for manual budget decisions. */
@@ -209,7 +218,7 @@ function parseWorker(value: unknown, index: number): MeshJobsWorker {
 }
 
 const MESH_ID = /^[a-z0-9][a-z0-9_.-]*@[a-z0-9][a-z0-9_.-]*$/;
-const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "walker", "caps", "budget", "externalAdapter", "orderMode", "hostPublish", "silentToolRepairs", "codeMap", "skills", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "reviewerLoadCap", "reviewersPerPullRequestCap", "externalReviewers", "staleChangeRequestMs", "reviseStallMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs"]);
+const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "walker", "caps", "budget", "externalAdapter", "orderMode", "reviewOrderMode", "hostPublish", "silentToolRepairs", "codeMap", "skills", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "reviewerLoadCap", "reviewersPerPullRequestCap", "externalReviewers", "staleChangeRequestMs", "reviseStallMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs"]);
 
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BASE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -313,6 +322,8 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   if (externalAdapter !== "off" && externalAdapter !== "low") fail("externalAdapter");
   const orderMode = raw.orderMode;
   if (orderMode !== undefined && orderMode !== "shadow" && orderMode !== "active") fail("orderMode");
+  const reviewOrderMode = raw.reviewOrderMode;
+  if (reviewOrderMode !== undefined && reviewOrderMode !== "shadow" && reviewOrderMode !== "active") fail("reviewOrderMode");
   const hostPublish = raw.hostPublish === undefined ? false : raw.hostPublish;
   if (typeof hostPublish !== "boolean") fail("hostPublish");
   if (!workers.some((worker) => worker.agent === author)) fail("author");
@@ -406,6 +417,8 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   const localPath = cloneUrl.startsWith("/") && !cloneUrl.split("/").includes("..") && !/["\\\n\r\0]/.test(cloneUrl);
   if (!(cloneUrl.startsWith("https://") || localPath) || !cloneUrl.includes("{repo}")) fail("cloneUrl");
 
+  const ownerMeshId = raw.ownerMeshId === undefined ? undefined : meshId("ownerMeshId");
+
   const decisionPrincipal = (field: "budgetOwnerMeshId" | "budgetOrchestratorMeshId") => {
     if (raw[field] === undefined) return undefined;
     const value = meshId(field);
@@ -431,11 +444,10 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   const staleChangeRequestMs = ms("staleChangeRequestMs", 7_200_000, 60_000, 7 * 24 * 3_600_000);
   const reviseStallMs = ms("reviseStallMs", 7_200_000, 60_000, 7 * 24 * 3_600_000);
   return {
-    author, ...(provider && model ? { provider, model } : {}), ...(walker ? { walker } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), externalAdapter: externalAdapter as "off" | "low", ...(orderMode ? { orderMode: orderMode as "shadow" | "active" } : {}), hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}), ...(codeMap ? { codeMap } : {}), ...(skills ? { skills } : {}),
+    author, ...(ownerMeshId !== undefined ? { ownerMeshId } : {}), ...(provider && model ? { provider, model } : {}), ...(walker ? { walker } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), externalAdapter: externalAdapter as "off" | "low", ...(orderMode ? { orderMode: orderMode as "shadow" | "active" } : {}), ...(reviewOrderMode ? { reviewOrderMode: reviewOrderMode as "shadow" | "active" } : {}), hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}), ...(codeMap ? { codeMap } : {}), ...(skills ? { skills } : {}),
     authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, ...(reviewerLoadCap !== undefined ? { reviewerLoadCap } : {}),
     ...(reviewersPerPullRequestCap !== undefined ? { reviewersPerPullRequestCap } : {}),
     externalReviewers, cloneUrl, staleChangeRequestMs, reviseStallMs,
-    ...(raw.ownerMeshId === undefined ? {} : { ownerMeshId: meshId("ownerMeshId") }),
     ...(budgetOwnerMeshId ? { budgetOwnerMeshId } : {}),
     ...(budgetOrchestratorMeshId ? { budgetOrchestratorMeshId } : {}),
     rereviewFirstDeadlineMs: ms("rereviewFirstDeadlineMs", 15 * 60_000, 60_000),

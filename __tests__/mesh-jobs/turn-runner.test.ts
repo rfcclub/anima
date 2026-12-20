@@ -14,7 +14,7 @@ beforeAll(() => {
   fakeCli = join(dir, "fake-cli.ts");
   out = join(dir, "out.json");
   // Stands in for ~/.anima/dist/cli.js: records its argv and stdin.
-  writeFileSync(fakeCli, `const stdin = await Bun.stdin.text();\nawait Bun.write(${JSON.stringify(out)}, JSON.stringify({ argv: process.argv.slice(2), stdin, intent: process.env.ANIMA_INTENT_REVIEW ?? null }));\n`);
+  writeFileSync(fakeCli, `const stdin = await Bun.stdin.text();\nawait Bun.write(${JSON.stringify(out)}, JSON.stringify({ argv: process.argv.slice(2), stdin, intent: process.env.ANIMA_INTENT_REVIEW ?? null, profile: process.env.ANIMA_GITHUB_PROFILE ?? null }));\n`);
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -34,12 +34,21 @@ describe("cliTurnRunner", () => {
     expect((JSON.parse(readFileSync(out, "utf-8")) as { intent: string | null }).intent).toBe("rfcclub/anima#299");
   });
 
+  test("an intent review's child is told the session profile whose GitHub action allowlist applies (#280)", async () => {
+    await cliTurnRunner(fakeCli)({ agent: "cleo", message: "x", signal: new AbortController().signal, intent: { repo: "rfcclub/anima", issue: 299 } });
+    const seen = JSON.parse(readFileSync(out, "utf-8")) as { profile: string | null };
+    expect(seen.profile).toBe("intent-review");
+  });
+
   test("any other turn gets no intent target, even if the server's own environment has one", async () => {
     const before = process.env.ANIMA_INTENT_REVIEW;
     process.env.ANIMA_INTENT_REVIEW = "rfcclub/anima#1";
     try {
       await cliTurnRunner(fakeCli)({ agent: "cleo", message: "x", signal: new AbortController().signal });
-      expect((JSON.parse(readFileSync(out, "utf-8")) as { intent: string | null }).intent).toBeNull();
+      const seen = JSON.parse(readFileSync(out, "utf-8")) as { intent: string | null; profile: string | null };
+      expect(seen.intent).toBeNull();
+      // A turn without a profile keeps the server's own value out of the child too.
+      expect(seen.profile).toBeNull();
     } finally {
       if (before === undefined) delete process.env.ANIMA_INTENT_REVIEW; else process.env.ANIMA_INTENT_REVIEW = before;
     }
@@ -78,6 +87,23 @@ describe("cliTurnRunner", () => {
       agent: "jade", message: "x", signal: new AbortController().signal, profile: "review", repo: "rfcclub/anima",
     })).rejects.toThrow("provider failed");
     expect(logs).toHaveLength(1);
+  });
+
+  test("a failing child's error page title is redacted before it reaches the error excerpt", async () => {
+    const child = join(dir, "secret-title-cli.ts");
+    const token = "ghp_" + "a".repeat(36);
+    writeFileSync(child, `console.error(\`<html><head><title>502 bad gateway \${${JSON.stringify(token)}}</title></head><body>upstream failed</body></html>\`);\nprocess.exit(1);\n`);
+    let message = "";
+    try {
+      await cliTurnRunner(child)({
+        agent: "jade", message: "x", signal: new AbortController().signal, profile: "review", repo: "rfcclub/anima",
+      });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain("anima talk exited 1");
+    expect(message).toContain("[redacted]");
+    expect(message).not.toContain(token);
   });
 
   test("a 200000-character message goes through stdin with -m -, not through argv", async () => {

@@ -66,6 +66,19 @@ test("serves an authorized recall through the public incarnation boundary", asyn
   runtime.close();
 });
 
+test("a bearer security provider refuses a plaintext routable bind before serving", () => {
+  root = mkdtempSync(join(tmpdir(), "eli-runtime-http-"));
+  const runtime = new EliRuntime({
+    dbPath: join(root, "runtime.db"),
+    continuity: { compile: async () => { throw new Error("must not compile"); }, remember: async () => ({ id: "never", createdAt: "never" }), recall: async () => ({ resolution: { ok: false, requestedScope: "episodic_memory", diagnostic: { code: "undeclared_scope", message: "not declared" } }, results: [] }) },
+  });
+  // A bearer credential is the identity: the wrapper must refuse to put it on a plaintext
+  // network, exactly like the shared identity-runtime listener it re-exports the policy from.
+  expect(() => startEliRuntimeHttp(runtime, "0.0.0.0", 0, uuidBearerSecurity("pilot-token")))
+    .toThrow("service admission requires a confidential transport");
+  runtime.close();
+});
+
 test("optional UUID bearer wrapper rejects admission before join payload handling", async () => {
   root = mkdtempSync(join(tmpdir(), "eli-runtime-http-"));
   const runtime = new EliRuntime({ dbPath: join(root, "runtime.db"), continuity: { compile: async () => { throw new Error("must not compile"); }, remember: async () => ({ id: "never", createdAt: "never" }), recall: async () => ({ resolution: { ok: false, requestedScope: "episodic_memory", diagnostic: { code: "undeclared_scope", message: "not declared" } }, results: [] }) } });

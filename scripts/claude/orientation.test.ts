@@ -217,6 +217,20 @@ describe("selectOrientations", () => {
     expect(deferred).toEqual(["orca"]);
   });
 
+  test("seen keys are skipped before spending the orientation budget, unblocking deferred projects", () => {
+    const prompt = "compare anima, orca, colony-mesh and garden-hub";
+    const first = selectOrientations(prompt);
+    expect(first.deferred.length).toBeGreaterThan(0);
+    const seenKeys = new Set(first.heads.map((head) => head.key));
+    const second = selectOrientations(prompt, undefined, { seenKeys });
+    expect(second.heads.length).toBeGreaterThan(0);
+    expect(second.heads[0]!.project).toBe(first.deferred[0]);
+    for (const head of second.heads) seenKeys.add(head.key);
+    const third = selectOrientations(prompt, undefined, { seenKeys });
+    expect(third.heads.map((head) => head.project)).toEqual(second.deferred);
+    expect(third.deferred).toEqual([]);
+  });
+
   test("a head is keyed by canonical content, not by the budgeted or freshness-varied text", () => {
     const entry = ORIENTATIONS[0]!;
     expect(orientationKey(entry)).toBe(orientationKey(entry));

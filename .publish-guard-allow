@@ -2,3 +2,5 @@
 non-english __tests__/cartridge/trigger-boundaries.test.ts # Deliberate Russian test strings: the test checks that the trigger matcher handles non-English messages.
 home-path __tests__/work/execution-trace.test.ts # Redaction fixtures: the current head uses the /Users/user placeholder; an earlier commit on this change used a different placeholder user, which only a history rewrite would remove.
 home-path __tests__/shared-knowledge/knowledge-index.test.ts # Earlier commits on this change used a literal home fixture path; the current head builds it from parts, which only a history rewrite would remove.
+non-english docs-site/adr/0004-post-quantum-readiness.md # The micro sign in "us" timings: earlier commits on this change wrote microseconds with U+00B5, the current head spells it out, and only a history rewrite would remove the old blobs.
+home-path scripts/retire-pulse-launchagent.test.ts # Earlier commits on this change used literal home fixture paths; the current head uses ~/ paths, which only a history rewrite would remove.

@@ -4,7 +4,14 @@ ANIMA is the life support system for a colony of AI agents. It provides rooms, b
 
 ## 1. System Purpose
 
-ANIMA is NOT an orchestrator or task dispatcher. It is **life support** -- a castle for agents to live in. Each agent has:
+ANIMA primarily provides **life support**: persistent rooms, identity,
+memory and session services. Its optional **work control plane** also dispatches
+repository jobs through Colony Mesh and reconciles work against GitHub PR and
+review evidence. That plane does not replace the room runtime or execute work
+on behalf of the external worker. The diagrams below retain design context;
+see [Architecture](ARCHITECTURE.md) for current module boundaries.
+
+Each agent has:
 
 - **Identity** (`SOUL.md`) -- who they are, their axioms and values
 - **Operational rules** (`AGENTS.md` / `GENE`) -- how they operate, their instructions
@@ -199,6 +206,7 @@ Lifecycle: `recall()` at session start -> inject into system prompt (as `[Memory
 
 - **Agent identity**: Injected at the recency boundary of the system prompt via `identityAnchor`. Stripped and re-appended each turn to prevent drift.
 - **Tool allowlists**: `config.yaml` lists `allowedTools` per agent. Auto mode enforces strict filtering via `createAutoGuard()`. Blocked tools return error messages, not injection.
+- **GitHub action allowlists**: a session profile carries `allowedGithubActions` (`src/tools/github-actions.ts`), and `handleGithubTool` refuses an action outside it with `action-not-allowed`. A review turn may only `review`/`review_threads`, an intent-review turn only `approve_intent`/`issue_comment`, and a work session never has `anima_github` at all — the prompt is not the boundary. A policy without the field is a host-side call path (publisher, review poster), never a model's.
 - **Permission modes**: `plan` / `edit` / `auto`. Auto mode requires explicit `autoModeOptIn: true`.
 - **Path traversal**: Boot file paths validated to not escape the room directory. Agent names validated against `/^[a-zA-Z0-9_-]+$/`.
 - **SQL parameterization**: All database queries use prepared statements (`stmt.run()`, `stmt.get()`), not string interpolation.

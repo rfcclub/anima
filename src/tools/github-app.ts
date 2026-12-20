@@ -5,8 +5,10 @@ import { join } from "node:path";
 import type { ToolPolicy } from "../config/types";
 import registry from "../../data/github-apps.json";
 import { canonicalize, isPathInside } from "./policy-enforcer";
+import { deniedGithubAction } from "./github-actions";
 import { reviewBudgets, type RefusalReason, type ReviewBudgets } from "./review-budget";
 import { parseReviewHead, REVIEW_HEAD_ENV } from "./review-head";
+import { reviewEventForBody, type ReviewEvent } from "../mesh-jobs/review-text";
 
 export interface GithubDeps {
   fetch: typeof fetch;
@@ -34,7 +36,7 @@ const API = "https://api.github.com";
 const PROTECTED_BRANCHES = new Set(["master", "dev"]);
 const MAX_INLINE_COMMENTS = 50;
 const MAX_CITED_PATHS = 20;
-const THREAD_QUERY = "query($owner:String!,$name:String!,$pr:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id isResolved path line comments(first:20){nodes{databaseId author{login} body}}}}}}}";
+const THREAD_QUERY = "query($owner:String!,$name:String!,$pr:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line comments(first:20){nodes{databaseId author{login} body}}}}}}}";
 const MAX_THREAD_PAGES = 10;
 const DEFAULT_DUPLICATE_WINDOW_MS = 3_600_000;
 const MAX_DUPLICATE_PAGES = 5;
@@ -128,7 +130,7 @@ function signAppJwt(appId: number, pem: string, nowMs: number): string {
   return `${payload}.${b64url(signature)}`;
 }
 
-type AuditReason = RefusalReason | "duplicate" | "unverifiable";
+type AuditReason = RefusalReason | "duplicate" | "unverifiable" | "action-not-allowed";
 
 /** A refusal or API error. `message` is safe to show to the agent; `reason` is written to the audit line. */
 class ToolError extends Error {
@@ -211,6 +213,15 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
     const app = ctx.agentName ? APPS[ctx.agentName] : undefined;
     if (!app) throw new ToolError("Error: unknown agent identity");
     if (!ctx.policy?.allowedTools?.includes(TOOL)) throw new ToolError(`Error: ${TOOL} not in allowedTools for this agent`);
+    // The session profile's action allowlist (#280): a denied action fails closed here, in the tool, so a hostile
+    // diff or description cannot steer a review turn into a write the prompt merely discourages.
+    if (deniedGithubAction(ctx.policy, action)) {
+      const allowed = ctx.policy?.allowedGithubActions ?? [];
+      throw new ToolError(
+        `Error: action "${action}" is not allowed in this session (allowed: ${allowed.length > 0 ? allowed.join(", ") : "none"}).`,
+        "action-not-allowed",
+      );
+    }
     if (!repo) throw new ToolError("Error: repo not allowed (rfcclub/<name> only)");
     if (args.force || args.force_with_lease) throw new ToolError("Error: force not allowed");
     if (args.url !== undefined) {
@@ -429,8 +440,11 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         return finish(true, JSON.stringify({ status: "ok", branch: branch.branch }));
       }
       case "review": {
-        const event = String(args.event ?? "");
-        if (!["APPROVE", "REQUEST_CHANGES", "COMMENT"].includes(event)) throw new ToolError("Error: event must be APPROVE, REQUEST_CHANGES or COMMENT");
+        const requestedEvent = String(args.event ?? "");
+        if (!["APPROVE", "REQUEST_CHANGES", "COMMENT"].includes(requestedEvent)) throw new ToolError("Error: event must be APPROVE, REQUEST_CHANGES or COMMENT");
+        // GitHub counts only a real CHANGES_REQUESTED review as a blocking review; a COMMENT review whose body
+        // verdict is REQUEST_CHANGES would be invisible to the merge gate and to auto-merge (#1105).
+        const event = reviewEventForBody(requestedEvent as ReviewEvent, String(args.body ?? ""));
         const reviewPr = prNumber(args.pr);
         target = `pr#${reviewPr}`;
         let inline: Array<{ path: string; line: number; body: string; side: string }> | undefined;
@@ -508,7 +522,7 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
           ...(commitId ? { commit_id: commitId } : {}),
           ...(inline ? { comments: inline } : {}),
         }), "review");
-        return finish(true, JSON.stringify({ status: "ok", event }));
+        return finish(true, JSON.stringify({ status: "ok", event, ...(event !== requestedEvent ? { requested_event: requestedEvent } : {}) }));
       }
       case "review_threads": {
         const n = prNumber(args.pr);
@@ -517,6 +531,7 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         const { nodes, truncated } = await fetchThreads(token, n);
         const open = nodes.filter((th) => !th.isResolved).map((th) => ({
           thread: th.id,
+          outdated: th.isOutdated === true,
           path: th.path,
           line: th.line,
           comments: (th.comments?.nodes ?? []).map((c: any) => ({ id: c.databaseId, author: c.author?.login, body: String(c.body ?? "").slice(0, 500) })),

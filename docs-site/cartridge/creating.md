@@ -58,6 +58,12 @@ When a cartridge is expanded, the parts are joined with `---` in this order: gui
 
 A skill is `skills/<name>.md` in the project, global or colony root (searched in that order). The file needs frontmatter. Only the text after it is inlined. A missing skill is logged and skipped. A directory skill (`skills/<name>/SKILL.md`, the Agent Skills layout) is read the same way.
 
+Within one root the flat file is tried before the directory, so a project `skills/<name>/SKILL.md` is not shadowed by a colony `skills/<name>.md`: the earlier root wins before the later one is consulted.
+
+A declared name is untrusted frontmatter, so a name that could step out of `skills/` — a path separator, a `..` segment or an absolute path — is refused rather than resolved.
+
+The project root is trusted by default, because it is normally the agent's own repository — every runtime construction in this repository relies on that default, so nothing here filters project skills on its own. A caller that runs inside a checkout the operator did not author passes `trustedWorkspace: false`, which skips `<project root>/skills/` entirely while the operator-owned global and colony roots stay readable. The gate is opt-in: it protects only the callers that set it.
+
 ## Inline or on-demand
 
 A skill declared in `guides` enters the prompt in one of two ways:

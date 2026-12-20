@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_MAX_HANDOFF_DEPTH, WorkOrderQueue, orderUniqueKey } from "../../src/work/order-queue";
+import { DEFAULT_MAX_HANDOFF_DEPTH, REVIEW_RETRY_MAX_ROUND, WorkOrderQueue, orderUniqueKey } from "../../src/work/order-queue";
 import { parseWorkOrdersArgs, runWorkOrdersCommand } from "../../src/work/order-cli";
 import { loadWorkConfig } from "../../src/work/config";
 import { WorkStore } from "../../src/work/store";
@@ -57,7 +57,13 @@ describe("WorkOrderQueue (#917)", () => {
     const rev2 = queue.enqueue({ kind: "resolve-review", repo: "org/repo", prNumber: 12, prHead: HEAD1, reviewRound: 2, assignee: "finn" });
     expect(rev1.created).toBe(true);
     expect(rev1Dup.created).toBe(false);
-    expect(rev2.created).toBe(true);
+    // One active check order per pull request (#1135), whatever the round.
+    expect(rev2.created).toBe(false);
+    expect(rev2.order.orderId).toBe(rev1.order.orderId);
+    expect(queue.claim(rev1.order.orderId, "finn").ok).toBe(true);
+    expect(queue.complete(rev1.order.orderId, "finn").ok).toBe(true);
+    const rev2Next = queue.enqueue({ kind: "resolve-review", repo: "org/repo", prNumber: 12, prHead: HEAD1, reviewRound: 2, assignee: "finn" });
+    expect(rev2Next.created).toBe(true);
   });
 
   test("pullAndClaim pulls unassigned orders and prefers orders explicitly assigned to the agent", () => {
@@ -415,5 +421,28 @@ describe("claims left by an earlier lane process", () => {
     clock += 120_000;
 
     expect(queue.releaseOrphanedLaneClaims("lane:now", 90_000)).toBe(0);
+  });
+});
+
+describe("review retry exhaustion", () => {
+  test("marks a reviewer exhausted on a head only after a retry drop at the retry cap", () => {
+    const target = { repo: "org/repo", prNumber: 90, prHead: HEAD1 };
+    expect([...queue.reviewRetriesExhaustedByAgent(target)]).toEqual([]);
+
+    const low = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 90, prHead: HEAD1, reviewRound: 0, assignee: "miriam" }).order;
+    queue.drop(low.orderId, "dropped: retry after rate limit");
+    expect([...queue.reviewRetriesExhaustedByAgent(target)]).toEqual([]);
+
+    const capped = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 90, prHead: HEAD1, reviewRound: REVIEW_RETRY_MAX_ROUND, assignee: "samus" }).order;
+    queue.drop(capped.orderId, "dropped: retry after gateway timeout");
+    expect([...queue.reviewRetriesExhaustedByAgent(target)]).toEqual(["samus"]);
+
+    const otherDrop = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 90, prHead: HEAD1, reviewRound: REVIEW_RETRY_MAX_ROUND, assignee: "carin" }).order;
+    queue.drop(otherDrop.orderId, "dropped: pull request head changed");
+    expect([...queue.reviewRetriesExhaustedByAgent(target)]).toEqual(["samus"]);
+
+    // Other heads and other pull requests do not inherit the exhaustion.
+    expect([...queue.reviewRetriesExhaustedByAgent({ ...target, prHead: HEAD2 })]).toEqual([]);
+    expect([...queue.reviewRetriesExhaustedByAgent({ ...target, prNumber: 91 })]).toEqual([]);
   });
 });
