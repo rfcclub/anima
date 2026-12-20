@@ -76,10 +76,10 @@ export function decideCompaction(input: {
   /** The talk path's own pre-turn estimate (pinned summary + live history + system content): when given, the size
    *  trigger asks whether the context before the turn and the context predicted after it both cross T. */
   preTurnTokens?: number;
-}): { reason?: "size" | "idle"; eligible: TurnRecord[] } {
+}): { reason?: "size" | "idle"; eligible: TurnRecord[]; sizeCrossed?: boolean } {
   const eligible = input.turns.slice(0, keptTailStart(input.turns));
   const last = input.turns.at(-1);
-  if (last && input.now - Date.parse(last.ts) > COMPACT_IDLE_MS && eligible.length >= IDLE_MIN_ELIGIBLE) return { reason: "idle", eligible };
+  const idle = !!last && input.now - Date.parse(last.ts) > COMPACT_IDLE_MS && eligible.length >= IDLE_MIN_ELIGIBLE;
   // The talk path replaces the size threshold with its own window-derived T (session/talk-compaction.ts);
   // every other caller keeps COMPACT_SIZE_TOKENS.
   const threshold = input.thresholdTokens ?? COMPACT_SIZE_TOKENS;
@@ -91,7 +91,10 @@ export function decideCompaction(input: {
   const predicted = input.preTurnTokens === undefined
     ? size + Math.max(0, input.replyEstimateTokens ?? 0)
     : pre + estimateTokens(input.incomingMessage) + Math.max(0, input.replyEstimateTokens ?? 0);
-  if (pre > threshold && predicted > threshold && eligible.length > 0) return { reason: "size", eligible };
+  const sizeCrossed = pre > threshold && predicted > threshold && eligible.length > 0;
+  // Idle still names the reason, but `sizeCrossed` tells the talk path whether it must wait (rfcclub/anima#689).
+  if (idle) return { reason: "idle", eligible, sizeCrossed };
+  if (sizeCrossed) return { reason: "size", eligible, sizeCrossed };
   return { eligible };
 }
 
@@ -289,7 +292,7 @@ export interface StartCastleCompactionInput {
   preTurnTokens?: number;
 }
 
-export function startCastleCompaction(input: StartCastleCompactionInput): { summary?: string; budget: number; pending?: Promise<CompactionResult> } {
+export function startCastleCompaction(input: StartCastleCompactionInput): { summary?: string; budget: number; pending?: Promise<CompactionResult>; sizeCrossed?: boolean } {
   // While a compaction runs this turn sends only the recent tail; a caller with a tighter budget keeps its own.
   const compactingBudget = input.priorHistoryBudget === undefined
     ? COMPACTING_TURN_BUDGET
@@ -305,13 +308,13 @@ export function startCastleCompaction(input: StartCastleCompactionInput): { summ
   }
   const summary = input.store.getSummary(input.sessionId)?.summary;
   const running = inFlight.get(input.sessionId);
-  if (running) return { summary, budget: compactingBudget, pending: running };
   const now = input.now ?? Date.now();
   const budget = input.priorHistoryBudget ?? CASTLE_PRIOR_HISTORY_BUDGET;
   const decision = decideCompaction({
     turns: input.store.getTurns(input.sessionId), summary, incomingMessage: input.incomingMessage, now,
     thresholdTokens: input.thresholdTokens, replyEstimateTokens: input.replyEstimateTokens, preTurnTokens: input.preTurnTokens,
   });
+  if (running) return { summary, budget: compactingBudget, pending: running, sizeCrossed: !!decision.sizeCrossed };
   if (!decision.reason) return { summary, budget };
   const failures = input.failures ?? recentFailures;
   const failedAt = failures.get(input.sessionId);
@@ -323,7 +326,7 @@ export function startCastleCompaction(input: StartCastleCompactionInput): { summ
       thresholdTokens: input.thresholdTokens, replyEstimateTokens: input.replyEstimateTokens, preTurnTokens: input.preTurnTokens,
     },
   ));
-  return { summary, budget: compactingBudget, pending };
+  return { summary, budget: compactingBudget, pending, sizeCrossed: !!decision.sizeCrossed };
 }
 
 /**
@@ -336,6 +339,8 @@ export function startCastleCompaction(input: StartCastleCompactionInput): { summ
 export async function compactBeforeTurn(input: StartCastleCompactionInput): Promise<{ summary?: string; budget: number }> {
   const started = startCastleCompaction(input);
   if (!started.pending) return { summary: started.summary, budget: started.budget };
+  // Only the size crossing waits (#689). An idle-only trigger stays in the background on the bounded budget.
+  if (!started.sizeCrossed) return { summary: started.summary, budget: started.budget };
   const result = await started.pending;
   // A published summary means the stored turns are now just the kept tail; after a failure or a skip the turn stays
   // on the bounded budget `startCastleCompaction` chose, so its prompt cannot grow past T.

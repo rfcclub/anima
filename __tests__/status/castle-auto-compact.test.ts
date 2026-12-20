@@ -112,25 +112,32 @@ describe("castle auto-compact", () => {
     return res.text();
   }
 
-  test("AC-1/AC-2 an idle session compacts once before the provider call, and that turn runs on the stored summary", async () => {
+  test("AC-1/AC-2 an idle session starts compacting in the background; that turn does not wait and sends its trimmed history", async () => {
     room("jade");
     const sessionId = seed("jade", 20, COMPACT_IDLE_MS + 60_000);
     const calls: Recorded[] = [];
     await talk("jade", "hello again", new Map([["jade", recordingProvider(calls)]]));
 
-    // Exactly one compaction ran, and it ran before the provider call (rfcclub/anima#689).
-    expect(calls.map((c) => c.agent)).toEqual(["compactor", "jade"]);
+    expect(calls.map((c) => c.agent).sort()).toEqual(["compactor", "jade"]);
     const sent = calls.find((c) => c.agent === "jade")!.messages;
-    expect(sent.slice(0, 2)).toEqual([
-      { role: "user", content: `${SUMMARY_MARKER}\nSUMMARY OF EARLIER TURNS` },
-      { role: "assistant", content: SUMMARY_ACK },
-    ]);
-    // The summary is followed by the kept tail, and the new message is last.
-    expect(contents(sent.slice(2, 12))).toEqual(Array.from({ length: 10 }, (_, i) => `m${i + 10}`));
+    expect(contents(sent.slice(0, -1))).toEqual(Array.from({ length: 20 }, (_, i) => `m${i}`));
     expect(String(sent.at(-1)!.content)).toContain("hello again");
+    await waitForCastleCompactions();
     expect(store.getSummary(sessionId)?.summary).toBe("SUMMARY OF EARLIER TURNS");
     // The ten summarized turns are hidden; the kept tail and this turn's exchange remain.
     expect(store.getTurns(sessionId)).toHaveLength(12);
+  }, 20_000);
+
+  test("a session that is idle AND over T still compacts before the provider call (#689)", async () => {
+    room("jade", false, 50);
+    const sessionId = seed("jade", 20, COMPACT_IDLE_MS + 60_000);
+    const calls: Recorded[] = [];
+    await talk("jade", "hello again", new Map([["jade", recordingProvider(calls)]]));
+
+    expect(calls.map((c) => c.agent)).toEqual(["compactor", "jade"]);
+    const sent = calls.find((c) => c.agent === "jade")!.messages;
+    expect(sent[0]).toEqual({ role: "user", content: `${SUMMARY_MARKER}\nSUMMARY OF EARLIER TURNS` });
+    expect(store.getSummary(sessionId)?.summary).toBe("SUMMARY OF EARLIER TURNS");
   }, 20_000);
 
   test("AC-3/AC-4/AC-13 an immediate second turn makes no summary call and repeats the same summary pair", async () => {

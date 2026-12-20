@@ -307,7 +307,7 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
       defaultMode,
       autoModeOptIn,
       compactThreshold: configThreshold ?? 60000,
-      // Only a value the room actually named counts as an override of the talk path's window-derived T; the
+      // Only a positive value the room actually named counts as an override of the talk path's window-derived T; the
       // 60,000 default above is not one, so an explicit 60000 stays distinguishable from an absent key.
       ...(configThreshold === undefined || !(configThreshold > 0) ? {} : { compactThresholdExplicit: true }),
       maxTokens: readNumber(session, "session.maxTokens"),
