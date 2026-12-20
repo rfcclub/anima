@@ -24,6 +24,7 @@ import { assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 import type { SessionExecutor, SessionResult, StopCause } from "./consumer";
 import { probeSandbox, probeWorkUnixSocketsWithRetry, type ProbeResult } from "./sandbox";
 import { createWorkTools } from "./tools";
+import { execConfigFromEnv, execOffered, type ExecConfig } from "../codemode/exec";
 import { programConfigFromEnv, type ProgramConfig } from "../codemode/program";
 import type { WorkPluginsConfig } from "../plugins/runner";
 import type { FoveaConfig } from "./fovea";
@@ -83,6 +84,11 @@ export interface ExecutorDeps {
   plugins?: WorkPluginsConfig;
   /** Optional opt-in read-only code_map tool via configured fovea binary (rfcclub/anima#278). Off by default. */
   codeMap?: FoveaConfig;
+  /**
+   * Optional opt-in `exec` tool (rfcclub/anima#273): one TypeScript script that calls the work tools as typed async
+   * functions. Off by default; an absent value falls back to `ANIMA_WORK_EXEC` in the parent environment.
+   */
+  exec?: ExecConfig;
   /**
    * The configured fallback provider, built only when a tool fault makes the next session run on it (rfcclub/anima#883).
    * Absent: a tool fault blocks the work, as before.
@@ -299,11 +305,18 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         }
       }
 
+      const exec = deps.exec ?? execConfigFromEnv(deps.parentEnv ?? process.env);
       const workTools = (deps.createTools ?? createWorkTools)({
         root: ws.root, tree: ws.tree, tmp: ws.tmp, home: ws.home, denyReadRoots: deps.denyReadRoots ?? [],
         perCallMs: deps.perToolCallMs ?? 120_000, parentEnv: deps.parentEnv ?? process.env, agent: work.author,
         ...(deps.plugins ? { plugins: deps.plugins } : {}),
         ...(deps.codeMap ? { codeMap: deps.codeMap } : {}),
+        ...(exec ? { exec } : {}),
+        // Each call a script makes is an audit event of this work, named with the tool it ran and whether the
+        // direct call it stands for allowed it, so a nested call is as visible as a direct one.
+        execStep: (record) => deps.store.appendEvent(work.workId, "exec-call", {
+          sessionId: session.sessionId, index: record.index, tool: record.tool, ok: record.ok, chars: record.chars,
+        }),
         ...(() => { const program = deps.program ?? programConfigFromEnv(deps.parentEnv ?? process.env); return program ? { program } : {}; })(),
         logLine: (line) => deps.log?.("info", line, { workId: work.workId }),
         programStep: (() => {
@@ -418,6 +431,8 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
             allowedTools: [
               "bash", "read", "write", "edit", "publish",
               ...(deps.codeMap?.enabled ? ["code_map"] : []),
+              // `execOffered` is the same gate the tool list uses, so the policy never names a tool this host cannot run.
+              ...(execOffered(exec) ? ["exec"] : []),
               ...(initialPhase === "walker" ? ["record_plan"] : []),
             ],
           }, input.kind === "revise" ? "revise" : "work"),

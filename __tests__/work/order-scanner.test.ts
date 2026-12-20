@@ -101,18 +101,21 @@ describe("scanWorkOrders (#917)", () => {
       actorToAgent: { "finn-bot": "finn", "cleo-bot": "cleo" },
     });
     expect(first.errors).toEqual([]);
-    expect(first.created).toHaveLength(2);
+    // Every open pull request has a check order, even one with no review yet (#1135).
+    expect(first.created).toHaveLength(3);
 
     const impl = first.created.find((o) => o.kind === "implement")!;
     expect(impl.issue).toBe(101);
     expect(impl.assignee).toBe("finn");
     expect(impl.priority).toBe(100);
 
-    const resolve = first.created.find((o) => o.kind === "resolve-review")!;
-    expect(resolve.prNumber).toBe(201);
+    const resolve = first.created.find((o) => o.kind === "resolve-review" && o.prNumber === 201)!;
     expect(resolve.prHead).toBe(HEAD1);
     expect(resolve.reviewRound).toBe(1);
     expect(resolve.assignee).toBe("finn");
+    // A pull request with no review and no approval still gets its check order.
+    const cleanCheck = first.created.find((o) => o.kind === "resolve-review" && o.prNumber === 202)!;
+    expect(cleanCheck.assignee).toBe("cleo");
 
     // Repeating the scan does not duplicate open/claimed or already-created orders.
     const second = await scanWorkOrders({
@@ -126,7 +129,7 @@ describe("scanWorkOrders (#917)", () => {
     expect(second.skippedDuplicates).toBeGreaterThanOrEqual(2);
   });
 
-  test("waits for a re-review, without a second order or a flag, when the first order finished and nothing new was written", async () => {
+  test("enqueues the next check order when the first check order finished, even before new feedback", async () => {
     gh.prs.set("org/anima", [
       { repo: "org/anima", number: 205, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false },
     ]);
@@ -172,8 +175,10 @@ describe("scanWorkOrders (#917)", () => {
       knownAgents: new Set(["finn"]),
       actorToAgent: { "finn-bot": "finn" },
     });
-    // The feedback has no timestamp, so it counts as old: the pull request waits for its re-review.
-    expect(round2.created).toHaveLength(0);
+    // The check loop keeps one active check order per open pull request: the next check is queued at round 2.
+    expect(round2.created).toHaveLength(1);
+    expect(round2.created[0]!.prNumber).toBe(205);
+    expect(round2.created[0]!.reviewRound).toBe(2);
     expect(round2.blocked).toEqual([]);
   });
 
@@ -775,7 +780,8 @@ describe("scanWorkOrders (#917)", () => {
     ]);
     const partial = await scanWorkOrders(deps);
     expect(partial.dropped.filter((o) => o.prNumber === 607)).toHaveLength(1);
-    expect(partial.skippedDuplicates).toBe(1);
+    // 1 kept review slot + 1 active check order for the pull request (#1135).
+    expect(partial.skippedDuplicates).toBe(2);
     const remainingOpen = queue.list({ kind: "review", state: "open" }).filter((o) => o.prNumber === 607);
     expect(remainingOpen).toHaveLength(1);
     expect(remainingOpen[0]!.reviewRound).toBe(0);
@@ -787,7 +793,8 @@ describe("scanWorkOrders (#917)", () => {
     ]);
     const satisfied = await scanWorkOrders(deps);
     expect(satisfied.dropped.filter((o) => o.prNumber === 607)).toHaveLength(1);
-    expect(satisfied.skippedDuplicates).toBe(0);
+    // Only the active check order for the pull request remains a duplicate (#1135).
+    expect(satisfied.skippedDuplicates).toBe(1);
     expect(queue.list({ kind: "review", state: ["open", "claimed"] }).filter((o) => o.prNumber === 607)).toHaveLength(0);
   });
 
@@ -958,5 +965,43 @@ describe("scanWorkOrders (#917)", () => {
     expect(res.dropped.some((o) => o.orderId === staleOpen.orderId)).toBe(true);
     expect(res.dropped.some((o) => o.orderId === staleClaimed.orderId)).toBe(true);
     expect(queue.list({ kind: "review", repo: "org/b", state: ["open", "claimed"] })).toHaveLength(0);
+  });
+});
+
+describe("repeated worker question (#1130)", () => {
+  const dropWith = (issue: number, question: string) => {
+    const enq = queue.enqueue({ kind: "implement", repo: "org/anima", issue, assignee: null, priority: 0, reviewRound: 0 });
+    queue.drop(enq.order.orderId, `dropped: needs a person: ${question}`);
+  };
+  const scan = () => scanWorkOrders({
+    queue, github: gh, repos: ["org/anima"], knownAgents: new Set(["finn"]),
+  } as never);
+
+  test("two drops with the same question stop new implement orders and flag the issue", async () => {
+    gh.issues.set("org/anima", [{ repo: "org/anima", number: 7, labels: ["orca:approved"] }]);
+    dropWith(7, "May I run rm?");
+    dropWith(7, "may I run rm?");
+    const res = await scan();
+    expect(res.created).toHaveLength(0);
+    expect(res.stalledIssues).toEqual([{ repo: "org/anima", issue: 7, question: "may I run rm?" }]);
+  });
+
+  test("a single drop, or different questions, still get a new order", async () => {
+    gh.issues.set("org/anima", [{ repo: "org/anima", number: 7, labels: ["orca:approved"] }]);
+    dropWith(7, "first question");
+    dropWith(7, "another question");
+    const res = await scan();
+    expect(res.created).toHaveLength(1);
+    expect(res.stalledIssues).toHaveLength(0);
+  });
+
+  test("a comment newer than both drops counts as an answer and unblocks the issue", async () => {
+    dropWith(7, "May I run rm?");
+    dropWith(7, "May I run rm?");
+    const later = new Date(Date.now() + 60_000).toISOString();
+    gh.issues.set("org/anima", [{ repo: "org/anima", number: 7, labels: ["orca:approved"], lastCommentAt: later }]);
+    const res = await scan();
+    expect(res.created).toHaveLength(1);
+    expect(res.stalledIssues).toHaveLength(0);
   });
 });

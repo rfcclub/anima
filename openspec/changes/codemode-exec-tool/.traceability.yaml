@@ -1,0 +1,29 @@
+scenarios:
+  - scenario: one-script-many-gated-tool-calls-several-calls-in-one-exec-are-gated-logged-and-returned-structured
+    test: __tests__/codemode/exec-tool.test.ts
+    assertion: '[AC-2] several calls run in one exec and come back as one structured result'
+    status: passing
+  - scenario: one-script-many-gated-tool-calls-a-tool-the-session-does-not-grant-is-refused
+    test: __tests__/codemode/exec-work-tools.test.ts
+    assertion: '[AC-4] a tool the session does not grant is a type error and nothing runs'
+    status: passing
+  - scenario: a-type-error-is-reported-before-any-tool-runs-a-type-error-costs-no-side-effect
+    test: __tests__/codemode/exec-tool.test.ts
+    assertion: '[AC-3] a type error is reported and nothing runs'
+    status: passing
+  - scenario: hard-deadline-output-cap-and-cancellation-with-partial-output-a-deadline-keeps-the-partial-result
+    test: __tests__/codemode/exec-tool.test.ts
+    assertion: '[AC-6] a script that exceeds its deadline is stopped and its output so far survives'
+    status: passing
+  - scenario: the-guest-fails-closed-outside-granted-tools-an-escape-attempt-fails-closed
+    test: __tests__/codemode/exec-tool.test.ts
+    assertion: '[AC-4] dynamic code is refused by the guest, and the refusal reaches the model'
+    status: passing
+  - scenario: off-by-default-and-runtime-gated-disabled-or-unsupported-hosts-see-no-change
+    test: __tests__/codemode/exec-work-tools.test.ts
+    assertion: '[AC-1] off by default: the tool list is unchanged and a direct call is refused'
+    status: passing
+  - scenario: measure-the-change-in-model-turns-and-tokens-the-paired-benchmark-reports-the-deltas
+    test: src/codemode/bench.ts
+    assertion: 'bun src/codemode/bench.ts --runs 1 reports rounds, context and paired deltas per arm'
+    status: passing
