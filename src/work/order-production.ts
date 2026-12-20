@@ -211,9 +211,13 @@ export function createOrderDoneVerifier(deps: {
       if (staged && staged !== fb.headSha.toLowerCase()) {
         return { ok: false, reason: `PR #${order.prNumber} head unchanged (${fb.headSha}); push a new commit` };
       }
-      if (fb.merged || fb.state !== "open") {
-        // Merged (or closed) ends the check loop: the runner queues no next check and the agent takes new work.
+      if (fb.merged) {
+        // Merged ends the check loop and is reported as merged: the agent takes new work.
         return { ok: true, prNumber: order.prNumber, prHead: fb.headSha, merged: true };
+      }
+      if (fb.state !== "open") {
+        // Closed without merging also ends the check loop, but it is not a merge.
+        return { ok: true, prNumber: order.prNumber, prHead: fb.headSha, terminal: true };
       }
       // A pull request the owner held ends the check loop too: no merge, no next check order.
       if (deps.isPullRequestHeld && await deps.isPullRequestHeld(order.repo, order.prNumber)) {

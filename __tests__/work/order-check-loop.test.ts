@@ -143,6 +143,17 @@ describe("PR check loop (#1135)", () => {
   });
 });
 
+describe("check-loop invariants (#1135)", () => {
+  test("a second resolve-review enqueue for a pull request with an active check order returns the existing one", () => {
+    const first = queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 5, prHead: HEAD, reviewRound: 1, assignee: "finn" });
+    expect(first.created).toBe(true);
+    const second = queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 5, prHead: HEAD, reviewRound: 2, assignee: "finn" });
+    expect(second.created).toBe(false);
+    expect(second.order.orderId).toBe(first.order.orderId);
+    expect(queue.list({ kind: "resolve-review", state: ["open", "claimed"] })).toHaveLength(1);
+  });
+});
+
 describe("check-loop backoff (#1135)", () => {
   hostTest("a no-op check queues the next check order with a notBefore backoff", async () => {
     const head = prBranch("finn/pr-79");
@@ -246,6 +257,16 @@ describe("resolve-review verification under the check loop (#1135)", () => {
     const res = await verify({ order: order() as never, workspace: ws, outcome: { status: "done" } });
     expect(res).toEqual({ ok: true, prNumber: 5, prHead: HEAD, terminal: true });
     expect(merged).toBe(0);
+  });
+
+  test("a closed pull request ends the loop as terminal, not as merged", async () => {
+    const verify = createOrderDoneVerifier({
+      listOpenPrs: async () => [],
+      readPrFeedback: async () => ({ ...feedback(), state: "closed" as never, merged: false }),
+      authorActorByAgent: { finn: "finn-bot" },
+    });
+    const res = await verify({ order: order() as never, workspace: ws, outcome: { status: "done" } });
+    expect(res).toEqual({ ok: true, prNumber: 5, prHead: HEAD, terminal: true });
   });
 
   test("a clean head without an approval passes the check without merging", async () => {

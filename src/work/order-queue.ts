@@ -607,6 +607,16 @@ export class WorkOrderQueue {
     return this.db.transaction((): EnqueueWorkOrderResult => {
       const existing = this.getActiveByKey(norm.uniqueKey);
       if (existing) return { created: false, order: existing };
+      // The PR check loop keeps exactly one active check order per pull request, whatever its head or round: a scan
+      // and a runner settling a check at once cannot leave two active check orders for one PR (#1135).
+      if (norm.kind === "resolve-review" && norm.prNumber !== null) {
+        const active = this.db.query(
+          `SELECT * FROM work_orders
+           WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ? AND state IN ('open', 'claimed')
+           LIMIT 1`,
+        ).get(norm.repo, norm.prNumber) as Row | null;
+        if (active) return { created: false, order: toWorkOrder(active) };
+      }
       const orderId = createWorkOpaqueId("ord_");
       const ts = this.stamp();
       this.db.run(

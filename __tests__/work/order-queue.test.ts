@@ -57,7 +57,13 @@ describe("WorkOrderQueue (#917)", () => {
     const rev2 = queue.enqueue({ kind: "resolve-review", repo: "org/repo", prNumber: 12, prHead: HEAD1, reviewRound: 2, assignee: "finn" });
     expect(rev1.created).toBe(true);
     expect(rev1Dup.created).toBe(false);
-    expect(rev2.created).toBe(true);
+    // One active check order per pull request (#1135), whatever the round.
+    expect(rev2.created).toBe(false);
+    expect(rev2.order.orderId).toBe(rev1.order.orderId);
+    expect(queue.claim(rev1.order.orderId, "finn").ok).toBe(true);
+    expect(queue.complete(rev1.order.orderId, "finn").ok).toBe(true);
+    const rev2Next = queue.enqueue({ kind: "resolve-review", repo: "org/repo", prNumber: 12, prHead: HEAD1, reviewRound: 2, assignee: "finn" });
+    expect(rev2Next.created).toBe(true);
   });
 
   test("pullAndClaim pulls unassigned orders and prefers orders explicitly assigned to the agent", () => {
