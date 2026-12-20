@@ -236,9 +236,13 @@ export function createOrderDoneVerifier(deps: {
       const unresolved = fb.unresolvedComments > (deps.leftOpenThreads?.(order.orderId) ?? 0);
       const failingChecks = fb.failingChecks ?? [];
       const hasReviewToResolve = fb.changeRequests > 0 || unresolved || fb.conflicting === true || failingChecks.length > 0;
-      // A check with nothing to resolve passes on the current head (the check loop re-queues it); a review that needs
-      // an answer still requires a pushed head.
-      if (hasReviewToResolve && order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
+      // A check with nothing to resolve passes on the current head (the check loop re-queues it with a backoff); a
+      // review that needs an answer still requires a pushed head. A standing change request on its own (no unresolved
+      // thread, no conflict, no failing check) does not: the worker changed nothing because there is nothing it can
+      // change, and the loop keeps polling (the change request still blocks the merge) instead of handing off forever
+      // (#1138).
+      const needsPushedHead = unresolved || fb.conflicting === true || failingChecks.length > 0;
+      if (needsPushedHead && order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
         return { ok: false, reason: `PR #${order.prNumber} head unchanged (${fb.headSha}); push a new commit` };
       }
       if (unresolved) {
