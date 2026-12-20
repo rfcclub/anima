@@ -102,9 +102,9 @@ describe("work block", () => {
     expect(w.rereviewFirstDeadlineMs).toBe(900_000);
     expect(w.rereviewSecondDeadlineMs).toBe(2_700_000);
 
-    write(base(workBlock({ ownerMeshId: "owner-anima-1@mac", rereviewFirstDeadlineMs: 60_000, rereviewSecondDeadlineMs: 180_000 })));
+    write(base(workBlock({ ownerMeshId: "cleo-anima-1@mac", rereviewFirstDeadlineMs: 60_000, rereviewSecondDeadlineMs: 180_000 })));
     const set = loadMeshJobsConfig(path)!.work!;
-    expect(set.ownerMeshId).toBe("owner-anima-1@mac");
+    expect(set.ownerMeshId).toBe("cleo-anima-1@mac");
     expect(set.rereviewFirstDeadlineMs).toBe(60_000);
     expect(set.rereviewSecondDeadlineMs).toBe(180_000);
   });

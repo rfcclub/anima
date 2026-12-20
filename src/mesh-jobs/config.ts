@@ -106,6 +106,8 @@ export interface MeshJobsWorkConfig {
    * Also where the lane sends its scheduled telemetry report (rfcclub/anima#715). The report is local work telemetry,
    * so delivery stays on this machine: a recipient on any other machine is refused at the send and the report is
    * written to the lane log instead. Absent, it goes to the lane log, never over Mesh.
+   * Must equal a principal named in this config (authorMeshId, an extraAuthors or reviewers meshId, budgetOwnerMeshId
+   * or budgetOrchestratorMeshId); any other value is refused when the config is read.
    */
   ownerMeshId?: string;
   /** Dedicated, independently controlled Mesh installations authorized for manual budget decisions. */
@@ -429,6 +431,12 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   const budgetOwnerMeshId = decisionPrincipal("budgetOwnerMeshId");
   const budgetOrchestratorMeshId = decisionPrincipal("budgetOrchestratorMeshId");
   if (budgetOwnerMeshId && budgetOwnerMeshId === budgetOrchestratorMeshId) fail("budgetOrchestratorMeshId");
+  // The owner must be a principal this config already names, so a mistyped or injected mesh ID cannot become a notice target.
+  if (ownerMeshId !== undefined) {
+    const known = [authorMeshId, ...extraAuthors.map((entry) => entry.meshId), ...reviewers.map((entry) => entry.meshId), budgetOwnerMeshId, budgetOrchestratorMeshId]
+      .filter((id): id is string => typeof id === "string").map((id) => id.toLowerCase());
+    if (!known.includes(ownerMeshId.toLowerCase())) fail("ownerMeshId");
+  }
 
   const silentToolRepairs = raw.silentToolRepairs === undefined ? false : raw.silentToolRepairs;
   if (typeof silentToolRepairs !== "boolean") fail("silentToolRepairs");
