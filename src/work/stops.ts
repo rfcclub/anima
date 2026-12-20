@@ -12,7 +12,7 @@
 import { join } from "node:path";
 import { isHostGeneratedStatusPath } from "./generated-excludes";
 import { isGeneratedPath } from "./publish-checks";
-import type { SessionRecord, StopRecord, WorkRecord, WorkStore } from "./store";
+import type { SessionRecord, StopRecord, WorkEvent, WorkRecord, WorkStore } from "./store";
 
 /** Read-only git on a work tree; throws when the command fails. Production: `readTreeGit` (sandboxed, neutral). */
 export type TreeRead = (tree: string, args: string[]) => string;
@@ -40,6 +40,19 @@ const HEAD_ARGS = ["rev-parse", "HEAD"];
 const STATUS_ARGS = ["status", "--porcelain", "--untracked-files=all"];
 
 const treeOf = (work: WorkRecord) => join(work.root, "tree");
+
+/**
+ * The HEAD of a work's tree when a session is reserved (rfcclub/anima#776): the baseline an automatic budget grant is
+ * proven against. Read-only and fail-closed: an unreadable or malformed HEAD is `null`, which proves nothing.
+ */
+export function readWorkHead(read: TreeRead, work: WorkRecord): string | null {
+  try {
+    const head = read(treeOf(work), HEAD_ARGS).trim();
+    return /^[0-9a-f]{40}$/i.test(head) ? head : null;
+  } catch {
+    return null;
+  }
+}
 
 export function createStopRecorder(deps: { store: WorkStore; read: TreeRead }): (input: StopInput) => StopRecord {
   return (input) => {
@@ -100,8 +113,17 @@ export function recordInterruptedStops(store: WorkStore): StopRecord[] {
   return written;
 }
 
+/** The store reads the continuation check needs; `WorkStore` and a narrowed dependency both satisfy it. */
+export interface ContinuationReads {
+  latestEndedSession(workId: string): SessionRecord | null;
+  getStop(sessionId: string): StopRecord | null;
+  listEvents(workId: string): WorkEvent[];
+}
+
 /** Whether a new session may start on the work's tree (AC-10). */
-export function checkContinuation(store: WorkStore, work: WorkRecord, read: TreeRead): { ok: true } | { ok: false; reason: string } {
+export function checkContinuation(
+  store: ContinuationReads, work: WorkRecord, read: TreeRead,
+): { ok: true } | { ok: false; reason: string } {
   const session = store.latestEndedSession(work.workId);
   if (!session) return { ok: true };
   const latest = store.getStop(session.sessionId);
@@ -313,7 +335,7 @@ function checkedOutWorkHead(read: TreeRead, work: WorkRecord, head: string): boo
 }
 
 /** The head of the latest `limit-checkpoint` event of this work when it was recorded for `sessionId`, else undefined. */
-function checkpointedHead(store: WorkStore, work: WorkRecord, sessionId: string): string | undefined {
+function checkpointedHead(store: Pick<WorkStore, "listEvents">, work: WorkRecord, sessionId: string): string | undefined {
   const detail = store.listEvents(work.workId).filter((event) => event.kind === "limit-checkpoint").at(-1)?.detail as
     { sha?: unknown; sessionId?: unknown } | undefined;
   if (detail?.sessionId !== sessionId || typeof detail.sha !== "string") return undefined;

@@ -1,0 +1,21 @@
+scenarios:
+  - scenario: skill-discovery-and-compact-catalog-only-valid-catalog-format
+    test: __tests__/skills/agent-skills.test.ts
+    assertion: '[SC-1] catalog lists valid skill name and description and nothing else'
+    status: passing
+  - scenario: frontmatter-validation-and-lenient-parsing-invalid-or-mismatched-skill-skipped
+    test: __tests__/skills/agent-skills.test.ts
+    assertion: '[SC-2] skips mismatched or invalid skills with file warning and parses unquoted colons leniently'
+    status: passing
+  - scenario: progressive-disclosure-deduplication-and-compaction-survival-activate-once-list-resources-and-survive-compaction
+    test: __tests__/skills/agent-skills.test.ts
+    assertion: '[SC-3] activates skill once with resource list and preserves content through compaction'
+    status: passing
+  - scenario: deterministic-collision-resolution-project-before-user-collision-winner-and-loser
+    test: __tests__/skills/agent-skills.test.ts
+    assertion: '[SC-4] resolves name collisions project-before-user and reports loser'
+    status: passing
+  - scenario: trust-clean-profile-and-untrusted-isolation-trust-and-permission-boundaries
+    test: __tests__/skills/agent-skills.test.ts
+    assertion: '[SC-5] gates project skills on trustedWorkspace, enforces clean-profile opt-in, and never widens permissions'
+    status: passing

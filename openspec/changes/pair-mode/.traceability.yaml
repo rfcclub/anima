@@ -1,0 +1,21 @@
+scenarios:
+  - scenario: unified-report-latch-across-backends-pluggable-backends-share-one-inbox-latch
+    test: __tests__/pair/pair-mode.test.ts
+    assertion: '[SC-1] delivers worker reports through one latch/inbox regardless of backend'
+    status: passing
+  - scenario: review-gate-and-revision-continuity-revise-continues-same-worker-session
+    test: __tests__/pair/pair-mode.test.ts
+    assertion: '[SC-2] resumes same worker session on revision, verifies checkpoint on approve, and enforces single assignment'
+    status: passing
+  - scenario: ordered-provider-fallback-and-announcement-quota-stop-triggers-next-ordered-fallback
+    test: __tests__/pair/pair-mode.test.ts
+    assertion: '[SC-3] advances ordered provider fallback on quota/rate-limit stop with announcement'
+    status: passing
+  - scenario: liveness-watchdog-steering-and-host-verification-stalled-worker-alert-and-host-evidence
+    test: __tests__/pair/pair-mode.test.ts
+    assertion: '[SC-4] watchdog marks stalled worker and offers steer or abort while host verifies evidence and isolates secrets'
+    status: passing
+  - scenario: low-backend-exit-codes-protect-and-secret-filtering-fake-low-cli-exit-mapping-and-isolation
+    test: __tests__/pair/pair-mode.test.ts
+    assertion: '[SC-5] fake low process maps exit codes 0/1/3/4/5 and enforces --protect and secret isolation'
+    status: passing

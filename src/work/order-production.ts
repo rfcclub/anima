@@ -1,0 +1,540 @@
+/**
+ * Host helpers and periodic worker loop wiring for the pull-based work order lane (#917).
+ *
+ * Bridges `runNextWorkOrder` with host git checkpoints, GitHub verification (via injected
+ * read adapters), bounded handoff prompt formatting, and non-overlapping worker ticks.
+ */
+
+import { dirname } from "node:path";
+import type { WorkOrder, WorkOrderLane, WorkOrderQueue } from "./order-queue";
+import { createWorkOpaqueId } from "./store";
+import {
+  runNextWorkOrder,
+  type OrderCheckpointResult,
+  type OrderExecutionContext,
+  type RunNextWorkOrderDeps,
+} from "./order-runner";
+import type { LaneProvider } from "./lane-providers";
+import { formatFailingChecksLine } from "./evidence";
+import type { OpenPrCandidate, PrFeedbackSummary } from "./order-scanner";
+import type { OrderWorkspace } from "./order-workspace";
+import { defaultDenyReadRoots, WORK_COMMIT_IDENTITY } from "./sandbox";
+import { treeGit } from "./workspace";
+import { HANDOFF_MAX_CHARS } from "./work-order";
+
+/** Default worker polling cadence (30 seconds) when `work.orderMode === "active"`. */
+export const ORDER_WORKER_TICK_MS = 30_000;
+
+/** The model plan allows four sessions at once (owner, 2026-12-13); the order worker used to run exactly one. */
+export const DEFAULT_ORDER_CONCURRENCY = 4;
+
+export function orderConcurrencyFromEnv(env: Record<string, string | undefined> = process.env): number {
+  const n = Number(env.ANIMA_WORK_ORDER_CONCURRENCY);
+  return Number.isSafeInteger(n) && n >= 1 ? n : DEFAULT_ORDER_CONCURRENCY;
+}
+
+/**
+ * Splits total session concurrency between work and review lanes so running both lanes concurrently
+ * stays within the global session plan (`ANIMA_WORK_ORDER_CONCURRENCY`) and caps review slots by reviewer pool size (#935).
+ */
+export function splitOrderLaneConcurrency(
+  total: number,
+  bothActive: boolean,
+  reviewPoolSize?: number,
+): { work: number; review: number } {
+  const safeTotal = Math.max(1, Math.floor(total));
+  const poolCap = reviewPoolSize === undefined ? safeTotal : Math.max(1, Math.floor(reviewPoolSize));
+  if (!bothActive) {
+    return { work: safeTotal, review: Math.min(safeTotal, poolCap) };
+  }
+  const review = Math.min(poolCap, Math.max(1, Math.floor(safeTotal / 2)));
+  const work = Math.max(1, safeTotal - review);
+  return { work, review };
+}
+
+export type OrderGitRunner = (
+  cwd: string,
+  home: string,
+  args: string[],
+) => { ok: boolean; out: string; err: string };
+
+/**
+ * The order's tree and its Git configuration belong to the author, so the host runs git there only inside the same
+ * write sandbox as the author's tools (see `treeGit`). The commit identity is the work lane's.
+ */
+export function defaultGitRunner(cwd: string, home: string, args: string[]): { ok: boolean; out: string; err: string } {
+  return treeGit(dirname(cwd), home, [
+    "-c", `user.name=${WORK_COMMIT_IDENTITY.name}`, "-c", `user.email=${WORK_COMMIT_IDENTITY.email}`, ...args,
+  ], defaultDenyReadRoots());
+}
+
+/**
+ * Commits dirty changes inside an order's worktree on an unfinished/limit stop so
+ * committed progress survives worktree cleanup and continuation handoffs.
+ */
+export function createOrderGitCheckpointCommit(
+  git: OrderGitRunner = defaultGitRunner,
+): NonNullable<RunNextWorkOrderDeps["checkpointCommit"]> {
+  return async ({ order, workspace }): Promise<OrderCheckpointResult> => {
+    const status = git(workspace.tree, workspace.home, ["status", "--porcelain"]);
+    if (!status.ok) {
+      throw new Error(`git status failed in ${order.orderId}: ${status.err || status.out}`);
+    }
+    const changedFiles = status.out
+      .split(/\r?\n/)
+      .map((line) => line.slice(3).trim())
+      .filter(Boolean);
+
+    if (changedFiles.length === 0) {
+      const head = git(workspace.tree, workspace.home, ["rev-parse", "--verify", "HEAD^{commit}"]);
+      return { committed: false, ...(head.ok ? { sha: head.out } : {}) };
+    }
+
+    const added = git(workspace.tree, workspace.home, ["add", "-A"]);
+    if (!added.ok) {
+      throw new Error(`git add failed in ${order.orderId}: ${added.err || added.out}`);
+    }
+    const committed = git(workspace.tree, workspace.home, [
+      "commit", "-m", `wip: checkpoint order ${order.orderId}`,
+    ]);
+    if (!committed.ok) {
+      throw new Error(`git commit failed in ${order.orderId}: ${committed.err || committed.out}`);
+    }
+    const head = git(workspace.tree, workspace.home, ["rev-parse", "--verify", "HEAD^{commit}"]);
+    return {
+      committed: true,
+      ...(head.ok ? { sha: head.out } : {}),
+      changedFiles,
+    };
+  };
+}
+
+/**
+ * Verifies completion against GitHub state before marking an order `done`:
+ * - `implement`: confirms a matching open PR exists AND belongs to this order (author login,
+ *   workspace branch or referenced issue number). Never accepts an unrelated PR number.
+ * - `resolve-review`: confirms PR author (if mapped) and that the head moved beyond `order.prHead`.
+ */
+/** Distinct reviewers whose latest review on the current head is an approval (the PR author is never counted). */
+export function countHeadApprovals(
+  reviews: ReadonlyArray<{ commitId: string; authorLogin: string; state: string }>,
+  headSha: string,
+  authorLogin: string,
+): number {
+  const head = headSha.toLowerCase();
+  const author = authorLogin.toLowerCase();
+  const latest = new Map<string, string>();
+  for (const review of reviews) {
+    if (review.commitId.toLowerCase() !== head) continue;
+    const login = review.authorLogin.toLowerCase();
+    if (!login || login === author) continue;
+    const state = review.state.toUpperCase();
+    // A comment (or pending draft) does not change an approval; a dismissed review clears it.
+    if (state === "PENDING" || state === "COMMENTED") continue;
+    latest.set(login, state);
+  }
+  let approvals = 0;
+  for (const state of latest.values()) if (state === "APPROVED") approvals += 1;
+  return approvals;
+}
+
+export function createOrderDoneVerifier(deps: {
+  listOpenPrs: (repo: string) => Promise<OpenPrCandidate[]>;
+  readPrFeedback: (repo: string, number: number) => Promise<PrFeedbackSummary>;
+  readPrReviews?: (repo: string, number: number) => Promise<Array<{ commitId: string; authorLogin: string; state: string }>>;
+  authorActorByAgent?: Readonly<Record<string, string>>;
+  /** Reads the order's own staged HEAD. When set, a pushed commit GitHub has not shown yet is awaited, not judged. */
+  git?: OrderGitRunner;
+  /** Bounded wait for GitHub to show the pushed commit (default 30s, polled every 5s). */
+  headWaitMs?: number;
+  headPollMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  /** Unresolved threads the host knowingly left open for the reviewer (a declined reply, #1130); they do not fail the order. */
+  leftOpenThreads?: (orderId: string) => number;
+  /** Merges the pull request under the merge rule once the head is approved and clean; returns whether it merged. */
+  mergePullRequest?: (repo: string, number: number, headSha: string) => Promise<{ merged: boolean; reason?: string }>;
+  /** True only when every check on the head is green (pending and unreadable checks are not green). */
+  checksGreen?: (repo: string, number: number) => Promise<boolean>;
+  /** True when the pull request carries the `hold` label: the host does not merge and the loop ends. */
+  isPullRequestHeld?: (repo: string, number: number) => Promise<boolean>;
+}): NonNullable<RunNextWorkOrderDeps["verifyDone"]> {
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const expectedActorFor = (agent: string | null): string | null => {
+    if (!agent || !deps.authorActorByAgent) return null;
+    const direct = deps.authorActorByAgent[agent];
+    if (direct) return direct.toLowerCase();
+    const key = Object.keys(deps.authorActorByAgent).find((k) => k.toLowerCase() === agent.toLowerCase());
+    return key ? deps.authorActorByAgent[key]!.toLowerCase() : null;
+  };
+
+  return async ({ order, workspace, outcome }) => {
+    const expectedActor = expectedActorFor(order.assignee);
+    if (order.kind === "implement") {
+      const prs = await deps.listOpenPrs(order.repo);
+      const matchesTarget = (p: OpenPrCandidate): boolean => {
+        if (p.state !== "open" || p.merged) return false;
+        if (expectedActor && p.authorLogin.toLowerCase() !== expectedActor) return false;
+        const branchOk = Boolean(p.headRefName && p.headRefName === workspace.branch);
+        const issueOk = order.issue !== null && Boolean(p.closingIssues?.includes(order.issue));
+        return branchOk || issueOk;
+      };
+      const candidates = prs.filter(matchesTarget);
+      const match = outcome.prNumber !== undefined
+        ? candidates.find((p) => p.number === outcome.prNumber)
+        : outcome.prHead
+          ? candidates.find((p) => p.headSha.toLowerCase() === outcome.prHead!.toLowerCase()) ?? candidates[0]
+          : candidates[0];
+      if (!match) {
+        return {
+          ok: false,
+          reason: `no verified open PR matching ${order.repo}#${order.issue} on branch ${workspace.branch}`,
+        };
+      }
+      return { ok: true, prNumber: match.number, prHead: match.headSha };
+    }
+
+    if (order.kind === "resolve-review" && order.prNumber !== null) {
+      let fb = await deps.readPrFeedback(order.repo, order.prNumber);
+      let staged = "";
+      if (deps.git && order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
+        const local = deps.git(workspace.tree, workspace.home, ["rev-parse", "--verify", "HEAD^{commit}"]);
+        staged = local.ok ? local.out.trim().toLowerCase() : "";
+        if (staged && staged !== order.prHead.toLowerCase()) {
+          const pollMs = Math.max(1, deps.headPollMs ?? 5_000);
+          const attempts = Math.floor((deps.headWaitMs ?? 30_000) / pollMs);
+          for (let i = 0; i < attempts && fb.headSha.toLowerCase() !== staged; i++) {
+            await sleep(pollMs);
+            fb = await deps.readPrFeedback(order.repo, order.prNumber);
+          }
+        }
+      }
+      if (staged && staged !== fb.headSha.toLowerCase()) {
+        return { ok: false, reason: `PR #${order.prNumber} head unchanged (${fb.headSha}); push a new commit` };
+      }
+      if (fb.merged) {
+        // Merged ends the check loop and is reported as merged: the agent takes new work.
+        return { ok: true, prNumber: order.prNumber, prHead: fb.headSha, merged: true };
+      }
+      if (fb.state !== "open") {
+        // Closed without merging also ends the check loop, but it is not a merge.
+        return { ok: true, prNumber: order.prNumber, prHead: fb.headSha, terminal: true };
+      }
+      // A pull request the owner held ends the check loop too: no merge, no next check order.
+      if (deps.isPullRequestHeld && await deps.isPullRequestHeld(order.repo, order.prNumber)) {
+        return { ok: true, prNumber: order.prNumber, prHead: fb.headSha, terminal: true };
+      }
+      // An order handed to a different agent works on a pull request that is not that agent's own: it excludes the
+      // agent the pull request's author belongs to, because that agent used up its rounds. (A claimed order carries its
+      // claimant as assignee, so the assignee alone cannot tell.)
+      const authorAgent = Object.entries(deps.authorActorByAgent ?? {})
+        .find(([, actor]) => actor.toLowerCase() === fb.authorLogin.toLowerCase())?.[0]?.toLowerCase();
+      const handedOver = authorAgent !== undefined
+        && (order.excludedAgents ?? []).some((agent) => agent.toLowerCase() === authorAgent);
+      if (expectedActor && !handedOver && fb.authorLogin.toLowerCase() !== expectedActor) {
+        return { ok: false, reason: `PR #${order.prNumber} author "${fb.authorLogin}" does not match order assignee` };
+      }
+      const unresolved = fb.unresolvedComments > (deps.leftOpenThreads?.(order.orderId) ?? 0);
+      const failingChecks = fb.failingChecks ?? [];
+      const hasReviewToResolve = fb.changeRequests > 0 || unresolved || fb.conflicting === true || failingChecks.length > 0;
+      // A check with nothing to resolve passes on the current head (the check loop re-queues it with a backoff); a
+      // review that needs an answer still requires a pushed head. A standing change request on its own (no unresolved
+      // thread, no conflict, no failing check) does not: the worker changed nothing because there is nothing it can
+      // change, and the loop keeps polling (the change request still blocks the merge) instead of handing off forever
+      // (#1138).
+      const needsPushedHead = unresolved || fb.conflicting === true || failingChecks.length > 0;
+      if (needsPushedHead && order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
+        return { ok: false, reason: `PR #${order.prNumber} head unchanged (${fb.headSha}); push a new commit` };
+      }
+      if (unresolved) {
+        return {
+          ok: false,
+          reason: `PR #${order.prNumber} still has ${fb.unresolvedComments} unresolved review thread(s); reply to each one and resolve it`,
+        };
+      }
+      if (fb.conflicting === true) {
+        return { ok: false, reason: `PR #${order.prNumber} still conflicts with its base; merge or rebase the base and push` };
+      }
+      if (failingChecks.length > 0) {
+        return {
+          ok: false,
+          reason: `PR #${order.prNumber} still has failing check(s): ${failingChecks.join(", ")}`,
+        };
+      }
+      // Clean on the head. With an approval on that head the host merges under the merge rule; otherwise the check
+      // passes with nothing to change and the runner queues the next check order. A standing change request never
+      // merges, even when another reviewer approved the head.
+      const approvals = deps.readPrReviews
+        ? countHeadApprovals(await deps.readPrReviews(order.repo, order.prNumber), fb.headSha, fb.authorLogin)
+        : 0;
+      if (!hasReviewToResolve && approvals > 0 && deps.mergePullRequest) {
+        // Merge only when every check on the head is green: pending checks or a failed check read are not green
+        // (the next check order is queued instead).
+        const green = deps.checksGreen ? await deps.checksGreen(order.repo, order.prNumber).catch(() => false) : false;
+        if (green) {
+          const merged = await deps.mergePullRequest(order.repo, order.prNumber, fb.headSha);
+          if (merged.merged) return { ok: true, prNumber: order.prNumber, prHead: fb.headSha, merged: true };
+        }
+      }
+      // Nothing to resolve and nothing merged: a no-op check. The runner queues the next check with a backoff.
+      return { ok: true, prNumber: order.prNumber, prHead: fb.headSha, noop: true };
+    }
+
+    if (order.kind === "review" && order.prNumber !== null) {
+      const fb = await deps.readPrFeedback(order.repo, order.prNumber);
+      if (fb.state !== "open" || fb.merged) {
+        return { ok: false, reason: `PR #${order.prNumber} is no longer open` };
+      }
+      if (order.prHead && fb.headSha.toLowerCase() !== order.prHead.toLowerCase()) {
+        return { ok: false, reason: `PR #${order.prNumber} head moved to ${fb.headSha}` };
+      }
+      if (!deps.readPrReviews || !expectedActor || !order.prHead) {
+        return { ok: false, reason: `cannot verify a submitted review on PR #${order.prNumber}: reviewer identity, review reader or order head is missing` };
+      }
+      const reviews = await deps.readPrReviews(order.repo, order.prNumber);
+      const targetHead = order.prHead.toLowerCase();
+      const expectedLower = expectedActor.toLowerCase();
+      const found = reviews.some(
+        (r) => {
+          const state = r.state.toUpperCase();
+          return (
+            r.commitId.toLowerCase() === targetHead &&
+            r.authorLogin.toLowerCase() === expectedLower &&
+            state !== "PENDING" &&
+            state !== "DISMISSED"
+          );
+        },
+      );
+      if (!found) {
+        return { ok: false, reason: `no submitted review by ${expectedActor} on PR #${order.prNumber} head ${order.prHead}` };
+      }
+      return { ok: true, prNumber: order.prNumber, prHead: fb.headSha };
+    }
+
+    return { ok: false, reason: `unsupported order kind ${order.kind} for verification` };
+  };
+}
+
+/** Formats an isolated order prompt treating issue body, feedback, and handoff note as untrusted data. */
+export function buildPullOrderPrompt(
+  order: WorkOrder,
+  context: OrderExecutionContext,
+  workspace: OrderWorkspace,
+): string {
+  const lines = [
+    `Order ${order.orderId} (${order.kind}) on ${order.repo}`,
+    `Workspace: ${workspace.tree} (branch ${workspace.branch})`,
+  ];
+  if (order.issue !== null) {
+    lines.push(`Target issue: #${order.issue}${context.title ? ` — ${context.title}` : ""}`);
+  }
+  if (order.prNumber !== null) {
+    lines.push(`Target PR: #${order.prNumber} (head ${order.prHead ?? "unknown"})`);
+  }
+  if (context.body?.trim()) {
+    lines.push("<issue>", context.body.trim(), "</issue>");
+  }
+  if (context.feedback?.trim()) {
+    lines.push("<review>", context.feedback.trim(), "</review>");
+  }
+  if (order.kind === "resolve-review") {
+    // The order exists because the pull request cannot merge as it stands: answering a review is only one cause.
+    lines.push(
+      "Goal: leave this pull request mergeable. Fix every unresolved review thread, push, then list them with publish review_threads, reply to each with review_reply and close it with review_resolve. If it conflicts with the base branch, merge the base into it and resolve the conflict (do not rebase: a force push is refused). Push the result as a new head.",
+    );
+    if (context.conflicting) {
+      const base = context.base ?? "master";
+      lines.push(
+        `This pull request currently conflicts with ${base}. \`origin/${base}\` in this tree was refreshed for this order: run \`git merge origin/${base}\`, resolve every conflict, commit and push. The order is not done while the conflict remains.`,
+      );
+    }
+    const failingLine = formatFailingChecksLine(context.failingChecks);
+    if (failingLine) lines.push(failingLine);
+  }
+  if (order.handoffNote && order.handoffNote.length <= HANDOFF_MAX_CHARS) {
+    const safe = JSON.stringify({ text: order.handoffNote, trust: "untrusted" })
+      .replace(/</g, "\\u003c")
+      .replace(/>/g, "\\u003e");
+    lines.push(`<handoff>${safe}</handoff>`);
+  }
+  return lines.join("\n");
+}
+
+export interface StartWorkOrderWorkerTickOptions {
+  queue: WorkOrderQueue;
+  agents: readonly string[];
+  /** Order lane this worker consumes (#935). Defaults to `work`. */
+  lane?: WorkOrderLane;
+  workRootBase: string;
+  resolveRepoSource: (repo: string) => string;
+  baseBranch?: string;
+  maxHandoffDepth?: number;
+  intervalMs?: number;
+  /**
+   * How many agents may run an order at the same time (#935). Default 1, the old sequential behavior; a value
+   * below 1 or not a number is treated as 1. An agent never runs two orders at once.
+   */
+  concurrency?: number;
+  /**
+   * Provider slots (#969). When given, `concurrency` is ignored: the lane runs at most the sum of the slots, each
+   * running order holds one and its session is told which, so no provider gets more orders than it has slots.
+   * Entries are filled in the order listed.
+   */
+  lanes?: readonly LaneProvider[];
+  /** How long a claim of another lane process may go unrenewed before it is taken back. Default 90 s (three heartbeats). */
+  orphanClaimMs?: number;
+  runOnStart?: boolean;
+  /** Optional external cancellation signal forwarded to running order sessions. */
+  signal?: AbortSignal;
+  resolveContext?: RunNextWorkOrderDeps["resolveContext"];
+  runSession: (input: Parameters<RunNextWorkOrderDeps["runSession"]>[0] & { lane?: LaneProvider }) => ReturnType<RunNextWorkOrderDeps["runSession"]>;
+  verifyDone?: RunNextWorkOrderDeps["verifyDone"];
+  checkpointCommit?: RunNextWorkOrderDeps["checkpointCommit"];
+  log?: (level: "info" | "error", msg: string, fields?: Record<string, unknown>) => void;
+}
+
+/**
+ * Starts the worker poll loop for the configured author agents and returns an async stop function that waits for
+ * every order still running. Up to `concurrency` agents run an order at the same time, each agent at most one; a slot
+ * freed by a finished order is refilled at once instead of waiting for the next interval (#935). With the default
+ * concurrency of 1 the loop is sequential, as before.
+ */
+export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOptions): () => Promise<void> {
+  const intervalMs = Math.max(100, options.intervalMs ?? ORDER_WORKER_TICK_MS);
+  const orderLane: WorkOrderLane = options.lane ?? "work";
+  const agents = [...new Set(options.agents.map((a) => a.trim()).filter(Boolean))];
+  const requested = Math.floor(Number(options.concurrency ?? 1));
+  const lanes = options.lanes?.length ? options.lanes : undefined;
+  const isSlotEligible = (lane: LaneProvider): boolean =>
+    lane.kind !== "kiro" || (lane.repos?.length ?? 0) > 0;
+  const concurrency = lanes
+    ? lanes.reduce((sum, lane) => sum + (isSlotEligible(lane) ? lane.slots : 0), 0)
+    : Number.isFinite(requested) && requested >= 1 ? requested : 1;
+  const busy = lanes?.map(() => 0) ?? [];
+  const running = new Map<string, Promise<void>>();
+  const laneId = createWorkOpaqueId("lane_");
+  let stopped = false;
+  let cursor = 0;
+
+  const hasKiroCandidate = (agent: string, repos: readonly string[]): boolean => {
+    if (repos.length === 0) return false;
+    const allowed = new Set(repos.map((r) => r.trim().toLowerCase()).filter(Boolean));
+    if (allowed.size === 0) return false;
+    const agentLower = agent.toLowerCase();
+    return options.queue
+      .list({ state: "open", lane: orderLane })
+      .some(
+        (o) =>
+          allowed.has(o.repo.toLowerCase()) &&
+          (o.assignee === null || o.assignee.toLowerCase() === agentLower),
+      );
+  };
+
+  const findEligibleSlot = (agent: string, exclude: ReadonlySet<number>, skipProvider: boolean): number => {
+    if (!lanes) return -1;
+    return lanes.findIndex((lane, i) => {
+      if (exclude.has(i) || busy[i]! >= lane.slots) return false;
+      if (!isSlotEligible(lane)) return false;
+      if (lane.kind === "kiro") return hasKiroCandidate(agent, lane.repos ?? []);
+      return !skipProvider;
+    });
+  };
+
+  // `tried` holds the agents that had nothing to pull in this pass, so the slot goes to the next one at once instead
+  // of waiting a tick for each; the pass ends when every agent has been asked.
+  const startAgent = (agent: string, tried: Set<string>): void => {
+    const firstSlot = lanes ? findEligibleSlot(agent, new Set(), false) : -1;
+    if (lanes && firstSlot < 0) return;
+    if (firstSlot >= 0) busy[firstSlot]! += 1;
+    const run = (async (): Promise<boolean> => {
+      let currentSlot = firstSlot;
+      let triedProvider = false;
+      const triedSlots = new Set<number>();
+      while (true) {
+        const lane = currentSlot >= 0 ? lanes![currentSlot]! : undefined;
+        if (currentSlot >= 0) triedSlots.add(currentSlot);
+        let resStatus: string = "error";
+        try {
+          const res = await runNextWorkOrder({
+            agent,
+            lane: orderLane,
+            claimSource: laneId,
+            queue: options.queue,
+            workRootBase: options.workRootBase,
+            resolveRepoSource: options.resolveRepoSource,
+            ...(options.baseBranch !== undefined ? { baseBranch: options.baseBranch } : {}),
+            ...(options.maxHandoffDepth !== undefined ? { maxHandoffDepth: options.maxHandoffDepth } : {}),
+            ...(options.resolveContext ? { resolveContext: options.resolveContext } : {}),
+            ...(lane?.kind === "kiro" ? { allowedRepos: lane.repos ?? [] } : {}),
+            ...(options.signal ? { signal: options.signal } : {}),
+            runSession: (input) => options.runSession({ ...input, ...(lane ? { lane } : {}) }),
+            ...(options.verifyDone ? { verifyDone: options.verifyDone } : {}),
+            ...(options.checkpointCommit ? { checkpointCommit: options.checkpointCommit } : {}),
+            ...(options.log ? { log: options.log } : {}),
+          });
+          resStatus = res.status;
+        } catch (error) {
+          if (!stopped) {
+            options.log?.("error", "work order worker tick failed", {
+              agent,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+          return true;
+        } finally {
+          if (currentSlot >= 0) busy[currentSlot]! -= 1;
+        }
+
+        if (resStatus !== "empty") return true;
+        if (!lanes || !lane) return false;
+        if (lane.kind !== "kiro") {
+          triedProvider = true;
+          return false;
+        }
+
+        const nextSlot = findEligibleSlot(agent, triedSlots, triedProvider);
+        if (nextSlot < 0) return false;
+        busy[nextSlot]! += 1;
+        currentSlot = nextSlot;
+      }
+    })().then((didWork) => {
+      running.delete(agent);
+      if (stopped) return;
+      // An agent that found nothing is not asked again in this pass, so the queue is never polled in a tight loop.
+      if (didWork) fill();
+      else fill(tried.add(agent));
+    });
+    running.set(agent, run);
+  };
+
+  const fill = (tried: Set<string> = new Set()): void => {
+    if (stopped || agents.length === 0) return;
+    const first = cursor;
+    cursor = (cursor + 1) % agents.length;
+    for (let i = 0; i < agents.length && running.size < concurrency; i++) {
+      const agent = agents[(first + i) % agents.length]!;
+      if (!running.has(agent) && !tried.has(agent)) startAgent(agent, tried);
+    }
+  };
+
+  // A restart leaves the previous process's claims "claimed" with nobody running them; take them back each pass.
+  const releaseOrphans = (): void => {
+    try {
+      const count = options.queue.releaseOrphanedLaneClaims(laneId, options.orphanClaimMs ?? 90_000);
+      if (count > 0) options.log?.("info", "work order claims of an earlier lane process released", { count });
+    } catch (error) {
+      options.log?.("error", "work order orphaned claim release failed", { error: error instanceof Error ? error.message : String(error) });
+    }
+  };
+  const pass = (): void => {
+    releaseOrphans();
+    fill();
+  };
+
+  if (options.runOnStart) pass();
+  const timer = setInterval(pass, intervalMs);
+  return async () => {
+    stopped = true;
+    clearInterval(timer);
+    while (running.size > 0) await Promise.all([...running.values()]);
+  };
+}

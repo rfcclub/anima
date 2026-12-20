@@ -16,3 +16,5 @@ state/** -diff
 /.factory/skills/openspec-*/SKILL.md -diff
 /.gemini/skills/openspec-*/SKILL.md -diff
 /.qwen/skills/openspec-*/SKILL.md -diff
+# Windows launchers must keep CRLF so cmd.exe resolves labels.
+scripts/identity-runtime/launchers/win32/** text eol=crlf

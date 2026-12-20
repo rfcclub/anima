@@ -86,7 +86,7 @@ function git(cwd: string, home: string, args: string[]): GitResult {
  * boundary as the author's own tools, with no network and no credentials, and with the options that name a
  * program switched off.
  */
-function treeGit(root: string, home: string, args: string[], denyReadRoots: string[] = []): GitResult {
+export function treeGit(root: string, home: string, args: string[], denyReadRoots: string[] = []): GitResult {
   // Git status can execute a configured clean filter, even with hooks/fsmonitor disabled.
   // Inspect configuration first; a sandboxed helper can still outlive the Git process.
   if (args.includes("status")) {

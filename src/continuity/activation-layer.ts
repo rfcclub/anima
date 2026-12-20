@@ -49,7 +49,9 @@ export function getOrCreateActivationLayer(options: BuildActivationLayerOptions)
 
   const { activationMode, roomsDir, log } = options;
   const store = new ActivationStore(join(roomsDir, "_shared", "memory.db"));
-  const budget = new ActivationBudget(store, { colonyDailyLimit: 200, agentDailyLimit: 40 });
+  // No daily ceiling: the ledger still records what was spent, and the broker paces mesh sessions by how many run
+  // at once instead.
+  const budget = new ActivationBudget(store, { colonyDailyLimit: Number.POSITIVE_INFINITY, agentDailyLimit: Number.POSITIVE_INFINITY });
   const executor = new ActivationExecutor(store);
   const gardenEvents = new JsonlGardenEventStore(join(roomsDir, "_shared", "garden", "events.jsonl"));
 
@@ -102,6 +104,8 @@ export function getOrCreateActivationLayer(options: BuildActivationLayerOptions)
   let dispatchRunner: (() => Promise<unknown>) | undefined;
   let dueTimer: ReturnType<typeof setTimeout> | undefined;
   const broker = new ActivationBroker({
+    // At most this many mesh sessions at once, and one per agent, so a backlog drains instead of starting together.
+    meshConcurrency: 4,
     armTimer: (dueAt) => {
       if (dueTimer) clearTimeout(dueTimer);
       if (dueAt === null) return;
