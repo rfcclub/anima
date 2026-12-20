@@ -87,7 +87,7 @@ export interface RunNextWorkOrderDeps {
     order: WorkOrder;
     workspace: OrderWorkspace;
     outcome: Extract<OrderSessionOutcome, { status: "done" }>;
-  }) => Promise<{ ok: true; prNumber?: number; prHead?: string } | { ok: false; reason: string }>;
+  }) => Promise<{ ok: true; prNumber?: number; prHead?: string; merged?: boolean; terminal?: boolean; noop?: boolean } | { ok: false; reason: string }>;
   checkpointCommit?: (input: {
     order: WorkOrder;
     workspace: OrderWorkspace;
@@ -99,6 +99,12 @@ export interface RunNextWorkOrderDeps {
   claimHeartbeatMs?: number;
   log?: (level: "info" | "error", msg: string, fields?: Record<string, unknown>) => void;
 }
+
+/**
+ * Delay before the next check order of a no-op check (a clean head with nothing to resolve): the check loop re-queues
+ * the pull request at the tail, but a pull request waiting for its reviewer does not burn a session every cycle.
+ */
+export const CHECK_NOOP_BACKOFF_MS = 5 * 60_000;
 
 /**
  * Resolves the feature branch name for an order.
@@ -313,6 +319,10 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
     if (outcome.status === "done") {
       let prNumber = outcome.prNumber;
       let prHead = outcome.prHead;
+      // True when the pull request is merged, closed or held: the check loop ends there and no next check is queued.
+      let terminal = false;
+      // True when the check passed with nothing to resolve: the next check is queued with a short backoff.
+      let noop = false;
       if (deps.verifyDone) {
         try {
           const verified = await deps.verifyDone({ order, workspace, outcome });
@@ -325,6 +335,8 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
           } else {
             prNumber = verified.prNumber ?? prNumber;
             prHead = verified.prHead ?? prHead;
+            terminal = verified.merged === true || verified.terminal === true;
+            noop = verified.noop === true;
           }
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
@@ -356,6 +368,23 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
           };
         }
         deps.log?.("info", "work order completed", { orderId: order.orderId, agent: deps.agent, prNumber, prHead });
+        if (order.kind === "resolve-review" && order.prNumber !== null && !terminal) {
+          // PR check loop (#1135, owner 2026-12-20): every check is followed by the next check at the tail of the
+          // queue until the pull request merges. A check with nothing to resolve re-enqueues too.
+          const nextHead = prHead ?? order.prHead;
+          if (nextHead) {
+            deps.queue.enqueue({
+              kind: "resolve-review",
+              repo: order.repo,
+              prNumber: order.prNumber,
+              prHead: nextHead,
+              reviewRound: deps.queue.nextResolveRound({ repo: order.repo, prNumber: order.prNumber }),
+              assignee: order.assignee,
+              priority: order.priority,
+              ...(noop ? { notBefore: new Date(Date.now() + CHECK_NOOP_BACKOFF_MS).toISOString() } : {}),
+            });
+          }
+        }
         return { status: "completed", order: doneRes.order, ...(cleanup ? { cleanup } : {}) };
       }
     }
@@ -409,7 +438,9 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
       });
       if (takenOver()) return superseded();
       const handed = deps.queue.handoff(order.orderId, deps.agent, note, {
-        maxDepth: deps.maxHandoffDepth ?? DEFAULT_MAX_HANDOFF_DEPTH,
+        // The check loop continues through a HANDOFF until the pull request merges (#1135); only implement chains
+        // keep the depth cap.
+        maxDepth: order.kind === "resolve-review" ? Infinity : (deps.maxHandoffDepth ?? DEFAULT_MAX_HANDOFF_DEPTH),
         ...(credits !== undefined ? { credits } : {}),
       });
       const cleanup =

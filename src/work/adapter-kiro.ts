@@ -19,6 +19,7 @@ import { formatFailingChecksLine } from "./evidence";
 import { isKiroRepoAllowed } from "./lane-providers";
 import type { WorkOrderCredits } from "./order-queue";
 import { redactSecrets } from "./publish-secrets";
+import { threadReplyContract } from "./order-thread-host";
 import type { WorkRecord, WorkStore } from "./store";
 import { HANDOFF_MAX_CHARS } from "./work-order";
 
@@ -163,6 +164,8 @@ export function buildKiroOrderPrompt(input: {
   failingChecks?: string[];
   base?: string;
   handoffNote?: string | null;
+  /** Where the worker writes its answers to review threads; the host replies for it (#1130). */
+  threadReplyFile?: string;
 }): string {
   const isRevise = input.kind === "resolve-review" || input.kind === "revise";
   const lines = [
@@ -196,6 +199,7 @@ export function buildKiroOrderPrompt(input: {
       `This pull request conflicts with ${base}; merge origin/${base} and resolve conflicts cleanly.`,
     );
   }
+  if (input.kind === "resolve-review" && input.threadReplyFile) lines.push(threadReplyContract(input.threadReplyFile));
   const failingLine = isRevise ? formatFailingChecksLine(input.failingChecks) : null;
   if (failingLine) lines.push(failingLine);
   if (input.handoffNote && input.handoffNote.length <= HANDOFF_MAX_CHARS) {
@@ -794,6 +798,27 @@ export function createKiroAdapter(deps: KiroAdapterDeps): WorkerAdapter {
           blockedReason = rawErr
             ? scrubKiroText(String(rawErr), secretValues)
             : `kirocrew exited with code ${raceOutcome.exitCode}`;
+        }
+
+        // A worker that says it is done but changed nothing is a failure now, before any verification round trip (#1130).
+        // A resolve-review check (`revise`) may legitimately have nothing to change: the verifier decides whether it is
+        // a no-op, a merge, or still needs work (#1137).
+        if (dead && stopCause === "done" && input.kind !== "revise" && deps.treeGit && work.prHead) {
+          try {
+            const clean = deps.treeGit(input.workspace.tree, ["status", "--porcelain"]).trim().length === 0;
+            const head = deps.treeGit(input.workspace.tree, ["rev-parse", "--verify", "HEAD^{commit}"]).trim().toLowerCase();
+            if (clean && head === work.prHead.toLowerCase()) {
+              return {
+                stopCause: "worker_error",
+                blockedReason: "no change made",
+                iterations: 1,
+                cessation: "proven",
+                credits,
+              };
+            }
+          } catch (error) {
+            logSafe(`kiro no-op check skipped: ${error instanceof Error ? error.message : String(error)}`);
+          }
         }
 
         // Keep host-mediated commit/evidence when treeGit + author are provided (mirroring createLowAdapter).

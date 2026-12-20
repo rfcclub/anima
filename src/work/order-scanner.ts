@@ -37,6 +37,8 @@ export interface ApprovedIssueCandidate {
   assignee?: string | null;
   /** True when an open PR already exists for this issue (no `implement` order needed). */
   hasOpenPr?: boolean;
+  /** When the newest comment on the issue was written; an answer to a worker's question lands here. */
+  lastCommentAt?: string;
 }
 
 export interface OpenPrCandidate {
@@ -53,13 +55,6 @@ export interface OpenPrCandidate {
   isDraft?: boolean;
   labels?: string[];
 }
-
-/**
- * How many finished resolve-review rounds one agent gets on a pull request. After that the pull request is handed to a
- * different agent, and only when none is left is it flagged for a person. An order that ran out of time is continued
- * by the same agent and is not a round.
- */
-export const MAX_RESOLVE_ROUNDS = 5;
 
 export interface PrFeedbackSummary {
   headSha: string;
@@ -132,6 +127,8 @@ export interface ScanWorkOrdersResult {
   requeued: WorkOrder[];
   /** Pull requests whose finished order did not fix them: flagged for a person, no new order is created. */
   blocked: Array<{ repo: string; prNumber: number; headSha: string }>;
+  /** Issues whose last two implement orders were dropped with the same worker question: no new order, flagged for a person (#1130). */
+  stalledIssues: Array<{ repo: string; issue: number; question: string }>;
   errors: string[];
 }
 
@@ -166,6 +163,31 @@ function normalizeActorMap(actorToAgent: Readonly<Record<string, string>> | unde
   return map;
 }
 
+const NEEDS_PERSON_PREFIX = "dropped: needs a person:";
+
+/**
+ * The question when the two newest dropped orders of an issue were both dropped because the worker asked for human
+ * approval with the same question; otherwise null. A fresh order would only ask again (#1130).
+ */
+export function repeatedWorkerQuestion(dropped: readonly WorkOrder[], issue: number, answeredAt?: string): string | null {
+  const answeredMs = answeredAt === undefined ? Number.NaN : Date.parse(answeredAt);
+  const mine = dropped
+    .map((order, index) => ({ order, index }))
+    .filter(({ order }) => order.issue === issue)
+    // A comment newer than a dropped order may answer its question, so that order no longer counts.
+    .filter(({ order }) => !(Number.isFinite(answeredMs) && Date.parse(order.updatedAt) <= answeredMs))
+    .sort((a, b) => (a.order.updatedAt < b.order.updatedAt ? -1 : a.order.updatedAt > b.order.updatedAt ? 1 : a.index - b.index))
+    .map(({ order }) => order)
+    .slice(-2);
+  if (mine.length < 2) return null;
+  const questions = mine.map((order) => {
+    const note = (order.handoffNote ?? "").trim();
+    return note.toLowerCase().startsWith(NEEDS_PERSON_PREFIX) ? note.slice(NEEDS_PERSON_PREFIX.length).trim().toLowerCase() : null;
+  });
+  if (questions[0] === null || questions[0] !== questions[1]) return null;
+  return (mine[1]!.handoffNote ?? "").trim().slice(NEEDS_PERSON_PREFIX.length).trim();
+}
+
 /** Runs one deterministic scan pass over all configured repositories with zero model calls. */
 export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWorkOrdersResult> {
   const basePriority = deps.defaultPriority ?? 0;
@@ -187,6 +209,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
   const errors: string[] = [];
   let skippedDuplicates = 0;
   const blocked: ScanWorkOrdersResult["blocked"] = [];
+  const stalledIssues: ScanWorkOrdersResult["stalledIssues"] = [];
   let skippedLegacy = 0;
   const openPrsByRepo = new Map<string, OpenPrCandidate[]>();
 
@@ -276,6 +299,13 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           skippedDuplicates += 1;
           continue;
         }
+        const stalled = repeatedWorkerQuestion(deps.queue.list({ state: "dropped", kind: "implement", repo }), issue.number, issue.lastCommentAt);
+        if (stalled !== null) {
+          if (!stalledIssues.some((s) => s.repo === repo && s.issue === issue.number)) {
+            stalledIssues.push({ repo, issue: issue.number, question: stalled });
+          }
+          continue;
+        }
         const rawAssignee =
           issue.assignee ??
           issueAssigneeFromLabels(issue.labels) ??
@@ -307,7 +337,11 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
       }
     }
 
-    // 2. Scan open PRs for resolve-review orders.
+    // 2. Scan open PRs for check / resolve-review orders (#1135, owner 2026-12-20).
+    //    Every open pull request keeps exactly one check order. Each check ends by putting the next check order at the
+    //    tail of the queue (order-runner), until the pull request is merged. There is no "something new" gate and no
+    //    per-agent round cap: a check with nothing to resolve still re-queues, and no pull request is flagged for a
+    //    person by this scanner.
     let openPrs: OpenPrCandidate[] | null = null;
     try {
       openPrs = await deps.github.listOpenPrs(repo);
@@ -321,8 +355,18 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
       for (const pr of openPrs) {
         if (pr.state !== "open" || pr.merged) continue;
         openPrSet.add(pr.number);
-        // A pull request the owner holds is left alone: no order, and it is not flagged either.
-        if ((pr.labels ?? []).some((label) => label.toLowerCase() === "hold")) continue;
+        // A pull request the owner holds is left alone: no order, no flag, and an open check order for it is withdrawn.
+        if ((pr.labels ?? []).some((label) => label.toLowerCase() === "hold")) {
+          for (const order of deps.queue.list({ state: ["open"], kind: "resolve-review", repo })) {
+            if (order.prNumber !== pr.number) continue;
+            const res = deps.queue.drop(order.orderId, "dropped: pull request is held");
+            if (res.ok) {
+              dropped.push(res.order);
+              droppedIds.add(order.orderId);
+            }
+          }
+          continue;
+        }
         let feedback: PrFeedbackSummary;
         try {
           feedback = await deps.github.readPrFeedback(repo, pr.number);
@@ -331,67 +375,25 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           continue;
         }
         if (feedback.state !== "open" || feedback.merged) continue;
-        const failingChecks = feedback.failingChecks ?? [];
-        // A pull request that cannot merge needs its author as much as one with a review to answer: without this,
-        // an approved pull request that conflicts with its base or has a failing check would sit with no order forever.
-        if (
-          feedback.changeRequests <= 0
-          && feedback.unresolvedComments <= 0
-          && feedback.conflicting !== true
-          && failingChecks.length === 0
-        ) continue;
 
         const assignee = actorMap.get(feedback.authorLogin.toLowerCase()) ?? null;
         if (!assignee || !knownAgents.has(assignee.toLowerCase())) continue;
 
-        if (deps.queue.hasActiveOrder({
-          kind: "resolve-review",
-          repo,
-          prNumber: pr.number,
-          prHead: feedback.headSha,
-        })) {
+        // Exactly one active check order per pull request, whatever head it names. The runner enqueues the next one
+        // when a check settles; the scan fills the gap for a pull request with no active order (first check, or after
+        // a crashed or dropped order).
+        if (deps.queue.hasActiveOrder({ kind: "resolve-review", repo, prNumber: pr.number })) {
           skippedDuplicates += 1;
           continue;
         }
-
-        // Something new is feedback written since the last order, or a conflict or failing check on a head that has not
-        // already exhausted an order. Feedback without a timestamp counts as old.
-        const rounds = deps.queue.resolveReviewRounds({ repo, prNumber: pr.number, prHead: feedback.headSha });
-        const hasNewWrittenFeedback = Date.parse(feedback.newestFeedbackAt ?? "") > Date.parse(rounds.latestAt ?? "");
-        const somethingNew = hasNewWrittenFeedback
-          || (!rounds.droppedOnHead && (feedback.conflicting === true || failingChecks.length > 0));
-
-        // An agent gets MAX_RESOLVE_ROUNDS rounds on a pull request. When the author's agent has used them, the next
-        // order is open to any agent that has not (it excludes the ones that have); only with none left is the pull
-        // request flagged for a person, and that holds whether or not the reviewer has written again, because no order
-        // can ever be made for it.
-        const spent = Object.entries(deps.queue.resolveReviewRoundsByAgent({ repo, prNumber: pr.number }))
-          .filter(([, count]) => count >= MAX_RESOLVE_ROUNDS)
-          .map(([agent]) => agent);
-        let orderAssignee: string | null = assignee;
-        let excludedAgents: string[] = [];
-        if (spent.includes(assignee.toLowerCase())) {
-          const left = [...knownAgents].filter((agent) => !spent.includes(agent.toLowerCase()));
-          if (left.length === 0) {
-            blocked.push({ repo, prNumber: pr.number, headSha: feedback.headSha });
-            continue;
-          }
-          orderAssignee = null;
-          excludedAgents = spent;
-        }
-
-        // After a finished order only something new earns the next: until then the pull request waits for its
-        // re-review and is not flagged.
-        if (rounds.count > 0 && !somethingNew) continue;
 
         const enq = deps.queue.enqueue({
           kind: "resolve-review",
           repo,
           prNumber: pr.number,
           prHead: feedback.headSha,
-          reviewRound: Math.max(0, feedback.reviewRound),
-          assignee: orderAssignee,
-          ...(excludedAgents.length > 0 ? { excludedAgents } : {}),
+          reviewRound: deps.queue.nextResolveRound({ repo, prNumber: pr.number }),
+          assignee,
           priority: priorityFromLabels(pr.labels, basePriority + 10),
         });
         if (enq.created) created.push(enq.order);
@@ -679,6 +681,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     dropped,
     requeued,
     blocked,
+    stalledIssues,
     errors,
   };
 }
@@ -713,6 +716,14 @@ export function startWorkOrderScanner(options: StartWorkOrderScannerOptions): ()
           reportedBlocked.add(key);
           options.log?.("error", "work order blocked: a finished order did not fix the pull request, a person must look", {
             repo: item.repo, prNumber: item.prNumber, head: item.headSha,
+          });
+        }
+        for (const item of res.stalledIssues) {
+          const key = `${item.repo}#issue${item.issue}:${item.question}`;
+          if (reportedBlocked.has(key)) continue;
+          reportedBlocked.add(key);
+          options.log?.("error", "work order stopped: two orders for this issue were dropped with the same worker question, a person must answer it", {
+            repo: item.repo, issue: item.issue, question: item.question,
           });
         }
         if (res.created.length > 0 || res.dropped.length > 0 || res.requeued.length > 0 || res.skippedLegacy > 0) {

@@ -96,6 +96,8 @@ export interface SessionRecord {
   iterations: number;
   execMs: number;
   endedUnknown: boolean;
+  /** `start-work` for the first pass, `revise` when a review asked for changes (rfcclub/anima#715). */
+  kind: "start-work" | "revise";
 }
 
 /** What the host knows about a session's end (rfcclub/anima#238 AC-8): each tree field is a value or a marker. */
@@ -115,6 +117,57 @@ export interface StopRecord {
   /** Written by recovery after a host crash, not observed. */
   interrupted: boolean;
   recordedAt: string;
+}
+
+/**
+ * One local telemetry record per ended session (rfcclub/anima#715). Counts and enumerated facts only: no prompt
+ * text, model output, file contents or secrets. A field the host could not observe is null, never a guess.
+ */
+export interface SessionTelemetry {
+  sessionId: string;
+  workId: string;
+  no: number;
+  author: string;
+  adapter: string;
+  model: string;
+  kind: "start-work" | "revise";
+  at: string;
+  /** From the session's start to its recorded end. */
+  wallMs: number;
+  /** Summed provider latency of the calls linked to this session. */
+  modelMs: number | null;
+  modelCalls: number | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens: number | null;
+  cacheWriteTokens: number | null;
+  costUsd: number | null;
+  iterations: number;
+  stopCause: string;
+  /** Commits on the work branch from the recorded base to the session's head. */
+  commits: number | null;
+  /** Number of paths in that range; names are never stored. */
+  filesChanged: number | null;
+  /** The session's own test runs; null when the host has no record of them. */
+  testsRun: number | null;
+  testsPassed: number | null;
+  openedPr: boolean;
+  updatedPr: boolean;
+}
+
+/** One local record per ended work (rfcclub/anima#715): accepted, blocked or closed, with its totals. */
+export interface WorkOutcomeTelemetry {
+  workId: string;
+  author: string;
+  state: "accepted" | "blocked" | "closed";
+  reason: string | null;
+  at: string;
+  sessions: number;
+  wallMs: number;
+  costUsd: number | null;
+  approvalToPrMs: number | null;
+  approvalToMergeMs: number | null;
+  reviewRounds: number;
 }
 
 export interface WorkEvent {
@@ -217,6 +270,17 @@ export interface StoreOptions {
   /** Base of the per-work roots; defaults to `ANIMA_WORK_ROOT` or `~/.anima/work`. */
   rootBase?: string;
   now?: () => number;
+  /**
+   * Reads one session's cost from the cost ledger, by `(workId, sessionNo)`. It is the fallback for a session whose
+   * telemetry record is missing or carries no cost, so a failed telemetry write cannot shrink a work's outcome.
+   * Absent, an unrecorded session contributes no cost, exactly as an unobserved fact.
+   */
+  readSessionCost?: (workId: string, sessionNo: number) => { costUsd: number | null } | null;
+  /**
+   * Where a telemetry write failure is reported. Telemetry never fails a transition or a session, so a write that
+   * does not land would otherwise be invisible: the caller's result is unchanged and only this log records the loss.
+   */
+  log?: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
   /**
    * The deployment's budget rules (rfcclub/anima#776): the grant a new agent starts with, the automatic ceiling and
    * its limits. Absent, an agent starts with the approved defaults.
@@ -326,7 +390,19 @@ function toSession(r: Row): SessionRecord {
     iterations: r.iterations as number,
     execMs: r.exec_ms as number,
     endedUnknown: (r.ended_unknown as number) === 1,
+    kind: (r.kind as string | null) === "revise" ? "revise" : "start-work",
   };
+}
+
+/**
+ * A session's wall time from the session ledger alone: its start to its recorded end, or its charged execution time
+ * when it never recorded an end. It is the same quantity the telemetry recorder stores, so an outcome sums the same
+ * wall time whether or not a session's telemetry write landed.
+ */
+function sessionWallMs(session: SessionRecord): number {
+  if (!session.endedAt) return Math.max(0, session.execMs);
+  const ms = Date.parse(session.endedAt) - Date.parse(session.startedAt);
+  return Number.isFinite(ms) && ms >= 0 ? ms : Math.max(0, session.execMs);
 }
 
 function toStop(r: Row): StopRecord {
@@ -394,10 +470,95 @@ function toOutbox(r: Row): OutboxEntry {
   };
 }
 
+/**
+ * The fixed set of reason codes a blocked or closed outcome may carry. Each pattern matches only the lane's own
+ * leading wording; the stored value is the code, never the caller's text, so raw error text, model output and
+ * identifiers cannot reach a telemetry record (rfcclub/anima#715).
+ */
+const OUTCOME_REASON_CODES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^approval changed\b/, "approval changed"],
+  [/^session executor failed\b/, "session executor failed"],
+  [/^no verified pull request\b/, "no verified pull request"],
+  [/^publish fallback produced no verified pull request\b/, "publish fallback produced no verified pull request"],
+  [/^pull request (#\d+ )?closed without merge\b/, "pull request closed without merge"],
+  [/^dirty tree at done\b/, "dirty tree at done"],
+  [/^limit checkpoint refused\b/, "limit checkpoint refused"],
+  [/^limit checkpoint adoption unrecorded\b/, "limit checkpoint adoption unrecorded"],
+  [/^revise job stalled\b/, "revise job stalled"],
+  [/^revision job .* ended without a session\b/, "revision job ended without a session"],
+  [/^external adapter is disabled\b/, "external adapter is disabled"],
+  [/^continuation check unavailable\b/, "continuation check unavailable"],
+  [/^stop record could not be written\b/, "stop record could not be written"],
+  [/^pinned model unavailable\b/, "pinned model unavailable"],
+  [/^worker tools returned empty results\b/, "worker tools returned empty results"],
+  [/^worker reported blocked\b/, "worker reported blocked"],
+  [/^sessions exhausted\b/, "sessions exhausted"],
+];
+
+/** A safe reason code for a blocked or closed outcome: a member of the fixed set above, or null. */
+export function boundedReason(reason: string | null): string | null {
+  if (!reason) return null;
+  const text = reason.trim().toLowerCase();
+  for (const [pattern, code] of OUTCOME_REASON_CODES) if (pattern.test(text)) return code;
+  return null;
+}
+
+/** A nullable numeric column, read as a number or as absent. Nothing else is coerced to a number. */
+function numOrNull(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+function toSessionTelemetry(r: Row): SessionTelemetry {
+  const num = numOrNull;
+  return {
+    sessionId: r.session_id as string,
+    workId: r.work_id as string,
+    no: r.no as number,
+    author: r.author as string,
+    adapter: r.adapter as string,
+    model: r.model as string,
+    kind: r.kind as SessionTelemetry["kind"],
+    at: r.at as string,
+    wallMs: r.wall_ms as number,
+    modelMs: num(r.model_ms),
+    modelCalls: num(r.model_calls),
+    inputTokens: num(r.input_tokens),
+    outputTokens: num(r.output_tokens),
+    cacheReadTokens: num(r.cache_read_tokens),
+    cacheWriteTokens: num(r.cache_write_tokens),
+    costUsd: num(r.cost_usd),
+    iterations: r.iterations as number,
+    stopCause: r.stop_cause as string,
+    commits: num(r.commits),
+    filesChanged: num(r.files_changed),
+    testsRun: num(r.tests_run),
+    testsPassed: num(r.tests_passed),
+    openedPr: (r.opened_pr as number) === 1,
+    updatedPr: (r.updated_pr as number) === 1,
+  };
+}
+
+function toOutcomeTelemetry(r: Row): WorkOutcomeTelemetry {
+  const num = numOrNull;
+  return {
+    workId: r.work_id as string,
+    author: r.author as string,
+    state: r.state as WorkOutcomeTelemetry["state"],
+    reason: (r.reason as string | null) ?? null,
+    at: r.at as string,
+    sessions: r.sessions as number,
+    wallMs: r.wall_ms as number,
+    costUsd: num(r.cost_usd),
+    approvalToPrMs: num(r.approval_to_pr_ms),
+    approvalToMergeMs: num(r.approval_to_merge_ms),
+    reviewRounds: r.review_rounds as number,
+  };
+}
+
 const RESERVABLE: ReadonlySet<WorkState> = new Set(["queued", "checkpointed", "revising"]);
 
 /** The tool names the store accepts from a provider: anything else is recorded as `unknown`. */
-const KNOWN_TOOLS: ReadonlySet<string> = new Set(["bash", "read", "write", "edit", "publish", "record_plan"]);
+const KNOWN_TOOLS: ReadonlySet<string> = new Set(["bash", "read", "write", "edit", "publish", "record_plan", "exec"]);
 
 /**
  * How long an *unposted* review-claim row may stay untouched before it can no longer describe a live claim
@@ -497,6 +658,8 @@ export function noProgressReason(maxStalledRounds: number): string {
 export class WorkStore {
   private readonly now: () => number;
   private readonly rootBase: string;
+  private readonly readSessionCost: ((workId: string, sessionNo: number) => { costUsd: number | null } | null) | null;
+  private readonly log: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
   private readonly budgetDecisionPolicy?: BudgetDecisionPolicy;
   /** The deployment's grant and automatic-rule bounds; never attached to a work (rfcclub/anima#776). */
   readonly budget: BudgetConfig;
@@ -504,6 +667,8 @@ export class WorkStore {
   private constructor(private readonly db: Database, options: StoreOptions) {
     this.now = options.now ?? Date.now;
     this.rootBase = options.rootBase ?? process.env.ANIMA_WORK_ROOT ?? join(homedir(), ".anima", "work");
+    this.readSessionCost = options.readSessionCost ?? null;
+    this.log = options.log ?? (() => {});
     this.budgetDecisionPolicy = options.budgetDecisionPolicy;
     this.budget = loadWorkConfig({ budget: options.budget ?? {} }).budget;
     this.migrate();
@@ -513,6 +678,9 @@ export class WorkStore {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     const db = new Database(path);
     db.run("PRAGMA busy_timeout = 500");
+    // The telemetry tables and the work log declare their parents by `REFERENCES`; enforce them so a record can
+    // never point at a session or work that does not exist (rfcclub/anima#715).
+    db.run("PRAGMA foreign_keys = ON");
     if (path !== ":memory:") db.run("PRAGMA journal_mode = WAL");
     return new WorkStore(db, options);
   }
@@ -563,6 +731,7 @@ export class WorkStore {
         iterations INTEGER NOT NULL DEFAULT 0,
         exec_ms INTEGER NOT NULL DEFAULT 0,
         ended_unknown INTEGER NOT NULL DEFAULT 0,
+        kind TEXT NOT NULL DEFAULT 'start-work',
         UNIQUE (work_id, no)
       )
     `);
@@ -629,6 +798,53 @@ export class WorkStore {
         recorded_at TEXT NOT NULL
       )
     `);
+    // Telemetry (rfcclub/anima#715): one local record per ended session and one per ended work. Additive, numeric and
+    // enumerated only — never prompt text, model output, file contents or secrets. A write failure never fails a session.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS work_session_telemetry (
+        session_id TEXT PRIMARY KEY REFERENCES work_sessions(session_id),
+        work_id TEXT NOT NULL REFERENCES works(work_id),
+        no INTEGER NOT NULL,
+        author TEXT NOT NULL,
+        adapter TEXT NOT NULL,
+        model TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        at TEXT NOT NULL,
+        wall_ms INTEGER NOT NULL,
+        model_ms INTEGER,
+        model_calls INTEGER,
+        input_tokens INTEGER,
+        output_tokens INTEGER,
+        cache_read_tokens INTEGER,
+        cache_write_tokens INTEGER,
+        cost_usd REAL,
+        iterations INTEGER NOT NULL,
+        stop_cause TEXT NOT NULL,
+        commits INTEGER,
+        files_changed INTEGER,
+        tests_run INTEGER,
+        tests_passed INTEGER,
+        opened_pr INTEGER NOT NULL DEFAULT 0,
+        updated_pr INTEGER NOT NULL DEFAULT 0
+      )
+    `);
+    this.db.run("CREATE INDEX IF NOT EXISTS idx_session_telemetry_work ON work_session_telemetry(work_id, at)");
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS work_outcomes (
+        work_id TEXT PRIMARY KEY REFERENCES works(work_id),
+        author TEXT NOT NULL,
+        state TEXT NOT NULL,
+        reason TEXT,
+        at TEXT NOT NULL,
+        sessions INTEGER NOT NULL,
+        wall_ms INTEGER NOT NULL,
+        cost_usd REAL,
+        approval_to_pr_ms INTEGER,
+        approval_to_merge_ms INTEGER,
+        review_rounds INTEGER NOT NULL
+      )
+    `);
+    this.db.run("CREATE INDEX IF NOT EXISTS idx_work_outcomes_at ON work_outcomes(at)");
     // Re-review notices (rfcclub/anima#730). One row per notice and head: the primary key makes a second observation
     // of the same head a no-op, so a restart never notifies twice. It is keyed by repository and number rather than a
     // work, because pull requests outside the work lane are notified too.
@@ -809,6 +1025,8 @@ export class WorkStore {
     this.db.run(
       "UPDATE work_sessions SET profile = COALESCE(profile, (SELECT w.profile FROM works w WHERE w.work_id = work_sessions.work_id)), provider = COALESCE(provider, (SELECT w.provider FROM works w WHERE w.work_id = work_sessions.work_id)) WHERE ended_at IS NULL AND (profile IS NULL OR provider IS NULL)",
     );
+    // What the session was for: its kind must survive a restart, so recovery records it as what it was (#715).
+    if (!sessionColumns.includes("kind")) this.db.run("ALTER TABLE work_sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'start-work'");
     // The budget this session holds from the agent's balance while it runs (rfcclub/anima#776 review). An open
     // session's hold is what a second work of the same agent cannot reserve against.
     if (!sessionColumns.includes("held_ms")) this.db.run("ALTER TABLE work_sessions ADD COLUMN held_ms INTEGER NOT NULL DEFAULT 0");
@@ -917,8 +1135,142 @@ export class WorkStore {
 
   setState(workId: string, state: WorkState, blockedReason?: string): void {
     const reason = state === "blocked" ? (blockedReason ?? "blocked") : null;
-    this.db.run("UPDATE works SET state = ?, blocked_reason = ?, updated_at = ? WHERE work_id = ?", [state, reason, this.stamp(), workId]);
+    const at = this.stamp();
+    this.db.run("UPDATE works SET state = ?, blocked_reason = ?, updated_at = ? WHERE work_id = ?", [state, reason, at, workId]);
     this.writeEvent(workId, "state", { state, reason });
+    // Telemetry (rfcclub/anima#715) rides along the one transition choke point. It is additive and never affects the
+    // transition: a failure is logged and the caller's result is unchanged, and a later transition replaces the row.
+    try {
+      this.recordOutcomeIfTerminal(workId, state, reason, at);
+    } catch (error) {
+      this.logTelemetryFailure("work outcome telemetry could not be written", workId, error);
+    }
+  }
+
+  /**
+   * The outcome of a work that has ended, or nothing while it runs. A terminal state writes the current row; a
+   * transition back to a nonterminal state (a recovery) removes an earlier terminal row, so a work that runs again
+   * is never reported as ended. Only `running`/`checkpointed`/`in-review`/`revising`/`queued` clear it: an accepted
+   * work has ended for good and keeps its record.
+   *
+   * `closed` is not a work state, so it never arrives here: the closed outcome is written by `recordClosedOutcome`
+   * when the reconciler sees the pull request closed without merge, keeping the work's own `blocked` state.
+   */
+  private recordOutcomeIfTerminal(workId: string, state: WorkState, reason: string | null, at?: string): void {
+    if (state !== "accepted" && state !== "blocked") {
+      this.clearOutcome(workId);
+      return;
+    }
+    if (!this.recordEndedOutcome(workId, state, reason, at)) {
+      this.logTelemetryFailure("work outcome telemetry could not be written", workId, null);
+    }
+  }
+
+  /**
+   * Removes the outcome row of a work that is running again. A stale `blocked` snapshot and a `closed` row
+   * (its pull request closed without merge) are both cleared by a recovery; an `accepted` row is never touched. Never throws.
+   */
+  private clearOutcome(workId: string): void {
+    try {
+      this.db.run("DELETE FROM work_outcomes WHERE work_id = ? AND state IN ('blocked', 'closed')", [workId]);
+    } catch (error) {
+      this.logTelemetryFailure("work outcome telemetry could not be cleared", workId, error);
+    }
+  }
+
+  /** Reports a telemetry write that did not land. Never throws: a log is all a failed record can leave behind. */
+  private logTelemetryFailure(message: string, workId: string, error: unknown): void {
+    try {
+      this.log("error", message, {
+        workId, ...(error === null ? {} : { error: error instanceof Error ? error.message : String(error) }),
+      });
+    } catch {
+      /* a logger that throws must not fail the transition either */
+    }
+  }
+
+  /**
+   * Writes the outcome of a work the lane has finished with, marked closed rather than recoverable. Nothing else
+   * happens: the work's own state is left as the caller set it, so scheduling and recovery keep their rules.
+   * Returns false when there is no such work or the write failed, never throwing into the ending.
+   */
+  recordClosedOutcome(workId: string, reason: string | null): boolean {
+    try {
+      if (this.recordEndedOutcome(workId, "closed", reason)) return true;
+      this.logTelemetryFailure("work outcome telemetry could not be written", workId, null);
+      return false;
+    } catch (error) {
+      this.logTelemetryFailure("work outcome telemetry could not be written", workId, error);
+      return false;
+    }
+  }
+
+  /** One outcome row from what the store already knows: sessions, wall time, cost, review rounds and the two waits. */
+  private recordEndedOutcome(
+    workId: string, state: WorkOutcomeTelemetry["state"], reason: string | null, acceptedAt?: string,
+  ): boolean {
+    const work = this.getWork(workId);
+    if (!work) return false;
+    const sessions = this.listSessionTelemetry({ workId });
+    const events = this.listEvents(workId);
+    const at = (kind: string): string | null => {
+      const event = events.find((e) => e.kind === kind);
+      return event ? event.at : null;
+    };
+    const created = at("created");
+    const pr = at("pull-request");
+    // The wait ends at the acceptance itself: the latest `accepted` event, or the instant of the transition that
+    // accepted the work. Never "whatever event happens to be last", which is only right by statement order.
+    const merge = state === "accepted"
+      ? ([...events].reverse().find((event) => event.kind === "accepted")?.at ?? acceptedAt ?? null)
+      : null;
+    const elapsed = (from: string | null, to: string | null): number | null => {
+      if (!from || !to) return null;
+      const ms = Date.parse(to) - Date.parse(from);
+      return Number.isFinite(ms) && ms >= 0 ? ms : null;
+    };
+    // The session ledger is the count and the wall time: it exists whether or not a session's telemetry write landed,
+    // so a failed telemetry record can never shrink the work's totals. Cost prefers the telemetry row and falls back
+    // to the cost ledger rows for that session.
+    const ledger = this.listSessions(workId);
+    const bySession = new Map(sessions.map((row) => [row.sessionId, row]));
+    let wallMs = 0;
+    const costs: number[] = [];
+    let costUnknown = false;
+    for (const session of ledger) {
+      wallMs += sessionWallMs(session);
+      const cost = bySession.get(session.sessionId)?.costUsd ?? this.readCost(session);
+      // A session whose usage the ledger could not state leaves the work's total unknown: the sum of the others would
+      // be a subtotal passed off as the work's cost (rfcclub/anima#715).
+      if (cost === null) costUnknown = true;
+      else costs.push(cost);
+    }
+    return this.recordOutcomeTelemetry({
+      workId,
+      author: work.author,
+      state,
+      reason: state === "accepted" ? null : boundedReason(reason),
+      at: merge ?? this.stamp(),
+      sessions: ledger.length,
+      wallMs,
+      costUsd: costs.length === 0 || costUnknown ? null : Math.round(costs.reduce((sum, v) => sum + v, 0) * 10000) / 10000,
+      approvalToPrMs: elapsed(created, pr),
+      approvalToMergeMs: merge ? elapsed(created, merge) : null,
+      reviewRounds: events.filter((event) => event.kind === "changes-requested").length,
+    });
+  }
+
+  /**
+   * One session's cost from the cost ledger, used when its telemetry record is missing or carries no cost. A read that
+   * throws or finds nothing is null: an unobserved fact, never a guess, and never a failed outcome.
+   */
+  private readCost(session: SessionRecord): number | null {
+    if (!this.readSessionCost) return null;
+    try {
+      return this.readSessionCost(session.workId, session.no)?.costUsd ?? null;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -1110,14 +1462,17 @@ export class WorkStore {
       }
       const sessionProfile = profile;
       this.db.run(
-        `INSERT INTO work_sessions (session_id, work_id, no, job_id, claim_id, generation, deadline_ms, started_at, adapter, grace_ms, held_ms, profile, provider)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [sessionId, workId, no, claim.jobId, claim.claimId, w.generation + 1, deadlineMs, this.stamp(), adapter ?? null, grace, heldMs, sessionProfile, provider],
+        `INSERT INTO work_sessions (session_id, work_id, no, job_id, claim_id, generation, deadline_ms, started_at, adapter, grace_ms, held_ms, kind, profile, provider)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [sessionId, workId, no, claim.jobId, claim.claimId, w.generation + 1, deadlineMs, this.stamp(), adapter ?? null,
+          grace, heldMs, kind, sessionProfile, provider],
       );
       this.db.run(
         "UPDATE works SET sessions_used = ?, generation = ?, state = 'running', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
         [no, w.generation + 1, this.stamp(), workId],
       );
+      // A work that starts a session is running again: a blocked outcome left by an earlier attempt is stale.
+      this.clearOutcome(workId);
       // `head` is the work's recorded pull request head, which the revise round compares against. `startHead` is the
       // tree's own HEAD when the session started: the only honest baseline for a work without a pull request, and the
       // one an automatic budget grant is proven against (rfcclub/anima#776 review).
@@ -1740,6 +2095,24 @@ export class WorkStore {
     return r ? toStop(r) : null;
   }
 
+  /**
+   * The commit a session started from (rfcclub/anima#715): the trusted stop head of the session just before it, so a
+   * session's commits and files are its own and not every earlier session's again. The first session has no earlier
+   * stop, so the caller supplies the work's recorded base. `null` when the boundary cannot be established: an earlier
+   * session with no trusted checkpoint means the session's own start is unknown, and unknown is reported, not a guess.
+   */
+  sessionStartSha(workId: string, sessionNo: number): { ok: true; sha: string | null } | { ok: false } {
+    if (sessionNo <= 1) return { ok: true, sha: null };
+    const previous = this.db
+      .query("SELECT session_id FROM work_sessions WHERE work_id = ? AND no = ?")
+      .get(workId, sessionNo - 1) as { session_id: string } | null;
+    if (!previous) return { ok: false };
+    const stop = this.getStop(previous.session_id);
+    // A stop that is untrusted, interrupted or carries no commit id leaves no usable boundary.
+    if (!stop || !stop.trusted || stop.interrupted || !/^[0-9a-f]{40}$/i.test(stop.head)) return { ok: false };
+    return { ok: true, sha: stop.head.toLowerCase() };
+  }
+
   /** The work's latest ended session, whether or not it has a stop record. */
   latestEndedSession(workId: string): SessionRecord | null {
     const r = this.db.query("SELECT * FROM work_sessions WHERE work_id = ? AND ended_at IS NOT NULL ORDER BY no DESC LIMIT 1").get(workId) as Row | null;
@@ -1808,6 +2181,8 @@ export class WorkStore {
       const { work, latest } = decision;
       this.db.run("UPDATE works SET state = 'checkpointed', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
         [this.stamp(), work.workId]);
+      // The work runs again, so its earlier blocked outcome is stale: clear it on this direct transition too.
+      this.clearOutcome(work.workId);
       this.writeEvent(work.workId, "limit-continuation", { stopCause: latest.stopCause, sessionId: latest.sessionId,
         previousReason: work.blockedReason });
       return this.mustGet(work.workId);
@@ -1935,6 +2310,8 @@ export class WorkStore {
         "UPDATE works SET state = 'checkpointed', blocked_reason = NULL, caps_json = ?, updated_at = ? WHERE work_id = ?",
         [JSON.stringify(caps), this.stamp(), work.workId],
       );
+      // Operator recovery puts the work back to runnable: its blocked outcome no longer describes it.
+      this.clearOutcome(work.workId);
       this.writeEvent(work.workId, "operator-recovery", {
         previousReason: work.blockedReason, previousCaps: work.caps, caps, base: input.base,
         removedGenerated, quarantine: quarantined, quarantineDir: quarantined.length ? quarantineDest : null,
@@ -2131,21 +2508,40 @@ export class WorkStore {
     return retired;
   }
 
-  /** Settle terminal PR evidence without replacing a newer work decision. */
+
+  /**
+   * Settle terminal PR evidence without replacing a newer work decision.
+   *
+   * The acceptance event is appended *before* the state transition: the transition is where the outcome record is
+   * written, and its approval-to-merge wait is measured to the acceptance event. Writing the transition first would
+   * stamp the outcome with whatever event came before it (often `merge-requested`) and could file the work in the
+   * wrong report window.
+   *
+   * A pull request the reconciler saw closed without merge is how a work ends unfinished: the outcome is the final
+   * `closed` row, not the recoverable `blocked` snapshot the transition stores — the work's own state stays
+   * `blocked`, so scheduling and recovery keep their rules.
+   */
   settleObservedWork(input: {
-    expected: WorkRecord; eventSeq: number; pr: { number: number; head: string };
+    expected: WorkRecord; eventSeq: number; pr: { number: number; head: string; state?: string; merged?: boolean };
     decision: { kind: "blocked"; reason: string } | { kind: "accepted"; approvals: number[] };
   }): boolean {
     return this.db.transaction(() => {
       const { expected, eventSeq, pr, decision } = input;
       if (!this.matchesObservation(expected, eventSeq, pr.number)) return false;
       if (decision.kind === "blocked") {
-        if (expected.state === "blocked" && expected.blockedReason === decision.reason) return true;
+        if (expected.state === "blocked" && expected.blockedReason === decision.reason) {
+          // The same block is written once per tick, but a work already closed stays closed.
+          if (pr.state === "closed" && !pr.merged && this.getOutcomeTelemetry(expected.workId)?.state !== "closed") {
+            this.recordClosedOutcome(expected.workId, decision.reason);
+          }
+          return true;
+        }
         this.setState(expected.workId, "blocked", decision.reason);
         this.writeEvent(expected.workId, "not-accepted", { reason: decision.reason, number: pr.number });
+        if (pr.state === "closed" && !pr.merged) this.recordClosedOutcome(expected.workId, decision.reason);
       } else {
-        this.setState(expected.workId, "accepted");
         this.writeEvent(expected.workId, "accepted", { number: pr.number, head: pr.head, approvals: decision.approvals });
+        this.setState(expected.workId, "accepted");
         const jobIds = this.listEvents(expected.workId)
           .filter((event) => event.kind === "job-reported")
           .map((event) => (event.detail as { jobId?: string }).jobId)
@@ -2157,8 +2553,17 @@ export class WorkStore {
   }
 
   recordPullRequest(workId: string, pr: { number: number; head: string; url: string }): void {
+    const hadPullRequest = this.getWork(workId)?.prNumber === pr.number;
     this.db.run("UPDATE works SET pr_number = ?, pr_head = ?, pr_url = ?, updated_at = ? WHERE work_id = ?", [pr.number, pr.head, pr.url, this.stamp(), workId]);
     this.writeEvent(workId, "pull-request", { number: pr.number, head: pr.head });
+    // The session that just ended published this pull request: its telemetry record says so. A missing record is not
+    // an error — telemetry never affects a work transition.
+    try {
+      const latest = this.latestEndedSession(workId);
+      if (latest) this.markSessionPullRequest(latest.sessionId, hadPullRequest ? "updated" : "opened");
+    } catch {
+      /* telemetry never fails a transition */
+    }
   }
 
   setStartJob(workId: string, jobId: string): void {
@@ -2687,6 +3092,70 @@ export class WorkStore {
     }));
   }
 
+  // ---- telemetry (rfcclub/anima#715) --------------------------------------------
+
+  /**
+   * Writes a session's telemetry once; a repeat is ignored. Returns false when the write failed: telemetry never
+   * throws into a session, so a caller logs the failure and the session result is unchanged.
+   */
+  recordSessionTelemetry(record: SessionTelemetry): boolean {
+    try {
+      this.db.run(
+        `INSERT OR IGNORE INTO work_session_telemetry
+           (session_id, work_id, no, author, adapter, model, kind, at, wall_ms, model_ms, model_calls,
+            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, iterations, stop_cause,
+            commits, files_changed, tests_run, tests_passed, opened_pr, updated_pr)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          record.sessionId, record.workId, record.no, record.author, record.adapter, record.model, record.kind, record.at,
+          record.wallMs, record.modelMs, record.modelCalls, record.inputTokens, record.outputTokens,
+          record.cacheReadTokens, record.cacheWriteTokens, record.costUsd, record.iterations, record.stopCause,
+          record.commits, record.filesChanged, record.testsRun, record.testsPassed,
+          record.openedPr ? 1 : 0, record.updatedPr ? 1 : 0,
+        ],
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  getSessionTelemetry(sessionId: string): SessionTelemetry | null {
+    const r = this.db.query("SELECT * FROM work_session_telemetry WHERE session_id = ?").get(sessionId) as Row | null;
+    return r ? toSessionTelemetry(r) : null;
+  }
+
+  /** Session telemetry records whose end falls in `[since, until)`; either bound may be omitted. */
+  listSessionTelemetry(range: { since?: string; until?: string; workId?: string } = {}): SessionTelemetry[] {
+    const conds: string[] = [];
+    const params: string[] = [];
+    if (range.since) { conds.push("at >= ?"); params.push(range.since); }
+    if (range.until) { conds.push("at < ?"); params.push(range.until); }
+    if (range.workId) { conds.push("work_id = ?"); params.push(range.workId); }
+    const where = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
+    return (this.db.query(`SELECT * FROM work_session_telemetry ${where} ORDER BY at, session_id`).all(...params) as Row[])
+      .map(toSessionTelemetry);
+  }
+
+  /**
+   * Marks the ended session that opened (or updated) the work's pull request. A flag is only ever raised, never
+   * cleared: the session that published is the one the work's PR event followed.
+   */
+  markSessionPullRequest(sessionId: string, kind: "opened" | "updated"): boolean {
+    try {
+      // One column per kind, so opening a pull request never also marks the session as having updated one.
+      this.db.run(
+        kind === "opened"
+          ? "UPDATE work_session_telemetry SET opened_pr = 1 WHERE session_id = ?"
+          : "UPDATE work_session_telemetry SET updated_pr = 1 WHERE session_id = ?",
+        [sessionId],
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   // ---- review claims (rfcclub/anima#823) ------------------------------------
   // One row per review one pool reviewer holds on a pull request, so the claim path can count load from data the
   // service already has, never from a GitHub call. A claim row is written when the review job is claimed and kept
@@ -2771,6 +3240,58 @@ export class WorkStore {
       if (!isSqliteBusy(error)) throw error;
       return { kind: "busy" };
     }
+  }
+
+  /**
+   * Writes a work's current outcome, replacing an earlier one.
+   *
+   * The row is the work's **current terminal outcome**, never a history of terminal transitions: `blocked` is
+   * recoverable and `clearOutcome` deletes it as soon as the work is runnable again (a transition back, a new session,
+   * a limit continuation, an operator recovery), while `accepted` and `closed` are final and a later row may only
+   * replace them with the true current result. Reporting therefore reads this row, not the transition log, so a work
+   * that recovered from a block is never reported blocked while it runs again.
+   *
+   * Reasons are bounded codes produced by `boundedReason` (the clause before the first colon, lowercased, 60 characters
+   * at most), so raw error text or anything a model wrote can never be persisted here.
+   *
+   * Returns false when the write failed, never throwing into the transition that produced it.
+   */
+  recordOutcomeTelemetry(record: WorkOutcomeTelemetry): boolean {
+    try {
+      this.db.run(
+        `INSERT INTO work_outcomes
+           (work_id, author, state, reason, at, sessions, wall_ms, cost_usd, approval_to_pr_ms, approval_to_merge_ms, review_rounds)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(work_id) DO UPDATE SET
+           author = excluded.author, state = excluded.state, reason = excluded.reason, at = excluded.at,
+           sessions = excluded.sessions, wall_ms = excluded.wall_ms, cost_usd = excluded.cost_usd,
+           approval_to_pr_ms = excluded.approval_to_pr_ms, approval_to_merge_ms = excluded.approval_to_merge_ms,
+           review_rounds = excluded.review_rounds`,
+        [
+          record.workId, record.author, record.state, record.reason, record.at, record.sessions, record.wallMs,
+          record.costUsd, record.approvalToPrMs, record.approvalToMergeMs, record.reviewRounds,
+        ],
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  getOutcomeTelemetry(workId: string): WorkOutcomeTelemetry | null {
+    const r = this.db.query("SELECT * FROM work_outcomes WHERE work_id = ?").get(workId) as Row | null;
+    return r ? toOutcomeTelemetry(r) : null;
+  }
+
+  /** Outcome records whose end falls in `[since, until)`; either bound may be omitted. */
+  listOutcomeTelemetry(range: { since?: string; until?: string } = {}): WorkOutcomeTelemetry[] {
+    const conds: string[] = [];
+    const params: string[] = [];
+    if (range.since) { conds.push("at >= ?"); params.push(range.since); }
+    if (range.until) { conds.push("at < ?"); params.push(range.until); }
+    const where = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
+    return (this.db.query(`SELECT * FROM work_outcomes ${where} ORDER BY at, work_id`).all(...params) as Row[])
+      .map(toOutcomeTelemetry);
   }
 
   /**
