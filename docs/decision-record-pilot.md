@@ -146,7 +146,7 @@ so the observed benefit is **reviewability / auditability**, not a decision chan
 - Size: **~1.0 kB per decision** (986–1009 B: `DECISION_RECORDED` ≈ 684 B +
   `DECISION_OUTCOME` ≈ 302 B), against a `TICK_ACTION` event already written each
   tick. A pilot-scale log (say 10k decisions) would add ≈ 10 MB.
-- Time: appending the record + outcome costs a median **≈ 0.25 ms** (p90 ≈ 1.5 ms)
+- Time (single local run of the test fixture on a developer laptop with the JSONL store; timings vary by machine and run, so treat them as order of magnitude only): appending the record + outcome costs a median **≈ 0.25 ms** (p90 ≈ 1.5 ms)
   per decision, versus ≈ 0.10 ms (p90 ≈ 0.54 ms) for the `TICK_ACTION` write
   alone — ≈ 0.15 ms of added latency per decision, negligible next to a dispatched
   task (the fixture's three ticks ran 3–9 ms end to end).

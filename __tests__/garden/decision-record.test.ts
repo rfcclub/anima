@@ -206,6 +206,27 @@ describe("decision record at the garden tick dispatch", () => {
     expect(failures[0].payload).toMatchObject({ error: "disk full", actionRef: "task-1" });
     expect(await failingStore.readByType("DECISION_RECORDED")).toEqual([]);
   });
+
+  test("a failed audit append with an empty error message still dispatches the task", async () => {
+    class BlankErrorStore extends JsonlGardenEventStore {
+      override async append(event: GardenEvent): Promise<void> {
+        if (event.type === "DECISION_RECORDED") throw new Error();
+        return super.append(event);
+      }
+    }
+    const blankStore = new BlankErrorStore(join(tempDir, "events.jsonl"));
+    hub.registerAgent(agent());
+    hub.enqueueTask(task());
+    const engine = makeEngine({ decisionStore: blankStore });
+
+    const report = await engine.tick();
+
+    expect(report.tasksDispatched).toBe(1);
+    expect(hub.workQueue[0].status).toBe("done");
+    const failures = await blankStore.readByType("DECISION_RECORD_FAILED");
+    expect(failures).toHaveLength(1);
+    expect(failures[0].payload).toMatchObject({ error: "Error" });
+  });
 });
 
 const DECISION_BASE = {

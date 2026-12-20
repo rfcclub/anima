@@ -290,7 +290,7 @@ export class TickEngine {
       actionRef: decision.actionRef,
       expected: decision.expected,
       actual: "error",
-      error: error instanceof Error ? error.message : String(error),
+      error: errorText(error),
       outcomeEventIds: [],
     }), {
       agentId,
@@ -326,7 +326,7 @@ export class TickEngine {
         id: nextId(),
         timestamp: now(),
         ...failure,
-        error: error instanceof Error ? error.message : String(error),
+        error: errorText(error),
       }));
       if (!surfaced) audit.lost += 1;
       return false;
@@ -369,4 +369,10 @@ export class TickEngine {
       confidence: "high",
     }));
   }
+}
+
+/** Audit events reject blank strings, so a blank error message gets a placeholder. */
+function errorText(error: unknown): string {
+  const text = error instanceof Error ? error.message || error.name : String(error);
+  return text.trim() ? text : "unknown error";
 }
