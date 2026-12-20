@@ -196,3 +196,27 @@ describe("rewriteProjectionPaths", () => {
     );
   });
 });
+
+describe("granted-scope trust and load content", () => {
+  test("reports the trust of the scope that granted the read", async () => {
+    const base = mkdtempSync(join(tmpdir(), "substrate-trust-"));
+    roots.push(base);
+    mkdirSync(join(base, "s"), { recursive: true });
+    writeFileSync(join(base, "s", "a.md"), `see ${homedir()}/secret.txt\n`);
+    const map = {
+      agent_id: "x",
+      root: base,
+      scopes: {
+        identity_core: { sources: [{ type: "paths", paths: ["s/a.md"], trust: "high" }] },
+        current_state: { sources: [{ type: "paths", paths: ["s/a.md"], trust: "low" }] },
+      },
+    };
+    const loader = mappedSubstrateLoader({ mapContent: JSON.stringify(map), rootOverride: base });
+    expect(loader.root()).toBe(base);
+    const listed = await loader.mapping(["current_state"]);
+    expect(listed.map((e) => [e.scope, e.trust])).toEqual([["current_state", "low"]]);
+    const file = await loader.load("x/s/a.md", ["current_state"]);
+    expect(file.trust).toBe("low");
+    expect(file.content).not.toContain(homedir());
+  });
+});

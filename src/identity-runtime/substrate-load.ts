@@ -32,6 +32,8 @@ export interface SubstrateFile {
 }
 
 export interface SubstrateLoaderPort {
+  /** The substrate root this loader serves; the single source of truth for path rewriting. */
+  root(): string;
   /**
    * The virtual mapping: declared files in the granted scopes only, no
    * absolute path, no root. An empty grant lists nothing (default deny).
@@ -70,7 +72,7 @@ export function mappedSubstrateLoader(options: MappedSubstrateLoaderOptions): Su
   const root = resolve(options.rootOverride ?? resolveHome(map.root));
   const realRoot = safeRealpath(root);
   const declared = declaredPaths(map);
-  const mappingCache = new Map<string, { scopes: Set<string>; trust: TrustLevel; real: string }>();
+  const mappingCache = new Map<string, { scopes: Map<string, TrustLevel>; real: string }>();
   /** Declared paths whose resolved target leaves the root: named, but never listed or served. */
   const escaped = new Set<string>();
 
@@ -150,10 +152,10 @@ export function mappedSubstrateLoader(options: MappedSubstrateLoaderOptions): Su
       // A file declared by several scopes keeps the first (map order) scope, the highest trust.
       const existing = mappingCache.get(id);
       if (existing) {
-        existing.scopes.add(scope);
-        existing.trust = higherTrust(existing.trust, trust);
+        // Trust is kept per declaring scope; a scope declared twice keeps its higher level.
+        existing.scopes.set(scope, higherTrust(existing.scopes.get(scope), trust));
       } else {
-        mappingCache.set(id, { scopes: new Set([scope]), trust, real });
+        mappingCache.set(id, { scopes: new Map([[scope, trust]]), real });
       }
     }
   };
@@ -164,11 +166,13 @@ export function mappedSubstrateLoader(options: MappedSubstrateLoaderOptions): Su
     return [...mappingCache.entries()]
       .map(([id, meta]) => ({ id, meta, scope: grantedScope(meta.scopes, allowedScopes) }))
       .filter((item): item is typeof item & { scope: string } => item.scope !== undefined)
-      .map(({ id, meta, scope }) => ({ id, scope, trust: meta.trust, size: sizeOf(meta.real) }))
+      .map(({ id, meta, scope }) => ({ id, scope, trust: meta.scopes.get(scope)!, size: sizeOf(meta.real) }))
       .sort((a, b) => a.id.localeCompare(b.id));
   };
 
   return {
+    root: () => root,
+
     async mapping(allowedScopes) {
       return listing(allowedScopes);
     },
@@ -200,7 +204,15 @@ export function mappedSubstrateLoader(options: MappedSubstrateLoaderOptions): Su
           ? `substrate file is unreadable: ${id}`
           : `substrate file is not declared: ${id}`);
       }
-      return { id, scope, trust: meta.trust, content };
+      // The response path gets the same rewrite as the projection, so a file body
+      // that names host paths never carries them to the client.
+      const rewriter = rewriterFromEntries(listing(allowedScopes), agentId, root);
+      return {
+        id,
+        scope,
+        trust: meta.scopes.get(scope)!,
+        content: rewriteProjectionPaths(content, rewriter, root),
+      };
     },
   };
 }
@@ -221,19 +233,24 @@ export function buildPathRewriter(
   substrateRoot: string,
   allowedScopes: readonly string[],
 ): Promise<SubstratePathRewriter> {
-  return loader.mapping(allowedScopes).then((entries) => {
-    const realRoot = safeRealpath(resolve(substrateRoot));
-    const byPath = new Map(entries.map((entry) => [
-      safeRealpath(join(realRoot, entry.id.slice(agentId.length + 1))),
-      entry.id,
-    ]));
-    return {
-      virtualIdFor(realPath: string): string | undefined {
-        const absolute = safeRealpath(resolve(realPath));
-        return byPath.get(absolute);
-      },
-    };
-  });
+  return loader.mapping(allowedScopes).then((entries) => rewriterFromEntries(entries, agentId, substrateRoot));
+}
+
+function rewriterFromEntries(
+  entries: readonly SubstrateMappingEntry[],
+  agentId: string,
+  substrateRoot: string,
+): SubstratePathRewriter {
+  const realRoot = safeRealpath(resolve(substrateRoot));
+  const byPath = new Map(entries.map((entry) => [
+    safeRealpath(join(realRoot, entry.id.slice(agentId.length + 1))),
+    entry.id,
+  ]));
+  return {
+    virtualIdFor(realPath: string): string | undefined {
+      return byPath.get(safeRealpath(resolve(realPath)));
+    },
+  };
 }
 
 const UNDECLARED_PATH = "[undeclared substrate path]";
@@ -277,8 +294,8 @@ export function rewriteProjectionPaths(
 }
 
 /** The first declaring scope (map order) that the lease holds, if any. */
-function grantedScope(declaring: ReadonlySet<string>, allowed: readonly string[]): string | undefined {
-  for (const scope of declaring) if (allowed.includes(scope)) return scope;
+function grantedScope(declaring: ReadonlyMap<string, TrustLevel>, allowed: readonly string[]): string | undefined {
+  for (const scope of declaring.keys()) if (allowed.includes(scope)) return scope;
   return undefined;
 }
 

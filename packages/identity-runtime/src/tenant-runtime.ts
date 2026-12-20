@@ -155,11 +155,6 @@ export interface TenantRuntimeTenant {
    */
   substrateLoader?: SubstrateLoaderPort;
   /**
-   * The host directory the loader serves from. When set, every host path under
-   * it in a compiled projection is rewritten to a virtual id before it leaves.
-   */
-  substrateRoot?: string;
-  /**
    * Substrate-map scopes this tenant is willing to serve files from. The set
    * is captured into each lease at join, so widening it later never widens a
    * lease that already exists. Absent means none: a tenant with a loader but
@@ -402,9 +397,8 @@ export class TenantIdentityRuntime {
     // The lease's substrate read grant is fixed here, from the tenant's explicit
     // opt-in, independently of the compile's recall scopes. It is captured once
     // so the advertised capability and the stored grant cannot disagree.
-    // Loading is only offered when host paths can also be rewritten (a substrate root is set),
-    // so a tenant never advertises loading while emitting real host paths.
-    const substrateReadScopes = tenant.substrateLoader && tenant.substrateRoot
+    // The loader owns its root, so loading and path rewriting share one source of truth.
+    const substrateReadScopes = tenant.substrateLoader
       ? explicitSubstrateReadScopes(tenant.substrateReadScopes)
       : [];
     // One explicit branch at the single place a compiled identity would be produced. A service
@@ -422,11 +416,12 @@ export class TenantIdentityRuntime {
         // the loader when this join can actually reach one.
         substrateLoading: substrateReadScopes.length > 0,
       } satisfies ActiveJoinIntent);
-    if (tenant.substrateLoader && tenant.substrateRoot) {
-      const rewriter = await buildPathRewriter(tenant.substrateLoader, agentId, tenant.substrateRoot, substrateReadScopes);
+    if (tenant.substrateLoader) {
+      const substrateRoot = tenant.substrateLoader.root();
+      const rewriter = await buildPathRewriter(tenant.substrateLoader, agentId, substrateRoot, substrateReadScopes);
       remote.projection = {
         ...remote.projection,
-        prompt: rewriteProjectionPaths(remote.projection.prompt, rewriter, tenant.substrateRoot),
+        prompt: rewriteProjectionPaths(remote.projection.prompt, rewriter, substrateRoot),
       };
     }
     const narrowed = narrowProjectionGrant(remote.grant, {

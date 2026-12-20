@@ -258,7 +258,6 @@ describe("TenantIdentityRuntime.loadSubstrate", () => {
       tenants: new Map([["eli", {
         continuity: continuity("eli", undefined, prompt),
         substrateLoader: mappedSubstrateLoader({ mapContent: eli.mapContent, rootOverride: eli.root }),
-        substrateRoot: eli.root,
         substrateReadScopes: ["identity_core"],
       }]]),
       now: () => 100,

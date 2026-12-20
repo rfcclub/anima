@@ -39,3 +39,21 @@ describe("core identity section", () => {
     expect(once).toContain("## Soul\n\nIdentity.");
   });
 });
+
+import { withCoreIdentity as withCoreIdentityBounded } from "./core-identity-section";
+
+describe("withCoreIdentity bounds", () => {
+  test("keeps text after a stale core with no following heading", () => {
+    const out = withCoreIdentityBounded("## Core Identity\nYou are old.\n\nimportant user notes", "abel");
+    expect(out.startsWith("## Core Identity\nYou are abel.")).toBe(true);
+    expect(out).toContain("important user notes");
+    expect(out).not.toContain("You are old.");
+  });
+
+  test("leaves a heading that is not at offset 0 alone and prepends", () => {
+    const prompt = "## Soul\nsoul\n\n## Core Identity\nown block\n\n## Context\nctx";
+    const out = withCoreIdentityBounded(prompt, "abel");
+    expect(out.startsWith("## Core Identity\nYou are abel.")).toBe(true);
+    expect(out).toContain("## Core Identity\nown block");
+  });
+});
