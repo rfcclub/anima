@@ -408,8 +408,8 @@ const MAX_UNBOUNDED_QUANTIFIERS = 2;
 /** A model-supplied pattern runs in an unattended turn and JavaScript regexes
  *  cannot be interrupted, so a pattern that can backtrack without bound is
  *  searched as plain text instead. Refused: very long patterns, backreferences,
- *  and a quantified group that itself holds a quantifier or an alternation
- *  (`(a+)+`, `(a|aa)*`, `(.*a){9}`). */
+ *  and a quantified group that itself holds a quantifier (`?` included) or an
+ *  alternation (`(a+)+`, `(a|aa)*`, `(.*a){9}`, `(a?){26}`). */
 function isSafeRegexSource(pattern: string): boolean {
   if (pattern.length > MAX_GREP_PATTERN_CHARS) return false;
   if (/\\[1-9]|\\k</.test(pattern)) return false;
@@ -423,6 +423,11 @@ function isSafeRegexSource(pattern: string): boolean {
     if (ch === "[") { inClass = true; continue; }
     if (ch === "(") { groups.push({ quantified: false }); continue; }
     if (ch === "|" && groups.length > 0) { groups[groups.length - 1]!.quantified = true; continue; }
+    if (ch === "?" && pattern[i - 1] !== "(") {
+      // An optional atom is a quantifier too: `(a?){26}b` backtracks exponentially.
+      if (groups.length > 0) groups[groups.length - 1]!.quantified = true;
+      continue;
+    }
     if (ch === "*" || ch === "+" || ch === "{") {
       // Sequential unbounded quantifiers (`.*.*.*x`) backtrack polynomially.
       if (++unbounded > MAX_UNBOUNDED_QUANTIFIERS) return false;
