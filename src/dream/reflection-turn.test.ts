@@ -563,3 +563,33 @@ test("backups live outside the rooms directory, not among the agent rooms the sw
     rmSync(roomsDir, { recursive: true, force: true });
   }
 });
+
+test("two rooms with the same base name never share a backup directory", async () => {
+  const parentA = mkdtempSync(join(tmpdir(), "reflection-a-"));
+  const parentB = mkdtempSync(join(tmpdir(), "reflection-b-"));
+  try {
+    const backups: string[] = [];
+    for (const parent of [parentA, parentB]) {
+      const dir = join(parent, "lena");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "SOUL.md"), "- I keep my notes close.\n", "utf-8");
+      await writeInbox(dir, "lena", seededProposals);
+      const result = await runReflectionTurn({
+        roomDir: dir,
+        agentName: "lena",
+        provider: scriptedProvider([
+          { name: "edit", args: { path: "SOUL.md", old_string: "keep my notes close", new_string: "keep my notes exact" } },
+        ]),
+      });
+      expect(result.backups).toHaveLength(1);
+      backups.push(result.backups[0]!);
+    }
+    expect(dirname(backups[0]!)).not.toBe(dirname(backups[1]!));
+    expect(backups[0]!.split("/reflection-backups/")[1]!.split("/")[0]).not.toBe(
+      backups[1]!.split("/reflection-backups/")[1]!.split("/")[0],
+    );
+  } finally {
+    rmSync(parentA, { recursive: true, force: true });
+    rmSync(parentB, { recursive: true, force: true });
+  }
+});
