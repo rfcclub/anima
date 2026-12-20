@@ -35,7 +35,7 @@ const API = "https://api.github.com";
 const PROTECTED_BRANCHES = new Set(["master", "dev"]);
 const MAX_INLINE_COMMENTS = 50;
 const MAX_CITED_PATHS = 20;
-const THREAD_QUERY = "query($owner:String!,$name:String!,$pr:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id isResolved path line comments(first:20){nodes{databaseId author{login} body}}}}}}}";
+const THREAD_QUERY = "query($owner:String!,$name:String!,$pr:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line comments(first:20){nodes{databaseId author{login} body}}}}}}}";
 const MAX_THREAD_PAGES = 10;
 const DEFAULT_DUPLICATE_WINDOW_MS = 3_600_000;
 const MAX_DUPLICATE_PAGES = 5;
@@ -527,6 +527,7 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         const { nodes, truncated } = await fetchThreads(token, n);
         const open = nodes.filter((th) => !th.isResolved).map((th) => ({
           thread: th.id,
+          outdated: th.isOutdated === true,
           path: th.path,
           line: th.line,
           comments: (th.comments?.nodes ?? []).map((c: any) => ({ id: c.databaseId, author: c.author?.login, body: String(c.body ?? "").slice(0, 500) })),
