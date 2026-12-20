@@ -31,10 +31,26 @@ const HOST_INTRO = String.raw`\b(?:(?:connect|dial|lookup|resolv(?:e|ing)|getadd
 const FIELD_NAMES = new Set([
   "status", "code", "error", "line", "column", "col", "length", "content-length", "size", "count",
   "index", "offset", "attempt", "retry", "step", "version", "timeout", "ttl", "port", "id", "ms", "row",
-  "retry-after", "upstream", "limit", "remaining", "reset", "http", "http_status",
+  "retry-after", "upstream", "limit", "remaining", "reset", "http", "http_status", "elapsed", "duration",
 ]);
 /** A header or field that carries a rate-limit number, "x-ratelimit-remaining-tokens:0", which diagnoses throttling. */
-const isFieldName = (name: string): boolean => FIELD_NAMES.has(name) || /^(?:x-)?rate-?limit/.test(name) || /^retry-after/.test(name);
+const isFieldName = (name: string): boolean => {
+  if (FIELD_NAMES.has(name) || /^(?:x-)?rate-?limit/.test(name) || /^retry-after/.test(name)) return true;
+  // A plural of a known field is still a field: "retries:3", "attempts:2", "errors:1".
+  const singular = name.endsWith("ies") ? `${name.slice(0, -3)}y` : name.replace(/s$/, "");
+  return singular !== name && (FIELD_NAMES.has(singular) || /^(?:x-)?rate-?limit/.test(singular));
+};
+/**
+ * The English words a diagnostic prints after an errno, "EACCES permission denied", "ENOENT no such file or directory".
+ * Only a word that is not one of these is the one-label host an error names: "connect ECONNREFUSED redis".
+ */
+const DIAGNOSTIC_WORDS = new Set([
+  "a", "address", "again", "already", "argument", "broken", "busy", "closed", "connection", "denied", "directory",
+  "error", "exists", "exceeded", "failed", "failure", "file", "files", "found", "host", "in", "input", "interrupted",
+  "invalid", "is", "limit", "many", "missing", "name", "network", "no", "not", "of", "open", "or", "out", "output",
+  "permission", "pipe", "quota", "refused", "reset", "resource", "such", "temporary", "the", "time", "timed", "too",
+  "unavailable", "unreachable", "unresolved", "use", "while",
+]);
 /** A one-label host after an errno or "lookup": "connect ECONNREFUSED redis", "lookup redis: no such host". An errno itself is not a host. */
 const SINGLE_LABEL_HOST = /\b((?:connect\s+)?E[A-Z_]{3,}\s+|lookup\s+)(?!E[A-Z_]{3,}\b)([a-z_][a-z0-9_-]{0,62})(?=[\s:,;)]|$)/g;
 /** A bare IPv6 literal in the form Node prints it, "::" compression or all eight groups, so a clock time is never taken for an address. */
@@ -53,7 +69,9 @@ function redactEndpoints(text: string): string {
     .replace(/\bgetaddrinfo\s+(?:E[A-Z_]+\s+)?[^\s,;)"']+/g, (m) => (/\s(?:E[A-Z_]+|<host>)$/.test(m) ? m : m.replace(/[^\s,;)"']+$/, "<host>")))
     .replace(new RegExp(String.raw`(?:${HOST_INTRO})+${NAMED_HOST}(?::${PORT})?`, "gi"), (m) => m.replace(new RegExp(String.raw`${NAMED_HOST}(?::${PORT})?$`, "i"), "<host>"))
     .replace(new RegExp(String.raw`\b(?:${DNS_NAME}|localhost|[a-z][a-z0-9-]{0,62}):${PORT}\b`, "gi"), (m) => (isFieldName(m.slice(0, m.lastIndexOf(":")).toLowerCase()) ? m : "<host>"))
-    .replace(SINGLE_LABEL_HOST, (_m, intro: string) => `${intro}<host>`);
+    // A dotted name names a host wherever it stands, "unable to reach cache.internal.example": no keyword or port needed.
+    .replace(new RegExp(String.raw`\b${DNS_NAME}\b`, "gi"), "<host>")
+    .replace(SINGLE_LABEL_HOST, (_m, intro: string, word: string) => (DIAGNOSTIC_WORDS.has(word.toLowerCase()) ? _m : `${intro}<host>`));
 }
 
 export interface FallbackTarget {

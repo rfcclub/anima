@@ -262,6 +262,23 @@ describe("providerErrorText", () => {
     expect(providerErrorText(new Error("version 1.2.3.4 unsupported"))).toBe("version 1.2.3.4 unsupported");
   });
 
+  test("keeps an English diagnostic after an errno instead of taking it for a host", () => {
+    expect(providerErrorText(new Error("EACCES permission denied"))).toBe("EACCES permission denied");
+    expect(providerErrorText(new Error("ENOENT no such file or directory"))).toBe("ENOENT no such file or directory");
+    expect(providerErrorText(new Error("connect ECONNREFUSED permission denied"))).toBe("connect ECONNREFUSED permission denied");
+  });
+
+  test("keeps a plural rate-limit field and a timing field with its number", () => {
+    expect(providerErrorText(new Error("429 rate limited: retries:3 elapsed:120"))).toBe("429 rate limited: retries:3 elapsed:120");
+    expect(providerErrorText(new Error("attempts:2 errors:1"))).toBe("attempts:2 errors:1");
+  });
+
+  test("replaces a named host that has neither a keyword nor a port", () => {
+    expect(providerErrorText(new Error("unable to reach cache.internal.example"))).toBe("unable to reach <host>");
+    expect(providerErrorText(new Error("TLS handshake failed with gateway.example.com"))).toBe("TLS handshake failed with <host>");
+    expect(providerErrorText(new Error("upstream api.example.com is slow"))).toBe("upstream <host> is slow");
+  });
+
   test("a host= field keeps its spacing", () => {
     expect(providerErrorText(new Error("host=db.example"))).toBe("host=<host>");
     expect(providerErrorText(new Error("hostname=db.example"))).toBe("hostname=<host>");
