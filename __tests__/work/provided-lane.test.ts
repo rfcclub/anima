@@ -202,6 +202,8 @@ describe("a provided claimer carries the work", () => {
     expect(checkpoints.map((event) => event.detail)).toEqual([
       { sessionId: expect.any(String), seq: 1, head: HEAD_1, note: "done: parser. next: tests. blocked: none." },
       { sessionId: expect.any(String), seq: 2, head: HEAD_2, note: "done: tests. next: publish. blocked: none." },
+      // The host's own final checkpoint at the done stop.
+      { sessionId: expect.any(String), seq: 3, head: HEAD_2, note: "final checkpoint" },
     ]);
     expect(jobs.reports.map((r) => r.report)).toEqual([
       { outcome: "done", evidenceRef: "https://github.com/rfcclub/anima/pull/12" },
@@ -312,7 +314,7 @@ describe("a provided claimer carries the work", () => {
   test("a host with no provided transport leaves a provided work untouched", async () => {
     // The production host builds no provided session yet (the lane is groundwork): the job is released, never run and
     // never failed, so the work is still queued for a host that does run provided sessions.
-    providedWork();
+    // No work exists yet: the host must not create one it can never run.
     const jobs = new FakeJobs();
     const handler = createWorkHandler({
       store, executor: new UnusedExecutor(), github, heartbeatMs: 10, now: () => clock,
@@ -328,9 +330,38 @@ describe("a provided claimer carries the work", () => {
     jobs.queued.push(workJob());
     await consumer.tick();
     expect(jobs.released.length).toBe(1);
-    expect(store.getWork("wabc1234ef0")!.state).toBe("queued");
-    expect(store.listCheckpoints("wabc1234ef0")).toEqual([]);
+    expect(store.getWork("wabc1234ef0")).toBeNull();
     expect(jobs.reports).toEqual([]);
+  });
+
+  test("a done stop whose final checkpoint cannot be published blocks the work and reports nothing", async () => {
+    providedWork();
+    const { jobs, consumer } = build({
+      runner: async () => ({ cause: "done" }),
+      publish: async () => ({ ok: false, reason: "push rejected" }),
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(store.getWork("wabc1234ef0")!.state).toBe("blocked");
+    expect(jobs.reports.map((r) => r.report)).not.toContainEqual(expect.objectContaining({ outcome: "done" }));
+  });
+
+  test("a superseded session never reaches the publisher", async () => {
+    providedWork();
+    let published = 0;
+    const { jobs, consumer } = build({
+      runner: async (input) => {
+        (store as unknown as { db: { run: (sql: string, params: unknown[]) => void } }).db.run(
+          "UPDATE works SET generation = generation + 1 WHERE work_id = ?", ["wabc1234ef0"],
+        );
+        await input.checkpoint("too late");
+        return { cause: "out_of_budget" };
+      },
+      publish: async () => { published += 1; return { ok: true, head: HEAD_1 }; },
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(published).toBe(0);
   });
 
   test("a checkpoint after the fence moved is refused", async () => {

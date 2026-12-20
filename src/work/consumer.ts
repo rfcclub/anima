@@ -451,6 +451,11 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         log("info", "work job is not for this worker", { agent: worker, author: config.author, claimId: claim.id });
         return failed;
       }
+      // A host with no provided transport creates no provided work: it could never run it and would claim it forever.
+      if (claimerLane === "provided" && (!deps.providedSession || !deps.providedCapability)) {
+        log("info", "provided work left for a host that runs provided sessions", { agent: worker, claimId: claim.id });
+        return { kind: "release" };
+      }
 
       const existing = store.getWork(ref.workId);
       // A work belongs to one lane kind: a claimer of the other kind leaves the job for a claimer of the work's kind.
@@ -785,6 +790,8 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       if (ended || controller.signal.aborted) return { ok: false, reason: "session is over" };
       const publisher = deps.providedCheckpoint;
       if (!publisher) return { ok: false, reason: "this host cannot publish a checkpoint" };
+      // Fence before the push, not only before the record: a superseded session must not write the work branch.
+      if (store.getWork(work.workId)?.generation !== generation) return { ok: false, reason: "the fence refused this checkpoint" };
       let published: ProvidedCheckpointResult;
       try {
         published = await publisher({ work, session, claim: { id: claim.id, jobId: job.id }, generation, note, signal: controller.signal });
@@ -820,6 +827,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     restartSilence();
     let end: ProvidedSessionEnd;
     let hostStopped = false;
+    let finalPublished = true;
     try {
       // A synchronous throw is a failed session like a rejection: it ends below, with the cleanup in `finally`.
       let driver: ReturnType<typeof runner>;
@@ -856,6 +864,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         if (!silent) silent = true;
       } else {
         end = settled.result;
+        // A done stop needs a final checkpoint of its own: the host publishes what the session left since its last
+        // one, so the head moved to review is the head the session finished on.
+        if (isProvidedStopCause(end.cause) && end.cause === "done") {
+          const note = typeof end.finalNote === "string" && end.finalNote.trim() !== "" ? end.finalNote.trim().slice(0, HANDOFF_MAX_CHARS) : "final checkpoint";
+          finalPublished = (await checkpoint(note)).ok;
+        }
       }
     } finally {
       // Fenced off before anything is decided: a straggler that wakes up later cannot push or record another checkpoint.
@@ -889,6 +903,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     }
     if (!sameGeneration) return failed;
 
+    if (cause === "done" && !finalPublished) {
+      return blockWork(work.workId, "provided agent reported done but its final checkpoint could not be published");
+    }
     if (cause === "done") {
       try {
         const evidence = await deps.collectEvidence(work.workId, { revise });
