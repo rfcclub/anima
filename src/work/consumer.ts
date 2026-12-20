@@ -887,7 +887,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         end = { cause: "silent" };
         if (!silent) silent = true;
       } else {
-        end = settled.result;
+        end = settled.result ?? { cause: "blocked", finalNote: "provided session ended without a result" };
         // A done stop needs a final checkpoint of its own: the host publishes what the session left since its last
         // one, so the head moved to review is the head the session finished on.
         if (isProvidedStopCause(end.cause) && end.cause === "done") {
@@ -895,6 +895,10 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           finalPublished = (await checkpoint(note)).ok;
         }
       }
+    } catch (error) {
+      // A failure of the host's own end-of-session work (e.g. the final checkpoint record) ends the session as blocked;
+      // the lease and the session are still closed below, and the heartbeat is cleared by the second phase's finally.
+      end = { cause: "blocked", finalNote: `provided session failed: ${error instanceof Error ? error.message : String(error)}` };
     } finally {
       // Fenced off before anything is decided: a straggler that wakes up later cannot push or record another checkpoint.
       ended = true;

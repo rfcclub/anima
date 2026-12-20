@@ -547,6 +547,15 @@ describe("lane boundaries", () => {
     expect(store.getWork(work.workId)!.blockedReason).toContain("spawn failed");
   });
 
+  test("a runner that settles with no result closes the session and blocks the work", async () => {
+    const work = providedWork();
+    const { jobs, consumer } = build({ runner: (async () => undefined) as never });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(store.getWork(work.workId)!.state).toBe("blocked");
+    expect(store.lastCheckpoint(work.workId)).toBeNull();
+  });
+
   test("a provided agent is refused when it is not on the allow-list", async () => {
     providedWork();
     const { jobs, consumer } = build({ agent: "stranger", providedClaimers: ["guest"] });

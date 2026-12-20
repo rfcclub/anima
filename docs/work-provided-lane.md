@@ -67,7 +67,8 @@ first checkpoint newer than an earlier session's second one.
 If the session stops without a further checkpoint — a lease that expired, or an agent that went away — the host treats
 the last checkpoint as its end state: the work returns to the queue at that head with that note attached
 (`provided-handoff`) and the next claimer, of the work's lane, continues from it. Work done after the last checkpoint
-is lost by design; `checkpointEveryMs` bounds that loss.
+is lost by design. `checkpointEveryMs` is the cadence the agent is asked to keep (advisory); the host enforces only
+`maxSilentMs`, which bounds that loss.
 
 ## Stopping
 
