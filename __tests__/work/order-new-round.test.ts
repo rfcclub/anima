@@ -6,7 +6,6 @@ import { ghOrderScannerGitHub } from "../../src/work/gh-adapter";
 import { createOrderDoneVerifier } from "../../src/work/order-production";
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import {
-  MAX_RESOLVE_ROUNDS,
   scanWorkOrders,
   type ApprovedIssueCandidate,
   type OpenPrCandidate,
@@ -66,11 +65,11 @@ describe("a new review round after a finished order", () => {
     expect(res.blocked).toEqual([]);
   });
 
-  test("feedback older than the finished order waits for a re-review and is not flagged", async () => {
+  test("feedback older than the finished order still gets the next check order (check loop, #1135)", async () => {
     await finishFirstOrder();
     gh.feedback.set(5, fb(NEW, { newestFeedbackAt: "2026-03-01T11:00:00Z" }));
     const res = await scan();
-    expect(res.created).toEqual([]);
+    expect(res.created.map((o) => ({ pr: o.prNumber, round: o.reviewRound }))).toEqual([{ pr: 5, round: 2 }]);
     expect(res.blocked).toEqual([]);
   });
 
@@ -82,41 +81,39 @@ describe("a new review round after a finished order", () => {
   });
 });
 
-describe("one agent never gets more than MAX_RESOLVE_ROUNDS finished rounds on a pull request", () => {
+describe("the pull request check loop never stops at a round cap (#1135)", () => {
   const later = (n: number) => `2026-03-01T${String(12 + n).padStart(2, "0")}:00:00Z`;
 
-  test("a reviewer asking again on every head is given a new order each time, and with no other agent is flagged after the last", async () => {
+  test("a reviewer asking again on every head is given a new check order each time, with no cap and no block", async () => {
     await finishFirstOrder();
-    for (let round = 2; round <= MAX_RESOLVE_ROUNDS; round++) {
+    for (let round = 2; round <= 9; round++) {
       gh.feedback.set(5, fb(gh.prs[0]!.headSha, { newestFeedbackAt: later(round), reviewRound: round }));
       const res = await scan();
-      expect(res.created.map((o) => o.prNumber)).toEqual([5]);
+      expect(res.created.map((o) => ({ pr: o.prNumber, round: o.reviewRound }))).toEqual([{ pr: 5, round }]);
+      expect(res.blocked).toEqual([]);
       const claimed = queue.pullAndClaim("finn")!;
-      const head = String(round).repeat(40);
+      const head = String(round % 10).repeat(40);
       expect(queue.complete(claimed.orderId, "finn", { prNumber: 5, prHead: head }).ok).toBe(true);
       gh.prs = [pr(head)];
     }
-    gh.feedback.set(5, fb(gh.prs[0]!.headSha, { newestFeedbackAt: later(MAX_RESOLVE_ROUNDS + 1), reviewRound: MAX_RESOLVE_ROUNDS + 1 }));
-    const res = await scan();
-    expect(res.created).toEqual([]);
-    expect(res.blocked.map((b) => b.prNumber)).toEqual([5]);
+    const next = await scan();
+    expect(next.created.map((o) => o.reviewRound)).toEqual([10]);
   });
 
-  test("a conflicting pull request whose orders run out of continuations is not enqueued for ever", async () => {
-    gh.prs = [pr(OLD)];
-    let made = 0;
-    for (let i = 0; i < MAX_RESOLVE_ROUNDS + 2; i++) {
-      gh.prs = [pr(String(i).repeat(40))];
-      gh.feedback.set(5, fb(String(i).repeat(40), { changeRequests: 0, conflicting: true }));
+  test("no number of finished rounds flags the pull request for a person", async () => {
+    await finishFirstOrder();
+    for (let round = 2; round <= 8; round++) {
+      gh.feedback.set(5, fb(gh.prs[0]!.headSha, { newestFeedbackAt: later(round), reviewRound: round }));
       const res = await scan();
-      if (res.created.length === 0) break;
-      made += 1;
+      expect(res.blocked).toEqual([]);
       const claimed = queue.pullAndClaim("finn")!;
-      expect(queue.handoff(claimed.orderId, "finn", "no progress", { maxDepth: 1 }).ok).toBe(true);
-      const child = queue.pullAndClaim("finn")!;
-      expect(queue.handoff(child.orderId, "finn", "no progress", { maxDepth: 1 })).toMatchObject({ ok: false, reason: "depth-cap-reached" });
+      const head = String(round % 10).repeat(40);
+      expect(queue.complete(claimed.orderId, "finn", { prNumber: 5, prHead: head }).ok).toBe(true);
+      gh.prs = [pr(head)];
     }
-    expect(made).toBe(MAX_RESOLVE_ROUNDS);
+    const res = await scan();
+    expect(res.blocked).toEqual([]);
+    expect(res.created).toHaveLength(1);
   });
 });
 

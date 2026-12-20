@@ -52,6 +52,11 @@ jobs:
           bun run skills:sync
       - name: Typecheck clean-container installation
         run: bun run typecheck
+      - name: Typecheck test sources against the ratchet
+        # `typecheck` above only sees `src/**` (#1112). This checks `__tests__/` and `test/` too and fails on any error
+        # that `scripts/test-typecheck-baseline.json` does not already account for. Exit 2 means the check itself
+        # could not run and must not be read as clean.
+        run: bun scripts/test-typecheck-baseline.ts
   test:
     needs: install
     # Ubuntu24.04 AppArmor blocks user namespaces for downloaded Chromium.

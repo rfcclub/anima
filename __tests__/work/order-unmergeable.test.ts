@@ -66,10 +66,14 @@ describe("orders for a pull request that cannot merge", () => {
     expect(second.skippedDuplicates).toBe(1);
   });
 
-  test("a clean pull request (no conflict, no feedback) still gets no order", async () => {
+  test("a clean pull request (no conflict, no feedback) still gets one check order (#1135)", async () => {
     gh.prs = [pr(8)];
     gh.feedback.set(8, feedback({ conflicting: false }));
-    expect((await scan()).created).toEqual([]);
+    const first = await scan();
+    expect(first.created.map((o) => ({ kind: o.kind, pr: o.prNumber, assignee: o.assignee }))).toEqual([
+      { kind: "resolve-review", pr: 8, assignee: "finn" },
+    ]);
+    // A second scan does not create another one while the check order is active.
     gh.feedback.set(8, feedback({}));
     expect((await scan()).created).toEqual([]);
   });
