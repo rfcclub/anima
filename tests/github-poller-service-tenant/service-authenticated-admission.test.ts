@@ -321,4 +321,45 @@ describe("service admission needs an authenticated principal", () => {
     expect(() => servicePrincipalTenantSecurity(new Map(), { requiredPrincipals: [{ principalId }] }))
       .toThrow("service principal is not configured");
   });
+
+  test("precomputes configured principal digests once at construction without re-reading tokens per request (#1119)", async () => {
+    const configured = new Map<string, string>();
+    for (let i = 0; i < 200; i++) configured.set(`principal-${i}`, `token-${i}`);
+
+    let iterations = 0;
+    const trackedMap = new Proxy(configured, {
+      get(target, prop, receiver) {
+        if (prop === Symbol.iterator) {
+          iterations++;
+          return () => target[Symbol.iterator]();
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const security = servicePrincipalTenantSecurity(trackedMap);
+    expect(iterations).toBe(1);
+
+    // Caller-side Map mutation after boundary construction cannot add, drop, or alter configured tokens.
+    configured.set("injected-later", "later-token");
+    configured.delete("principal-0");
+
+    for (let i = 0; i < 50; i++) {
+      const denied = await security.caller!(new Request("http://127.0.0.1/join", {
+        headers: { authorization: `Bearer wrong-guess-${i}` },
+      }));
+      expect(denied).toEqual({ authenticated: false });
+    }
+    expect(await security.caller!(new Request("http://127.0.0.1/join", {
+      headers: { authorization: "Bearer later-token" },
+    }))).toEqual({ authenticated: false });
+    expect(await security.caller!(new Request("http://127.0.0.1/join", {
+      headers: { authorization: "Bearer token-0" },
+    }))).toEqual({ authenticated: true, kind: "service", principalId: "principal-0" });
+    expect(await security.caller!(new Request("http://127.0.0.1/join", {
+      headers: { authorization: "Bearer token-199" },
+    }))).toEqual({ authenticated: true, kind: "service", principalId: "principal-199" });
+    expect(iterations).toBe(1);
+  });
 });
