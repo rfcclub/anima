@@ -6,6 +6,7 @@
  */
 
 import { test, expect, describe, afterEach } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -634,4 +635,25 @@ test("a provider switch takes a slot and the same agent budget in one reservatio
     session: { profile: "steady", provider: "alpha", graceMs: 0, heldMs: 300 } });
   expect(store.agentBudget("author")).toMatchObject({ grantedMs: 1000, spentMs: 700, heldMs: 300, remainingMs: 0, exhausted: false });
   expect(store.listEvents(work.workId).filter(e => e.kind === "profile-switch")).toHaveLength(1);
+});
+
+test("an open session from before the profile columns is backfilled from its work on upgrade", () => {
+  const root = mkdtempSync(join(tmpdir(), "provider-profiles-upgrade-"));
+  const path = join(root, "work.db");
+  try {
+    const first = WorkStore.open(path, { rootBase: root });
+    const work = base(first, { issue: 90, profile: "quick" }).work;
+    expect(first.reserveSession(work.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, "start-work", { profiles: PROFILES }).ok).toBe(true);
+    first.close();
+    // Simulate a row written before the migration: both columns NULL.
+    const raw = new Database(path);
+    raw.run("UPDATE work_sessions SET profile = NULL, provider = NULL");
+    raw.close();
+    const upgraded = WorkStore.open(path, { rootBase: root });
+    expect(upgraded.openSessionsOnProfile("quick")).toBe(1);
+    expect(upgraded.openSessionsOnProvider("beta")).toBe(1);
+    upgraded.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

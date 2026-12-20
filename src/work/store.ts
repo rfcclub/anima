@@ -805,6 +805,10 @@ export class WorkStore {
     if (!sessionColumns.includes("profile")) this.db.run("ALTER TABLE work_sessions ADD COLUMN profile TEXT");
     // The provider plan a session ran on (issue #740): two profiles on one plan share its concurrency pool.
     if (!sessionColumns.includes("provider")) this.db.run("ALTER TABLE work_sessions ADD COLUMN provider TEXT");
+    // Sessions open before this migration carry NULL profile/provider; take them from their work so the caps count them.
+    this.db.run(
+      "UPDATE work_sessions SET profile = COALESCE(profile, (SELECT w.profile FROM works w WHERE w.work_id = work_sessions.work_id)), provider = COALESCE(provider, (SELECT w.provider FROM works w WHERE w.work_id = work_sessions.work_id)) WHERE ended_at IS NULL AND (profile IS NULL OR provider IS NULL)",
+    );
     // The budget this session holds from the agent's balance while it runs (rfcclub/anima#776 review). An open
     // session's hold is what a second work of the same agent cannot reserve against.
     if (!sessionColumns.includes("held_ms")) this.db.run("ALTER TABLE work_sessions ADD COLUMN held_ms INTEGER NOT NULL DEFAULT 0");
