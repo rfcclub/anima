@@ -526,7 +526,7 @@ function isSafeRegexSource(pattern: string): boolean {
     if (ch === ")") {
       const group = groups.pop();
       const next = pattern[i + 1];
-      if (group?.quantified && (next === "*" || next === "+" || next === "{")) return false;
+      if (group?.quantified && (next === "*" || next === "+" || next === "{" || next === "?")) return false;
       if (group?.quantified && groups.length > 0) groups[groups.length - 1]!.quantified = true;
     }
   }
