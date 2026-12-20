@@ -275,15 +275,17 @@ describe("dispatchApprovedIssues", () => {
   test("a configured parked label keeps an approved issue from starting", async () => {
     const enqueued: unknown[] = [];
     const config = { ...CONFIG, parkedLabel: "orca:hold" };
-    // The label re-read before the first enqueue is a plain `api` call; the list poll is the issue snapshot.
-    const gh = async (args: string[]) => args[0] === "api" && args[1] !== "graphql"
-      ? JSON.stringify((args[1] ?? "").endsWith("/8") ? ["orca:approved"] : ["orca:approved", "orca:hold"])
-      : JSON.stringify([issue(7, "body", ["orca:approved", "orca:hold"]), issue(8, "other", ["orca:approved"])]);
+    // Both issues carry the parked label check's own snapshot; the dispatched one still needs the approval evidence
+    // bound to its revision, so the stub answers the comment read too (rfcclub/anima#780).
     const count = await dispatchApprovedIssues({
       config, work: WORK,
       store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-      gh, log: () => {}, now: () => 1_000,
+      gh: ghList([
+        issue(7, "body", ["orca:approved", "orca:hold"]),
+        issue(8, "other", ["orca:approved"]),
+      ]),
+      log: () => {}, now: () => 1_000,
     });
     // Only the issue the custom label does not park starts; the default label would have let both through.
     expect(count).toBe(1);

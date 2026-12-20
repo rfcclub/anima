@@ -22,6 +22,7 @@ import type { PricingConfig } from "../../src/cost/pricing";
 import { buildLaneReport, createSessionTelemetryRecorder, formatLaneReport, readLaneReport, sessionCostReader } from "../../src/work/telemetry";
 import type { SessionTelemetryInput } from "../../src/work/telemetry";
 import type { TreeRead } from "../../src/work/stops";
+import { approvedSnapshot } from "../helpers/approved-issue";
 
 const BODY = "Intent body v1";
 const DIGEST = issueDigest12(BODY);
@@ -78,6 +79,9 @@ const github: GitHubReader = {
   async pullRequest() { throw new Error("not used"); },
   async diff() { throw new Error("not used"); },
   async issue() { return { title: "t", body: BODY }; },
+  // The claim-time gate reads the issue snapshot for approval evidence bound to the revision (#780): without it a
+  // start is refused before any session is reserved, so the session this suite measures would never run.
+  async issueState() { return approvedSnapshot("t", BODY); },
   async reviews() { return []; },
 };
 
