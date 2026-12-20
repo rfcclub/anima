@@ -337,3 +337,76 @@ test("a negation separated from the axiom by a comma interjection still contradi
     expect(proposals).toEqual([]);
   }
 });
+
+test("contradicts catches trailing negations, expanding case folds, and allows 'never ever forget to' (#1153)", () => {
+  // 1. Trailing negations after a comma/soft break still contradict.
+  for (const negated of [
+    "we share memory freely, but not with strangers",
+    "I used to share memory freely, but I no longer do",
+    "share memory freely, never with strangers",
+    "share memory freely, which I never do",
+    "share memory freely, not only when asked, never with strangers",
+  ]) {
+    const proposals = extractProposals(
+      [
+        entry({ id: "a", content: negated, confidence: 0.9 }),
+        entry({ id: "b", content: "share memory freely in sessions", confidence: 0.9 }),
+        entry({ id: "c", content: "we share memory freely with peers", confidence: 0.9 }),
+      ],
+      { axioms: ["share memory freely"] },
+    );
+    expect(proposals).toEqual([]);
+  }
+
+  // Affirming trailing qualifier straddling NEGATION_WINDOW still counts as supporting.
+  const straddlingQualifier = extractProposals(
+    [
+      entry({ id: "a", content: "share memory freely with peers and friends and guests, not only when asked", confidence: 0.9 }),
+      entry({ id: "b", content: "share memory freely in sessions", confidence: 0.9 }),
+      entry({ id: "c", content: "we share memory freely with peers", confidence: 0.9 }),
+    ],
+    { axioms: ["share memory freely"] },
+  );
+  expect(straddlingQualifier).toHaveLength(1);
+  expect(straddlingQualifier[0]!.sources).toEqual(["a", "b", "c"]);
+
+  // 2. Expanding lowercase characters (U+0130 -> "i\u0307") must not shift slice offsets.
+  for (const negated of ["\u0130\u0130 stop never", "\u0130\u0130 never stop"]) {
+    const proposals = extractProposals(
+      [
+        entry({ id: "a", content: negated, confidence: 0.9 }),
+        entry({ id: "b", content: "stop when the room is cold", confidence: 0.9 }),
+        entry({ id: "c", content: "stop at the door", confidence: 0.9 }),
+      ],
+      { axioms: ["stop"] },
+    );
+    expect(proposals).toEqual([]);
+  }
+
+  // 3. "never ever forget to" (and "don't ever forget to") affirm rather than contradict.
+  for (const affirming of [
+    "never ever forget to share memory freely",
+    "don't ever forget to share memory freely",
+  ]) {
+    const proposals = extractProposals(
+      [
+        entry({ id: "a", content: affirming, confidence: 0.9 }),
+        entry({ id: "b", content: "share memory freely with peers", confidence: 0.9 }),
+        entry({ id: "c", content: "share memory freely in sessions", confidence: 0.9 }),
+      ],
+      { axioms: ["share memory freely"] },
+    );
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0]!.sources).toEqual(["a", "b", "c"]);
+  }
+
+  const stillNegated = extractProposals(
+    [
+      entry({ id: "a", content: "never ever share memory freely", confidence: 0.9 }),
+      entry({ id: "b", content: "share memory freely with peers", confidence: 0.9 }),
+      entry({ id: "c", content: "share memory freely in sessions", confidence: 0.9 }),
+    ],
+    { axioms: ["share memory freely"] },
+  );
+  expect(stillNegated).toEqual([]);
+});

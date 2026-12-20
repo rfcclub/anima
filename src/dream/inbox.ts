@@ -60,7 +60,9 @@ const NEGATION =
   /\b(never|not|no longer|stop|avoid|cannot|(?:do|does|did|is|are|was|were|has|have|had|can|could|should|would|must|won|wouldn|shouldn|couldn|isn|aren|wasn|weren|hasn|haven|hadn|doesn|didn|don|ain)['\u2019]t|dont|doesnt|didnt|isnt|arent|wasnt|werent|hasnt|havent|hadnt|shouldnt|wouldnt|couldnt)\b/i;
 /** Phrases like "never forget to <axiom>" affirm rather than negate the following clause. */
 const AFFIRMING_DOUBLE_NEGATION =
-  /\b(?:never|not|do(?:es)?|cannot|(?:do|does|must|should|would|could)(?:n['\u2019]?t|nt))\s+forget\s+to\b/gi;
+  /\b(?:never|not|do(?:es)?|cannot|(?:do|does|must|should|would|could)(?:n['\u2019]?t|nt))(?:\s+ever)?\s+forget\s+to\b/gi;
+/** Post-axiom qualifiers like ", not only when asked" broaden rather than negate the axiom. */
+const AFFIRMING_QUALIFIER = /\bnot\s+(?:only|just|merely|simply)\b/gi;
 const CLAUSE_SEPARATORS = [".", "!", "?", "\n", ";", ":"] as const;
 /** Softer breaks: a short run of words before one is an interjection that still
  *  belongs to the clause ("never, ever ...", "do not, under any circumstances, ..."). */
@@ -141,9 +143,6 @@ function contradicts(content: string, axiom: string): boolean {
       }
       // Soft breaks split the clause, but short segments just before the axiom
       // are interjections, so a negation behind them still applies.
-      // Text after the axiom stops at the first soft break (", not only when asked").
-      const softAfter = lower.slice(end, clauseEnd).search(SOFT_SEPARATOR);
-      if (softAfter !== -1) clauseEnd = end + softAfter;
       const left = lower.slice(clauseStart, at);
       // starts[i] is where segment i begins in `left`.
       const starts = [0, ...[...left.matchAll(SOFT_SEPARATOR)].map((m) => m.index! + m[0].length)];
@@ -154,9 +153,14 @@ function contradicts(content: string, axiom: string): boolean {
         softStart = starts[i]!;
       }
       const from = Math.max(clauseStart + softStart, at - NEGATION_WINDOW);
-      const to = Math.min(clauseEnd, end + NEGATION_WINDOW);
-      const surrounding = `${content.slice(from, at)} ${content.slice(end, to)}`
-        .replace(AFFIRMING_DOUBLE_NEGATION, " ");
+      const before = lower.slice(from, at);
+      // Keep trailing negations after a soft break (", but not with strangers", ", never ..."),
+      // but blank affirming qualifiers (", not only ...") before applying the window so a match
+      // straddling NEGATION_WINDOW cannot leave a stray "not".
+      const after = lower.slice(end, clauseEnd)
+        .replace(AFFIRMING_QUALIFIER, (match) => " ".repeat(match.length))
+        .slice(0, NEGATION_WINDOW);
+      const surrounding = `${before} ${after}`.replace(AFFIRMING_DOUBLE_NEGATION, " ");
       if (NEGATION.test(surrounding)) return true;
     }
     at = lower.indexOf(needle, at + 1);
