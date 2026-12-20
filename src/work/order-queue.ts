@@ -530,6 +530,19 @@ export class WorkOrderQueue {
     return Object.fromEntries(rows.map((r) => [r.agent, r.count]));
   }
 
+  /**
+   * The next review round for a pull request: one more than the highest round any resolve-review order on it used.
+   * The PR check loop (#1135) keys each check order by this round so the next check is a fresh order at the queue tail.
+   */
+  nextResolveRound(target: { repo: string; prNumber: number }): number {
+    if (typeof target.repo !== "string" || !REPO_RE.test(target.repo)) return 1;
+    const row = this.db.query(
+      `SELECT COALESCE(MAX(review_round), 0) AS max_round FROM work_orders
+       WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ?`,
+    ).get(target.repo, target.prNumber) as { max_round: number } | null;
+    return (row?.max_round ?? 0) + 1;
+  }
+
   list(filter: ListWorkOrdersFilter = {}): WorkOrder[] {
     const clauses: string[] = [];
     const params: Array<string | number> = [];

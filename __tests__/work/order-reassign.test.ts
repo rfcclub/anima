@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { createOrderDoneVerifier } from "../../src/work/order-production";
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import {
-  MAX_RESOLVE_ROUNDS,
   scanWorkOrders,
   type ApprovedIssueCandidate,
   type OpenPrCandidate,
@@ -13,9 +12,9 @@ import {
   type PrFeedbackSummary,
 } from "../../src/work/order-scanner";
 
-// Rounds of a pull request (owner rules, 2026-12-18): an order that runs out of time is continued by the same agent and
-// is not a round; a finished order that left the pull request unfixed is one round; an agent gets MAX_RESOLVE_ROUNDS
-// of them, then the pull request goes to a different agent, and only when none is left is it flagged for a person.
+// PR check loop (owner rules, 2026-12-20, #1135): every open pull request keeps one check order, each round queues the
+// next check at the tail for the pull request's author agent, there is no per-agent round cap, and no pull request is
+// flagged for a person by the scan.
 
 const DONE_AT = "2026-03-01T12:00:00.000Z";
 const sha = (n: number) => String(n % 10).repeat(40);
@@ -73,10 +72,6 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("a pull request gets five rounds, not two", () => {
-  expect(MAX_RESOLVE_ROUNDS).toBe(5);
-});
-
 describe("an order that runs out of time", () => {
   test("is continued by the same agent and is not a round", async () => {
     await scan();
@@ -92,61 +87,30 @@ describe("an order that runs out of time", () => {
 });
 
 describe("an agent that finished an order that did not fix the pull request", () => {
-  test("is given another order each time the reviewer asks again, up to the cap", async () => {
-    for (let i = 0; i < MAX_RESOLVE_ROUNDS; i++) {
-      const created = await finishRound("finn", ["finn"]);
+  test("is given another check order each time, always assigned to the pull request author agent", async () => {
+    for (let i = 1; i <= 6; i++) {
+      const created = await finishRound("finn", ["finn", "rex"]);
       expect(created.assignee).toBe("finn");
+      expect(created.reviewRound).toBe(i);
     }
-    expect(queue.resolveReviewRoundsByAgent({ repo: "org/anima", prNumber: 5 })).toEqual({ finn: MAX_RESOLVE_ROUNDS });
+    const next = await scan(["finn", "rex"]);
+    expect(next.created).toHaveLength(1);
+    expect(next.created[0]!.assignee).toBe("finn");
   });
 
-  test("hands the pull request to a different agent after the cap, excluding the one who ran out", async () => {
-    for (let i = 0; i < MAX_RESOLVE_ROUNDS; i++) await finishRound("finn", ["finn", "rex"]);
-    const res = await scan(["finn", "rex"]);
+  test("is never flagged for a person, however many rounds ran (#1135)", async () => {
+    for (let i = 0; i < 8; i++) await finishRound("finn", ["finn"]);
+    const res = await scan(["finn"]);
     expect(res.created).toHaveLength(1);
-    expect(res.created[0]).toMatchObject({ kind: "resolve-review", prNumber: 5, assignee: null, excludedAgents: ["finn"] });
-    expect(res.blocked).toEqual([]);
-    expect(queue.pullAndClaim("finn")).toBeNull();
-    expect(queue.pullAndClaim("rex")?.prNumber).toBe(5);
-  });
-
-  test("goes on to a third agent when the second also used up its rounds", async () => {
-    const agents = ["finn", "rex", "sam"];
-    for (let i = 0; i < MAX_RESOLVE_ROUNDS; i++) await finishRound("finn", agents);
-    for (let i = 0; i < MAX_RESOLVE_ROUNDS; i++) await finishRound("rex", agents);
-    const res = await scan(agents);
-    expect(res.created[0]).toMatchObject({ assignee: null, excludedAgents: ["finn", "rex"] });
-    expect(queue.pullAndClaim("sam")?.prNumber).toBe(5);
-  });
-
-  test("is flagged for a person only when no other agent is left", async () => {
-    for (let i = 0; i < MAX_RESOLVE_ROUNDS; i++) await finishRound("finn", ["finn"]);
-    const res = await scan(["finn"]);
-    expect(res.created).toEqual([]);
-    expect(res.blocked.map((b) => b.prNumber)).toEqual([5]);
-  });
-
-  test("is flagged for a person when no other agent is left even if the reviewer has not written again", async () => {
-    for (let i = 0; i < MAX_RESOLVE_ROUNDS; i++) await finishRound("finn", ["finn"]);
-    gh.feedback.set(5, fb(sha(step), { newestFeedbackAt: "2026-03-01T11:00:00Z" }));
-    const res = await scan(["finn"]);
-    expect(res.created).toEqual([]);
-    expect(res.blocked.map((b) => b.prNumber)).toEqual([5]);
-  });
-
-  test("waits for the re-review, without being flagged, when another agent is left", async () => {
-    for (let i = 0; i < MAX_RESOLVE_ROUNDS; i++) await finishRound("finn", ["finn", "rex"]);
-    gh.feedback.set(5, fb(sha(step), { newestFeedbackAt: "2026-03-01T11:00:00Z" }));
-    const res = await scan(["finn", "rex"]);
-    expect(res.created).toEqual([]);
     expect(res.blocked).toEqual([]);
   });
 
-  test("waits, without being flagged, when nothing new was written since the order finished", async () => {
+  test("gets the next check order even when the reviewer has not written again", async () => {
     await finishRound("finn", ["finn"]);
     gh.feedback.set(5, fb(sha(step), { newestFeedbackAt: "2026-03-01T11:00:00Z" }));
     const res = await scan();
-    expect(res.created).toEqual([]);
+    expect(res.created).toHaveLength(1);
+    expect(res.created[0]).toMatchObject({ kind: "resolve-review", prNumber: 5, assignee: "finn", reviewRound: 2 });
     expect(res.blocked).toEqual([]);
   });
 });
@@ -158,8 +122,8 @@ test("a pull request labelled hold gets no order", async () => {
   expect(res.blocked).toEqual([]);
 });
 
-test("a pull request labelled hold is not flagged either when its only agent used up the rounds", async () => {
-  for (let i = 0; i < MAX_RESOLVE_ROUNDS; i++) await finishRound("finn", ["finn"]);
+test("a pull request labelled hold gets no order even after rounds", async () => {
+  for (let i = 0; i < 6; i++) await finishRound("finn", ["finn"]);
   gh.prs = [pr(sha(step), ["hold"])];
   const res = await scan(["finn"]);
   expect(res.created).toEqual([]);

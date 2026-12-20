@@ -87,7 +87,7 @@ export interface RunNextWorkOrderDeps {
     order: WorkOrder;
     workspace: OrderWorkspace;
     outcome: Extract<OrderSessionOutcome, { status: "done" }>;
-  }) => Promise<{ ok: true; prNumber?: number; prHead?: string } | { ok: false; reason: string }>;
+  }) => Promise<{ ok: true; prNumber?: number; prHead?: string; merged?: boolean } | { ok: false; reason: string }>;
   checkpointCommit?: (input: {
     order: WorkOrder;
     workspace: OrderWorkspace;
@@ -313,6 +313,8 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
     if (outcome.status === "done") {
       let prNumber = outcome.prNumber;
       let prHead = outcome.prHead;
+      // True when the pull request is merged or closed: the check loop ends there and no next check is queued.
+      let terminal = false;
       if (deps.verifyDone) {
         try {
           const verified = await deps.verifyDone({ order, workspace, outcome });
@@ -325,6 +327,7 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
           } else {
             prNumber = verified.prNumber ?? prNumber;
             prHead = verified.prHead ?? prHead;
+            terminal = verified.merged === true;
           }
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
@@ -356,6 +359,22 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
           };
         }
         deps.log?.("info", "work order completed", { orderId: order.orderId, agent: deps.agent, prNumber, prHead });
+        if (order.kind === "resolve-review" && order.prNumber !== null && !terminal) {
+          // PR check loop (#1135, owner 2026-12-20): every check is followed by the next check at the tail of the
+          // queue until the pull request merges. A check with nothing to resolve re-enqueues too.
+          const nextHead = prHead ?? order.prHead;
+          if (nextHead) {
+            deps.queue.enqueue({
+              kind: "resolve-review",
+              repo: order.repo,
+              prNumber: order.prNumber,
+              prHead: nextHead,
+              reviewRound: deps.queue.nextResolveRound({ repo: order.repo, prNumber: order.prNumber }),
+              assignee: order.assignee,
+              priority: order.priority,
+            });
+          }
+        }
         return { status: "completed", order: doneRes.order, ...(cleanup ? { cleanup } : {}) };
       }
     }
@@ -409,7 +428,9 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
       });
       if (takenOver()) return superseded();
       const handed = deps.queue.handoff(order.orderId, deps.agent, note, {
-        maxDepth: deps.maxHandoffDepth ?? DEFAULT_MAX_HANDOFF_DEPTH,
+        // The check loop continues through a HANDOFF until the pull request merges (#1135); only implement chains
+        // keep the depth cap.
+        maxDepth: order.kind === "resolve-review" ? Infinity : (deps.maxHandoffDepth ?? DEFAULT_MAX_HANDOFF_DEPTH),
         ...(credits !== undefined ? { credits } : {}),
       });
       const cleanup =

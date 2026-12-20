@@ -115,6 +115,28 @@ export function createOrderGitCheckpointCommit(
  *   workspace branch or referenced issue number). Never accepts an unrelated PR number.
  * - `resolve-review`: confirms PR author (if mapped) and that the head moved beyond `order.prHead`.
  */
+/** Distinct reviewers whose latest review on the current head is an approval (the PR author is never counted). */
+export function countHeadApprovals(
+  reviews: ReadonlyArray<{ commitId: string; authorLogin: string; state: string }>,
+  headSha: string,
+  authorLogin: string,
+): number {
+  const head = headSha.toLowerCase();
+  const author = authorLogin.toLowerCase();
+  const latest = new Map<string, string>();
+  for (const review of reviews) {
+    if (review.commitId.toLowerCase() !== head) continue;
+    const login = review.authorLogin.toLowerCase();
+    if (!login || login === author) continue;
+    const state = review.state.toUpperCase();
+    if (state === "PENDING" || state === "DISMISSED") continue;
+    latest.set(login, state);
+  }
+  let approvals = 0;
+  for (const state of latest.values()) if (state === "APPROVED") approvals += 1;
+  return approvals;
+}
+
 export function createOrderDoneVerifier(deps: {
   listOpenPrs: (repo: string) => Promise<OpenPrCandidate[]>;
   readPrFeedback: (repo: string, number: number) => Promise<PrFeedbackSummary>;
@@ -128,6 +150,8 @@ export function createOrderDoneVerifier(deps: {
   sleep?: (ms: number) => Promise<void>;
   /** Unresolved threads the host knowingly left open for the reviewer (a declined reply, #1130); they do not fail the order. */
   leftOpenThreads?: (orderId: string) => number;
+  /** Merges the pull request under the merge rule once the head is approved and clean; returns whether it merged. */
+  mergePullRequest?: (repo: string, number: number, headSha: string) => Promise<{ merged: boolean; reason?: string }>;
 }): NonNullable<RunNextWorkOrderDeps["verifyDone"]> {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const expectedActorFor = (agent: string | null): string | null => {
@@ -166,9 +190,10 @@ export function createOrderDoneVerifier(deps: {
 
     if (order.kind === "resolve-review" && order.prNumber !== null) {
       let fb = await deps.readPrFeedback(order.repo, order.prNumber);
+      let staged = "";
       if (deps.git && order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
         const local = deps.git(workspace.tree, workspace.home, ["rev-parse", "--verify", "HEAD^{commit}"]);
-        const staged = local.ok ? local.out.trim().toLowerCase() : "";
+        staged = local.ok ? local.out.trim().toLowerCase() : "";
         if (staged && staged !== order.prHead.toLowerCase()) {
           const pollMs = Math.max(1, deps.headPollMs ?? 5_000);
           const attempts = Math.floor((deps.headWaitMs ?? 30_000) / pollMs);
@@ -178,8 +203,12 @@ export function createOrderDoneVerifier(deps: {
           }
         }
       }
-      if (fb.state !== "open" || fb.merged) {
-        return { ok: false, reason: `PR #${order.prNumber} is no longer open` };
+      if (staged && staged !== fb.headSha.toLowerCase()) {
+        return { ok: false, reason: `PR #${order.prNumber} head unchanged (${fb.headSha}); push a new commit` };
+      }
+      if (fb.merged || fb.state !== "open") {
+        // Merged (or closed) ends the check loop: the runner queues no next check and the agent takes new work.
+        return { ok: true, prNumber: order.prNumber, prHead: fb.headSha, merged: true };
       }
       // An order handed to a different agent works on a pull request that is not that agent's own: it excludes the
       // agent the pull request's author belongs to, because that agent used up its rounds. (A claimed order carries its
@@ -191,10 +220,15 @@ export function createOrderDoneVerifier(deps: {
       if (expectedActor && !handedOver && fb.authorLogin.toLowerCase() !== expectedActor) {
         return { ok: false, reason: `PR #${order.prNumber} author "${fb.authorLogin}" does not match order assignee` };
       }
-      if (order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
+      const unresolved = fb.unresolvedComments > (deps.leftOpenThreads?.(order.orderId) ?? 0);
+      const failingChecks = fb.failingChecks ?? [];
+      const hasReviewToResolve = fb.changeRequests > 0 || unresolved || fb.conflicting === true || failingChecks.length > 0;
+      // A check with nothing to resolve passes on the current head (the check loop re-queues it); a review that needs
+      // an answer still requires a pushed head.
+      if (hasReviewToResolve && order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
         return { ok: false, reason: `PR #${order.prNumber} head unchanged (${fb.headSha}); push a new commit` };
       }
-      if (fb.unresolvedComments > (deps.leftOpenThreads?.(order.orderId) ?? 0)) {
+      if (unresolved) {
         return {
           ok: false,
           reason: `PR #${order.prNumber} still has ${fb.unresolvedComments} unresolved review thread(s); reply to each one and resolve it`,
@@ -203,11 +237,20 @@ export function createOrderDoneVerifier(deps: {
       if (fb.conflicting === true) {
         return { ok: false, reason: `PR #${order.prNumber} still conflicts with its base; merge or rebase the base and push` };
       }
-      if ((fb.failingChecks?.length ?? 0) > 0) {
+      if (failingChecks.length > 0) {
         return {
           ok: false,
-          reason: `PR #${order.prNumber} still has failing check(s): ${fb.failingChecks!.join(", ")}`,
+          reason: `PR #${order.prNumber} still has failing check(s): ${failingChecks.join(", ")}`,
         };
+      }
+      // Clean on the head. With an approval on that head the host merges under the merge rule; otherwise the check
+      // passes with nothing to change and the runner queues the next check order.
+      const approvals = deps.readPrReviews
+        ? countHeadApprovals(await deps.readPrReviews(order.repo, order.prNumber), fb.headSha, fb.authorLogin)
+        : 0;
+      if (approvals > 0 && deps.mergePullRequest) {
+        const merged = await deps.mergePullRequest(order.repo, order.prNumber, fb.headSha);
+        if (merged.merged) return { ok: true, prNumber: order.prNumber, prHead: fb.headSha, merged: true };
       }
       return { ok: true, prNumber: order.prNumber, prHead: fb.headSha };
     }

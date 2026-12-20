@@ -598,6 +598,15 @@ export async function createProductionOrderWorker(input: {
       authorActorByAgent: actors,
       git: defaultGitRunner,
       leftOpenThreads: (orderId) => leftOpenThreads.get(orderId) ?? 0,
+      // Merge under the merge rule (#1135): the verifier only calls this once the head is approved and clean.
+      mergePullRequest: async (repo, number, headSha) => {
+        try {
+          await gh(["pr", "merge", String(number), "--repo", repo, "--squash", "--match-head-commit", headSha]);
+          return { merged: true };
+        } catch (error) {
+          return { merged: false, reason: error instanceof Error ? error.message : String(error) };
+        }
+      },
     }),
     checkpointCommit: createOrderGitCheckpointCommit(),
     log,

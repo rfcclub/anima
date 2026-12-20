@@ -47,16 +47,22 @@ WHEN a claimed review order passes the completion deadline and the cloud reviewe
 WHEN a review is posted on the head named by the order THEN the order is done.
 
 
-### Requirement: review rounds are counted per agent and hand over
-WHEN a resolve-review order for a pull request finishes THEN it counts as one round for its assignee (implement and review orders are not rounds), and an order that ran out of time and was continued by the same agent does not.
-WHEN any agent has used 5 rounds on a pull request (rounds are counted per agent and per pull request) and something new exists (feedback after the last order, or a conflict) THEN the scanner creates the next resolve-review order excluding every agent that has used its rounds, so any other agent may claim it.
-WHEN every agent has used its rounds THEN the pull request is flagged for a person and no order is created.
-WHEN nothing is new since the last finished order THEN the scanner creates no order and does not flag the pull request.
+### Requirement: the PR check loop keeps one check order per open pull request (#1135, owner 2026-12-20)
+WHEN an open pull request's author maps to a known agent and the pull request does not carry the `hold` label THEN there is exactly one active `resolve-review` check order for it; when a check settles the runner queues the next check order at the tail of the queue, and the scan creates the next check order when none is active.
+WHEN the check finds nothing to resolve and no approval THEN it passes on the current head and the next check order is queued.
+WHEN the check finds a review without approval THEN it resolves the review, pushes and resolves the threads; the next check order is queued.
+WHEN the check runs out of time THEN a HANDOFF order carries the handoff note and continues the check, without the handoff depth cap.
+WHEN the check finds reviews and approvals THEN it resolves, pushes and resolves the threads, and queues the next check order to check the new head again.
+WHEN the current head has an approval from someone other than the author, zero unresolved threads, no conflict and green checks THEN the host merges the pull request, the check ends and no next check order is queued; the worker takes the next work order.
+WHEN any number of check rounds have finished THEN the pull request is not flagged for a person by the scan; the loop continues until the pull request merges, closes or is held.
+WHEN a pull request carries the `hold` label THEN the scanner creates no order for it and does not flag it.
 
 ### Requirement: held and conflicting pull requests
 WHEN a pull request has the `hold` label THEN the scanner creates no order and does not flag it.
 WHEN a pull request conflicts with its base THEN the scanner creates a resolve-review order for its author even if no review is open.
 
 ### Requirement: the host verifies a resolve-review order
-WHEN a resolve-review session ends THEN the order is done only if the pull request head changed, no review thread is unresolved and the pull request does not conflict with its base.
+WHEN a resolve-review session ends and the pull request has something left to resolve (change request, unresolved thread, conflict, failing check) THEN the order is done only if the pull request head changed, no review thread is unresolved, the pull request does not conflict with its base and no check fails.
+WHEN the pull request head is clean THEN the check passes even without a pushed head; when its latest review on the head is an approval from someone other than the author the host merges it and the check ends the loop.
+WHEN the pull request is merged or closed THEN the check ends the loop and no next check order is queued.
 WHEN a check fails THEN the order is not done and carries the failing reason.
