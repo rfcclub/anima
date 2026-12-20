@@ -108,17 +108,27 @@ function stableStringify(value: unknown): string {
   return JSON.stringify(value);
 }
 
+/**
+ * ASCII lowercasing for identifiers (adapter and stop labels, logins, repo names, object ids). `String.prototype
+ * .toLowerCase` applies Unicode locale mappings, so in a Turkish locale `I` becomes `ı` and `Low` or `Istanbul`
+ * would not normalize to `low`/`istanbul`. GitHub identifiers are ASCII, and an ASCII-only fold is stable under
+ * every locale.
+ */
+function asciiLower(value: string): string {
+  return value.replace(/[A-Z]/g, (char) => String.fromCharCode(char.charCodeAt(0) + 32));
+}
+
 /** Adapter labels are identifiers, never free text: unknown and malformed historical values share `unknown`. */
 function adapterKey(adapter: unknown): string {
   if (typeof adapter !== "string") return "unknown";
-  const value = adapter.trim();
-  return /^[a-z][a-z0-9_-]{0,31}$/i.test(value) ? value : "unknown";
+  const value = asciiLower(adapter.trim());
+  return /^[a-z][a-z0-9_-]{0,31}$/.test(value) ? value : "unknown";
 }
 
 function stopKey(stop: unknown): string {
   if (typeof stop !== "string") return "unknown";
-  const value = stop.trim();
-  return /^[a-z][a-z0-9_-]{0,31}$/i.test(value) ? value : "unknown";
+  const value = asciiLower(stop.trim());
+  return /^[a-z][a-z0-9_-]{0,31}$/.test(value) ? value : "unknown";
 }
 
 /** One work-level outcome bucket: a single adapter when every session agrees, otherwise `mixed` or `unknown`. */
@@ -143,14 +153,14 @@ function reviewMetrics(
   reviews: Array<{ state: string; commitId: string; authorLogin: string }>,
   prAuthorLogin: string,
 ): { reviewRounds: number; requestedChanges: number } {
-  const author = prAuthorLogin.toLowerCase();
+  const author = asciiLower(prAuthorLogin);
   const eligible = reviews.filter((review) =>
     review.commitId.length > 0
-    && review.authorLogin.toLowerCase() !== author
+    && asciiLower(review.authorLogin) !== author
     && ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state),
   );
   return {
-    reviewRounds: new Set(eligible.map((review) => review.commitId.toLowerCase())).size,
+    reviewRounds: new Set(eligible.map((review) => asciiLower(review.commitId))).size,
     requestedChanges: eligible.filter((review) => review.state === "CHANGES_REQUESTED").length,
   };
 }
@@ -224,7 +234,7 @@ export async function buildAdapterComparisonReport(options: AdapterReportOptions
       try {
         const repo = String(work.repo);
         const pr = await options.github.pullRequest(repo, prNumber);
-        if (pr.number !== prNumber || pr.repo.toLowerCase() !== repo.toLowerCase()) {
+        if (pr.number !== prNumber || asciiLower(pr.repo) !== asciiLower(repo)) {
           throw new Error("pull request identity mismatch");
         }
         if (pr.merged) outcome.mergedPrs += 1;

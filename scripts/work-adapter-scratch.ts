@@ -184,9 +184,13 @@ function configValue(raw: string): string | undefined {
 }
 
 function includePath(line: string): string | undefined {
-  const match = /^\s*path\s*=\s*(.+?)\s*$/i.exec(line);
-  if (!match) return undefined;
-  return configValue(match[1]!);
+  // Match `path = value` syntax.
+  const kvMatch = /^\s*path\s*=\s*(.+?)\s*$/i.exec(line);
+  if (kvMatch) return configValue(kvMatch[1]!);
+  // Match `[include "path"]` subsection syntax.
+  const sectionMatch = /^\s*\[\s*include\s+"((?:[^"\\]|\\.)*)"\s*\]\s*$/i.exec(line);
+  if (sectionMatch) return configValue(sectionMatch[1]!);
+  return undefined;
 }
 
 function resolveInclude(baseDir: string, path: string): string | undefined {

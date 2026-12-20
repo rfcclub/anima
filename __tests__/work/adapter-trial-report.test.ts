@@ -266,7 +266,7 @@ describe("adapter comparison report (#420 Task 12)", () => {
         sessions: 1,
         iterations: 1,
         execMs: 1,
-        stopReasons: { toString: 1 },
+        stopReasons: { tostring: 1 },
       });
       expect(report.workOutcomes["constructor"]?.works).toBe(1);
       expect(formatAdapterReport(report)).toContain("constructor");
