@@ -1095,14 +1095,25 @@ export class WorkStore {
       }
       // The profile decides the pinned pair and the caps (issue #740). An unknown label is refused here, before a row
       // exists, so a mistaken label can never quietly fall back to the default.
-      const profile = profileFor(input.config, input.profile ?? null);
+      // A work created already blocked for an unknown label keeps the requested name unresolved: it records the
+      // label instead of pinning the default pair, and writes no profile-pinned event, so it can never read as
+      // having been pinned to the default.
+      let profile: ReturnType<typeof profileFor>;
+      let unresolvedLabel: string | null = null;
+      try {
+        profile = profileFor(input.config, input.profile ?? null);
+      } catch (error) {
+        if (!input.blockedReason || !input.profile || !(error instanceof RangeError) || !/^unknown work profile /.test(error.message)) throw error;
+        profile = profileFor(input.config, null);
+        unresolvedLabel = input.profile;
+      }
       const at = this.stamp();
       this.db.run(
         `INSERT INTO works (work_id, repo, issue, approved_digest, author, provider, model, profile, walker_provider, walker_model, state, blocked_reason, branch, root, caps_json, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           workId, input.repo, input.issue, input.approvedDigest.toLowerCase(),
-          input.config.author, profile.provider, profile.model, input.config.profiles ? profile.name : null,
+          input.config.author, profile.provider, profile.model, unresolvedLabel ?? (input.config.profiles ? profile.name : null),
           input.config.walker?.provider ?? null, input.config.walker?.model ?? null,
           input.blockedReason ? "blocked" : "queued", input.blockedReason ?? null,
           `work/${input.issue}-${workId}`, join(this.rootBase, input.repo, workId),
@@ -1110,7 +1121,7 @@ export class WorkStore {
         ],
       );
       this.writeEvent(workId, "created", { repo: input.repo, issue: input.issue, author: input.config.author });
-      if (input.config.profiles) {
+      if (input.config.profiles && unresolvedLabel === null) {
         this.writeEvent(workId, "profile-pinned", { profile: profile.name, provider: profile.provider, model: profile.model,
           ...(input.profile ? { source: "issue-label" } : { source: "default" }) });
       }

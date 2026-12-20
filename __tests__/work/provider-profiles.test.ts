@@ -151,6 +151,9 @@ describe("assignment at creation", () => {
     expect({ state: work.state, reason: work.blockedReason }).toEqual({
       state: "blocked", reason: "unknown profile label: profile:nonexistent",
     });
+    // The requested label is recorded, not the default, and no profile-pinned event claims a default pin.
+    expect(work.profile).toBe("nonexistent");
+    expect(store.listEvents(work.workId).some((e) => e.kind === "profile-pinned")).toBe(false);
   });
 
   test("with no profiles the stored row is exactly today's pair and carries no profile", () => {

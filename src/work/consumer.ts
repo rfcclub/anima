@@ -429,6 +429,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           // queued work that the next claim happily runs on the default provider.
           created = store.createWork({
             repo: job.target.repo, issue: job.target.number, approvedDigest: ref.digest, config: { ...config, author: worker }, workId: ref.workId,
+            profile: requested,
             blockedReason: `unknown profile label: profile:${requested}`,
           });
           log("info", "work blocked: unknown profile label", { workId: ref.workId, profile: requested });
