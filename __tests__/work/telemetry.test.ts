@@ -20,6 +20,7 @@ import { loadWorkConfig } from "../../src/work/config";
 import { TokenLedger } from "../../src/cost/ledger";
 import type { PricingConfig } from "../../src/cost/pricing";
 import { buildLaneReport, createSessionTelemetryRecorder, formatLaneReport, readLaneReport, sessionCostReader } from "../../src/work/telemetry";
+import type { SessionTelemetryInput } from "../../src/work/telemetry";
 import type { TreeRead } from "../../src/work/stops";
 
 const BODY = "Intent body v1";
@@ -120,13 +121,13 @@ function ledger(): TokenLedger {
 async function runOnce(
   executor: ScriptedExecutor, jobs = new FakeJobs(),
   over: {
-    recordSessionTelemetry?: (input: never) => unknown;
+    recordSessionTelemetry?: (input: SessionTelemetryInput) => unknown;
     log?: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
   } = {},
 ) {
   const handler = createWorkHandler({
     store, executor, github, heartbeatMs: 10, heartbeatTimeoutMs: 30, now: () => clock,
-    config: loadWorkConfig({ caps: { maxSessions: 10, workWallMs: 120 * 60_000 } }),
+    config: loadWorkConfig({ caps: { sessionWallMs: 120 * 60_000 } }),
     collectEvidence: async () => ({ ok: false, reason: "no pull request" }),
     ...(over.recordSessionTelemetry ? { recordSessionTelemetry: over.recordSessionTelemetry } : {}),
     ...(over.log ? { log: over.log } : {}),
