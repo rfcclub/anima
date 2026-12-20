@@ -152,6 +152,10 @@ export function createOrderDoneVerifier(deps: {
   leftOpenThreads?: (orderId: string) => number;
   /** Merges the pull request under the merge rule once the head is approved and clean; returns whether it merged. */
   mergePullRequest?: (repo: string, number: number, headSha: string) => Promise<{ merged: boolean; reason?: string }>;
+  /** True only when every check on the head is green (pending and unreadable checks are not green). */
+  checksGreen?: (repo: string, number: number) => Promise<boolean>;
+  /** True when the pull request carries the `hold` label: the host does not merge and the loop ends. */
+  isPullRequestHeld?: (repo: string, number: number) => Promise<boolean>;
 }): NonNullable<RunNextWorkOrderDeps["verifyDone"]> {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const expectedActorFor = (agent: string | null): string | null => {
@@ -210,6 +214,10 @@ export function createOrderDoneVerifier(deps: {
         // Merged (or closed) ends the check loop: the runner queues no next check and the agent takes new work.
         return { ok: true, prNumber: order.prNumber, prHead: fb.headSha, merged: true };
       }
+      // A pull request the owner held ends the check loop too: no merge, no next check order.
+      if (deps.isPullRequestHeld && await deps.isPullRequestHeld(order.repo, order.prNumber)) {
+        return { ok: true, prNumber: order.prNumber, prHead: fb.headSha, terminal: true };
+      }
       // An order handed to a different agent works on a pull request that is not that agent's own: it excludes the
       // agent the pull request's author belongs to, because that agent used up its rounds. (A claimed order carries its
       // claimant as assignee, so the assignee alone cannot tell.)
@@ -249,10 +257,16 @@ export function createOrderDoneVerifier(deps: {
         ? countHeadApprovals(await deps.readPrReviews(order.repo, order.prNumber), fb.headSha, fb.authorLogin)
         : 0;
       if (approvals > 0 && deps.mergePullRequest) {
-        const merged = await deps.mergePullRequest(order.repo, order.prNumber, fb.headSha);
-        if (merged.merged) return { ok: true, prNumber: order.prNumber, prHead: fb.headSha, merged: true };
+        // Merge only when every check on the head is green: pending checks or a failed check read are not green
+        // (the next check order is queued instead).
+        const green = deps.checksGreen ? await deps.checksGreen(order.repo, order.prNumber).catch(() => false) : false;
+        if (green) {
+          const merged = await deps.mergePullRequest(order.repo, order.prNumber, fb.headSha);
+          if (merged.merged) return { ok: true, prNumber: order.prNumber, prHead: fb.headSha, merged: true };
+        }
       }
-      return { ok: true, prNumber: order.prNumber, prHead: fb.headSha };
+      // Nothing to resolve and nothing merged: a no-op check. The runner queues the next check with a backoff.
+      return { ok: true, prNumber: order.prNumber, prHead: fb.headSha, noop: true };
     }
 
     if (order.kind === "review" && order.prNumber !== null) {

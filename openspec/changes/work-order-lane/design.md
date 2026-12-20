@@ -121,11 +121,12 @@ This section replaces the earlier text where they differ. It describes what the 
 
 - Every open pull request whose author maps to a known agent and that does not carry the `hold` label keeps **exactly one active check order** (`resolve-review`). When a check settles, the runner queues the next check order at the tail of the queue (`reviewRound` + 1). The scan fills the gap when a pull request has no active order (first check, or after a crash or a dropped order).
 - A check order inspects the pull request and ends in one of:
-  - nothing to resolve and no approval: the check passes and the next check order is queued;
+  - nothing to resolve and no approval: the check passes and the next check order is queued with a backoff (`notBefore` = 5 minutes, `CHECK_NOOP_BACKOFF_MS`), so a pull request waiting for its reviewer does not spend a session every cycle;
   - review without approval: resolve the review, commit, push and resolve the threads; the next check order is queued;
   - out of time: HANDOFF, the replacement order carries the handoff note and continues the check;
   - review and approvals: resolve, push and resolve the threads; the next check order is queued, because the push can invalidate the approval;
-  - approved on the current head with nothing left to resolve and CI green: the host merges under the merge rule (one approval from someone other than the author on the final head, CI green, zero unresolved threads), the check ends and no next check order is queued; the worker takes the next work order.
+  - approved on the current head with nothing left to resolve and every check green (`checksGreen`, re-read from GitHub: pending checks and a failed check read are not green): the host merges under the merge rule (one approval from someone other than the author on the final head, CI green, zero unresolved threads), the check ends and no next check order is queued; the worker takes the next work order. When a check is not green the merge is not attempted and the next check order follows with the no-op backoff.
+- A pull request the owner holds (`hold` label) is terminal for the loop: the verifier checks the label itself, does not merge and reports the order terminal; the scan also withdraws an open check order for a held pull request.
 - There is no per-agent round cap (`MAX_RESOLVE_ROUNDS` is gone) and the scan never flags a pull request for a person: the check loop keeps cycling until the pull request merges, is closed or is labelled `hold`.
 - A check whose session pushed nothing and found a clean head passes without needing a head change. A standing change request, an unresolved review thread, a conflict with the base or a failing check still requires a pushed head that fixes it.
 - A pull request that cannot merge because it conflicts with its base, or has a failing check, gets a check order like every other open pull request.

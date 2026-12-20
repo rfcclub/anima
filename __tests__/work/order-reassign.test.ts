@@ -130,6 +130,16 @@ test("a pull request labelled hold gets no order even after rounds", async () =>
   expect(res.blocked).toEqual([]);
 });
 
+test("an open check order is withdrawn when the pull request becomes held", async () => {
+  const first = await scan(["finn"]);
+  expect(first.created).toHaveLength(1);
+  gh.prs = [pr(sha(0), ["hold"])];
+  const res = await scan(["finn"]);
+  expect(res.created).toEqual([]);
+  expect(res.dropped.map((o) => o.orderId)).toContain(first.created[0]!.orderId);
+  expect(queue.list({ kind: "resolve-review", state: ["open", "claimed"] })).toEqual([]);
+});
+
 describe("an order handed to a different agent", () => {
   const verify = createOrderDoneVerifier({
     listOpenPrs: async () => [],

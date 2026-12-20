@@ -37,7 +37,7 @@ import { workAuthorIdentity } from "./author-identity";
 import { createContainerRunner } from "./container-runner";
 import { laneAgents } from "./lane-agents";
 import { ghOrderScannerGitHub, ghWorkGitHub } from "./gh-adapter";
-import { failingCheckNames } from "./evidence";
+import { checksGreen, failingCheckNames } from "./evidence";
 import { createGhIssueClaimPort } from "./issue-claims";
 import {
   buildPullOrderPrompt,
@@ -598,7 +598,26 @@ export async function createProductionOrderWorker(input: {
       authorActorByAgent: actors,
       git: defaultGitRunner,
       leftOpenThreads: (orderId) => leftOpenThreads.get(orderId) ?? 0,
-      // Merge under the merge rule (#1135): the verifier only calls this once the head is approved and clean.
+      // Everything on the head must be green before the merge: pending checks and a failed check read are not green.
+      checksGreen: async (repo, number) => {
+        try {
+          const checks = workGithub.checks ? await workGithub.checks(repo, number) : [];
+          return checksGreen(checks);
+        } catch {
+          return false;
+        }
+      },
+      // A pull request the owner held ends the loop without a merge and without a next check order.
+      isPullRequestHeld: async (repo, number) => {
+        try {
+          const prs = await scannerGh.listOpenPrs(repo);
+          const pr = prs.find((p) => p.number === number);
+          return Boolean((pr?.labels ?? []).some((label) => label.toLowerCase() === "hold"));
+        } catch {
+          return false;
+        }
+      },
+      // Merge under the merge rule (#1135): the verifier only calls this once the head is approved, clean and green.
       mergePullRequest: async (repo, number, headSha) => {
         try {
           await gh(["pr", "merge", String(number), "--repo", repo, "--squash", "--match-head-commit", headSha]);

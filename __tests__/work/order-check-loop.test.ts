@@ -143,6 +143,46 @@ describe("PR check loop (#1135)", () => {
   });
 });
 
+describe("check-loop backoff (#1135)", () => {
+  hostTest("a no-op check queues the next check order with a notBefore backoff", async () => {
+    const head = prBranch("finn/pr-79");
+    queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 79, prHead: head, assignee: "finn" });
+    const before = Date.now();
+    const res = await runNextWorkOrder({
+      agent: "finn",
+      queue,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      resolveContext: () => ({ branch: "finn/pr-79" }),
+      runSession: async () => ({ status: "done" }),
+      verifyDone: async () => ({ ok: true, prNumber: 79, prHead: head, noop: true }),
+    });
+    expect(res.status).toBe("completed");
+    const next = queue.list({ kind: "resolve-review", state: "open" })[0]!;
+    expect(next.notBefore).not.toBeNull();
+    const due = Date.parse(next.notBefore!);
+    expect(due).toBeGreaterThanOrEqual(before + 5 * 60_000 - 1_000);
+    expect(due).toBeLessThanOrEqual(Date.now() + 5 * 60_000 + 1_000);
+  });
+
+  test("an order with a future notBefore is not pullable until it is due", () => {
+    let clock = Date.parse("2026-03-01T12:00:00.000Z");
+    const q = WorkOrderQueue.open(join(dir, "backoff.db"), { now: () => clock });
+    try {
+      const order = q.enqueue({
+        kind: "resolve-review", repo: "org/anima", prNumber: 90, prHead: HEAD, reviewRound: 1, assignee: "finn",
+        notBefore: new Date(clock + 60_000).toISOString(),
+      }).order;
+      expect(order.notBefore).not.toBeNull();
+      expect(q.pullAndClaim("finn")).toBeNull();
+      clock += 61_000;
+      expect(q.pullAndClaim("finn")?.orderId).toBe(order.orderId);
+    } finally {
+      q.close();
+    }
+  });
+});
+
 describe("resolve-review verification under the check loop (#1135)", () => {
   const feedback = (over: Record<string, unknown> = {}) => ({
     headSha: HEAD,
@@ -166,6 +206,7 @@ describe("resolve-review verification under the check loop (#1135)", () => {
       readPrFeedback: async () => feedback(),
       readPrReviews: async () => [{ commitId: HEAD, authorLogin: "cleo-bot", state: "APPROVED" }],
       authorActorByAgent: { finn: "finn-bot" },
+      checksGreen: async () => true,
       mergePullRequest: async (repo, number, head) => {
         calls.push({ repo, number, head });
         return { merged: true };
@@ -174,6 +215,37 @@ describe("resolve-review verification under the check loop (#1135)", () => {
     const res = await verify({ order: order() as never, workspace: ws, outcome: { status: "done" } });
     expect(res).toEqual({ ok: true, prNumber: 5, prHead: HEAD, merged: true });
     expect(calls).toEqual([{ repo: "org/anima", number: 5, head: HEAD }]);
+  });
+
+  test("an approval with pending or unreadable checks does not merge (check re-queues with backoff)", async () => {
+    let merged = 0;
+    const verify = createOrderDoneVerifier({
+      listOpenPrs: async () => [],
+      readPrFeedback: async () => feedback(),
+      readPrReviews: async () => [{ commitId: HEAD, authorLogin: "cleo-bot", state: "APPROVED" }],
+      authorActorByAgent: { finn: "finn-bot" },
+      checksGreen: async () => false,
+      mergePullRequest: async () => { merged += 1; return { merged: true }; },
+    });
+    const res = await verify({ order: order() as never, workspace: ws, outcome: { status: "done" } });
+    expect(res).toEqual({ ok: true, prNumber: 5, prHead: HEAD, noop: true });
+    expect(merged).toBe(0);
+  });
+
+  test("a held pull request ends the loop without merging or re-queueing", async () => {
+    let merged = 0;
+    const verify = createOrderDoneVerifier({
+      listOpenPrs: async () => [],
+      readPrFeedback: async () => feedback(),
+      readPrReviews: async () => [{ commitId: HEAD, authorLogin: "cleo-bot", state: "APPROVED" }],
+      authorActorByAgent: { finn: "finn-bot" },
+      checksGreen: async () => true,
+      isPullRequestHeld: async () => true,
+      mergePullRequest: async () => { merged += 1; return { merged: true }; },
+    });
+    const res = await verify({ order: order() as never, workspace: ws, outcome: { status: "done" } });
+    expect(res).toEqual({ ok: true, prNumber: 5, prHead: HEAD, terminal: true });
+    expect(merged).toBe(0);
   });
 
   test("a clean head without an approval passes the check without merging", async () => {
@@ -186,7 +258,7 @@ describe("resolve-review verification under the check loop (#1135)", () => {
       mergePullRequest: async () => { merged += 1; return { merged: true }; },
     });
     const res = await verify({ order: order() as never, workspace: ws, outcome: { status: "done" } });
-    expect(res).toEqual({ ok: true, prNumber: 5, prHead: HEAD });
+    expect(res).toEqual({ ok: true, prNumber: 5, prHead: HEAD, noop: true });
     expect(merged).toBe(0);
   });
 

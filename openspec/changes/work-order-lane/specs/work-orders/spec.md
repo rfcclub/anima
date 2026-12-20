@@ -53,7 +53,9 @@ WHEN the check finds nothing to resolve and no approval THEN it passes on the cu
 WHEN the check finds a review without approval THEN it resolves the review, pushes and resolves the threads; the next check order is queued.
 WHEN the check runs out of time THEN a HANDOFF order carries the handoff note and continues the check, without the handoff depth cap.
 WHEN the check finds reviews and approvals THEN it resolves, pushes and resolves the threads, and queues the next check order to check the new head again.
-WHEN the current head has an approval from someone other than the author, zero unresolved threads, no conflict and green checks THEN the host merges the pull request, the check ends and no next check order is queued; the worker takes the next work order.
+WHEN the current head has an approval from someone other than the author, zero unresolved threads, no conflict and every check green (pending checks or a failed check read are not green) THEN the host merges the pull request, the check ends and no next check order is queued; the worker takes the next work order.
+WHEN a no-op check passes and nothing is merged THEN the next check order is queued with a notBefore backoff of 5 minutes and is not pullable before it is due.
+WHEN the pull request carries the `hold` label THEN the verifier ends the loop without merging, and the scan withdraws an open check order for it.
 WHEN any number of check rounds have finished THEN the pull request is not flagged for a person by the scan; the loop continues until the pull request merges, closes or is held.
 WHEN a pull request carries the `hold` label THEN the scanner creates no order for it and does not flag it.
 

@@ -355,8 +355,18 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
       for (const pr of openPrs) {
         if (pr.state !== "open" || pr.merged) continue;
         openPrSet.add(pr.number);
-        // A pull request the owner holds is left alone: no order, and it is not flagged either.
-        if ((pr.labels ?? []).some((label) => label.toLowerCase() === "hold")) continue;
+        // A pull request the owner holds is left alone: no order, no flag, and an open check order for it is withdrawn.
+        if ((pr.labels ?? []).some((label) => label.toLowerCase() === "hold")) {
+          for (const order of deps.queue.list({ state: ["open"], kind: "resolve-review", repo })) {
+            if (order.prNumber !== pr.number) continue;
+            const res = deps.queue.drop(order.orderId, "dropped: pull request is held");
+            if (res.ok) {
+              dropped.push(res.order);
+              droppedIds.add(order.orderId);
+            }
+          }
+          continue;
+        }
         let feedback: PrFeedbackSummary;
         try {
           feedback = await deps.github.readPrFeedback(repo, pr.number);
