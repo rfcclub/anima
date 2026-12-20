@@ -12,8 +12,8 @@
  * Backops removes a worktree directory once its order transitions to `done` or `dropped`.
  */
 
-import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, symlinkSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { WorkOrderQueue } from "./order-queue";
 import { defaultDenyReadRoots, sandboxCommand } from "./sandbox";
 import { treeGit } from "./workspace";
@@ -236,15 +236,25 @@ function createOrderTree(args: {
 
 /** Brings one commit of an order's repository into the host-owned store. The order's repository is never trusted. */
 export function saveOrderCommit(input: { sharedObjectStore: string; root: string; home: string; ref: string }): { ok: boolean; err: string } {
-  const argv = sandboxCommand({ writableRoots: [input.sharedObjectStore], denyReadRoots: defaultDenyReadRoots() }, [
-    "git", ...NEUTRAL_GIT, "-c", "protocol.file.allow=always", "-c", "transfer.fsckObjects=true",
-    "fetch", "-q", "--no-tags", "--no-write-fetch-head", join(input.root, "git"), `+HEAD:${input.ref}`,
-  ]);
-  const proc = Bun.spawnSync(argv, {
-    cwd: input.sharedObjectStore,
-    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: input.home, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
-  });
-  return { ok: proc.exitCode === 0, err: proc.stderr.toString().trim() };
+  // Fetch into a private ref: git refuses to fetch into a branch that another worktree has checked out (#1114).
+  // `update-ref` has no such restriction.
+  const progressRef = `refs/order-progress/${basename(resolve(input.root))}`;
+  const run = (args: string[]) => {
+    const argv = sandboxCommand({ writableRoots: [input.sharedObjectStore], denyReadRoots: defaultDenyReadRoots() }, [
+      "git", ...NEUTRAL_GIT, "-c", "protocol.file.allow=always", "-c", "transfer.fsckObjects=true", ...args,
+    ]);
+    const proc = Bun.spawnSync(argv, {
+      cwd: input.sharedObjectStore,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: input.home, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+    });
+    return { ok: proc.exitCode === 0, err: proc.stderr.toString().trim() };
+  };
+  const fetched = run(["fetch", "-q", "--no-tags", "--no-write-fetch-head", join(input.root, "git"), `+HEAD:${progressRef}`]);
+  if (!fetched.ok) return fetched;
+  const saved = run(["update-ref", input.ref, progressRef]);
+  // The private ref only carries the commit across; left behind it would pin every checkpoint against gc.
+  run(["update-ref", "-d", progressRef]);
+  return saved;
 }
 
 /** Whether the commit `sha` is in the history of the order tree's HEAD. An unreadable or unknown commit is not. */
@@ -395,6 +405,41 @@ function archiveUnpushedIfNeeded(input: {
 }
 
 /**
+ * Detaches HEAD of an order tree that cleanup keeps, so it holds no branch (#1114). Uncommitted edits stay in place.
+ * A tree registered as a worktree of the shared store (the older layout) is detached from the store's side, through
+ * its entry under `worktrees/`; the tree's own files are never trusted for that.
+ */
+function realPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+function detachOrderTree(orderDir: string, store: string, home: string): void {
+  treeGit(orderDir, home, ["switch", "-q", "--detach"], defaultDenyReadRoots());
+  const registry = join(store, "worktrees");
+  if (!existsSync(registry)) return;
+  const dotGit = join(orderDir, "tree", ".git");
+  for (const entry of readdirSync(registry, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const admin = join(registry, entry.name);
+    let gitdir: string;
+    try {
+      gitdir = readFileSync(join(admin, "gitdir"), "utf-8").trim();
+    } catch {
+      continue;
+    }
+    if (realPath(gitdir) !== realPath(dotGit)) continue;
+    const head = runGit(store, home, ["--git-dir", admin, "rev-parse", "--verify", "-q", "HEAD^{commit}"]);
+    if (head.ok && /^[0-9a-f]{40}$/.test(head.out)) {
+      runGit(store, home, ["--git-dir", admin, "update-ref", "--no-deref", "HEAD", head.out]);
+    }
+  }
+}
+
+/**
  * Backops cleanup (#917): removes worktree directories whose order state is `done` or `dropped`,
  * detaching each worktree cleanly from its repo's shared bare object store.
  * Archives unpushed commits to `origin/archive/order-<id>` before removal when `archiveUnpushed` is enabled.
@@ -450,6 +495,8 @@ export function cleanupFinishedOrderWorktrees(deps: {
         continue;
       }
       if (status.out.length > 0) {
+        // A skipped tree must not keep a branch checked out in the shared store (#1114). Detaching leaves the edits in place.
+        if (!deps.dryRun) detachOrderTree(orderDir, sharedObjectStorePath(workRootBase, order.repo), sharedHome);
         errors.push(`${orderId}: ${order.state} worktree has uncommitted changes; pass force to delete`);
         continue;
       }

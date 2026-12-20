@@ -315,10 +315,25 @@ describe("resolve-review verification under the check loop (#1135)", () => {
     expect(countHeadApprovals(reviews, HEAD, "finn-bot")).toBe(1);
   });
 
-  test("a standing change request still requires a pushed head", async () => {
+  test("a standing change request alone passes as a no-op on the same head and never merges (#1138)", async () => {
+    let merged = 0;
     const verify = createOrderDoneVerifier({
       listOpenPrs: async () => [],
       readPrFeedback: async () => feedback({ changeRequests: 1 }),
+      readPrReviews: async () => [{ commitId: HEAD, authorLogin: "cleo-bot", state: "APPROVED" }],
+      authorActorByAgent: { finn: "finn-bot" },
+      checksGreen: async () => true,
+      mergePullRequest: async () => { merged += 1; return { merged: true }; },
+    });
+    const res = await verify({ order: order() as never, workspace: ws, outcome: { status: "done" } });
+    expect(res).toEqual({ ok: true, prNumber: 5, prHead: HEAD, noop: true });
+    expect(merged).toBe(0);
+  });
+
+  test("a change request with an unresolved thread still fails on an unchanged head (#1138)", async () => {
+    const verify = createOrderDoneVerifier({
+      listOpenPrs: async () => [],
+      readPrFeedback: async () => feedback({ changeRequests: 1, unresolvedComments: 1 }),
       readPrReviews: async () => [{ commitId: HEAD, authorLogin: "cleo-bot", state: "APPROVED" }],
       authorActorByAgent: { finn: "finn-bot" },
       mergePullRequest: async () => ({ merged: true }),

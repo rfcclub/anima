@@ -13,6 +13,7 @@ import { reviewerMarker } from "./pr-review-team";
 import { reviewVerdictRetainer } from "./verdict-retain";
 import { reviewLoadGuard, type ReviewLoadGuard } from "./review-limits";
 import { WorkStore } from "../work/store";
+import { redactSecrets } from "../work/publish-secrets";
 
 /**
  * Where a review tree clones from: the work loop's `cloneUrl` when it is configured, else the repository's GitHub
@@ -23,6 +24,27 @@ export function cloneSource(config: { work?: { cloneUrl: string } }, repo: strin
   // strip it rather than asking for `name.git.git`, which no server serves (#725).
   const name = repo.replace(/\.git$/i, "");
   return (config.work?.cloneUrl ?? "https://github.com/{repo}.git").replace("{repo}", name);
+}
+
+/** How often the scheduled lane report checks its wall-clock slot; it fires at most once a day. */
+const LANE_REPORT_POLL_MS = 5 * 60_000;
+
+/** The machine part of a mesh ID (`<local>@<machine>`), or null when the value is not one. */
+function machineOf(meshId: string): string | null {
+  const at = meshId.lastIndexOf("@");
+  return at > 0 && at < meshId.length - 1 ? meshId.slice(at + 1) : null;
+}
+
+/**
+ * Whether the scheduled lane report may be sent to `ownerMeshId`. The report is this machine's work telemetry, so it
+ * never leaves the machine: the recipient must be enrolled on the same machine as the lane's own worker, whose mesh ID
+ * (`localMeshId`) this process holds. An unreadable local ID, or any other machine, refuses the send — the caller then
+ * keeps the report on the local log instead. This is the enforcement boundary, not the config comment: `ownerMeshId`
+ * is operator config, and a syntactically valid mesh ID says nothing about where it lives.
+ */
+export function isLocalReportRecipient(ownerMeshId: string, localMeshId: string | null): boolean {
+  const local = localMeshId === null ? null : machineOf(localMeshId);
+  return local !== null && machineOf(ownerMeshId) === local;
 }
 
 /** The part of the server's mesh presence the workers need (rfcclub/anima#103). */
@@ -92,7 +114,7 @@ export function intentReviewEnv(intent?: IntentTarget, head?: { repo: string; pr
  * The reviewer path used by request-review.sh: `anima talk --permission auto`
  * in a child process, killed when the consumer aborts the turn.
  */
-export function cliTurnRunner(cliPath = join(process.env.HOME ?? "~", ".anima", "dist", "cli.js"), log?: ConsumerLog): TurnRunner {
+export function cliTurnRunner(cliPath = join(homedir(), ".anima", "dist", "cli.js"), log?: ConsumerLog): TurnRunner {
   return async ({ agent, message, signal, provider, model, profile, repo, pr, headSha, intent, reviewTree }) => {
     // The message goes through stdin: a long diff would exceed Linux's per-argument limit.
     const reviewModel = provider && model ? ["--provider", provider, "--model", model] : [];
@@ -115,7 +137,17 @@ export function cliTurnRunner(cliPath = join(process.env.HOME ?? "~", ".anima", 
       : new Response(proc.stderr).text();
     const stdoutOutput = profile === "review" && proc.stdout ? new Response(proc.stdout).text() : Promise.resolve("");
     const [stderr, stdout, code] = await Promise.all([stderrOutput, stdoutOutput, proc.exited]);
-    if (code !== 0) throw new Error(`anima talk exited ${code}: ${stderr.trim().slice(-200)}`);
+    if (code !== 0) {
+      // Keep the start of the child's error (the status line or page title names the failure) as well as the tail, so
+      // a page returned instead of a model answer can be told apart from a rate limit or a refusal.
+      const clean = redactSecrets(stderr.replace(/\s+/g, " ").trim());
+      const rawTitle = /<title>([^<]{1,200})<\/title>/i.exec(stderr)?.[1]?.replace(/\s+/g, " ").trim();
+      const title = rawTitle ? redactSecrets(rawTitle) : undefined;
+      const excerpt = clean.length > 600
+        ? `${clean.slice(0, 300)}${title ? ` … title: ${title}` : ""} … ${clean.slice(-200)}`
+        : clean;
+      throw new Error(`anima talk exited ${code}: ${excerpt}`);
+    }
     // The child frames its answer with one newline; the review itself is kept exactly as the agent wrote it, with
     // its own whitespace, so the host never edits review content before posting it (#725).
     if (profile === "review") return { finalText: reviewStdoutText(stdout) };
@@ -252,6 +284,26 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
     // parts cannot be built the consumer still starts for reviews and hands work jobs back untouched.
     const work = config.work;
     const timers: Array<ReturnType<typeof setInterval>> = [];
+    // homedir(), not process.env.HOME: an unset HOME must not write the marker into a literal "~" directory.
+    const markerPath = join(homedir(), ".anima", "staging", ".work-lane-report.json");
+    const sendLaneReport = async (text: string): Promise<boolean> => {
+      // The report is this machine's work telemetry and never leaves the machine. A recipient that does not resolve
+      // to the lane's own machine keeps the report on the local log, whatever the config says: `ownerMeshId` is an
+      // operator field and a syntactically valid mesh ID says nothing about where it is enrolled.
+      const owner = work.ownerMeshId;
+      if (!owner || !isLocalReportRecipient(owner, presence.meshId(work.enqueuer))) {
+        if (owner) {
+          log("info", "work lane telemetry report kept local: the owner is not on this machine", { report: text });
+        } else {
+          log("info", "work lane telemetry report", { report: text });
+        }
+        return false;
+      }
+      const { runMeshTool } = await import("../mesh-a2a/agent-tools");
+      const answer = await runMeshTool("mesh_send", { to: owner, content: text }, work.enqueuer);
+      if (answer.startsWith("Error")) throw new Error(answer.slice(0, 200));
+      return true;
+    };
     let stopped = false;
     let stopPipeline: (() => void) | null = null;
     void (async () => {
@@ -297,6 +349,18 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
           void reconcile!().catch((error) => log("error", "work reconcile failed", { error: error instanceof Error ? error.message : String(error) })).finally(() => { running = false; });
         }, work.reconcileIntervalMs));
       }
+      // The lane report (rfcclub/anima#715): the same windowed report the CLI and the API serve, sent to the owner
+      // once a day on the fleet's wall-clock gate. A missing ownerMeshId writes it to the log; a failure is logged
+      // and never affects the lane.
+      timers.push(setInterval(() => {
+        void (async () => {
+          const { runLaneReportIfDue } = await import("../work/lane-report-job");
+          const { resolveWorkDbPath } = await import("../work/store");
+          await runLaneReportIfDue({
+            dbPath: resolveWorkDbPath(), markerPath, log, send: sendLaneReport,
+          });
+        })().catch((error) => log("error", "work lane report failed", { error: error instanceof Error ? error.message : String(error) }));
+      }, LANE_REPORT_POLL_MS));
       if (pipelineConfig) {
         try {
           const { WorkOrderQueue } = await import("../work/order-queue");
@@ -331,7 +395,8 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
             knownAgents: new Set(lane.agents),
             labelAgents: lane.authors,
             actorToAgent,
-            reviewers: work.reviewers.map((r) => ({ agent: r.agent, login: r.login })),
+            // Only pool reviewers are assigned; a reviewer outside the pool is never offered review orders.
+            reviewers: work.reviewers.filter((r) => r.pool !== false).map((r) => ({ agent: r.agent, login: r.login })),
             requiredReviews: work.reviewersPerPullRequestCap,
             staleClaimTimeoutMs: computeStaleClaimTimeoutMs(work.caps?.sessionWallMs ?? DEFAULT_CAPS.sessionWallMs),
             log,
