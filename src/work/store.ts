@@ -1484,6 +1484,9 @@ export class WorkStore {
         no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs, head: w.prHead, startHead: claim.head ?? null,
         grantSeq, agent: w.author, ...(sessionProfile ? { profile: sessionProfile } : {}),
       });
+      // `.immediate()` runs this callback under BEGIN IMMEDIATE and returns what it returns: the profile and provider
+      // counts read above and the writes below are one locked transaction, so two claims can never both take the same
+      // last slot (rfcclub/anima#740 review).
       return { ok: true, session: this.mustSession(sessionId), maxIterations: caps.maxIterationsPerSession, deadlineMs };
     }).immediate();
   }
