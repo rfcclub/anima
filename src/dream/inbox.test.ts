@@ -262,3 +262,64 @@ test("a pipe inside a supporting entry survives the round trip", async () => {
   const back = await readInbox(roomDir);
   expect(back![0]!.supporting).toEqual(texts);
 });
+
+test("contradicts respects word boundaries, clause scoping, double negation, and negations inside axioms (#1111)", () => {
+  // 1. Contraction rejects the opposing entry rather than letting it join or name the claim.
+  const contraction = extractProposals(
+    [
+      entry({ id: "a", content: "share memory freely in sessions", confidence: 0.9 }),
+      entry({ id: "b", content: "I share memory freely with the colony", confidence: 0.9 }),
+      entry({ id: "c", content: "we don't share memory freely with strangers", confidence: 0.9 }),
+    ],
+    { axioms: ["share memory freely"] },
+  );
+  expect(contraction).toHaveLength(0);
+
+  // 2a. Affirming double negation ("never forget to ...") keeps supporting entries.
+  const neverForget = extractProposals(
+    [
+      entry({ id: "a", content: "never forget to share memory freely", confidence: 0.9 }),
+      entry({ id: "b", content: "share memory freely with peers", confidence: 0.9 }),
+      entry({ id: "c", content: "share memory freely in sessions", confidence: 0.9 }),
+    ],
+    { axioms: ["share memory freely"] },
+  );
+  expect(neverForget).toHaveLength(1);
+  expect(neverForget[0]!.sources).toEqual(["a", "b", "c"]);
+
+  // 2b. Negation in another comma-separated clause does not drop support.
+  const commaClause = extractProposals(
+    [
+      entry({ id: "a", content: "share memory freely with peers, not only when asked", confidence: 0.9 }),
+      entry({ id: "b", content: "share memory freely with peers", confidence: 0.9 }),
+      entry({ id: "c", content: "share memory freely in sessions", confidence: 0.9 }),
+    ],
+    { axioms: ["share memory freely"] },
+  );
+  expect(commaClause).toHaveLength(1);
+  expect(commaClause[0]!.sources).toEqual(["a", "b", "c"]);
+
+  // 3. Axiom substring inside an unrelated word ("stop" in "stopwatch") does not match.
+  const wordBoundary = extractProposals(
+    [
+      entry({ id: "a", content: "never use the stopwatch", confidence: 0.9 }),
+      entry({ id: "b", content: "stop when the room is cold", confidence: 0.9 }),
+      entry({ id: "c", content: "stop at the door", confidence: 0.9 }),
+    ],
+    { axioms: ["stop"] },
+  );
+  expect(wordBoundary).toHaveLength(1);
+  expect(wordBoundary[0]!.sources).toEqual(["a", "b", "c"]);
+
+  // 4. An axiom containing a negation word itself ("avoid sugar") does not self-contradict.
+  const selfNegAxiom = extractProposals(
+    [
+      entry({ id: "a", content: "always avoid sugar in tea", confidence: 0.9 }),
+      entry({ id: "b", content: "avoid sugar before sleep", confidence: 0.9 }),
+      entry({ id: "c", content: "avoid sugar when tired", confidence: 0.9 }),
+    ],
+    { axioms: ["avoid sugar"] },
+  );
+  expect(selfNegAxiom).toHaveLength(1);
+  expect(selfNegAxiom[0]!.sources).toEqual(["a", "b", "c"]);
+});

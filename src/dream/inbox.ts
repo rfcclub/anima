@@ -58,6 +58,11 @@ export const EXCLUDED_SOURCES: ReadonlySet<string> = new Set(["reflection-turn"]
 
 const NEGATION =
   /\b(never|not|no longer|stop|avoid|cannot|(?:do|does|did|is|are|was|were|has|have|had|can|could|should|would|must|won|wouldn|shouldn|couldn|isn|aren|wasn|weren|hasn|haven|hadn|doesn|didn|don|ain)['\u2019]t|dont|doesnt|didnt|isnt|arent|wasnt|werent|hasnt|havent|hadnt|shouldnt|wouldnt|couldnt)\b/i;
+/** Phrases like "never forget to <axiom>" affirm rather than negate the following clause. */
+const AFFIRMING_DOUBLE_NEGATION =
+  /\b(?:never|not|do(?:es)?|cannot|(?:do|does|must|should|would|could)(?:n['\u2019]?t|nt))\s+forget\s+to\b/gi;
+const CLAUSE_SEPARATORS = [".", "!", "?", "\n", ";", ":", ",", "\u2014", "--"] as const;
+const WORD_CHAR = /[\p{L}\p{N}_]/u;
 /** Characters either side of an axiom phrase searched for a negation. */
 const NEGATION_WINDOW = 40;
 
@@ -98,27 +103,43 @@ export function loadAxioms(roomDir: string): string[] {
     .filter((line) => line.length > 0);
 }
 
+function hasWordBoundaries(text: string, start: number, end: number): boolean {
+  const first = text[start];
+  const last = text[end - 1];
+  const before = start > 0 ? text[start - 1] : undefined;
+  const after = end < text.length ? text[end] : undefined;
+  if (first && WORD_CHAR.test(first) && before && WORD_CHAR.test(before)) return false;
+  if (last && WORD_CHAR.test(last) && after && WORD_CHAR.test(after)) return false;
+  return true;
+}
+
 /** True when `content` states the opposite of `axiom` (mentions it under a negation). */
 function contradicts(content: string, axiom: string): boolean {
   const lower = content.toLowerCase();
-  const needle = axiom.toLowerCase();
+  const needle = axiom.trim().toLowerCase();
+  if (!needle) return false;
   let at = lower.indexOf(needle);
   while (at !== -1) {
-    // Only a negation in the same sentence and within a short window of the
-    // axiom phrase counts; unrelated negations elsewhere do not.
-    const sentenceStart = Math.max(
-      lower.lastIndexOf(".", at - 1),
-      lower.lastIndexOf("!", at - 1),
-      lower.lastIndexOf("?", at - 1),
-      lower.lastIndexOf("\n", at - 1),
-    ) + 1;
-    const ends = [".", "!", "?", "\n"]
-      .map((c) => lower.indexOf(c, at + needle.length))
-      .filter((i) => i !== -1);
-    const sentenceEnd = ends.length ? Math.min(...ends) : lower.length;
-    const from = Math.max(sentenceStart, at - NEGATION_WINDOW);
-    const to = Math.min(sentenceEnd, at + needle.length + NEGATION_WINDOW);
-    if (NEGATION.test(content.slice(from, to))) return true;
+    const end = at + needle.length;
+    if (hasWordBoundaries(lower, at, end)) {
+      // Scope negation checks to the clause around the word-bounded axiom match,
+      // excluding the axiom text itself and affirming phrases like "never forget to".
+      let clauseStart = 0;
+      for (const sep of CLAUSE_SEPARATORS) {
+        const idx = lower.lastIndexOf(sep, at - 1);
+        if (idx !== -1) clauseStart = Math.max(clauseStart, idx + sep.length);
+      }
+      let clauseEnd = lower.length;
+      for (const sep of CLAUSE_SEPARATORS) {
+        const idx = lower.indexOf(sep, end);
+        if (idx !== -1) clauseEnd = Math.min(clauseEnd, idx);
+      }
+      const from = Math.max(clauseStart, at - NEGATION_WINDOW);
+      const to = Math.min(clauseEnd, end + NEGATION_WINDOW);
+      const surrounding = `${content.slice(from, at)} ${content.slice(end, to)}`
+        .replace(AFFIRMING_DOUBLE_NEGATION, " ");
+      if (NEGATION.test(surrounding)) return true;
+    }
     at = lower.indexOf(needle, at + 1);
   }
   return false;
