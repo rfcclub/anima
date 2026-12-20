@@ -112,25 +112,70 @@ describe("castle auto-compact", () => {
     return res.text();
   }
 
-  test("AC-1/AC-2 an idle session compacts once before the provider call, and that turn runs on the stored summary", async () => {
+  test("AC-1/AC-2 an idle session compacts in the background; that turn does not wait and sends its trimmed history", async () => {
     room("jade");
     const sessionId = seed("jade", 20, COMPACT_IDLE_MS + 60_000);
     const calls: Recorded[] = [];
-    await talk("jade", "hello again", new Map([["jade", recordingProvider(calls)]]));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const provider: Provider = { name: "mock", async query(req: ProviderRequest) {
+      calls.push({ agent: req.agent, messages: structuredClone(req.messages) });
+      // The summary call is held open, so a turn that waits for it cannot finish before the gate opens.
+      if (req.agent === "compactor") await gate;
+      const content = req.agent === "compactor" ? "SUMMARY OF EARLIER TURNS" : "reply";
+      return { message: { role: "assistant", content }, usage: { input_tokens: 1, output_tokens: 1 } };
+    } } as unknown as Provider;
+    let settled = "";
+    const pending = talk("jade", "hello again", new Map([["jade", provider]])).then(() => { settled = "talk"; });
+    try {
+      const outcome = await Promise.race([
+        pending.then(() => "talk"),
+        new Promise<string>((resolve) => setTimeout(() => resolve("gate still held"), 10_000)),
+      ]);
+      // The turn answered while the summary call was still held.
+      expect(outcome).toBe("talk");
+      const sent = calls.find((c) => c.agent === "jade")!.messages;
+      expect(contents(sent.slice(0, -1))).toEqual(Array.from({ length: 20 }, (_, i) => `m${i}`));
+      expect(String(sent.at(-1)!.content)).toContain("hello again");
+    } finally {
+      release();
+      await pending;
+      await waitForCastleCompactions();
+    }
+    expect(settled).toBe("talk");
+    expect(store.getSummary(sessionId)?.summary).toBe("SUMMARY OF EARLIER TURNS");
+    // The ten summarized turns are hidden; the kept tail and this turn's exchange remain.
+    expect(store.getTurns(sessionId)).toHaveLength(12);
+  }, 20_000);
 
-    // Exactly one compaction ran, and it ran before the provider call (rfcclub/anima#689).
-    expect(calls.map((c) => c.agent)).toEqual(["compactor", "jade"]);
+  test("an idle session that also crosses T waits: the size crossing still gates the provider call (#689)", async () => {
+    // T is 20,000 here; the seeded small turns cross on idle alone, and the long turns below put the size crossing on
+    // top of the idle one, so this case pins that the size crossing is evaluated independently of idle.
+    room("jade", false, 20_000);
+    const sessionId = seed("jade", 20, COMPACT_IDLE_MS + 60_000);
+    for (let i = 0; i < 20; i++) store.appendTurn(sessionId, i % 2 === 0 ? "user" : "assistant", `big${i}:` + "x".repeat(4000));
+    const db = (store as unknown as { db: { run(sql: string, params: unknown[]): void } }).db;
+    db.run("UPDATE turns SET ts = ? WHERE session_id = ?", [new Date(Date.now() - (COMPACT_IDLE_MS + 60_000)).toISOString(), sessionId]);
+    const calls: Recorded[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const provider: Provider = { name: "mock", async query(req: ProviderRequest) {
+      calls.push({ agent: req.agent, messages: structuredClone(req.messages) });
+      if (req.agent === "compactor") await gate;
+      const content = req.agent === "compactor" ? "SUMMARY OF EARLIER TURNS" : "reply";
+      return { message: { role: "assistant", content }, usage: { input_tokens: 1, output_tokens: 1 } };
+    } } as unknown as Provider;
+    const pending = talk("jade", "hello again", new Map([["jade", provider]]));
+    // Wait until the compaction is under way, then confirm the turn is still held behind it.
+    for (let i = 0; i < 200 && !calls.some((c) => c.agent === "compactor"); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(calls.map((c) => c.agent)).toEqual(["compactor"]);
+    release();
+    await pending;
     const sent = calls.find((c) => c.agent === "jade")!.messages;
     expect(sent.slice(0, 2)).toEqual([
       { role: "user", content: `${SUMMARY_MARKER}\nSUMMARY OF EARLIER TURNS` },
       { role: "assistant", content: SUMMARY_ACK },
     ]);
-    // The summary is followed by the kept tail, and the new message is last.
-    expect(contents(sent.slice(2, 12))).toEqual(Array.from({ length: 10 }, (_, i) => `m${i + 10}`));
-    expect(String(sent.at(-1)!.content)).toContain("hello again");
-    expect(store.getSummary(sessionId)?.summary).toBe("SUMMARY OF EARLIER TURNS");
-    // The ten summarized turns are hidden; the kept tail and this turn's exchange remain.
-    expect(store.getTurns(sessionId)).toHaveLength(12);
   }, 20_000);
 
   test("AC-3/AC-4/AC-13 an immediate second turn makes no summary call and repeats the same summary pair", async () => {
