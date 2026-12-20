@@ -261,6 +261,35 @@ describe("issue_comment", () => {
   });
 });
 
+describe("review event matches the verdict in the body", () => {
+  const reviews = () => calls.filter((c) => c.method === "POST" && c.url.endsWith("/pulls/5/reviews"));
+  beforeEach(() => {
+    route("POST", /\/pulls\/5\/reviews$/, { id: 1 }, 200);
+    route("GET", /\/pulls\/5$/, { user: { login: "bruno-gotako[bot]" }, head: { sha: "abc123" } });
+  });
+
+  test("SC verdict: a COMMENT review whose body verdict is REQUEST_CHANGES posts as REQUEST_CHANGES", async () => {
+    const body = "Reviewer: carin\nVerdict: REQUEST_CHANGES\n\n1) the handover drops excluded agents";
+    const out = await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "COMMENT", body });
+    expect(out).toContain("ok");
+    expect(JSON.parse(out).event).toBe("REQUEST_CHANGES");
+    expect(reviews()[0]!.body).toMatchObject({ event: "REQUEST_CHANGES", body });
+  });
+
+  test("SC verdict: an APPROVE review cannot carry a REQUEST_CHANGES verdict", async () => {
+    const out = await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "APPROVE", body: "Reviewer: finn\n**Verdict: REQUEST_CHANGES**\n\n- a finding" });
+    expect(out).toContain("ok");
+    expect(reviews()[0]!.body).toMatchObject({ event: "REQUEST_CHANGES" });
+  });
+
+  test("SC verdict: COMMENT stays COMMENT for an incomplete review or prose mention", async () => {
+    await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "COMMENT", body: "Reviewer: finn\nVerdict: COMMENT (incomplete review)\nMissing files" });
+    await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "COMMENT", body: "Reviewer: finn\nreviewed; I do not REQUEST_CHANGES here" });
+    expect(reviews()[0]!.body).toMatchObject({ event: "COMMENT" });
+    expect(reviews()[1]!.body).toMatchObject({ event: "COMMENT" });
+  });
+});
+
 describe("review inline comments", () => {
   test("SC inline: comments are sent as inline review comments on the right side", async () => {
     route("GET", /\/pulls\/5$/, { user: { login: "bruno-gotako[bot]" }, head: { sha: "abc123" } });
