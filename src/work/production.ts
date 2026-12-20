@@ -798,28 +798,34 @@ export async function createProductionOrderWorker(input: {
             });
           }
           // The worker cannot answer review threads; the host does, as the pull request author (#1130).
-          if (order.kind === "resolve-review" && order.prNumber !== null && prHead && prHead.toLowerCase() !== (order.prHead ?? "").toLowerCase()) {
-            try {
-              const fb = await scannerGh.readPrFeedback(order.repo, order.prNumber);
-              const actor = Object.entries(actors).find(([agent]) => agent.toLowerCase() === agentName.toLowerCase())?.[1];
-              if (!actor || fb.authorLogin.toLowerCase() !== actor.toLowerCase()) {
-                return { status: "error", reason: `host will not answer review threads on PR #${order.prNumber} as anyone but its author "${fb.authorLogin}"`, credits };
+          // A check that answered threads without changing code (an existing fix or a declined finding) still gets its
+          // replies posted and threads resolved (#1137).
+          if (order.kind === "resolve-review" && order.prNumber !== null) {
+            const pushedHead = prHead && prHead.toLowerCase() !== (order.prHead ?? "").toLowerCase() ? prHead : undefined;
+            const replyPath = join(workspace.tmp, THREAD_REPLY_FILE);
+            let replyFileText: string | undefined;
+            if (existsSync(replyPath)) {
+              if (statSync(replyPath).size > 256 * 1024) return { status: "error", reason: "the thread reply file is too large", credits };
+              replyFileText = readFileSync(replyPath, "utf8");
+            }
+            if (pushedHead || replyFileText !== undefined) {
+              try {
+                const fb = await scannerGh.readPrFeedback(order.repo, order.prNumber);
+                const actor = Object.entries(actors).find(([agent]) => agent.toLowerCase() === agentName.toLowerCase())?.[1];
+                if (!actor || fb.authorLogin.toLowerCase() !== actor.toLowerCase()) {
+                  return { status: "error", reason: `host will not answer review threads on PR #${order.prNumber} as anyone but its author "${fb.authorLogin}"`, credits };
+                }
+                const handled = await hostHandleThreads({
+                  actions: publisherThreadActions((args) => publisher(kiroEnvelope, args)),
+                  newHead: pushedHead ?? fb.headSha,
+                  replyFileText,
+                  autoResolveOutdated: pushedHead !== undefined,
+                });
+                if (!handled.ok) return { status: "error", reason: handled.reason, credits };
+                if (handled.declined.length > 0) leftOpenThreads.set(order.orderId, handled.declined.length);
+              } catch (error) {
+                return { status: "error", reason: `host could not answer review threads: ${error instanceof Error ? error.message : String(error)}`, credits };
               }
-              const replyPath = join(workspace.tmp, THREAD_REPLY_FILE);
-              let replyFileText: string | undefined;
-              if (existsSync(replyPath)) {
-                if (statSync(replyPath).size > 256 * 1024) return { status: "error", reason: "the thread reply file is too large", credits };
-                replyFileText = readFileSync(replyPath, "utf8");
-              }
-              const handled = await hostHandleThreads({
-                actions: publisherThreadActions((args) => publisher(kiroEnvelope, args)),
-                newHead: prHead,
-                replyFileText,
-              });
-              if (!handled.ok) return { status: "error", reason: handled.reason, credits };
-              if (handled.declined.length > 0) leftOpenThreads.set(order.orderId, handled.declined.length);
-            } catch (error) {
-              return { status: "error", reason: `host could not answer review threads: ${error instanceof Error ? error.message : String(error)}`, credits };
             }
           }
           return { status: "done", ...(prHead ? { prHead } : {}), credits };
