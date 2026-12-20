@@ -32,6 +32,27 @@ describe("container runner (cartridge-worker-dispatch S7)", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+  test("a gateway port outside 1..65535 is refused before any session starts", async () => {
+    const { createContainerRunner } = await import("../../src/work/container-runner");
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "runner-bad-port-")));
+    for (const part of ["tree", "tmp", "home"]) mkdirSync(join(root, part));
+    const binary = join(root, "fake-container");
+    writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    try {
+      // `http://127.0.0.1:0` parses, and the string "0" is truthy: only a numeric range check stops the pump from
+      // being handed a port that means "any port" instead of the session's own gateway. A URL without a port parses
+      // too, and `Number("")` is 0, which `connect` reads the same way.
+      for (const gatewayUrl of ["http://127.0.0.1:0", "http://127.0.0.1", "http://127.0.0.1:abc"]) {
+        await expect(createContainerRunner({ binary }).start({
+          sessionId: "bad-port", root, gatewayUrl,
+          gatewayToken: "token", model: "model", task: "task", timeoutMs: 1000,
+        })).rejects.toThrow("invalid session gateway");
+        expect(readdirSync(join(root, "home"))).toEqual([]);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   test("container-runner-boundary", async () => {
     const { containerCommand, createContainerRunner } = await import("../../src/work/container-runner");
     const token = "test-session-token-never-in-process-arguments";

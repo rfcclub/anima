@@ -111,6 +111,7 @@ function makeAdapterInput(overrides: Partial<WorkerAdapterInput> & { root: strin
   };
   const session: SessionRecord = {
     sessionId: "ses_test_1",
+    kind: "start-work",
     workId: work.workId,
     no: 1,
     jobId: work.workId,
@@ -291,6 +292,47 @@ describe("createKiroAdapter (#1051)", () => {
       if (prevToken === undefined) delete process.env.GH_TOKEN;
       else process.env.GH_TOKEN = prevToken;
     }
+  });
+
+  test("a completed worker with a clean tree and the order's pull request head returns 'no change made' (#1130)", async () => {
+    const dir = makeTempDir("anima-kiro-noop-");
+    const tree = join(dir, "tree");
+    const tmp = join(dir, "tmp");
+    const home = join(dir, "home");
+    Bun.spawnSync(["mkdir", "-p", tree, tmp, home]);
+    runGit(tree, ["init", "-b", "worker-a/42-ord_test_1"]);
+    runGit(tree, ["config", "user.name", "Test Bot"]);
+    runGit(tree, ["config", "user.email", "test@example.invalid"]);
+    writeFileSync(join(tree, "README.md"), "seed\n");
+    runGit(tree, ["add", "README.md"]);
+    runGit(tree, ["commit", "-m", "initial"]);
+    const head = runGit(tree, ["rev-parse", "HEAD"]).trim();
+    const bin = createFakeKiroBinary(
+      dir,
+      `console.log(JSON.stringify({ status: "completed", completed: true, exit_code: 0, asks: [] }));`,
+    );
+    const adapter = createKiroAdapter({
+      binary: bin,
+      allowedRepos: ["acme/public-app"],
+      buildTask: () => "task",
+      treeGit: (cwd, args) => runGit(cwd, args),
+      author: () => ({ name: "Worker A", email: "worker-a@users.noreply.github.com" }),
+    });
+    const withHead = (prHead: string): WorkerAdapterInput => {
+      const input = makeAdapterInput({ root: dir, tree, tmp, home });
+      return { ...input, work: { ...input.work, prHead } };
+    };
+    const noop = await adapter.run(withHead(head));
+    expect(noop.stopCause).toBe("worker_error");
+    expect(noop.blockedReason).toBe("no change made");
+
+    // A different pull request head is not a no-op.
+    const moved = await adapter.run(withHead("f".repeat(40)));
+    expect(moved.stopCause).toBe("done");
+
+    // A resolve-review check (kind "revise") may legitimately have nothing to change: the verifier decides (#1137).
+    const revise = await adapter.run({ ...withHead(head), kind: "revise" });
+    expect(revise.stopCause).toBe("done");
   });
 
   test("handles exit code 3 (needs a person) -> stopCause 'question' with credits", async () => {

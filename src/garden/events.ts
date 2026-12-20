@@ -26,7 +26,10 @@ export type GardenEventType =
   | "ACTIVATION_COMPLETED"
   | "ACTIVATION_RELEASED"
   | "PULSE_STAGE_STARTED"
-  | "PULSE_STAGE_COMPLETED";
+  | "PULSE_STAGE_COMPLETED"
+  | "DECISION_RECORDED"
+  | "DECISION_OUTCOME"
+  | "DECISION_RECORD_FAILED";
 
 export type GardenRuntime = "cli" | "daemon" | "hub" | "mesh" | "test";
 export type GardenConfidence = "low" | "medium" | "high";
@@ -82,6 +85,9 @@ const EVENT_TYPES = new Set<GardenEventType>([
   "ACTIVATION_RELEASED",
   "PULSE_STAGE_STARTED",
   "PULSE_STAGE_COMPLETED",
+  "DECISION_RECORDED",
+  "DECISION_OUTCOME",
+  "DECISION_RECORD_FAILED",
 ]);
 
 const RUNTIMES = new Set<GardenRuntime>(["cli", "daemon", "hub", "mesh", "test"]);
@@ -121,6 +127,9 @@ export function validateGardenEvent(event: GardenEvent): void {
   if (event.type.startsWith("ACTIVATION_")) {
     validateActivationPayload(event.type as Extract<GardenEventType, `ACTIVATION_${string}`>, event.payload);
   }
+  if (event.type === "DECISION_RECORDED" || event.type === "DECISION_OUTCOME" || event.type === "DECISION_RECORD_FAILED") {
+    validateDecisionPayload(event.type, event.payload);
+  }
   if (event.evidence) {
     for (const [index, item] of event.evidence.entries()) {
       requireString(item.kind, `evidence[${index}].kind`);
@@ -149,6 +158,52 @@ function validateActivationPayload(type: Extract<GardenEventType, `ACTIVATION_${
       throw new Error("activation payload.producedEventIds must be non-empty strings");
     }
   }
+}
+
+export type DecisionAuditEventType = "DECISION_RECORDED" | "DECISION_OUTCOME" | "DECISION_RECORD_FAILED";
+
+/** Shared by the store's write boundary and the report's read boundary: an
+ * audit row with a missing link must be rejected where it is written and
+ * reported (not thrown) where it is read. */
+export function validateDecisionPayload(type: DecisionAuditEventType, payload: unknown): void {
+  if (!payload || typeof payload !== "object") throw new Error(`${type} payload must be an object`);
+  const p = payload as Record<string, unknown>;
+  requireString(p.decisionId, `${type} payload.decisionId`);
+  if (type === "DECISION_RECORDED") {
+    requireString(p.decisionKind, `${type} payload.decisionKind`);
+    requireString(p.agentId, `${type} payload.agentId`);
+    requireString(p.chosen, `${type} payload.chosen`);
+    requireString(p.rationale, `${type} payload.rationale`);
+    requireString(p.expected, `${type} payload.expected`);
+    requireString(p.actionRef, `${type} payload.actionRef`);
+    if (!Array.isArray(p.alternatives) || p.alternatives.some((id) => typeof id !== "string" || !id.trim())) {
+      throw new Error(`${type} payload.alternatives must be an array of ids`);
+    }
+    return;
+  }
+  if (type === "DECISION_OUTCOME") {
+    requireString(p.actionRef, `${type} payload.actionRef`);
+    requireString(p.expected, `${type} payload.expected`);
+    requireString(p.actual, `${type} payload.actual`);
+    // An `error` outcome may have written no outcome event at all (the action
+    // threw), so an empty list is an honest link there and the error text is the
+    // evidence; every other outcome must cite at least one event. The array
+    // itself is required in both cases, so the report can always spread it.
+    const allowEmpty = p.actual === "error";
+    if (allowEmpty) requireString(p.error, `${type} payload.error`);
+    if (
+      !Array.isArray(p.outcomeEventIds) ||
+      (!allowEmpty && p.outcomeEventIds.length === 0) ||
+      p.outcomeEventIds.some((id) => typeof id !== "string" || !id.trim())
+    ) {
+      throw new Error(
+        `${type} payload.outcomeEventIds must be ${allowEmpty ? "an" : "a non-empty"} array of event ids`,
+      );
+    }
+    return;
+  }
+  requireString(p.actionRef, `${type} payload.actionRef`);
+  requireString(p.error, `${type} payload.error`);
 }
 
 function validateAttentionPayload(payload: unknown): void {

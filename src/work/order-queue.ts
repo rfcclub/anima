@@ -54,6 +54,8 @@ function laneKindsSql(lane: WorkOrderLane): { sql: string; params: string[] } {
 
 /** Default maximum handoff chain length before an unfinished order stops churning (#917). */
 export const DEFAULT_MAX_HANDOFF_DEPTH = 5;
+/** Highest review-order round reached by transient-failure retries on one head (rounds 0..4 = five attempts). */
+export const REVIEW_RETRY_MAX_ROUND = 4;
 
 export interface WorkOrder {
   orderId: string;
@@ -72,6 +74,8 @@ export interface WorkOrder {
   parentOrderId: string | null;
   claimedAt: string | null;
   doneAt: string | null;
+  /** The check loop's backoff: the order is not pullable before this instant (null means due now). */
+  notBefore: string | null;
   claimReclaims: number;
   credits: WorkOrderCredits | null;
   createdAt: string;
@@ -89,6 +93,8 @@ export interface EnqueueWorkOrderInput {
   excludedAgents?: readonly string[];
   priority?: number;
   handoffNote?: string | null;
+  /** ISO instant before which a pull will not take this order; defaults to due now. */
+  notBefore?: string | null;
 }
 
 export interface EnqueueWorkOrderResult {
@@ -183,6 +189,13 @@ function normalizeRequiredAgent(agent: string): string {
   return normalized;
 }
 
+function normalizeOptionalNotBefore(value: string | null | undefined): string | null {
+  if (value === undefined || value === null) return null;
+  const ms = typeof value === "string" ? Date.parse(value) : NaN;
+  if (!Number.isFinite(ms)) throw new RangeError("notBefore must be an ISO timestamp");
+  return new Date(ms).toISOString();
+}
+
 function normalizeOptionalHandoff(note: string | null | undefined): string | null {
   if (note === undefined || note === null) return null;
   const trimmed = note.trim();
@@ -251,6 +264,7 @@ export function normalizeEnqueueInput(input: EnqueueWorkOrderInput): {
   excludedAgents: string[];
   priority: number;
   handoffNote: string | null;
+  notBefore: string | null;
   uniqueKey: string;
 } {
   if (!VALID_KINDS.has(input.kind)) {
@@ -285,6 +299,7 @@ export function normalizeEnqueueInput(input: EnqueueWorkOrderInput): {
     throw new RangeError("assignee cannot be excluded on the same order");
   }
   const handoffNote = normalizeOptionalHandoff(input.handoffNote);
+  const notBefore = normalizeOptionalNotBefore(input.notBefore);
   const uniqueKey = orderUniqueKey({
     kind: input.kind,
     repo: input.repo,
@@ -305,6 +320,7 @@ export function normalizeEnqueueInput(input: EnqueueWorkOrderInput): {
     excludedAgents,
     priority,
     handoffNote,
+    notBefore,
     uniqueKey,
   };
 }
@@ -356,6 +372,7 @@ function toWorkOrder(r: Row): WorkOrder {
     parentOrderId: (r.parent_order_id as string | null) ?? null,
     claimedAt: (r.claimed_at as string | null) ?? null,
     doneAt: (r.done_at as string | null) ?? null,
+    notBefore: (r.not_before as string | null) ?? null,
     claimReclaims: (r.claim_reclaims as number | undefined) ?? 0,
     credits: parseStoredCredits(r.credits),
     createdAt: r.created_at as string,
@@ -382,6 +399,7 @@ export function ensureWorkOrdersSchema(db: Database): void {
       parent_order_id TEXT,
       claimed_at TEXT,
       done_at TEXT,
+      not_before TEXT,
       claim_reclaims INTEGER NOT NULL DEFAULT 0,
       credits TEXT,
       created_at TEXT NOT NULL,
@@ -395,6 +413,7 @@ export function ensureWorkOrdersSchema(db: Database): void {
   if (!cols.has("parent_order_id")) db.run("ALTER TABLE work_orders ADD COLUMN parent_order_id TEXT");
   if (!cols.has("claimed_at")) db.run("ALTER TABLE work_orders ADD COLUMN claimed_at TEXT");
   if (!cols.has("done_at")) db.run("ALTER TABLE work_orders ADD COLUMN done_at TEXT");
+  if (!cols.has("not_before")) db.run("ALTER TABLE work_orders ADD COLUMN not_before TEXT");
   if (!cols.has("claim_reclaims")) db.run("ALTER TABLE work_orders ADD COLUMN claim_reclaims INTEGER NOT NULL DEFAULT 0");
   // Which lane process holds a claim; NULL for a claim taken by hand (no heartbeat).
   if (!cols.has("claim_source")) db.run("ALTER TABLE work_orders ADD COLUMN claim_source TEXT");
@@ -530,6 +549,37 @@ export class WorkOrderQueue {
     return Object.fromEntries(rows.map((r) => [r.agent, r.count]));
   }
 
+  /**
+   * Reviewers whose automatic retry chain on this head is spent: a review order for that reviewer and head was
+   * dropped after a transient failure at the retry cap (`REVIEW_RETRY_MAX_ROUND`), so the scanner must not recreate
+   * a fresh order and restart the cycle.
+   */
+  reviewRetriesExhaustedByAgent(target: { repo: string; prNumber: number; prHead?: string | null }): Set<string> {
+    if (typeof target.repo !== "string" || !REPO_RE.test(target.repo)) return new Set();
+    const head = normalizeOptionalHead(target.prHead);
+    if (head === null || !Number.isSafeInteger(target.prNumber) || target.prNumber <= 0) return new Set();
+    const rows = this.db.query(
+      `SELECT DISTINCT lower(assignee) AS agent FROM work_orders
+       WHERE kind = 'review' AND lower(repo) = lower(?) AND pr_number = ? AND lower(pr_head) = ?
+         AND assignee IS NOT NULL AND state = 'dropped' AND handoff_note LIKE 'dropped: retry after%'
+         AND review_round >= ?`,
+    ).all(target.repo, target.prNumber, head, REVIEW_RETRY_MAX_ROUND) as Array<{ agent: string }>;
+    return new Set(rows.map((r) => r.agent));
+  }
+
+  /**
+   * The next review round for a pull request: one more than the highest round any resolve-review order on it used.
+   * The PR check loop (#1135) keys each check order by this round so the next check is a fresh order at the queue tail.
+   */
+  nextResolveRound(target: { repo: string; prNumber: number }): number {
+    if (typeof target.repo !== "string" || !REPO_RE.test(target.repo)) return 1;
+    const row = this.db.query(
+      `SELECT COALESCE(MAX(review_round), 0) AS max_round FROM work_orders
+       WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ?`,
+    ).get(target.repo, target.prNumber) as { max_round: number } | null;
+    return (row?.max_round ?? 0) + 1;
+  }
+
   list(filter: ListWorkOrdersFilter = {}): WorkOrder[] {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
@@ -577,17 +627,27 @@ export class WorkOrderQueue {
     return this.db.transaction((): EnqueueWorkOrderResult => {
       const existing = this.getActiveByKey(norm.uniqueKey);
       if (existing) return { created: false, order: existing };
+      // The PR check loop keeps exactly one active check order per pull request, whatever its head or round: a scan
+      // and a runner settling a check at once cannot leave two active check orders for one PR (#1135).
+      if (norm.kind === "resolve-review" && norm.prNumber !== null) {
+        const active = this.db.query(
+          `SELECT * FROM work_orders
+           WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ? AND state IN ('open', 'claimed')
+           LIMIT 1`,
+        ).get(norm.repo, norm.prNumber) as Row | null;
+        if (active) return { created: false, order: toWorkOrder(active) };
+      }
       const orderId = createWorkOpaqueId("ord_");
       const ts = this.stamp();
       this.db.run(
         `INSERT INTO work_orders (
           order_id, unique_key, kind, repo, issue, pr_number, pr_head,
-          review_round, assignee, excluded_agents, priority, state, handoff_note, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
+          review_round, assignee, excluded_agents, priority, state, handoff_note, not_before, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`,
         [
           orderId, norm.uniqueKey, norm.kind, norm.repo, norm.issue, norm.prNumber, norm.prHead,
           norm.reviewRound, norm.assignee, serializeExcludedAgents(norm.excludedAgents),
-          norm.priority, norm.handoffNote, ts, ts,
+          norm.priority, norm.handoffNote, norm.notBefore, ts, ts,
         ],
       );
       return { created: true, order: this.get(orderId)! };
@@ -654,10 +714,12 @@ export class WorkOrderQueue {
       repoParams = allowed;
     }
     return this.db.transaction((): WorkOrder | null => {
+      const due = this.stamp();
       const candidate = this.db
         .query(
           `SELECT * FROM work_orders
            WHERE state = 'open'
+             AND (not_before IS NULL OR not_before <= ?)
              AND (assignee IS NULL OR lower(assignee) = lower(?))
              AND (excluded_agents IS NULL OR instr(excluded_agents, ',' || lower(?) || ',') = 0)
              AND ${kinds.sql}${repoClause}
@@ -668,7 +730,7 @@ export class WorkOrderQueue {
              rowid ASC
            LIMIT 1`,
         )
-        .get(claimant, claimant, ...kinds.params, ...repoParams, claimant) as Row | null;
+        .get(due, claimant, claimant, ...kinds.params, ...repoParams, claimant) as Row | null;
       if (!candidate) return null;
       const orderId = candidate.order_id as string;
       const pullTs = this.stamp();

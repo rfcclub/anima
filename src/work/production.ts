@@ -5,7 +5,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { headlessAgent } from "../agents/headless";
 import { AgentLoader } from "../agents/loader";
@@ -29,6 +29,7 @@ import { createProviderForType } from "../ui/services/providers";
 import { defaultRoomsDir, defaultStateDir } from "../ui/services/session-store";
 import { baseForRepo, DEFAULT_AUTHOR, DEFAULT_CAPS } from "./config";
 import { createSessionExecutor } from "./executor";
+import { execConfigFromEnv, execOffered } from "../codemode/exec";
 import type { WorkerAdapter, WorkerAdapterInput, WorkerAdapterResult } from "./adapter";
 import { createLowAdapter } from "./adapter-low";
 import { buildLaneView, type LaneView } from "./lane";
@@ -36,7 +37,7 @@ import { workAuthorIdentity } from "./author-identity";
 import { createContainerRunner } from "./container-runner";
 import { laneAgents } from "./lane-agents";
 import { ghOrderScannerGitHub, ghWorkGitHub } from "./gh-adapter";
-import { failingCheckNames } from "./evidence";
+import { checksGreen, failingCheckNames } from "./evidence";
 import { createGhIssueClaimPort } from "./issue-claims";
 import {
   buildPullOrderPrompt,
@@ -63,6 +64,7 @@ import { publishCommittedWork, type PublishFallbackInput, type PublishFallbackRe
 import { meshRereviewNotify } from "./rereview-notify";
 import { buildWorkRuntime, reviewFeedback, type WorkRuntime } from "./runtime";
 import { WorkStore, createWorkOpaqueId } from "./store";
+import { sessionCostReader } from "./telemetry";
 import { readRecoveryTreeGit, readTreeGit } from "./workspace";
 import { buildWorkOrder } from "./work-order";
 import { handoffFileName, readHandoffNote } from "./handoff-note";
@@ -76,6 +78,7 @@ import {
   type KiroSlotConfig,
 } from "./lane-providers";
 import { buildKiroOrderPrompt, createKiroAdapter } from "./adapter-kiro";
+import { hostHandleThreads, publisherThreadActions, THREAD_REPLY_FILE } from "./order-thread-host";
 import type { BudgetEvidence, SessionRecord, StopRecord, WorkRecord } from "./store";
 
 export interface ProductionWorkInput {
@@ -114,6 +117,20 @@ export function hostBaseSha(read: (path: string) => string = (path) => readFileS
     try { text = read(`${work.root}.base-sha`).trim(); } catch { throw new Error("no recorded base commit for this work"); }
     if (!/^[0-9a-f]{40}$/.test(text)) throw new Error("recorded base commit is not a commit id");
     return text;
+  };
+}
+
+/**
+ * Wraps the host's base-commit reader so a work without a trusted recorded base (rfcclub/anima#715 tree facts) yields
+ * `null` instead of throwing: the telemetry recorder then records no commits or files rather than a guess.
+ */
+export function optionalBaseSha(read: (work: WorkRecord) => string): (work: WorkRecord) => string | null {
+  return (work) => {
+    try {
+      return read(work);
+    } catch {
+      return null;
+    }
   };
 }
 
@@ -272,7 +289,14 @@ const recordProviderError = createProviderErrorLog(defaultProviderErrorLogPath()
 
 export async function createProductionWorkRuntime(input: ProductionWorkInput): Promise<WorkRuntime> {
   const { config, log } = input;
-  const store = WorkStore.open(undefined, config.budget ? { budget: config.budget } : {});
+  // The outcome totals fall back to the cost ledger for any session whose telemetry row is missing, so a failed
+  // telemetry write never shrinks a work's recorded cost (rfcclub/anima#715).
+  const store = WorkStore.open(undefined, {
+    readSessionCost: sessionCostReader(),
+    // A telemetry write that does not land is reported here and nowhere else: the work's own transition stands.
+    log,
+    ...(config.budget ? { budget: config.budget } : {}),
+  });
   const sessionStore = new SessionStore(join(defaultStateDir(), "sessions.db"));
   const sessionManager = new SessionManager({ store: sessionStore, maxTokens: 200_000 });
   const loader = new AgentLoader({ roomsDir: defaultRoomsDir() });
@@ -401,6 +425,9 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     publishFallback, treeRead: gitInTree, checkpointCommit,
     ...(notify ? { notify } : {}),
     ...(budgetNotify && config.budgetOwnerMeshId ? { budgetNotice: { target: config.budgetOwnerMeshId, notify: budgetNotify } } : {}),
+    // The commits and files each session added are measured from the host's recorded base commit; a work without one
+    // records no tree facts rather than a guess. The reader is built once, not per session.
+    baseSha: optionalBaseSha(hostBaseSha()),
     onTrustedStop: (work, stop) => captureLimitHandoff(store, work, stop),
     // The work loop's own inbox, which the operator reads; without it the owner is never told and nothing is waived.
     // Read at each notice, not once at startup: the presence may register the loop's inbox after the runtime is built
@@ -577,6 +604,8 @@ export async function createProductionOrderWorker(input: {
   const readOrderFeedback = reviewFeedback(workGithub, config, undefined, actors);
   log("info", "order lane agents", { agents: agents.join(",") });
 
+  // Threads the host left open for the reviewer after a declined reply, per order; the verifier does not count them.
+  const leftOpenThreads = new Map<string, number>();
   const stopTick = startWorkOrderWorkerTick({
     queue,
     agents,
@@ -593,6 +622,37 @@ export async function createProductionOrderWorker(input: {
       readPrReviews: scannerGh.readPrReviews,
       authorActorByAgent: actors,
       git: defaultGitRunner,
+      leftOpenThreads: (orderId) => leftOpenThreads.get(orderId) ?? 0,
+      // Everything on the head must be green before the merge: pending checks and a failed check read are not green.
+      checksGreen: async (repo, number) => {
+        try {
+          const checks = workGithub.checks ? await workGithub.checks(repo, number) : [];
+          return checksGreen(checks);
+        } catch {
+          return false;
+        }
+      },
+      // A pull request the owner held ends the loop without a merge and without a next check order.
+      isPullRequestHeld: async (repo, number) => {
+        try {
+          const prs = await scannerGh.listOpenPrs(repo);
+          const pr = prs.find((p) => p.number === number);
+          // Fail closed: a pull request the list does not show (or a failed read) is treated as held, never merged.
+          if (!pr) return true;
+          return (pr.labels ?? []).some((label) => label.toLowerCase() === "hold");
+        } catch {
+          return true;
+        }
+      },
+      // Merge under the merge rule (#1135): the verifier only calls this once the head is approved, clean and green.
+      mergePullRequest: async (repo, number, headSha) => {
+        try {
+          await gh(["pr", "merge", String(number), "--repo", repo, "--squash", "--match-head-commit", headSha]);
+          return { merged: true };
+        } catch (error) {
+          return { merged: false, reason: error instanceof Error ? error.message : String(error) };
+        }
+      },
     }),
     checkpointCommit: createOrderGitCheckpointCommit(),
     log,
@@ -690,6 +750,7 @@ export async function createProductionOrderWorker(input: {
           iterations: 0,
           execMs: 0,
           endedUnknown: false,
+          kind: order.kind === "resolve-review" ? "revise" : "start-work",
         };
         const adapter = createKiroAdapter({
           buildTask: () =>
@@ -707,6 +768,7 @@ export async function createProductionOrderWorker(input: {
               failingChecks: context.failingChecks,
               base: context.base,
               handoffNote: order.handoffNote,
+              threadReplyFile: join(workspace.tmp, THREAD_REPLY_FILE),
             }),
           allowedRepos: lane.repos ?? [],
           binary: kiroConfig.binary,
@@ -761,6 +823,37 @@ export async function createProductionOrderWorker(input: {
               error: error instanceof Error ? error.message : String(error),
             });
           }
+          // The worker cannot answer review threads; the host does, as the pull request author (#1130).
+          // A check that answered threads without changing code (an existing fix or a declined finding) still gets its
+          // replies posted and threads resolved (#1137).
+          if (order.kind === "resolve-review" && order.prNumber !== null) {
+            const pushedHead = prHead && prHead.toLowerCase() !== (order.prHead ?? "").toLowerCase() ? prHead : undefined;
+            const replyPath = join(workspace.tmp, THREAD_REPLY_FILE);
+            let replyFileText: string | undefined;
+            if (existsSync(replyPath)) {
+              if (statSync(replyPath).size > 256 * 1024) return { status: "error", reason: "the thread reply file is too large", credits };
+              replyFileText = readFileSync(replyPath, "utf8");
+            }
+            if (pushedHead || replyFileText !== undefined) {
+              try {
+                const fb = await scannerGh.readPrFeedback(order.repo, order.prNumber);
+                const actor = Object.entries(actors).find(([agent]) => agent.toLowerCase() === agentName.toLowerCase())?.[1];
+                if (!actor || fb.authorLogin.toLowerCase() !== actor.toLowerCase()) {
+                  return { status: "error", reason: `host will not answer review threads on PR #${order.prNumber} as anyone but its author "${fb.authorLogin}"`, credits };
+                }
+                const handled = await hostHandleThreads({
+                  actions: publisherThreadActions((args) => publisher(kiroEnvelope, args)),
+                  newHead: pushedHead ?? fb.headSha,
+                  replyFileText,
+                  autoResolveOutdated: pushedHead !== undefined,
+                });
+                if (!handled.ok) return { status: "error", reason: handled.reason, credits };
+                if (handled.declined.length > 0) leftOpenThreads.set(order.orderId, handled.declined.length);
+              } catch (error) {
+                return { status: "error", reason: `host could not answer review threads: ${error instanceof Error ? error.message : String(error)}`, credits };
+              }
+            }
+          }
           return { status: "done", ...(prHead ? { prHead } : {}), credits };
         }
         if (res.stopCause === "deadline" || res.stopCause === "max_reached") {
@@ -791,6 +884,8 @@ export async function createProductionOrderWorker(input: {
         },
         onUnavailable: (error) => log("error", "order fallback provider unavailable", { orderId: order.orderId, error: String(error) }),
       });
+      // Read once: the tool list and the agent's policy must agree on whether `exec` exists.
+      const execConfig = execConfigFromEnv(process.env);
       const workTools = createWorkTools({
         root: workspace.root,
         tree: workspace.tree,
@@ -801,6 +896,12 @@ export async function createProductionOrderWorker(input: {
         parentEnv: process.env,
         agent: agentName,
         ...(config.codeMap ? { codeMap: config.codeMap } : {}),
+        ...(execConfig ? { exec: execConfig } : {}),
+        // An order session has no work store: each nested call is one structured log line naming its parent script.
+        execStep: (record) => log("info", "order exec call", {
+          orderId: order.orderId, index: record.index, tool: record.tool, ok: record.ok, chars: record.chars,
+        }),
+        logLine: (line) => log("info", line, { orderId: order.orderId }),
       });
       const workEnvelope: WorkRecord = {
         workId: order.orderId,
@@ -845,7 +946,7 @@ export async function createProductionOrderWorker(input: {
         provider: { type: use.provider, model: use.model },
         // A work session publishes through the `publish` tool and never gets `anima_github` (#280).
         policy: applySessionProfile(
-          { allowedRoots: [workspace.root], readOnlyRoots: [], allowedTools: ["bash", "read", "write", "edit", "publish"] },
+          { allowedRoots: [workspace.root], readOnlyRoots: [], allowedTools: ["bash", "read", "write", "edit", "publish", ...(execOffered(execConfig) ? ["exec"] : [])] },
           order.kind === "resolve-review" ? "revise" : "work",
         ),
         session: { defaultMode: "auto", autoModeOptIn: true, compactThreshold: 60_000 },
