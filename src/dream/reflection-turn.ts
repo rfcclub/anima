@@ -1,5 +1,5 @@
 import { copyFile, mkdir, unlink } from "node:fs/promises";
-import { existsSync, readdirSync, readFileSync, statSync, type Dirent } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync, type Dirent } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
@@ -96,7 +96,19 @@ export interface ReflectionTurnResult {
   error?: string;
 }
 
-function listSubstrateFiles(roomDir: string): string[] {
+/** A symlink is listed only when it leads to a regular file the scope allows,
+ *  so the listing and the read and write checks agree on what is identity. */
+function linksToScopedFile(scope: RoomScope, path: string): boolean {
+  try {
+    const target = canonicalize(path);
+    return scope.contains(target) && !scope.isProtectedFile(target) && statSync(target).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function listSubstrateFiles(scope: RoomScope): string[] {
+  const roomDir = scope.root;
   const files: string[] = [];
   const walk = (dir: string, prefix: string): void => {
     if (files.length >= MAX_LISTED_FILES) return;
@@ -106,6 +118,9 @@ function listSubstrateFiles(roomDir: string): string[] {
     } catch {
       return;
     }
+    // Files before directories, so identity files are not crowded out of the cap by
+    // the contents of scratch and log directories.
+    entries.sort((a, b) => Number(a.isDirectory()) - Number(b.isDirectory()));
     for (const entry of entries) {
       if (files.length >= MAX_LISTED_FILES) return;
       const name = String(entry.name);
@@ -116,7 +131,11 @@ function listSubstrateFiles(roomDir: string): string[] {
         // platform-owned directories are never listed either.
         if (relativePath === "staging" || isProtectedRoomDir(relativePath)) continue;
         walk(join(dir, name), relativePath);
-      } else if (entry.isFile() && !isProtectedRoomFile(name) && !isStoreFile(name)) {
+      } else if (
+        (entry.isFile() || (entry.isSymbolicLink() && linksToScopedFile(scope, join(dir, name)))) &&
+        !isProtectedRoomFile(name) &&
+        !isStoreFile(name)
+      ) {
         // A platform-owned control file is listed nowhere: offering it as an
         // identity file would only invite a write that is refused.
         files.push(relativePath);
@@ -184,13 +203,18 @@ function buildPrompt(agentName: string, proposals: readonly InboxProposal[], fil
  * `readOnlyRoots`) that `loadRoomPolicy` re-reads on every run and the memory
  * consent that `resolveAgentHindsightBank` reads; `substrate.map.yaml` decides
  * which files the identity compiler sees; `mail-checkpoint.json` is the meeting
- * daemon's cursor. An unattended turn must never rewrite them: a
+ * daemon's cursor. `trust.json` and `allowlist.json` are the allowlist
+ * gate's inputs (the trust score and each action's required threshold): a turn
+ * that could rewrite them could lower the gate that bounds it.
+ * An unattended turn must never rewrite them: a
  * proposal-driven edit could relax the very policy that bounds the next run.
  */
 const PROTECTED_ROOM_FILES: ReadonlySet<string> = new Set([
   "config.yaml",
   "substrate.map.yaml",
   "mail-checkpoint.json",
+  "trust.json",
+  "allowlist.json",
 ]);
 /** Case-insensitive: case-insensitive filesystems (APFS, NTFS) resolve a
  *  differently capitalised name to the same guarded file. */
@@ -213,6 +237,19 @@ function isStoreFile(name: string): boolean {
 /** The prompt names the same set, so the refusal and the prompt cannot drift. */
 const PROTECTED_ROOM_FILES_TEXT = [...PROTECTED_ROOM_FILES].join(", ");
 
+/** The canonical substrate directory behind the room's `mount` symlink, if any. */
+function resolveSubstrate(roomDir: string, root: string): string | undefined {
+  const mount = join(roomDir, "mount");
+  try {
+    if (!lstatSync(mount).isSymbolicLink()) return undefined;
+    const target = canonicalize(mount);
+    if (!statSync(target).isDirectory() || isPathInside(root, target)) return undefined;
+    return target;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The agent's identity directory as one access boundary: every tool path is
  *  canonicalized here, so `../`, absolute paths and symlinks are resolved
  *  before the scope check rather than after it. */
@@ -222,18 +259,28 @@ class RoomScope {
   /** Backup namespace: base name plus a hash of the canonical path, so two
    *  rooms sharing a base name never share a backup directory. */
   readonly id: string;
+  /** The agent's substrate directory when the room's `mount` entry is a symlink to
+   *  one: the documented layout links the identity files through it, so it is
+   *  part of the identity scope. Undefined when `mount` is absent or a real dir. */
+  readonly substrate: string | undefined;
 
   constructor(roomDir: string) {
     this.root = canonicalize(roomDir);
     this.name = basename(this.root);
     this.id = `${this.name}-${createHash("sha256").update(this.root).digest("hex").slice(0, 12)}`;
+    this.substrate = resolveSubstrate(roomDir, this.root);
+  }
+
+  /** True when a canonical path is inside the room or its linked substrate. */
+  contains(target: string): boolean {
+    return isPathInside(this.root, target) || (this.substrate !== undefined && isPathInside(this.substrate, target));
   }
 
   /** Canonical absolute target, or `undefined` when it is outside the room.
    *  The room itself is in scope: searches may name it as their base. */
   resolve(path: string): string | undefined {
     const target = canonicalize(isAbsolute(path) ? path : join(this.root, path));
-    if (!isPathInside(this.root, target)) return undefined;
+    if (!this.contains(target)) return undefined;
     return target;
   }
 
@@ -249,8 +296,19 @@ class RoomScope {
    *  protected names sitting at the room root (only meaningful for a path
    *  `resolve` allowed). A file with the same name deeper in the tree is
    *  ordinary substrate, because the platform reads only the root copies. */
-  isProtectedFile(target: string): boolean {
+  isProtectedFile(target: string, requested?: string): boolean {
+    // A control-file name at the room root stays guarded even when it is a symlink
+    // to some other file: the platform reads the name, not the target.
+    if (requested !== undefined && isProtectedRoomFile(basename(requested))) {
+      const lexical = isAbsolute(requested) ? requested : join(this.root, requested);
+      if (dirname(lexical) === this.root) return true;
+    }
     if (isStoreFile(basename(target))) return true;
+    if (this.substrate !== undefined && isPathInside(this.substrate, target)) {
+      // The substrate is the agent's own; only the platform control files at
+      // its root keep the guard.
+      return dirname(target) === this.substrate && isProtectedRoomFile(basename(target));
+    }
     if (dirname(target) === this.root && isProtectedRoomFile(basename(target))) return true;
     const first = relative(this.root, target).split(/[\\/]/)[0] ?? "";
     return isProtectedRoomDir(first);
@@ -258,6 +316,10 @@ class RoomScope {
 
   /** `target` relative to the room; only meaningful for paths `resolve` allowed. */
   relative(target: string): string {
+    if (this.substrate !== undefined && !isPathInside(this.root, target) && isPathInside(this.substrate, target)) {
+      const inner = relative(this.substrate, target);
+      return inner === "" ? "mount" : `mount/${inner}`;
+    }
     const rel = relative(this.root, target);
     return rel === "" ? this.name : rel;
   }
@@ -321,7 +383,7 @@ class ReflectionWriter {
   async write(path: string, content: string): Promise<string> {
     const target = this.scope.resolveChange(path);
     if (!target) return this.refuse(path, "write");
-    if (this.scope.isProtectedFile(target)) return this.refuseProtected(path, "write");
+    if (this.scope.isProtectedFile(target, path)) return this.refuseProtected(path, "write");
     await this.prepare(target);
     await Bun.write(target, content);
     this.note(target);
@@ -331,7 +393,7 @@ class ReflectionWriter {
   async edit(path: string, oldString: string, newString: string): Promise<string> {
     const target = this.scope.resolveChange(path);
     if (!target) return this.refuse(path, "edit");
-    if (this.scope.isProtectedFile(target)) return this.refuseProtected(path, "edit");
+    if (this.scope.isProtectedFile(target, path)) return this.refuseProtected(path, "edit");
     const original = await Bun.file(target).text().catch(() => "");
     if (!original.includes(oldString)) {
       return `Error: old_string not found in ${this.scope.relative(target)}`;
@@ -399,7 +461,7 @@ function filesUnder(scope: RoomScope, base: string): string[] {
       if (entry.isDirectory()) {
         if (SKIPPED_DIRECTORIES.has(name)) continue;
         walk(path);
-      } else if (entry.isFile() && isPathInside(scope.root, canonicalize(path))) {
+      } else if (entry.isFile() && scope.contains(canonicalize(path))) {
         found.push(path);
       }
     }
@@ -524,7 +586,7 @@ async function scopedGlob(scope: RoomScope, pattern: string, cwd?: unknown): Pro
   try {
     const glob = new Bun.Glob(pattern);
     for await (const file of glob.scan({ cwd: base, onlyFiles: false })) {
-      if (!isPathInside(scope.root, canonicalize(join(base, file)))) continue;
+      if (!scope.contains(canonicalize(join(base, file)))) continue;
       matches.push(file);
       if (matches.length >= MAX_SEARCH_FILES) break;
     }
@@ -592,7 +654,7 @@ export async function runReflectionTurn(options: ReflectionTurnOptions): Promise
   try {
     for await (const event of new TurnRunner().run({
       provider,
-      messages: [{ role: "user", content: buildPrompt(agentName, proposals, listSubstrateFiles(scope.root)) }],
+      messages: [{ role: "user", content: buildPrompt(agentName, proposals, listSubstrateFiles(scope)) }],
       tools,
       // Intentionally null: the room policy and room scope are applied in
       // executeReflectionTool (policyDenial) on every call. All tools here are

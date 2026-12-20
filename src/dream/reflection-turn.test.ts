@@ -717,3 +717,46 @@ test("proposal text reaches the prompt inside the untrusted fence", async () => 
   expect(claim).toBeGreaterThan(start);
   expect(claim).toBeLessThan(end);
 });
+
+test("the trust and allowlist files are refused like the other platform control files", async () => {
+  await writeInbox(roomDir, "lena", seededProposals);
+  writeFileSync(join(roomDir, "allowlist.json"), '{"axiom.write":{"threshold":0.9}}', "utf-8");
+  writeFileSync(join(roomDir, "trust.json"), '{"score":0.1}', "utf-8");
+  const result = await runReflectionTurn({
+    roomDir,
+    agentName: "lena",
+    provider: scriptedProvider([
+      { name: "write", args: { path: "allowlist.json", content: '{"axiom.write":{"threshold":0}}' } },
+      { name: "edit", args: { path: "trust.json", old_string: "0.1", new_string: "1" } },
+    ]),
+  });
+  expect(readFileSync(join(roomDir, "allowlist.json"), "utf-8")).toContain("0.9");
+  expect(readFileSync(join(roomDir, "trust.json"), "utf-8")).toContain("0.1");
+  expect(result.refused).toHaveLength(2);
+  expect(result.touched).toEqual([]);
+});
+
+test("identity files symlinked through a mount symlink are listed, readable and writable", async () => {
+  await writeInbox(roomDir, "lena", seededProposals);
+  const substrate = mkdtempSync(join(tmpdir(), "reflection-substrate-"));
+  try {
+    writeFileSync(join(substrate, "VALUES.md"), "- old value\n", "utf-8");
+    symlinkSync(substrate, join(roomDir, "mount"));
+    symlinkSync(join(roomDir, "mount", "VALUES.md"), join(roomDir, "VALUES.md"));
+    const captured = { requests: [] as ProviderRequest[] };
+    const result = await runReflectionTurn({
+      roomDir,
+      agentName: "lena",
+      provider: scriptedProvider(
+        [{ name: "edit", args: { path: "VALUES.md", old_string: "old value", new_string: "new value" } }],
+        "kept one",
+        captured,
+      ),
+    });
+    expect(JSON.stringify(captured.requests[0]!.messages)).toContain("- VALUES.md");
+    expect(readFileSync(join(substrate, "VALUES.md"), "utf-8")).toContain("new value");
+    expect(result.refused).toEqual([]);
+  } finally {
+    rmSync(substrate, { recursive: true, force: true });
+  }
+});
