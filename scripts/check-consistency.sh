@@ -391,6 +391,12 @@ if [[ -w "$report_dir" ]]; then
   # An existing directory was rejected above, so the rename can only have landed
   # on the report path itself; check anyway, so a destination that turned into a
   # directory underneath us cannot be reported as success.
+  if [[ -d "$report_canon" ]]; then
+    # The destination became a directory after the early check, so mv moved the
+    # temp file inside it. Remove that stray file and fail.
+    rm -f "$report_canon/${report_tmp##*/}" 2>/dev/null || true
+    die "REPORT_FILE became a directory during write: $REPORT_FILE"
+  fi
   [[ -f "$report_canon" ]] || die "cannot write report: $REPORT_FILE"
 else
   # A read-only directory cannot hold a new entry, so the temp-and-rename is

@@ -228,6 +228,21 @@ describe("check-consistency.sh", () => {
     expect(result.report).toContain("frayed");
   });
 
+  test("duplicate topic details pair each memory line number with its own text", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# mood: steady\n", "utf-8");
+    writeFileSync(
+      memory,
+      "# MEMORY\n\n- mood: restless\n- voice: calm\n- other: x\n- mood: frayed\n",
+      "utf-8",
+    );
+
+    const result = run();
+
+    expect(result.code).toBe(1);
+    expect(result.report).toContain("MEMORY.md:3: restless");
+    expect(result.report).toContain("MEMORY.md:6: frayed");
+  });
+
   test("refuses a report destination that is the memory input", () => {
     const original = "# MEMORY\n\n- voice: held em stance\n";
     writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
