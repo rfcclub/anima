@@ -214,6 +214,9 @@ export interface HarnessOptions {
  */
 export function runReadiness(options: HarnessOptions = {}): ReadinessReport {
   const samples = options.samples ?? 64;
+  if (!Number.isInteger(samples) || samples < 1) {
+    throw new RangeError(`samples must be a positive integer, got ${String(samples)}`);
+  }
   const classical = options.classicalScheme ?? ed25519Scheme();
   const pq = options.pqScheme !== undefined ? options.pqScheme : mlDsaScheme("ml-dsa-65");
   const facts = runtimeFacts();
@@ -278,7 +281,7 @@ export function runReadiness(options: HarnessOptions = {}): ReadinessReport {
   }
 
   // A scheme the runtime cannot perform must be refused, never silently skipped.
-  if (pq) checks.push(pqUnavailableRefused(pq, classical));
+  if (pq && pq.available()) checks.push(pqUnavailableRefused(pq, classical));
 
   const payload = utf8('{"brief":"post-quantum readiness","items":[]}\n');
   const context = { domain: "anima-artifact-signature/v1", artifactId: "brief-2026-01" };
@@ -564,7 +567,7 @@ function pqUnavailableRefused(pq: SignatureScheme, classical: SignatureScheme): 
   return check("unsupported-algorithm-refused", "a scheme the runtime cannot perform is refused, never skipped", () => {
     const unavailable: SignatureScheme = { ...pq, available: () => false };
     const pqKeys = pq.available() ? keyPairFor(pq, "refusal-pq") : null;
-    if (!pqKeys) return null; // the runtime cannot perform it at all: nothing to probe
+    if (!pqKeys) return "PQ key material could not be generated, so the refusal path was not probed";
     const classicalKeys = keyPairFor(classical, "refusal-classical");
     const payload = utf8("{}\n");
     const context = { domain: "anima-artifact-signature/v1", artifactId: "refusal-probe" };

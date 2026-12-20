@@ -21,8 +21,8 @@ error, and so is a digest truncated below 64 bits whose intended role is not dec
 check could not run and must never be read as "covered". Findings print a file, a line and a redacted snippet:
 never a key, a token or a stored digest.
 
-At the time of writing the scanner sees **139 uses in 123 symbol groups across 78 files, all 139 classified by 114
-entries**; the majority are low-impact random identifiers. Two groups — `issueDigest` and `issueDigest12` — are
+At the time of writing the scanner sees **162 uses across 88 files, all 162 classified by 135
+catalog entries**; the majority are low-impact random identifiers. Two groups — `issueDigest` and `issueDigest12` — are
 the truncated approval gate described below, and they stay visible as warnings on every run.
 
 ### What this check does and does not prove
@@ -99,7 +99,7 @@ guarantee about the future: the scanner errors on a new cipher call site until i
 ### The post-quantum experiment's uses are classified, not adopted
 
 `src/experiments/pq` (anima #771) signs and verifies synthetic envelopes with Ed25519 and ML-DSA through the same
-platform provider, and its 18 uses are classified in the inventory under `pq-schemes-*` and
+platform provider, and its uses are classified by 14 inventory entries under `pq-schemes-*` and
 `pq-envelope-payload-sha256` (`owner: src/experiments/pq (isolated experiment, not production, #771)`). They are
 listed there so a new use in that directory still fails the check, not because anything trusts them: the experiment
 holds no production key material, reads no credential and is imported by nothing in the runtime, and the keys it

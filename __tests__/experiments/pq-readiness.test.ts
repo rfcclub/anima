@@ -237,3 +237,11 @@ describe("RR-5 the ML-DSA seed encoding matches the provider's own output", () =
     }
   });
 });
+
+describe("RR-1 samples validation", () => {
+  for (const bad of [0, -1, 1.5, Number.NaN]) {
+    test(`samples=${bad} is rejected`, () => {
+      expect(() => runReadiness({ samples: bad })).toThrow(RangeError);
+    });
+  }
+});
