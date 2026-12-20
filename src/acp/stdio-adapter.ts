@@ -73,10 +73,9 @@ export interface AcpHost {
    *
    * A host must not pass its own failure vocabulary through. The adapter
    * cannot distinguish a host failure from host text in this field, so an
-   * out-of-union value settles as `end_turn`; a host that maps a provider
-   * failure straight through would therefore tell the editor the turn
-   * completed normally. Map failures onto an ACP reason that is not a clean
-   * success — `refusal` — before returning it. See `host-stop-reason.ts`.
+   * out-of-union value settles as `refusal` (fail closed, never a clean
+   * success). Hosts should still map failures explicitly before returning
+   * them. See `host-stop-reason.ts`.
    */
   prompt(request: AcpTurnRequest): Promise<{ stopReason: AcpStopReason }>;
   cancel(sessionId: string): Promise<void> | void;
@@ -134,7 +133,7 @@ const SCHEME_URL = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/(?![\\/])/;
 const PATH_RUN = /(?<![\w:/.\\])(?:[A-Za-z][A-Za-z0-9+.-]*:)*(?:[\\/][^\s"'`)\]}>,;]+)+/g;
 
 /**
- * Absolute paths never reach the client. A room turn can mention its own room
+ * Absolute paths (at a path-start boundary, so URLs, `a/b` and `and/or` are left alone) never reach the client. A room turn can mention its own room
  * directory or a substrate file in text or a tool title; those runs are
  * replaced with `<path>` rather than forwarded.
  *
@@ -179,7 +178,7 @@ const PERMISSION_OPTION_KINDS = new Set(["allow_once", "allow_always", "reject_o
  * union is host text, not a protocol value, and would otherwise reach the client
  * verbatim (a `kind` naming a path is exactly such a string). A non-member is
  * dropped for `tool_call`, and a non-member stop reason settles the turn as
- * `end_turn` rather than being forwarded.
+ * `refusal` rather than being forwarded.
  */
 const TOOL_KINDS = new Set([
   "read",
@@ -204,15 +203,14 @@ function unionMember(allowed: ReadonlySet<string>, value: unknown): string | und
 }
 
 /**
- * A host stop reason projected to ACP's own union; anything else is `end_turn`.
+ * A host stop reason projected to ACP's own union; anything else is `refusal`.
  *
  * This is the leak guard: a host string in the stop-reason position must not
- * reach the client. It is deliberately not a failure signal. A host's own
- * failure vocabulary has to be mapped to an ACP reason before it gets here,
- * because a non-member is indistinguishable from leaked host text.
+ * reach the client. It fails closed: an unmapped host reason is never reported
+ * to the client as a clean `end_turn`.
  */
 function stopReason(value: unknown): AcpStopReason {
-  return ACP_STOP_REASONS.find((reason) => reason === value) ?? "end_turn";
+  return ACP_STOP_REASONS.find((reason) => reason === value) ?? "refusal";
 }
 
 /** Prompt content blocks to plain text. Only `text` blocks are used; others are ignored. */
@@ -273,7 +271,11 @@ function projectPermission(
 ): { request: AcpPermissionRequest; options: Map<string, string> } {
   const toolCall: AcpPermissionRequest["toolCall"] = {
     toolCallId,
-    title: redactPaths(request.toolCall.title),
+    // A host field can be any value, not only the string ACP documents. Guard
+    // it as `projectUpdate` guards a tool-call title: `redactPaths` takes a
+    // string, so an unguarded one throws out of the turn and the client is
+    // never answered. Host text that is not a string is dropped, not forwarded.
+    title: typeof request.toolCall.title === "string" ? redactPaths(request.toolCall.title) : "",
   };
   const kind = unionMember(TOOL_KINDS, request.toolCall.kind);
   if (kind !== undefined) toolCall.kind = kind;
@@ -283,7 +285,10 @@ function projectPermission(
     if (!PERMISSION_OPTION_KINDS.has(option.kind)) continue;
     const optionId = `option-${options.size + 1}`;
     options.set(optionId, option.optionId);
-    projected.push({ optionId, name: redactPaths(option.name), kind: option.kind });
+    // Same guard as the title: an option name that is not a string is not host
+    // text the client may see, so it becomes empty rather than crashing.
+    const name = typeof option.name === "string" ? redactPaths(option.name) : "";
+    projected.push({ optionId, name, kind: option.kind });
   }
   return { request: { toolCall, options: projected }, options };
 }
@@ -539,10 +544,16 @@ export class AcpStdioAdapter {
       // client's answer must not outlive the cancel.
       this.cancelPendingPermissions(session);
       session.controller?.abort();
+      // The host cancel is advisory: the abort above already settles the turn.
+      // It is fired and forgotten rather than awaited, because a host whose
+      // `cancel` never resolves would otherwise keep this request in `inflight`
+      // forever, so `idle()` never returns and a reader stalls on shutdown.
       try {
-        await this.host.cancel(session.hostId);
+        void Promise.resolve(this.host.cancel(session.hostId)).catch(() => {
+          // A failing host cancel must not end the read loop or leave the turn stuck.
+        });
       } catch {
-        // A failing host cancel must not end the read loop or leave the turn stuck.
+        // A host that throws synchronously is ignored for the same reason.
       }
     }
     // `session/cancel` is a notification in ACP and normally carries no id. A
@@ -567,6 +578,9 @@ export class AcpStdioAdapter {
   }
 
   private requestPermission(session: Session, request: AcpPermissionRequest): Promise<AcpPermissionOutcome> {
+    // A request that arrives after `session/cancel` would never settle: the
+    // cancel already cleared the pending set, so answer `cancelled` here.
+    if (session.controller?.signal.aborted) return Promise.resolve(CANCELLED);
     const id = this.nextRequestId();
     const projected = projectPermission(request, this.clientToolCallId(session, request.toolCall.toolCallId));
     // Nothing the client may choose from: do not send an unanswerable request.
