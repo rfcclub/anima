@@ -15,6 +15,18 @@ import { spawnSession, sweepRoot, type SessionHandle, type StopResult } from "./
 import { CODE_MAP_DEFINITION, runFovea, type FoveaAction, type FoveaConfig } from "./fovea";
 import { executePluginTool, prepareWorkPlugins, type WorkPluginsConfig } from "../plugins/runner";
 import { formatInvalidPathForm, WORK_KEY_ERRORS } from "./tool-errors";
+import {
+  EXEC_TOOL,
+  execDefinition,
+  execOffered,
+  execRuntimeProblem,
+  formatExecResult,
+  runExec,
+  type ExecCallRecord,
+  type ExecConfig,
+  type ExecToolGrant,
+} from "../codemode/exec";
+import { PROGRAM_DEFINITION, programRuntimeProblem, runProgram, type ProgramCall, type ProgramConfig } from "../codemode/program";
 
 export interface WorkToolsInput {
   root: string;
@@ -39,6 +51,16 @@ export interface WorkToolsInput {
   codeMap?: FoveaConfig;
   /** Optional opt-in sandboxed plugins loaded once for this work session. Off by default. */
   plugins?: WorkPluginsConfig;
+  /** Optional opt-in `exec` tool (rfcclub/anima#273): one script that calls the tools above. Off by default. */
+  exec?: ExecConfig;
+  /** Receives each inner call of a script, so the caller can record it with its parent script. */
+  execStep?: (record: ExecCallRecord) => void;
+  /** Optional opt-in program tool (anima #901): one model-written script, each inner call through the tools above. */
+  program?: ProgramConfig;
+  /** Receives one log line when the program tool is configured but this runtime cannot host it. */
+  logLine?: (line: string) => void;
+  /** Opens a tool step for each inner call of a program; the returned callback closes it. */
+  programStep?: (call: ProgramCall) => (ok: boolean) => void;
 }
 
 export interface WorkToolOutcome {
@@ -95,6 +117,35 @@ const EDIT_SCRIPT = [
   "}catch(e){console.log('ERR '+(e&&e.message?e.message:String(e)));process.exit(3)}",
 ].join("");
 
+/**
+ * The offered tools. `program` is appended only when the operator enabled it and this runtime can host it; when it is
+ * enabled but the Bun release is too old, one log line says why and the list is unchanged.
+ */
+function definitionsFor(
+  input: WorkToolsInput,
+  plugins: readonly ProviderToolDefinition[],
+  execGrants: () => ExecToolGrant[],
+): ProviderToolDefinition[] {
+  const base = [
+    ...DEFINITIONS,
+    ...(input.codeMap?.enabled ? [CODE_MAP_DEFINITION] : []),
+    ...plugins,
+  ];
+  const offered = [...base];
+  if (input.program?.enabled) {
+    const problem = programRuntimeProblem();
+    if (problem !== null) input.logLine?.(`program tool is configured but not offered: ${problem}`);
+    else offered.push(PROGRAM_DEFINITION);
+  }
+  if (input.exec?.enabled) {
+    // `execOffered` also runs the runtime gate, so the answer here and the answer in a direct call are the same one.
+    const problem = execRuntimeProblem();
+    if (problem !== null) input.logLine?.(`exec tool is configured but not offered: ${problem}`);
+    else offered.push(execDefinition(execGrants()));
+  }
+  return offered;
+}
+
 export function createWorkTools(input: WorkToolsInput): WorkTools {
   const binary = input.binary ?? SANDBOX_BINARY;
   const maxOutput = input.maxOutput ?? 60_000;
@@ -148,6 +199,69 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
   };
 
   const failed = (r: Awaited<ReturnType<typeof run>>) => r.code !== 0 || r.timedOut || r.aborted;
+
+  /**
+   * The functions the `exec` guest is granted: the four work tools, each dispatching through the same
+   * `executeWithOutcome` path a direct call takes, so a script can do nothing a direct call cannot. The checked
+   * signatures mirror the tool definitions above, so a script that reaches for anything else is a type error.
+   */
+  const execGrants = (): ExecToolGrant[] => [
+    {
+      signature: { name: "bash", description: "Run a shell command in the work tree.", parameters: "{ command: string }" },
+      call: (a, s) => dispatch({ id: "exec-bash", name: "bash", arguments: JSON.stringify(a) }, s),
+    },
+    {
+      signature: {
+        name: "read", description: "Read a file (optionally a window of lines).",
+        parameters: "{ path: string; offset?: number; limit?: number }",
+      },
+      call: (a, s) => dispatch({ id: "exec-read", name: "read", arguments: JSON.stringify(a) }, s),
+    },
+    {
+      signature: {
+        name: "write", description: "Write content to a file in the work tree.",
+        parameters: "{ path: string; content: string }",
+      },
+      call: (a, s) => dispatch({ id: "exec-write", name: "write", arguments: JSON.stringify(a) }, s),
+    },
+    {
+      signature: {
+        name: "edit", description: "Replace the first occurrence of old_string with new_string.",
+        parameters: "{ path: string; old_string: string; new_string: string }",
+      },
+      call: (a, s) => dispatch({ id: "exec-edit", name: "edit", arguments: JSON.stringify(a) }, s),
+    },
+  ];
+
+  /** One inner call, through the same path a direct call takes; a refusal keeps the direct call's text. */
+  const dispatch = async (call: ProviderToolCall, signal?: AbortSignal): Promise<{ text: string; ok: boolean }> => {
+    const outcome = await executeWithOutcome(call, signal);
+    return { text: outcome.text, ok: outcome.ok };
+  };
+
+  const runExecTool = async (args: Record<string, unknown>, signal?: AbortSignal): Promise<WorkToolOutcome> => {
+    const script = typeof args.script === "string" ? args.script : "";
+    const record = (entry: ExecCallRecord) => {
+      // One audit line per inner call names its parent script, so a call inside `exec` is as visible as a direct one.
+      (input.logCommand ?? defaultLogCommand)(bashCommandRecord(
+        input.agent, input.tree,
+        `exec:${entry.index} ${entry.tool} ${entry.ok ? "ok" : "refused"} ${entry.chars}ch`,
+      ));
+      input.execStep?.(entry);
+    };
+    const result = await runExec({
+      script,
+      grants: execGrants(),
+      config: input.exec!,
+      root: input.root, tree: input.tree, tmp: input.tmp, home: input.home,
+      denyReadRoots: input.denyReadRoots, parentEnv: input.parentEnv, signal,
+      sandboxBinary: binary,
+      onCall: record,
+      onHandle: (h) => active.add(h),
+      onHandleDone: (h) => active.delete(h),
+    });
+    return { text: formatExecResult(result), ok: result.ok };
+  };
 
   const executeWithOutcome = async (call: ProviderToolCall, signal?: AbortSignal): Promise<WorkToolOutcome> => {
     let args: Record<string, unknown>;
@@ -231,6 +345,33 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
           );
           return { text, ok: !text.startsWith("Error:") };
         }
+        case EXEC_TOOL: {
+          // The same gate the tool list uses: a runtime that cannot host the tool does not run it either, so a direct
+          // call is refused wherever `exec` is absent from the model's surface.
+          if (!execOffered(input.exec)) return { text: `Error: unknown tool ${call.name}`, ok: false };
+          return await runExecTool(args, signal);
+        }
+        case "program": {
+          const script = str("script");
+          if (script === null) return { text: "Error: program needs a script string", ok: false };
+          if (!input.program?.enabled) return { text: `Error: unknown tool ${call.name}`, ok: false };
+          const text = await runProgram({
+            script,
+            config: input.program,
+            root: input.root, tree: input.tree, tmp: input.tmp, home: input.home,
+            denyReadRoots: input.denyReadRoots, parentEnv: input.parentEnv, sandboxBinary: binary,
+            onHandle: (h) => active.add(h),
+            onHandleDone: (h) => active.delete(h),
+            callTool: async (inner) => {
+              const close = input.programStep?.(inner);
+              const outcome = await executeWithOutcome({ id: `${call.id}:${inner.name}`, name: inner.name, arguments: JSON.stringify(inner.args) }, inner.signal ?? signal);
+              close?.(outcome.ok);
+              return outcome;
+            },
+            ...(signal ? { signal } : {}),
+          });
+          return { text, ok: !text.startsWith("Error:") };
+        }
         default: {
           const pluginEntry = plugins.tools.get(call.name);
           if (pluginEntry && input.plugins) {
@@ -253,14 +394,8 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
   const execute = async (call: ProviderToolCall, signal?: AbortSignal): Promise<string> =>
     (await executeWithOutcome(call, signal)).text;
 
-  const definitions: ProviderToolDefinition[] = [
-    ...DEFINITIONS,
-    ...(input.codeMap?.enabled ? [CODE_MAP_DEFINITION] : []),
-    ...plugins.definitions,
-  ];
-
   return {
-    definitions,
+    definitions: definitionsFor(input, plugins.definitions, execGrants),
     execute,
     executeWithOutcome,
     async stopAll(): Promise<StopResult> {

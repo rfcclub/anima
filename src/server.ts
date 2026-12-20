@@ -685,6 +685,15 @@ async function dispatchRequest(req: Request): Promise<Response> {
     return json({ agents: await listAgentStatuses() });
   }
 
+  if (req.method === "GET" && url.pathname === "/agents") {
+    // Read-only dashboard agent view (rfcclub/anima#1133); same access rules as /status.
+    const { readCurrentOrders, toAgentView } = await import("./api/agents-view");
+    const { resolveWorkDbPath } = await import("./work/store");
+    const orders = readCurrentOrders(resolveWorkDbPath());
+    const statuses = await listAgentStatuses();
+    return json({ agents: statuses.map((agent) => toAgentView(agent, orders.get(agent.name))) });
+  }
+
   if (url.pathname.startsWith("/internal/continuity/")) {
     return handleTenantContinuityRequest(req, getContinuityService);
   }
