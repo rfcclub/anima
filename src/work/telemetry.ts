@@ -246,8 +246,9 @@ export interface LaneAggregate {
   sessions: number;
   works: number;
   wallMs: number;
-  modelMs: number;
-  modelCalls: number;
+  /** Model time and call count; `null` when any session in the group did not record them. */
+  modelMs: number | null;
+  modelCalls: number | null;
   /**
    * Usage totals for the group; `null` when any session in it had usage the ledger could not state (no ledger row, or
    * a `partial` / `unknown` call). A subtotal of the measured sessions must never read as the group's own total, so an
@@ -316,7 +317,7 @@ function aggregate(sessions: SessionTelemetry[], keyOf: (r: SessionTelemetry) =>
   }
   return [...groups.entries()].map(([key, { rows }]): LaneAggregate => {
     const stopCauses: Record<string, number> = {};
-    let wallMs = 0, modelMs = 0, modelCalls = 0;
+    let wallMs = 0, modelMs = 0, modelCalls = 0, modelUnknown = false;
     let input = 0, output = 0, cacheRead = 0, cacheWrite = 0, cost = 0, unknownCostSessions = 0;
     for (const r of rows) {
       // Every row counts in the denominator. A row whose cause was never observed is the enumerated `unknown`, so it
@@ -324,8 +325,8 @@ function aggregate(sessions: SessionTelemetry[], keyOf: (r: SessionTelemetry) =>
       const cause = r.stopCause || "unknown";
       stopCauses[cause] = (stopCauses[cause] ?? 0) + 1;
       wallMs += r.wallMs;
-      modelMs += r.modelMs ?? 0;
-      modelCalls += r.modelCalls ?? 0;
+      if (r.modelMs === null || r.modelCalls === null) modelUnknown = true;
+      else { modelMs += r.modelMs; modelCalls += r.modelCalls; }
       input += r.inputTokens ?? 0;
       output += r.outputTokens ?? 0;
       cacheRead += r.cacheReadTokens ?? 0;
@@ -338,7 +339,7 @@ function aggregate(sessions: SessionTelemetry[], keyOf: (r: SessionTelemetry) =>
     // withheld rather than presented as the group's own.
     const known = unknownCostSessions === 0;
     return {
-      key, sessions: rows.length, works: new Set(rows.map((r) => r.workId)).size, wallMs, modelMs, modelCalls,
+      key, sessions: rows.length, works: new Set(rows.map((r) => r.workId)).size, wallMs, modelMs: modelUnknown ? null : modelMs, modelCalls: modelUnknown ? null : modelCalls,
       inputTokens: known ? input : null, outputTokens: known ? output : null,
       cacheReadTokens: known ? cacheRead : null, cacheWriteTokens: known ? cacheWrite : null,
       costUsd: known ? Math.round(cost * 10000) / 10000 : null, unknownCostSessions,
@@ -459,7 +460,9 @@ export function formatLaneReport(report: LaneReport): string {
     for (const row of rows) {
       lines.push(
         `  ${row.key}: ${row.sessions} session(s) on ${row.works} work(s), wall ${Math.round(row.wallMs / 1000)}s, ` +
-        `model ${Math.round(row.modelMs / 1000)}s in ${row.modelCalls} call(s), ` +
+        (row.modelMs === null || row.modelCalls === null
+          ? "model time unknown, "
+          : `model ${Math.round(row.modelMs / 1000)}s in ${row.modelCalls} call(s), `) +
         `${tokenText(row)}, ${costText(row)}, ` +
         `deadline ${Math.round(row.deadlineShare * 100)}%`,
       );

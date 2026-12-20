@@ -716,6 +716,17 @@ describe("a session's cost is unknown when the ledger is not complete (AC-1, AC-
     });
   });
 
+  test("a group with a session lacking model time states no model total", () => {
+    store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK });
+    const record = createSessionTelemetryRecorder({ store, readCost: sessionCostReader(costPath, () => PRICES) });
+    const ended = endedSession();
+    record({ work: store.getWork(WORK)!, session: ended, adapter: "loop", kind: "start-work" });
+    const row = { ...store.getSessionTelemetry(ended.sessionId)!, modelMs: null, modelCalls: null };
+    const report = buildLaneReport([row], []);
+    expect(report.perAdapter[0]).toMatchObject({ modelMs: null, modelCalls: null });
+    expect(formatLaneReport(report)).toContain("model time unknown");
+  });
+
   test("a group with a complete ledger still prints its measured cost", () => {
     ledger();
     store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK });
