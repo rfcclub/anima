@@ -1,0 +1,5 @@
+# Proposal: the `exec` codemode tool
+
+Add one opt-in tool, `exec`, that runs a short TypeScript script in an isolated guest (psychoscript) inside a supervised child. The script calls this session's work tools as typed async functions (`tools.read`, `tools.write`, `tools.edit`, `tools.bash`), combines them with `Promise.all` and loops, and returns one structured result. Every nested call runs through the same path a direct call takes (same agent, cwd, session and policy), is recorded with its parent script, and a refused call comes back as `{ ok: false, text }`. The script is type-checked against the granted signatures before the guest starts, so a type error runs nothing. The guest is confined and killable: no ambient file, network, process, timer or `eval` access, and the host kills the child at a deadline while the interpreter's own limit fires first so partial output survives.
+
+Off by default: the tool is offered only when `ANIMA_WORK_EXEC=1` (or `true`) is set and this build can host it (Bun 1.4+, the guest entry and the TypeScript compiler). With it off, the tool list and the existing loops are unchanged.

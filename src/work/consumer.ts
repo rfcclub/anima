@@ -21,6 +21,7 @@ import { LIMIT_BLOCK_REASON, REVISE_STALLED_REASON, type SessionRecord, type Sto
 import { HANDOFF_MAX_CHARS } from "./work-order";
 import type { HostCheckpointCommit } from "./publish-checkpoint";
 import { cleanExceptExcluded, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_COMMITTING, LIMIT_CHECKPOINT_PENDING, LIMIT_CHECKPOINT_REFUSED, type StopInput } from "./stops";
+import type { SessionTelemetryInput } from "./telemetry";
 import { acquireWorkLock, assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 
 /** A heartbeat request got no answer within its timeout. */
@@ -202,6 +203,11 @@ export interface WorkHandlerDeps {
   }>;
   /** Writes the session's stop record (rfcclub/anima#238 AC-8). Absent keeps the old behavior. */
   recordStop?: (input: StopInput) => unknown;
+  /**
+   * Writes the session's telemetry record (rfcclub/anima#715). Called once per ended session; it must never throw
+   * and never change the outcome, so a failure only shows up in the log.
+   */
+  recordSessionTelemetry?: (input: SessionTelemetryInput) => unknown;
   /**
    * Commits what a start-work left uncommitted when it stops at a work limit, on the work's own branch
    * (rfcclub/anima#682). It never pushes and never opens a pull request. Absent keeps the old behavior.
@@ -980,12 +986,14 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       const continuation = deps.continuation?.(work) ?? { ok: false as const, reason: "continuation check unavailable" };
       if (!continuation.ok) return blockWork(work.workId, continuation.reason);
     }
+    // What this session is for, kept for the telemetry record (rfcclub/anima#715).
+    const kind = job.type === "revise" ? "revise" : "start-work";
     // A refused reservation files the budget request with the evidence the agent collected, so the person (or the
     // automatic rule) decides on what was actually done, never on an estimate (#776).
     const evidence = deps.budgetEvidence?.(work);
     const startHead = deps.readStartHead?.(work) ?? null;
     const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id, head: startHead, ...(evidence ? { evidence } : {}) },
-      adapter, executor.handoffGraceMs ?? 0, job.type === "revise" ? "revise" : "start-work");
+      adapter, executor.handoffGraceMs ?? 0, kind);
     if (!reserved.ok) {
       log("info", "no session reserved", { workId: work.workId, reason: reserved.reason });
       // A spent agent budget leaves the work in its non-terminal state and files a request; the job is released so a
@@ -1007,6 +1015,19 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         log("error", "work stop record failed", { workId: work.workId, error: error instanceof Error ? error.message : String(error) });
         blockWork(work.workId, "stop record could not be written");
         return false;
+      }
+    };
+
+    // Telemetry never blocks the session: the recorder logs and swallows its own failures.
+    const writeTelemetry = (): void => {
+      if (!deps.recordSessionTelemetry) return;
+      const closed = store.getSession(reserved.session.sessionId) ?? reserved.session;
+      try {
+        deps.recordSessionTelemetry({
+          work, session: closed, adapter, kind, model: work.model,
+        });
+      } catch (error) {
+        log("error", "work session telemetry failed", { workId: work.workId, error: error instanceof Error ? error.message : String(error) });
       }
     };
 
@@ -1071,6 +1092,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       clearTimeout(deadline);
       await settle();
       store.closeSession(reserved.session.sessionId, { iterations: work.caps.maxIterationsPerSession, execMs: reserved.deadlineMs, stopCause: "executor-error" });
+      writeTelemetry();
       const recorded = writeStop({ stopCause: "executor-error", cessation: "unproven", cessationCheck: "executor-error" });
       // Cessation is unknown, so the work stays blocked here whatever else happened; but when the lease is gone
       // (the abort may be why the executor failed) the claim is no longer ours to report on.
@@ -1089,6 +1111,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       result = { ...result, stopCause: "deadline" };
     }
     store.closeSession(reserved.session.sessionId, { iterations: result.iterations, execMs: result.execMs, stopCause: result.stopCause });
+    writeTelemetry();
     const closedWork = store.getWork(work.workId);
     // A revise on an open pull request has no limit that ends the work (#712): sessionWallMs bounds one session and
     // consecutive rounds without a new head bound the work. Its session end is still terminal for the host publish,

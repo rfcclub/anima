@@ -104,6 +104,9 @@ export interface MeshJobsWorkConfig {
   /**
    * The mesh ID told once when a lane review job stays unclaimed past both re-review deadlines (rfcclub/anima#730).
    * Absent: the reconciler logs one error instead and nobody is told.
+   * Also where the lane sends its scheduled telemetry report (rfcclub/anima#715). The report is local work telemetry,
+   * so delivery stays on this machine: a recipient on any other machine is refused at the send and the report is
+   * written to the lane log instead. Absent, it goes to the lane log, never over Mesh.
    */
   ownerMeshId?: string;
   /** Dedicated, independently controlled Mesh installations authorized for manual budget decisions. */
@@ -465,6 +468,8 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   const localPath = cloneUrl.startsWith("/") && !cloneUrl.split("/").includes("..") && !/["\\\n\r\0]/.test(cloneUrl);
   if (!(cloneUrl.startsWith("https://") || localPath) || !cloneUrl.includes("{repo}")) fail("cloneUrl");
 
+  const ownerMeshId = raw.ownerMeshId === undefined ? undefined : meshId("ownerMeshId");
+
   const decisionPrincipal = (field: "budgetOwnerMeshId" | "budgetOrchestratorMeshId") => {
     if (raw[field] === undefined) return undefined;
     const value = meshId(field);
@@ -490,11 +495,10 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   const staleChangeRequestMs = ms("staleChangeRequestMs", 7_200_000, 60_000, 7 * 24 * 3_600_000);
   const reviseStallMs = ms("reviseStallMs", 7_200_000, 60_000, 7 * 24 * 3_600_000);
   return {
-    author, ...(provider && model ? { provider, model } : {}), ...(walker ? { walker } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), externalAdapter: externalAdapter as "off" | "low", ...(orderMode ? { orderMode: orderMode as "shadow" | "active" } : {}), ...(reviewOrderMode ? { reviewOrderMode: reviewOrderMode as "shadow" | "active" } : {}), hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}), ...(codeMap ? { codeMap } : {}), ...(skills ? { skills } : {}),
+    author, ...(ownerMeshId !== undefined ? { ownerMeshId } : {}), ...(provider && model ? { provider, model } : {}), ...(walker ? { walker } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), externalAdapter: externalAdapter as "off" | "low", ...(orderMode ? { orderMode: orderMode as "shadow" | "active" } : {}), ...(reviewOrderMode ? { reviewOrderMode: reviewOrderMode as "shadow" | "active" } : {}), hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}), ...(codeMap ? { codeMap } : {}), ...(skills ? { skills } : {}),
     authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, ...(reviewerLoadCap !== undefined ? { reviewerLoadCap } : {}),
     ...(reviewersPerPullRequestCap !== undefined ? { reviewersPerPullRequestCap } : {}),
     externalReviewers, cloneUrl, staleChangeRequestMs, reviseStallMs,
-    ...(raw.ownerMeshId === undefined ? {} : { ownerMeshId: meshId("ownerMeshId") }),
     ...(budgetOwnerMeshId ? { budgetOwnerMeshId } : {}),
     ...(budgetOrchestratorMeshId ? { budgetOrchestratorMeshId } : {}),
     rereviewFirstDeadlineMs: ms("rereviewFirstDeadlineMs", 15 * 60_000, 60_000),
