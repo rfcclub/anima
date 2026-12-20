@@ -384,8 +384,20 @@ function mintScratchResource(root: string, minted: string[], relative: string): 
   const path = resolve(root, relative);
   if (path === root || !path.startsWith(`${root}${sep}`)) throw new Error("minted resource escapes the scratch root");
   assertCanonicalRoot(root);
-  assertNoSymlinkComponents(root, path);
-  mkdirSync(path, { recursive: true });
+  // Create one component at a time, never recursively, and lstat each before descending, so a link planted
+  // mid-way is seen before anything is created beneath it. mkdirSync without recursive fails on a planted
+  // link (EEXIST) instead of following it.
+  let current = root;
+  for (const part of path.slice(root.length + 1).split(sep)) {
+    current = join(current, part);
+    let info = (() => { try { return lstatSync(current); } catch { return undefined; } })();
+    if (!info) {
+      try { mkdirSync(current); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+      info = lstatSync(current);
+    }
+    if (info.isSymbolicLink()) throw new Error("a scratch resource path crosses a symbolic link");
+    if (!info.isDirectory()) throw new Error("a scratch resource path component is not a directory");
+  }
   assertNoSymlinkComponents(root, path);
   // Belt and braces: the created directory must resolve to the lexical path this run registered.
   if (realpathSync(path) !== path) throw new Error("minted resource resolves outside the scratch root");
