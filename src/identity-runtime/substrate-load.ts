@@ -275,9 +275,9 @@ export function rewriteProjectionPaths(
   const hasHome = home.length > 1;
   const roots = [...new Set([resolve(substrateRoot), safeRealpath(resolve(substrateRoot))])]
     .sort((a, b) => b.length - a.length);
-  let result = hasHome ? prompt.replace(/(?<![\w~])~(?=[\\/])/g, () => home) : prompt;
+  let result = hasHome ? prompt.replace(/(?<![\w./~])~(?=[\\/])/g, () => home) : prompt;
   for (const root of roots) {
-    const pattern = new RegExp(`${escapeRegExp(root)}(?:[\\\\/][^\\s"'\`<>)\\]]*)?`, "g");
+    const pattern = new RegExp(`${escapeRegExp(root)}(?![\\w~-])(?:[\\\\/](?:[^\\s"'\`<>)\\]]| (?=[A-Z0-9][^\\s"'\`<>)\\]]*[\\\\/]))*)?`, "g");
     result = result.replace(pattern, (match) => {
       const trimmed = match.replace(/[.,:;]+$/, "");
       const tail = match.slice(trimmed.length);
@@ -286,7 +286,7 @@ export function rewriteProjectionPaths(
   }
   if (!hasHome) return result;
   const homePattern = new RegExp(
-    `(?<![\\w.~/-])${escapeRegExp(home)}(?![\\w~-]|\\.\\w)(?:[\\\\/][^\\s"'\`<>)\\]]*)?`,
+    `(?<![\\w~])${escapeRegExp(home)}(?![\\w~-]|\\.\\w)(?:[\\\\/](?:[^\\s"'\`<>)\\]]| (?=[A-Z0-9][^\\s"'\`<>)\\]]*[\\\\/]))*)?`,
     "g",
   );
   return result.replace(homePattern, (match) => {

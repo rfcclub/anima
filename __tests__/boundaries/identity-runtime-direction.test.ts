@@ -20,6 +20,8 @@ const ALLOWED_SRC_FROM_PACKAGE = [
   // including bruno's `rag` source: that source reads the colony's shared-knowledge
   // index, which lives on this machine (rfcclub/anima#822).
   join("src", "shared-knowledge"),
+  // Pure path-rewrite and substrate-load helpers shared with the tenant runtime; imports only the contract and node built-ins.
+  join("src", "identity-runtime", "substrate-load.ts"),
 ];
 const PACKAGE_DIR = join("packages", "identity-runtime");
 

@@ -60,15 +60,16 @@ export function withCoreIdentity(
   // Replace only the lines this section emits; stop at the first other line.
   const lines = prompt.split("\n");
   let count = 1;
-  while (count < lines.length && isEmittedLine(lines[count])) count += 1;
+  while (count < lines.length && isEmittedLine(lines[count], count === 1)) count += 1;
   const existing = lines.slice(0, count).join("\n");
   if (existing === section) return prompt;
   const rest = lines.slice(count).join("\n");
   return rest.length > 0 ? `${section}\n${rest}` : section;
 }
 
-function isEmittedLine(line: string): boolean {
-  return line.startsWith("You are ")
+// The "You are ..." line is always directly under the heading, so a later line with those words is body text.
+function isEmittedLine(line: string, first: boolean): boolean {
+  return (first && line.startsWith("You are "))
     || line.startsWith("The projection you hold is a bounded view")
     || line.startsWith("- List your substrate: POST /identity-runtime/substrate-load/")
     || line.startsWith("- Load one file: POST /identity-runtime/substrate-load/")

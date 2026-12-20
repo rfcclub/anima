@@ -208,6 +208,18 @@ describe("rewriteProjectionPaths", () => {
       `${home}-backup/keys.pem ${home}2/x home=[undeclared substrate path]. [undeclared substrate path]`,
     );
   });
+
+  test("leaves URLs alone, hides file:// and dash-prefixed home paths, and spans spaces", async () => {
+    const { root, loader } = makeSubstrate();
+    const rewriter = await buildPathRewriter(loader, "bruno", root, ["identity_core"]);
+    const home = homedir();
+    const U = "[undeclared substrate path]";
+    const prompt = `https://example.com/~/foo file://${home}/.ssh/id_rsa x-${home}/y ${home}/Library/Application Support/anima/key.pem`;
+
+    const rewritten = rewriteProjectionPaths(prompt, rewriter, root);
+
+    expect(rewritten).toBe(`https://example.com/~/foo file://${U} x-${U} ${U}`);
+  });
 });
 
 describe("granted-scope trust and load content", () => {
