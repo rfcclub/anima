@@ -89,6 +89,23 @@ test("no inbox means there is nothing to judge: no provider call, no write", asy
   expect(readdirSync(roomDir).sort()).toEqual(["SOUL.md"]);
 });
 
+test("an inbox symlinked to a file outside the room is not read", async () => {
+  const outside = mkdtempSync(join(tmpdir(), "reflection-outside-"));
+  try {
+    await writeInbox(outside, "lena", seededProposals);
+    mkdirSync(join(roomDir, "staging"), { recursive: true });
+    symlinkSync(join(outside, "staging", "INBOX.md"), join(roomDir, "staging", "INBOX.md"));
+    const requests: ProviderRequest[] = [];
+    const provider = scriptedProvider([], "x", { requests });
+    const { store } = makeMemoryStoreSpy();
+    const result = await runReflectionTurn({ roomDir, agentName: "lena", provider, memoryStore: store, model: "m" } as any);
+    expect(result.judged).toBe(false);
+    expect(requests.length).toBe(0);
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
 test("an inbox with no proposals is nothing to judge: no provider call", async () => {
   // extraction writes this inbox when nothing clears the thresholds; the file
   // exists, but an empty list must not start a turn.

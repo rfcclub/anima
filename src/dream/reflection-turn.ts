@@ -639,11 +639,15 @@ export async function runReflectionTurn(options: ReflectionTurnOptions): Promise
   const now = options.now?.() ?? new Date();
   const result: ReflectionTurnResult = { judged: false, touched: [], backups: [], refused: [], note: "" };
 
+  const scope = new RoomScope(roomDir);
+  // The inbox is always this room's own staging/INBOX.md. A symlink there must
+  // not lead the read to a file outside the room.
+  const inboxPath = join(scope.root, "staging", "INBOX.md");
+  if (existsSync(inboxPath) && !scope.contains(canonicalize(inboxPath))) return result;
   const proposals = await readInbox(roomDir);
   if (!proposals || proposals.length === 0) return result;
   result.judged = true;
 
-  const scope = new RoomScope(roomDir);
   const policy = options.policy === undefined ? loadRoomPolicy(scope.root) : options.policy;
   const runStamp = now.toISOString().replace(/[:.]/g, "-");
   // Outside the rooms directory entirely, and never derived from the room's
