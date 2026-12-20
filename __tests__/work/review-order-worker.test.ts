@@ -338,8 +338,16 @@ describe("review order provider chain and transient failures", () => {
     expect(isTransientReviewFailure("anima talk exited 1: The socket connection was closed unexpectedly.")).toBe(true);
     expect(isTransientReviewFailure("anima talk exited 1: fetch failed ECONNRESET")).toBe(true);
     expect(isTransientReviewFailure("anima talk exited 1: Concurrency limit reached: 4 of 4")).toBe(true);
+    expect(isTransientReviewFailure("anima talk exited 1: HTTP 502")).toBe(true);
+    expect(isTransientReviewFailure("anima talk exited 1: status 503: upstream error")).toBe(true);
+    expect(isTransientReviewFailure("anima talk exited 1: statusCode=524")).toBe(true);
+    expect(isTransientReviewFailure("anima talk exited 1: request timed out")).toBe(true);
     expect(isTransientReviewFailure("no-review-written")).toBe(false);
     expect(isTransientReviewFailure("review-not-posted")).toBe(false);
+    // Bare numbers and non-transport wording must not send a permanent failure down the retry path.
+    expect(isTransientReviewFailure("anima talk exited 1: PR #503 has 429 bytes of diff")).toBe(false);
+    expect(isTransientReviewFailure("anima talk exited 1: line 500: TypeError: bad input")).toBe(false);
+    expect(isTransientReviewFailure("anima talk exited 1: the reviewer timed out and refused")).toBe(false);
   });
 
   test("omits provider/model when the worker has no explicit override so the CLI uses the agent's own chain", async () => {

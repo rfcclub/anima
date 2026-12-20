@@ -35,8 +35,15 @@ function errorText(error: unknown): string {
  * A provider or gateway failure that leaves the review undone without saying anything about the pull request:
  * rate/concurrency limits, gateway pages, 5xx responses and closed sockets. Re-queued for the same reviewer.
  */
+const TRANSIENT_HTTP_STATUS = new RegExp(
+  "\\b(?:http(?:\\/\\d(?:\\.\\d)?)?(?:\\s+status)?|status(?:[ _-]?code)?|response(?:\\s+status)?|error(?:\\s+code)?)\\s*[:=]?\\s*(?:429|500|502|503|504|520|521|522|523|524|525|526)\\b",
+  "i",
+);
+const TRANSIENT_REVIEW_FAILURE =
+  /concurrency limit reached|concurrency_limit_exceeded|rate[ _-]?limit(?:ed|error)?|too many requests|overloaded|try again later|bad gateway|service unavailable|gateway time-?out|a timeout occurred|socket connection was closed|connection closed unexpectedly|fetch failed|ECONNRESET|ETIMEDOUT|cloudflare|error-footer|cf-footer|<html[\s>]|\b(?:request|connection|connect|socket|read|operation|upstream|gateway|fetch|headers|body|tls|ssl)\s+(?:timed out|timeout)\b|\btimeout (?:exceeded|after \d)/i;
+
 export function isTransientReviewFailure(message: string): boolean {
-  return /concurrency limit reached|concurrency_limit_exceeded|rate[ _-]?limit(?:ed|error)?|too many requests|overloaded|try again later|bad gateway|service unavailable|gateway time-?out|timed? out|socket connection was closed|connection closed unexpectedly|fetch failed|ECONNRESET|ETIMEDOUT|cloudflare|error-footer|cf-footer|<html[\s>]|\b(429|500|502|503|504|520|521|522|523|524|525|526)\b/i.test(message);
+  return TRANSIENT_REVIEW_FAILURE.test(message) || TRANSIENT_HTTP_STATUS.test(message);
 }
 
 function reviewRoundNumber(reviews: PullRequestReview[], headSha: string): number {

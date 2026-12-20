@@ -874,6 +874,43 @@ describe("scanWorkOrders (#917)", () => {
     expect(queue.list({ kind: "review", repo: "org/anima", state: "open" })).toHaveLength(0);
   });
 
+  test("does not restart transient retries for a reviewer whose retry chain on the head is spent", async () => {
+    gh.prs.set("org/anima", [
+      { repo: "org/anima", number: 608, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false },
+    ]);
+    gh.feedback.set("org/anima#608", { headSha: HEAD1, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+    // miriam burned all five attempts on HEAD1 as transient failures; samus failed only once.
+    for (let round = 0; round <= 4; round++) {
+      const ord = queue.enqueue({ kind: "review", repo: "org/anima", prNumber: 608, prHead: HEAD1, reviewRound: round, assignee: "miriam" }).order;
+      queue.drop(ord.orderId, "dropped: retry after Concurrency limit reached");
+    }
+    const samusFailed = queue.enqueue({ kind: "review", repo: "org/anima", prNumber: 608, prHead: HEAD1, reviewRound: 0, assignee: "samus" }).order;
+    queue.drop(samusFailed.orderId, "dropped: retry after Concurrency limit reached");
+
+    const deps = {
+      queue, github: gh, repos: ["org/anima"], knownAgents: new Set(["finn"]),
+      actorToAgent: { "finn-bot": "finn", "miriam-bot": "miriam", "samus-bot": "samus" },
+      reviewers: [
+        { agent: "miriam", login: "miriam-bot" },
+        { agent: "samus", login: "samus-bot" },
+      ],
+      requiredReviews: 2,
+    };
+    const scan = await scanWorkOrders(deps as never);
+    const open = queue.list({ kind: "review", state: "open" }).filter((o) => o.prNumber === 608);
+    expect(open.map((o) => o.assignee)).toEqual(["samus"]);
+    expect(scan.created.filter((o) => o.kind === "review" && o.prNumber === 608).map((o) => o.assignee)).toEqual(["samus"]);
+
+    // A new head starts a fresh retry budget for miriam.
+    gh.prs.set("org/anima", [
+      { repo: "org/anima", number: 608, headSha: HEAD2, authorLogin: "finn-bot", state: "open", merged: false },
+    ]);
+    gh.feedback.set("org/anima#608", { headSha: HEAD2, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+    await scanWorkOrders(deps as never);
+    const fresh = queue.list({ kind: "review", state: "open" }).filter((o) => o.prNumber === 608);
+    expect(fresh.map((o) => o.assignee).sort()).toEqual(["miriam", "samus"]);
+  });
+
   test("honors reviewNotBefore and reviewAssignee gating and drops out-of-scope open review orders (#935)", async () => {
     const cutoff = Date.parse("2026-12-18T01:00:00Z");
     gh.prs.set("org/anima", [

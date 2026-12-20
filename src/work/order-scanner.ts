@@ -526,6 +526,12 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         for (const o of remaining) {
           if (o.assignee && eligibleByAgent.has(o.assignee.toLowerCase())) activeAgents.add(o.assignee.toLowerCase());
         }
+        // A reviewer whose transient-failure retries on this head already hit the cap is not assigned again here.
+        const exhaustedAgents = deps.queue.reviewRetriesExhaustedByAgent({
+          repo,
+          prNumber: pr.number,
+          prHead: pr.headSha,
+        });
         const reviewedCount = () => [...reviewedAgents].filter((a) => eligibleByAgent.has(a)).length;
         const coveredCount = () => {
           let n = reviewedCount();
@@ -589,7 +595,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           const agent = reviewerLoginToAgent.get(cr.login.trim().toLowerCase());
           if (!agent) continue;
           const key = agent.toLowerCase();
-          if (!eligibleByAgent.has(key) || reviewedAgents.has(key) || activeAgents.has(key)) continue;
+          if (!eligibleByAgent.has(key) || reviewedAgents.has(key) || activeAgents.has(key) || exhaustedAgents.has(key)) continue;
           assignOrder(eligibleByAgent.get(key)!, REVIEW_CR_PRIORITY);
         }
         // Every remaining slot goes to a named reviewer: the least-loaded eligible one, ties rotated by PR number.
@@ -597,7 +603,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         while (need > 0) {
           const candidates = eligible
             .map((reviewer, index) => ({ reviewer, index, key: reviewer.agent.toLowerCase() }))
-            .filter((c) => !reviewedAgents.has(c.key) && !activeAgents.has(c.key));
+            .filter((c) => !reviewedAgents.has(c.key) && !activeAgents.has(c.key) && !exhaustedAgents.has(c.key));
           if (candidates.length === 0) break;
           candidates.sort((a, b) => {
             const la = laneReviewLoad.get(a.key) ?? 0;

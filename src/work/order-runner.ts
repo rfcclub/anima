@@ -15,7 +15,7 @@
 
 import { rmSync } from "node:fs";
 import { isKiroRepoAllowed } from "./lane-providers";
-import { DEFAULT_MAX_HANDOFF_DEPTH, type WorkOrder, type WorkOrderCredits, type WorkOrderLane, type WorkOrderQueue } from "./order-queue";
+import { DEFAULT_MAX_HANDOFF_DEPTH, REVIEW_RETRY_MAX_ROUND, type WorkOrder, type WorkOrderCredits, type WorkOrderLane, type WorkOrderQueue } from "./order-queue";
 import {
   cleanupFinishedOrderWorktrees,
   orderWorktreeRoot,
@@ -403,7 +403,7 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
         credits !== undefined ? { credits } : undefined,
       );
       let deferred: WorkOrder | null = null;
-      if (order.kind === "review" && order.prHead && order.prNumber !== null && order.reviewRound < 4) {
+      if (order.kind === "review" && order.prHead && order.prNumber !== null && order.reviewRound < REVIEW_RETRY_MAX_ROUND) {
         const notBefore = new Date(Date.now() + Math.max(1_000, outcome.retryAfterMs)).toISOString();
         const enq = deps.queue.enqueue({
           kind: "review",
