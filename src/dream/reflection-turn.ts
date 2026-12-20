@@ -54,6 +54,9 @@ const MAX_AGENT_NOTE_CHARS = 4_000;
 const MAX_ITERATIONS = 24;
 /** Cap on what a scoped read or search returns to the model. */
 const MAX_TOOL_OUTPUT_CHARS = 100_000;
+/** Longest pattern and longest line a model-supplied grep regex is run on. */
+const MAX_GREP_PATTERN_CHARS = 200;
+const MAX_GREP_LINE_CHARS = 2_000;
 /** Cap on how many files a scoped search walks. */
 const MAX_SEARCH_FILES = 2_000;
 /** Directory names a scoped search never descends into. */
@@ -397,6 +400,37 @@ async function scopedRead(scope: RoomScope, path: string, offset?: unknown, limi
   return clipOutput(slice);
 }
 
+/** A model-supplied pattern runs in an unattended turn and JavaScript regexes
+ *  cannot be interrupted, so a pattern that can backtrack without bound is
+ *  searched as plain text instead. Refused: very long patterns, backreferences,
+ *  and a quantified group that itself holds a quantifier or an alternation
+ *  (`(a+)+`, `(a|aa)*`, `(.*a){9}`). */
+function isSafeRegexSource(pattern: string): boolean {
+  if (pattern.length > MAX_GREP_PATTERN_CHARS) return false;
+  if (/\\[1-9]|\\k</.test(pattern)) return false;
+  const groups: { quantified: boolean }[] = [];
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "\\") { i++; continue; }
+    if (inClass) { if (ch === "]") inClass = false; continue; }
+    if (ch === "[") { inClass = true; continue; }
+    if (ch === "(") { groups.push({ quantified: false }); continue; }
+    if (ch === "|" && groups.length > 0) { groups[groups.length - 1]!.quantified = true; continue; }
+    if (ch === "*" || ch === "+" || ch === "{") {
+      if (groups.length > 0) groups[groups.length - 1]!.quantified = true;
+      continue;
+    }
+    if (ch === ")") {
+      const group = groups.pop();
+      const next = pattern[i + 1];
+      if (group?.quantified && (next === "*" || next === "+" || next === "{")) return false;
+      if (group?.quantified && groups.length > 0) groups[groups.length - 1]!.quantified = true;
+    }
+  }
+  return true;
+}
+
 /** `grep`, scoped to the room and implemented here so no shell flag can widen
  *  the search or read a file outside it. */
 async function scopedGrep(scope: RoomScope, pattern: string, path: string, flags: string): Promise<string> {
@@ -409,6 +443,7 @@ async function scopedGrep(scope: RoomScope, pattern: string, path: string, flags
   }
   let source: RegExp;
   try {
+    if (!isSafeRegexSource(pattern)) throw new Error("pattern may backtrack without bound");
     source = new RegExp(pattern, requested.includes("-i") ? "i" : "");
   } catch {
     source = new RegExp(literalPattern(pattern), requested.includes("-i") ? "i" : "");
@@ -430,7 +465,7 @@ async function scopedGrep(scope: RoomScope, pattern: string, path: string, flags
     }
     const label = scope.relative(file);
     text.split("\n").forEach((line, index) => {
-      if (source.test(line)) matches.push(`${label}:${index + 1}:${line}`);
+      if (source.test(line.slice(0, MAX_GREP_LINE_CHARS))) matches.push(`${label}:${index + 1}:${line}`);
     });
     if (matches.join("\n").length > MAX_TOOL_OUTPUT_CHARS) break;
   }

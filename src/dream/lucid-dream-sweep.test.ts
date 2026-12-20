@@ -353,7 +353,39 @@ test("a reflection turn that fails is recorded as a failed agent, and its writes
   });
 
   expect((await readState()).failedAgents).toEqual(["hana", "lena"]);
+  // The room had no SOUL.md, so the file the failed run created is removed.
   expect(existsSync(join(roomsDir, "lena", "SOUL.md"))).toBe(false);
+});
+
+test("a failed reflection turn restores a file that existed before the run", async () => {
+  const { store } = seededStore([
+    { id: "a", content: "I judge sources before trusting them", tags: ["craft"], confidence: 0.9 },
+    { id: "b", content: "I check a source twice before citing it", tags: ["craft"], confidence: 0.85 },
+    { id: "c", content: "I name my sources when I write", tags: ["craft"], confidence: 0.8 },
+  ]);
+  writeFileSync(join(roomsDir, "lena", "SOUL.md"), "- original\n", "utf-8");
+  let turn = 0;
+  const halfThenFail: Provider = {
+    name: "fake" as Provider["name"],
+    async query(): Promise<ProviderResponse> {
+      if (turn++ % 2 === 0) {
+        return {
+          message: { role: "assistant", content: null },
+          tool_calls: [{ id: "call-0", name: "write", arguments: JSON.stringify({ path: "SOUL.md", content: "- half applied\n" }) }],
+        };
+      }
+      throw new Error("provider went away");
+    },
+  };
+
+  await new LucidDreamSweep().run({
+    roomsDir,
+    resolveProvider: async () => halfThenFail,
+    resolveMemoryStore: async () => store,
+    prompt: "reflect",
+  });
+
+  expect(readFileSync(join(roomsDir, "lena", "SOUL.md"), "utf-8")).toBe("- original\n");
 });
 
 test("the audit notes of earlier runs never come back as proposals", async () => {

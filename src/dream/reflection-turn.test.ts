@@ -609,3 +609,29 @@ test("an audit note stored by the reflection turn yields no proposals when it is
   }));
   expect(extractProposals(bootstrapped)).toEqual([]);
 });
+
+test("grep treats a pattern that can backtrack without bound as plain text and returns quickly", async () => {
+  await writeInbox(roomDir, "lena", seededProposals);
+  writeFileSync(join(roomDir, "notes.md"), `${"a".repeat(40)}c\n(a+)+b literal\n`, "utf-8");
+  const captured: { requests: ProviderRequest[] } = { requests: [] };
+  const provider = scriptedProvider([{ name: "grep", args: { pattern: "(a+)+b", path: "." } }], "done", captured);
+
+  const started = Date.now();
+  const result = await runReflectionTurn({ roomDir, agentName: "lena", provider });
+
+  expect(result.error).toBeUndefined();
+  expect(Date.now() - started).toBeLessThan(2_000);
+  const tool = captured.requests.flatMap((r) => r.messages).filter((m) => m.role === "tool").map((m) => String(m.content)).join("\n");
+  expect(tool).toContain("notes.md:2:(a+)+b literal");
+  expect(tool).not.toContain("notes.md:1:");
+});
+
+test("grep still runs an ordinary regular expression", async () => {
+  await writeInbox(roomDir, "lena", seededProposals);
+  writeFileSync(join(roomDir, "notes.md"), "alpha 12\nbeta\n", "utf-8");
+  const captured: { requests: ProviderRequest[] } = { requests: [] };
+  const provider = scriptedProvider([{ name: "grep", args: { pattern: "^alpha \\d+$", path: "notes.md" } }], "done", captured);
+  await runReflectionTurn({ roomDir, agentName: "lena", provider });
+  const tool = captured.requests.flatMap((r) => r.messages).filter((m) => m.role === "tool").map((m) => String(m.content)).join("\n");
+  expect(tool).toContain("notes.md:1:alpha 12");
+});
