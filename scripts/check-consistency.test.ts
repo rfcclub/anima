@@ -433,6 +433,29 @@ describe("check-consistency.sh", () => {
     expect(readdirSync(target)).toEqual([]);
   });
 
+  test("a destination that becomes a directory during the write is an input error", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    const destination = join(blade, "late-dir");
+    // A "mv" shim that turns the destination into a directory right before the
+    // rename, which is the race the post-rename check guards against.
+    const shims = join(root, "shims");
+    mkdirSync(shims, { recursive: true });
+    const shim = join(shims, "mv");
+    writeFileSync(
+      shim,
+      '#!/usr/bin/env bash\nif [[ "$1" == "-f" ]]; then mkdir -p "$3"; fi\nexec /bin/mv "$@"\n',
+      "utf-8",
+    );
+    chmodSync(shim, 0o755);
+
+    const result = run({ REPORT_FILE: destination, PATH: `${shims}:${process.env.PATH}` });
+
+    expect(result.code).toBe(2);
+    expect(result.err).toContain("became a directory");
+    expect(readdirSync(destination)).toEqual([]);
+  });
+
   test("a failing run with a directory destination leaves nothing inside it", () => {
     writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
     writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
