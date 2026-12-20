@@ -46,6 +46,16 @@ Precedence: the explicit blockers in the first row (regression, red CI, exposed 
 - A thread that is already resolved still gets a reply, and is resolved again if it was reopened.
 - The reply is English, states the evidence (commit, test, measured output), and does not quote private chat.
 
+## Posting review comments on GitHub (owner, 2026-12-20)
+
+Every finding that should block a merge must reach GitHub as a review, not as a plain comment:
+
+- Submit it through the GitHub review tool (`anima_github action=review` in ANIMA; the equivalent review API or tool elsewhere) with review event `REQUEST_CHANGES`.
+- Put each blocking finding in an inline comment on the changed line (`comments=[{path, line, body}]` in the review tool) so it becomes a review thread. Put context that does not require a change in the review body only.
+- Use `APPROVE` when there is no blocking finding. Use `COMMENT` only for an incomplete review, and never to carry a `REQUEST_CHANGES` verdict.
+- Do not post findings only as a pull-request or issue comment, a chat message, or a review body sent with event `COMMENT`: GitHub counts only the review decision and review threads, so those are not enforced by auto-merge or the required-conversation-resolution rule.
+- After posting, verify the review shows the expected state (`CHANGES_REQUESTED` or an unresolved thread), not a plain `COMMENTED` review.
+
 ## Merging
 
 Merge when the head is approved by someone other than the author, CI is green, and no severe finding is open. The owner may override in either direction; an explicit owner order beats this document.
