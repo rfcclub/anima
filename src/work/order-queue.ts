@@ -54,6 +54,8 @@ function laneKindsSql(lane: WorkOrderLane): { sql: string; params: string[] } {
 
 /** Default maximum handoff chain length before an unfinished order stops churning (#917). */
 export const DEFAULT_MAX_HANDOFF_DEPTH = 5;
+/** Highest review-order round reached by transient-failure retries on one head (rounds 0..4 = five attempts). */
+export const REVIEW_RETRY_MAX_ROUND = 4;
 
 export interface WorkOrder {
   orderId: string;
@@ -545,6 +547,24 @@ export class WorkOrderQueue {
        GROUP BY lower(assignee)`,
     ).all(target.repo, target.prNumber) as Array<{ agent: string; count: number }>;
     return Object.fromEntries(rows.map((r) => [r.agent, r.count]));
+  }
+
+  /**
+   * Reviewers whose automatic retry chain on this head is spent: a review order for that reviewer and head was
+   * dropped after a transient failure at the retry cap (`REVIEW_RETRY_MAX_ROUND`), so the scanner must not recreate
+   * a fresh order and restart the cycle.
+   */
+  reviewRetriesExhaustedByAgent(target: { repo: string; prNumber: number; prHead?: string | null }): Set<string> {
+    if (typeof target.repo !== "string" || !REPO_RE.test(target.repo)) return new Set();
+    const head = normalizeOptionalHead(target.prHead);
+    if (head === null || !Number.isSafeInteger(target.prNumber) || target.prNumber <= 0) return new Set();
+    const rows = this.db.query(
+      `SELECT DISTINCT lower(assignee) AS agent FROM work_orders
+       WHERE kind = 'review' AND lower(repo) = lower(?) AND pr_number = ? AND lower(pr_head) = ?
+         AND assignee IS NOT NULL AND state = 'dropped' AND handoff_note LIKE 'dropped: retry after%'
+         AND review_round >= ?`,
+    ).all(target.repo, target.prNumber, head, REVIEW_RETRY_MAX_ROUND) as Array<{ agent: string }>;
+    return new Set(rows.map((r) => r.agent));
   }
 
   /**

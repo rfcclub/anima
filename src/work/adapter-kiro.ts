@@ -801,7 +801,9 @@ export function createKiroAdapter(deps: KiroAdapterDeps): WorkerAdapter {
         }
 
         // A worker that says it is done but changed nothing is a failure now, before any verification round trip (#1130).
-        if (dead && stopCause === "done" && deps.treeGit && work.prHead) {
+        // A resolve-review check (`revise`) may legitimately have nothing to change: the verifier decides whether it is
+        // a no-op, a merge, or still needs work (#1137).
+        if (dead && stopCause === "done" && input.kind !== "revise" && deps.treeGit && work.prHead) {
           try {
             const clean = deps.treeGit(input.workspace.tree, ["status", "--porcelain"]).trim().length === 0;
             const head = deps.treeGit(input.workspace.tree, ["rev-parse", "--verify", "HEAD^{commit}"]).trim().toLowerCase();

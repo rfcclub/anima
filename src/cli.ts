@@ -140,6 +140,19 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
       }
       const { WorkStore } = await import("./work/store");
       const { gitInRecoveryTree } = await import("./work/production");
+      if (rest[0] === "telemetry") {
+        // The lane report (rfcclub/anima#715): per adapter, per author and per model over a window.
+        const { readLaneReport, formatLaneReport } = await import("./work/telemetry");
+        const { resolveWorkDbPath } = await import("./work/store");
+        const flags = parseArgs(rest.slice(1));
+        const range = {
+          ...(typeof flags.flags.since === "string" ? { since: flags.flags.since } : {}),
+          ...(typeof flags.flags.until === "string" ? { until: flags.flags.until } : {}),
+        };
+        const report = readLaneReport(resolveWorkDbPath(), range);
+        process.stdout.write(flags.flags.json === true ? `${JSON.stringify(report, null, 2)}\n` : formatLaneReport(report));
+        return;
+      }
       if (rest[0] === "retry-revise") {
         const { parseRetryRevisionArgs, runRetryRevisionCommand } = await import("./work/retry-revise");
         // Parse before opening the store or spawning `gh`: a malformed invocation must not touch either.
@@ -1220,6 +1233,7 @@ function usage(): never {
     '  anima mode [chatting|programming|image|private|philosophy|creative]',
     '  anima status',
     '  anima budget approve <agent> <usd>',
+    '  anima work telemetry [--since <ISO>] [--until <ISO>] [--json]',
     '  anima work recover <workId> --base <full SHA> [--caps key=value ...] [--quarantine <path> ...]',
     '  anima work budget list [--agent <agent>]',
     '  Budget decisions use /work-budget in the authenticated Mesh work-loop inbox.',

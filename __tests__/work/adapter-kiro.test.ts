@@ -111,6 +111,7 @@ function makeAdapterInput(overrides: Partial<WorkerAdapterInput> & { root: strin
   };
   const session: SessionRecord = {
     sessionId: "ses_test_1",
+    kind: "start-work",
     workId: work.workId,
     no: 1,
     jobId: work.workId,
@@ -328,6 +329,10 @@ describe("createKiroAdapter (#1051)", () => {
     // A different pull request head is not a no-op.
     const moved = await adapter.run(withHead("f".repeat(40)));
     expect(moved.stopCause).toBe("done");
+
+    // A resolve-review check (kind "revise") may legitimately have nothing to change: the verifier decides (#1137).
+    const revise = await adapter.run({ ...withHead(head), kind: "revise" });
+    expect(revise.stopCause).toBe("done");
   });
 
   test("handles exit code 3 (needs a person) -> stopCause 'question' with credits", async () => {
