@@ -23,7 +23,7 @@ const SEVERITY_RULES = `Severity (merge standard): label every finding SEVERE or
 
 Verdict: REQUEST_CHANGES only if at least one finding is SEVERE. Otherwise APPROVE (unless the review is INCOMPLETE) and list the NON-SEVERE findings in the body.
 
-Inline comments: an unresolved inline thread blocks the merge, so NON-SEVERE findings go in the body, never in comments. Use comments only for SEVERE findings, and start each inline comment with "SEVERE:".`;
+Inline comments: an unresolved inline thread blocks the merge, so NON-SEVERE findings go in the body, never in comments. Use comments only for SEVERE findings, and start each inline comment with "SEVERE:". Pass each SEVERE finding's inline comment in the same tool call as comments=[{"path":"<file>","line":<new-file line>,"body":"SEVERE: ..."}].`;
 
 function roundRules(round: number): string {
   const line = `This is review round ${round} of this pull request.`;
@@ -122,7 +122,7 @@ ${SEVERITY_RULES}
 
 ${roundRules(input.round ?? 1)}
 
-Then call the tool anima_github EXACTLY ONCE with action=review, repo="${repo}", pr=${pr}, event=APPROVE, REQUEST_CHANGES or COMMENT (COMMENT only for an incomplete review), body = your review. You must really call the tool (a tool call, not text describing one). Write the body in ENGLISH, start it with "Reviewer: <your agent name>", first line the verdict, then the findings, at most 200 words in total. Do NOT use approve_intent, do NOT create issues, do NOT push. Finally report the tool result.
+Then call the tool anima_github EXACTLY ONCE with action=review, repo="${repo}", pr=${pr}, event=APPROVE, REQUEST_CHANGES or COMMENT (COMMENT only for an incomplete review), body = your review. The event MUST match the verdict: a REQUEST_CHANGES verdict requires event=REQUEST_CHANGES (a COMMENT review whose body verdict is REQUEST_CHANGES is upgraded to REQUEST_CHANGES). You must really call the tool (a tool call, not text describing one). Write the body in ENGLISH, start it with "Reviewer: <your agent name>", then on the next line the exact verdict word (APPROVE, REQUEST_CHANGES or COMMENT), then the findings, at most 200 words in total. For each SEVERE finding include its inline comment in the same call as comments=[{"path":"<file>","line":<new-file line>,"body":"SEVERE: ..."}]. Do NOT use approve_intent, do NOT create issues, do NOT push. Finally report the tool result.
 
 ${intent}${description}${impact}
 

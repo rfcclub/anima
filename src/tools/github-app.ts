@@ -9,6 +9,7 @@ import { deniedGithubAction } from "./github-actions";
 import { reviewBudgets, type RefusalReason, type ReviewBudgets } from "./review-budget";
 import { parseReviewHead, REVIEW_HEAD_ENV } from "./review-head";
 import { APPROVAL_BOX_MARKER, approvalMarker, APPROVAL_LABEL, intentRevision, noteMarker, objectionMarker, revisionMarker, WORKFLOW_LOGIN } from "../mesh-jobs/intent-quorum";
+import { reviewEventForBody, type ReviewEvent } from "../mesh-jobs/review-text";
 
 export interface GithubDeps {
   fetch: typeof fetch;
@@ -472,8 +473,11 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         return finish(true, JSON.stringify({ status: "ok", branch: branch.branch }));
       }
       case "review": {
-        const event = String(args.event ?? "");
-        if (!["APPROVE", "REQUEST_CHANGES", "COMMENT"].includes(event)) throw new ToolError("Error: event must be APPROVE, REQUEST_CHANGES or COMMENT");
+        const requestedEvent = String(args.event ?? "");
+        if (!["APPROVE", "REQUEST_CHANGES", "COMMENT"].includes(requestedEvent)) throw new ToolError("Error: event must be APPROVE, REQUEST_CHANGES or COMMENT");
+        // GitHub counts only a real CHANGES_REQUESTED review as a blocking review; a COMMENT review whose body
+        // verdict is REQUEST_CHANGES would be invisible to the merge gate and to auto-merge (#1105).
+        const event = reviewEventForBody(requestedEvent as ReviewEvent, String(args.body ?? ""));
         const reviewPr = prNumber(args.pr);
         target = `pr#${reviewPr}`;
         let inline: Array<{ path: string; line: number; body: string; side: string }> | undefined;
@@ -551,7 +555,7 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
           ...(commitId ? { commit_id: commitId } : {}),
           ...(inline ? { comments: inline } : {}),
         }), "review");
-        return finish(true, JSON.stringify({ status: "ok", event }));
+        return finish(true, JSON.stringify({ status: "ok", event, ...(event !== requestedEvent ? { requested_event: requestedEvent } : {}) }));
       }
       case "review_threads": {
         const n = prNumber(args.pr);
