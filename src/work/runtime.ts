@@ -126,10 +126,10 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
   const recovered = deps.store.recoverOpenSessions();
   if (recovered.length > 0) deps.log("info", "work sessions left open by a restart were charged in full", { sessions: recovered.length });
   recoveredSessions.push(...recovered);
+  // Read before the interrupted records are written: these are the sessions the restart closed without one, and
+  // they carry no telemetry record either. Recovery of them does not depend on a tree reader.
+  recoveredSessions.push(...deps.store.unrecordedEndedSessions());
   if (deps.treeRead) {
-    // Read before the interrupted records are written: these are the sessions the restart closed without one, and
-    // they carry no telemetry record either.
-    recoveredSessions.push(...deps.store.unrecordedEndedSessions());
     const interrupted = recordInterruptedStops(deps.store);
     if (interrupted.length > 0) deps.log("info", "interrupted sessions recorded after a restart", { sessions: interrupted.length });
     if (!deps.skipLegacyRecovery) {
