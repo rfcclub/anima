@@ -101,6 +101,8 @@ function remotePort(overrides: Partial<AdapterReportGitHub> = {}): AdapterReport
     },
     reviews: async (_repo, number) => {
       if (number === 13) return [];
+      // Eligible evidence covers three distinct heads (c, d and e), so there are three review rounds:
+      // two reviews on c are one round, and d and e are one each.
       return [
         review("CHANGES_REQUESTED", "c".repeat(40), "reviewer-one-secret"),
         review("APPROVED", "c".repeat(40), "reviewer-two-secret"),

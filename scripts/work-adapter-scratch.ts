@@ -220,6 +220,9 @@ function readConfinedConfig(path: string, gitDir: string): { text: string; real:
     if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) {
       throw new Error("scratch config changed while it was being read");
     }
+    // The confinement check above sees only the name that was opened. A hard link is another name for the
+    // same inode, and that other name may live outside the git dir (a worker can link a host file in), so a
+    // link count above one is refused: a generated fixture never needs a hard-linked config file.
     if (opened.nlink > 1) throw new Error("scratch config is a hard link and may point outside the scratch git dir");
     return { text: readFileSync(fd, "utf8"), real };
   } finally {
