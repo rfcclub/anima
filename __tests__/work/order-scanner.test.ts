@@ -937,6 +937,57 @@ describe("scanWorkOrders (#917)", () => {
     expect(scan.created.filter((o) => o.kind === "review" && o.prNumber === 609).map((o) => o.assignee)).toEqual(["carin"]);
   });
 
+  test("trims the oldest excess open review order before the newer ones", async () => {
+    gh.prs.set("org/anima", [
+      { repo: "org/anima", number: 611, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false },
+    ]);
+    gh.feedback.set("org/anima#611", { headSha: HEAD1, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+    let nowMs = Date.parse("2026-12-20T00:00:00Z");
+    const timedQueue = WorkOrderQueue.open(join(dir, "timed.db"), { now: () => nowMs });
+    try {
+      timedQueue.enqueue({ kind: "review", repo: "org/anima", prNumber: 611, prHead: HEAD1, assignee: "carin" });
+      nowMs += 1_000;
+      timedQueue.enqueue({ kind: "review", repo: "org/anima", prNumber: 611, prHead: HEAD1, assignee: "samus" });
+      nowMs += 1_000;
+      timedQueue.enqueue({ kind: "review", repo: "org/anima", prNumber: 611, prHead: HEAD1, assignee: "miriam" });
+      const deps = {
+        queue: timedQueue, github: gh, repos: ["org/anima"], knownAgents: new Set(["finn"]),
+        actorToAgent: { "finn-bot": "finn", "carin-bot": "carin", "samus-bot": "samus", "miriam-bot": "miriam" },
+        reviewers: [
+          { agent: "carin", login: "carin-bot" },
+          { agent: "samus", login: "samus-bot" },
+          { agent: "miriam", login: "miriam-bot" },
+        ],
+        requiredReviews: 2,
+      };
+      const scan = await scanWorkOrders(deps as never);
+      expect(scan.dropped.filter((o) => o.prNumber === 611).map((o) => o.assignee)).toEqual(["carin"]);
+      const open = timedQueue.list({ kind: "review", state: "open" }).filter((o) => o.prNumber === 611).map((o) => o.assignee);
+      expect(open.sort()).toEqual(["miriam", "samus"]);
+    } finally {
+      timedQueue.close();
+    }
+  });
+
+  test("falls back to other reviewer logins when the author's actor maps to a shared agent", async () => {
+    gh.prs.set("org/anima", [
+      { repo: "org/anima", number: 612, headSha: HEAD1, authorLogin: "shared-bot", state: "open", merged: false },
+    ]);
+    gh.feedback.set("org/anima#612", { headSha: HEAD1, state: "open", merged: false, authorLogin: "shared-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+    const deps = {
+      queue, github: gh, repos: ["org/anima"], knownAgents: new Set(["shared"]),
+      actorToAgent: { "shared-bot": "shared" },
+      reviewers: [
+        { agent: "shared", login: "shared-bot" },
+        { agent: "shared", login: "shared-alt-bot" },
+      ],
+      requiredReviews: 1,
+    };
+    const scan = await scanWorkOrders(deps as never);
+    const created = scan.created.filter((o) => o.kind === "review" && o.prNumber === 612);
+    expect(created.map((o) => o.assignee)).toEqual(["shared"]);
+  });
+
   test("tries the next eligible reviewer when a review enqueue loses a duplicate race", async () => {
     gh.prs.set("org/anima", [
       { repo: "org/anima", number: 610, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false },

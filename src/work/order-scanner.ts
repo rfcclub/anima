@@ -479,9 +479,13 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
 
         const authorLoginLower = pr.authorLogin.trim().toLowerCase();
         const authorFromActor = actorMap.get(authorLoginLower);
-        const eligible = configuredReviewers.filter((r) =>
-          r.login.toLowerCase() !== authorLoginLower
-          && !(authorFromActor && r.agent.toLowerCase() === authorFromActor.toLowerCase()));
+        // Never assign the author's own login. Also prefer reviewers that are a different agent than the author's
+        // actor mapping, unless that would leave no reviewer at all (shared-agent logins still cover the PR).
+        const notAuthor = configuredReviewers.filter((r) => r.login.toLowerCase() !== authorLoginLower);
+        const distinctAgent = authorFromActor
+          ? notAuthor.filter((r) => r.agent.toLowerCase() !== authorFromActor.toLowerCase())
+          : notAuthor;
+        const eligible = distinctAgent.length > 0 ? distinctAgent : notAuthor;
         const eligibleByAgent = new Map(eligible.map((r) => [r.agent.toLowerCase(), r]));
         if (eligible.length === 0) {
           for (const o of prOrders) if (!droppedIds.has(o.orderId)) dropOrder(o, "dropped: assignee is not an eligible reviewer on this pull request");
@@ -547,7 +551,8 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         if (excess > 0) {
           const droppable = remaining
             .filter((o) => o.state === "open" && o.assignee !== null && eligibleByAgent.has(o.assignee.toLowerCase()) && !reviewedAgents.has(o.assignee.toLowerCase()))
-            .sort((a, b) => b.reviewRound - a.reviewRound || (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
+            // Drop retries first, then the oldest excess order so the newer slots stay queued.
+            .sort((a, b) => b.reviewRound - a.reviewRound || (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
           for (const extra of droppable) {
             if (excess <= 0) break;
             const res = deps.queue.drop(extra.orderId, "dropped: review slot no longer needed");
