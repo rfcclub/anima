@@ -510,5 +510,7 @@ describe("the provided lease", () => {
     await tick;
     expect(jobs.reports).toEqual([]);
     expect(jobs.released).toEqual([]);
+    const handoff = store.listEvents("wabc1234ef0").find((event) => event.kind === "provided-handoff");
+    expect(handoff?.detail).toMatchObject({ leaseLost: true, note: "before the loss" });
   });
 });

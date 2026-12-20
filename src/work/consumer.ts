@@ -870,7 +870,13 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     const finalNote = typeof end.finalNote === "string" && end.finalNote.trim() !== "" ? end.finalNote.trim().slice(0, HANDOFF_MAX_CHARS) : undefined;
     store.closeSession(session.sessionId, { iterations: 0, execMs: 0, stopCause: cause === "silent" ? "interrupted" : cause });
 
-    if (leaseLost) return { kind: "lease-lost" };
+    if (leaseLost) {
+      store.appendEvent(work.workId, "provided-handoff", {
+        sessionId: session.sessionId, cause, leaseLost: true,
+        ...(checkpointed ? { head: checkpointed.head, note: checkpointed.note, seq: checkpointed.seq } : {}),
+      });
+      return { kind: "lease-lost" };
+    }
     if (store.getWork(work.workId)?.generation !== generation) return failed;
 
     if (cause === "done") {
