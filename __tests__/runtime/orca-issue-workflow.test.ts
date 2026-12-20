@@ -384,13 +384,18 @@ describe("orca issue workflow: the owner's hand label transitions", () => {
     expect(port.writes).toEqual([]);
   });
 
-  test("another label added or removed by the owner records nothing", async () => {
+  test("another label added or removed records no owner transition, but still posts the approval button", async () => {
     // A label event on any other label (a triage label, a bot's own label) is not a hand approval. Recording it as a
-    // veto would let an unrelated label remove freeze the approval for this revision forever.
+    // veto would let an unrelated label remove freeze the approval for this revision forever. It is still a chance to
+    // post the button `approve_intent` requires: the intent label can be added after the issue opened, and skipping
+    // the event left reviewers unable to record an approval until some unrelated edit or comment arrived (#783
+    // review). The button write is idempotent, and no owner marker is written.
     const port = new FakePort(issueOf({ labels: ["orca:intent"] }));
     const steps = await runOrcaIssue(port, { kind: "label", number: 7, sender: "rfcclub", applied: true, label: "triage" }, OPTIONS);
-    expect(steps).toEqual([{ step: "skipped", reason: "not-approval-label", issue: 7 }]);
-    expect(port.writes).toEqual([]);
+    expect(port.commentsList.filter((comment) => comment.body.includes(APPROVAL_BOX_MARKER))).toHaveLength(1);
+    expect(port.commentsList.some((comment) => comment.body.includes(ownerGrantLabelMarker(revisionOf(port.record))))).toBe(false);
+    expect(port.writes.filter((write) => !write.startsWith("comment:"))).toEqual([]);
+    expect(steps).toEqual([{ step: "button", issue: 7 }, { step: "skipped", reason: "not-approval-label", issue: 7 }]);
   });
 
   test("the owner's removal is recorded as the veto for this revision", async () => {

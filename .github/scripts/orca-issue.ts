@@ -164,7 +164,15 @@ export async function runOrcaIssue(
     // Only the repository owner's own hand on the approval label is a grant or a veto. Anyone else with labeling
     // access can touch any label, and an unrelated label transition says nothing about an approval, so both are
     // refused before anything is recorded: otherwise any such account could forge a durable owner action (#780).
-    if (event.label !== options.label) return [{ step: "skipped", reason: "not-approval-label", issue: event.number }];
+    if (event.label !== options.label) {
+      // An unrelated label records no owner transition, but it still re-reads the issue: when the intent label is added
+      // after the issue opened, this `labeled` event is the first chance to post the approval button, and without it
+      // `approve_intent` refuses every reviewer for want of a box (#783 review). The button write is idempotent.
+      const issue = await port.issue(event.number);
+      if (issue.state === "open") await ensureButton(port, issue, options.label, steps);
+      steps.push({ step: "skipped", reason: "not-approval-label", issue: event.number });
+      return steps;
+    }
     const owner = await port.repositoryOwner();
     if (!owner || event.sender.toLowerCase() !== owner.toLowerCase()) {
       return [{ step: "skipped", reason: "not-owner", issue: event.number }];
