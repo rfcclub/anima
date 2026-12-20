@@ -75,8 +75,11 @@ export function servicePrincipalTenantSecurity(
   }
   // Precompute per-principal digests once at construction so requests never re-hash configured tokens.
   const expectedDigests: Array<readonly [principalId: string, tokenDigest: Buffer]> = [];
+  const seenTokens = new Set<string>();
   for (const [principalId, token] of tokens) {
     if (!principalId || !token) throw new Error("service principal and token are required");
+    if (seenTokens.has(token)) throw new Error("service principal token must be unique per principal");
+    seenTokens.add(token);
     expectedDigests.push([principalId, digest(token)]);
   }
   const principalFor = (request: Request): string | undefined => {
@@ -111,12 +114,13 @@ export function servicePrincipalTenantSecurity(
 /**
  * Operator configuration for service principals: `[{"principalId":"...","token":"..."}]`.
  *
- * A malformed value or a duplicate principal is a startup failure rather than a silently empty
- * set, because an operator who wrote a principal must learn it was not admitted. Tokens are
- * returned only; they are never logged.
+ * A malformed value, duplicate principal, or duplicate token is a startup failure rather than a
+ * silently broken or shadowed set, because an operator must learn at boot if a principal cannot
+ * authenticate. Tokens are returned only; they are never logged.
  */
 export function parseServicePrincipals(value: string | undefined): Map<string, string> {
   const tokens = new Map<string, string>();
+  const seenTokens = new Set<string>();
   if (!value || !value.trim()) return tokens;
   let parsed: unknown;
   try {
@@ -136,6 +140,10 @@ export function parseServicePrincipals(value: string | undefined): Map<string, s
     if (tokens.has(record.principalId)) {
       throw new Error("IDENTITY_RUNTIME_SERVICE_PRINCIPALS repeats a principal");
     }
+    if (seenTokens.has(record.token)) {
+      throw new Error("IDENTITY_RUNTIME_SERVICE_PRINCIPALS repeats a token");
+    }
+    seenTokens.add(record.token);
     tokens.set(record.principalId, record.token);
   }
   return tokens;
