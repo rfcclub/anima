@@ -305,6 +305,49 @@ describe("work-adapter-scratch entrypoint", () => {
     });
   }
 
+  for (const [name, before] of [
+    ["a full-line comment", "# note \\\n"],
+    ["an inline comment", "  bare = false # note \\\n"],
+    ["a semicolon comment", "  bare = false ; note \\\n"],
+    ["an indented comment", "  # note \\\n"],
+  ] as const) {
+    test(`a backslash at the end of ${name} does not join the next section header`, async () => {
+      const root = fixture();
+      let runs = 0;
+      try {
+        // Git skips a comment to the end of its line without honoring continuations, so the remote header
+        // on the next line is still a header; joining the comment into it would hide the remote.
+        writeFileSync(join(root, "git", "config"), `${before}[remote "origin"]\n  url = https://example.invalid/repo.git\n`);
+        const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+          root, live: true,
+          execute: async () => { runs++; return [...passingChecks]; },
+        }));
+        expect(result.outcome).toBe("not run");
+        expect(runs).toBe(0);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+
+  test("a comment after a quote that spans a continuation does not join the next section header", async () => {
+    const root = fixture();
+    let runs = 0;
+    try {
+      // The quote opens on the first line and closes on the second, so the `#` after it starts a comment;
+      // Git drops the comment's trailing backslash and still reads the remote header on the next line.
+      writeFileSync(join(root, "git", "config"), "[core]\n  bare = false\n[include]\n  path = \"extra \\\n.conf\" # note \\\n[remote \"origin\"]\n  url = https://example.invalid/repo.git\n");
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => { runs++; return [...passingChecks]; },
+      }));
+      expect(result.outcome).toBe("not run");
+      expect(runs).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("an unquoted include path keeps a literal backslash", async () => {
     const root = fixture();
     let runs = 0;
@@ -532,16 +575,20 @@ describe("work-adapter-scratch entrypoint", () => {
   test("the default cleanup removes exactly the resources the runner minted", async () => {
     const root = fixture();
     let mintedPath = "";
+    let tmp = "";
     try {
       const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
         root, live: true,
         execute: async (scratch) => {
+          tmp = scratch.tmp;
           mintedPath = scratch.mint("tmp/trial");
           return [...passingChecks];
         },
       }));
       expect(result.outcome).toBe("pass");
-      expect(mintedPath.startsWith(join(root, "tmp") + "/")).toBe(true);
+      // `mint` returns the canonical path, while `root` may still traverse a platform link (`/var` ->
+      // `/private/var` on macOS), so compare against the fixture's canonical tmp directory.
+      expect(mintedPath.startsWith(tmp + "/")).toBe(true);
       expect(existsSync(mintedPath)).toBe(false);
       expect(existsSync(join(root, "tree", "README.md"))).toBe(true);
     } finally {

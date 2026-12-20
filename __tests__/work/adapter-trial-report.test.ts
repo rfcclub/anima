@@ -260,13 +260,13 @@ describe("adapter comparison report (#420 Task 12)", () => {
       }
 
       const report = await buildAdapterComparisonReport({ dbPath, github: remotePort() });
-      expect(report.adapterMetrics.constructor).toEqual({
+      expect(report.adapterMetrics["constructor"]).toEqual({
         sessions: 1,
         iterations: 1,
         execMs: 1,
         stopReasons: { toString: 1 },
       });
-      expect(report.workOutcomes.constructor?.works).toBe(1);
+      expect(report.workOutcomes["constructor"]?.works).toBe(1);
       expect(formatAdapterReport(report)).toContain("constructor");
     } finally {
       rmSync(root, { recursive: true, force: true });

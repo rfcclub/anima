@@ -73,7 +73,10 @@ function notRunChecks(reason: string): ScratchCheck[] {
   return EXPECTED_CHECKS.map((name) => ({ name, outcome: "not run" as const, reason }));
 }
 
-function refusal(reason: string): { outcome: "not run"; reason: string } {
+/** A prerequisite refusal: the run does not start, and every check inherits the shared reason. */
+type Refusal = { outcome: "not run"; reason: string };
+
+function refusal(reason: string): Refusal {
   return { outcome: "not run", reason };
 }
 
@@ -245,21 +248,51 @@ function canonicalConfigPath(path: string): string | undefined {
  * fixture must not depend on (and the harness must not touch) an operator's real configuration.
  */
 /**
+ * Scan one physical line from the quote state the previous line left open. Returns the index where an
+ * unquoted `#`/`;` starts a comment (or the line's length when it has none) and the quote state at the
+ * end: a quote spans continuations, and a backslash inside quotes escapes the next character, so a `#`
+ * inside `"..."` is part of the value rather than a comment.
+ */
+function scanLine(line: string, quotedAtStart: boolean): { comment: number; quoted: boolean } {
+  let quoted = quotedAtStart;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index]!;
+    if (char === "\\" && quoted) {
+      index += 1;
+      continue;
+    }
+    if (char === '"') {
+      quoted = !quoted;
+      continue;
+    }
+    if (!quoted && (char === "#" || char === ";")) return { comment: index, quoted };
+  }
+  return { comment: line.length, quoted };
+}
+
+/**
  * Join Git's backslash-newline continuations before any parsing: a line that ends in an odd number of
  * backslashes (an even number is escaped backslashes) loses the last one and continues on the next line,
- * and the next line's leading whitespace is kept, as Git keeps it.
+ * and the next line's leading whitespace is kept, as Git keeps it. A backslash inside a comment never
+ * continues: Git skips a comment to the end of its line, so `bare = false # note \` followed by
+ * `[remote "origin"]` still reads the remote header instead of swallowing it into the comment.
  */
 function joinContinuations(text: string): string[] {
   const joined: string[] = [];
   let current = "";
+  let quoted = false;
   for (const line of text.split(/\r?\n/)) {
-    const trailing = /\\+$/.exec(line)?.[0].length ?? 0;
-    if (trailing % 2 === 1) {
+    const scan = scanLine(line, quoted);
+    const run = /\\+$/.exec(line);
+    const trailing = run?.[0].length ?? 0;
+    if (trailing % 2 === 1 && run!.index < scan.comment) {
       current += line.slice(0, -1);
+      quoted = scan.quoted;
       continue;
     }
     joined.push(current + line);
     current = "";
+    quoted = false;
   }
   if (current) joined.push(current);
   return joined;
@@ -346,7 +379,7 @@ function freshScratchFixture(root: string): ScratchPaths | undefined {
   return { root: canonical, tree, gitDir, tmp: join(canonical, "tmp"), home: join(canonical, "home"), branch: "scratch/trial" };
 }
 
-export function inspectScratchPreconditions(options: Pick<ScratchRunOptions, "root" | "live">): { ok: true; fixture: ScratchPaths } | { ok: false; result: "not run"; reason: string } {
+export function inspectScratchPreconditions(options: Pick<ScratchRunOptions, "root" | "live">): { ok: true; fixture: ScratchPaths } | { ok: false; result: Refusal } {
   if (options.live !== true) return { ok: false, result: refusal("live flag is required") };
   const fixture = freshScratchFixture(options.root);
   if (!fixture) return { ok: false, result: refusal("scratch fixture is missing, not fresh, or has a configured remote") };
