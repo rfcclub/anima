@@ -82,6 +82,23 @@ describe("work-adapter-scratch entrypoint", () => {
     }
   });
 
+  test("an include written as a quoted subsection is followed", async () => {
+    const root = fixture();
+    let runs = 0;
+    try {
+      writeFileSync(join(root, "git", "host-config"), "[remote \"origin\"]\n  url = https://example.invalid/repo.git\n");
+      writeFileSync(join(root, "git", "config"), "[core]\n  bare = false\n[include \"host-config\"]\n");
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => { runs++; return [...passingChecks]; },
+      }));
+      expect(result.outcome).toBe("not run");
+      expect(runs).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("a remote declared in an included config file is refused", async () => {
     const root = fixture();
     let runs = 0;

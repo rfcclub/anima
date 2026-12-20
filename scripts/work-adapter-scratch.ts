@@ -132,9 +132,9 @@ function isUnder(parent: string, child: string): boolean {
  * A Git section header. Git accepts both `[remote "origin"]` and the legacy `[remote.origin]` spelling, so
  * the name is matched as written and a dot-joined subsection is treated the same as a quoted one.
  */
-function configSection(line: string): { name: string; rest: string } | undefined {
+function configSection(line: string): { name: string; sub?: string; rest: string } | undefined {
   const match = /^\s*\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]/.exec(line);
-  return match ? { name: match[1]!.toLowerCase(), rest: line.slice(match[0].length) } : undefined;
+  return match ? { name: match[1]!.toLowerCase(), sub: match[2], rest: line.slice(match[0].length) } : undefined;
 }
 
 /**
@@ -316,7 +316,7 @@ function configDefinesRemote(text: string, baseDir: string, gitDir: string, visi
     }
     if (section !== "include" && !section.startsWith("includeif")) continue;
     // Git reads a key written after the section header on the same line (`[include] path = extra.conf`).
-    const path = includePath(header ? header.rest : line);
+    const path = (header && section === "include" && header.sub !== undefined ? configValue(header.sub) : undefined) ?? includePath(header ? header.rest : line);
     if (!path) continue;
     if (depth >= MAX_CONFIG_INCLUDE_DEPTH) {
       throw new Error("scratch config includes a chain deeper than the harness can inspect");
