@@ -251,7 +251,10 @@ export function saveOrderCommit(input: { sharedObjectStore: string; root: string
   };
   const fetched = run(["fetch", "-q", "--no-tags", "--no-write-fetch-head", join(input.root, "git"), `+HEAD:${progressRef}`]);
   if (!fetched.ok) return fetched;
-  return run(["update-ref", input.ref, progressRef]);
+  const saved = run(["update-ref", input.ref, progressRef]);
+  // The private ref only carries the commit across; left behind it would pin every checkpoint against gc.
+  run(["update-ref", "-d", progressRef]);
+  return saved;
 }
 
 /** Whether the commit `sha` is in the history of the order tree's HEAD. An unreadable or unknown commit is not. */
