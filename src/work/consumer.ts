@@ -921,16 +921,17 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       store.closeSession(session.sessionId, { iterations: 0, execMs: 0, stopCause: cause === "silent" || leaseLost ? "interrupted" : cause });
 
       const sameGeneration = store.getWork(work.workId)?.generation === generation;
-      if (leaseLost) {
-        // Only record the handoff while this run's generation still owns the work; otherwise it already moved on.
-        if (sameGeneration) {
+      // Only record the handoff while this run's generation still owns the work; otherwise it already moved on.
+      const recordLeaseLostHandoff = (): WorkOutcome => {
+        if (store.getWork(work.workId)?.generation === generation) {
           store.appendEvent(work.workId, "provided-handoff", {
             sessionId: session.sessionId, cause, leaseLost: true,
             ...(checkpointed ? { head: checkpointed.head, note: checkpointed.note, seq: checkpointed.seq } : {}),
           });
         }
         return { kind: "lease-lost" };
-      }
+      };
+      if (leaseLost) return recordLeaseLostHandoff();
       if (!sameGeneration) return failed;
 
       if (cause === "done" && !finalPublished) {
@@ -943,7 +944,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           const evidence = await deps.collectEvidence(work.workId, { revise });
         // The lease may have lapsed during collection: recheck the fence before touching the work.
         await settle();
-        if (leaseLost) return { kind: "lease-lost" };
+        if (leaseLost) return recordLeaseLostHandoff();
         if (store.getWork(work.workId)?.generation !== generation) return failed;
           if (!evidence.ok) return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
           store.setState(work.workId, "in-review");
@@ -951,7 +952,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           if (!revise) store.setStartJob(work.workId, job.id);
           return { kind: "report", report: { outcome: "done", evidenceRef: evidence.url } };
         } catch (error) {
-          if (error instanceof LeaseLostError) return { kind: "lease-lost" };
+          if (error instanceof LeaseLostError) return recordLeaseLostHandoff();
           throw error;
         }
       }

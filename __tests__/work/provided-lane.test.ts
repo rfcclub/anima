@@ -608,6 +608,22 @@ describe("the provided lease", () => {
     expect(handoff?.detail).toMatchObject({ leaseLost: true, note: "before the loss" });
   });
 
+  test("a lease lost during evidence collection still records the handoff event", async () => {
+    providedWork();
+    const { jobs, consumer } = build({
+      runner: async (input) => {
+        await input.checkpoint("before collection");
+        return { cause: "done" };
+      },
+      evidence: async () => { throw new LeaseLostError(409, "lease lost"); },
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(jobs.reports).toEqual([]);
+    const handoff = store.listEvents("wabc1234ef0").find((event) => event.kind === "provided-handoff");
+    expect(handoff?.detail).toMatchObject({ leaseLost: true, cause: "done", head: expect.any(String) });
+  });
+
   test("a lost lease before any checkpoint records an interrupted session and leaves the work reservable", async () => {
     providedWork();
     const jobs = new FakeJobs();
