@@ -10,6 +10,7 @@ import type {
 import { StaticServiceContinuity } from "../../packages/identity-runtime/src/service-continuity.ts";
 import { tenantIdentityRuntimeFetch } from "../../packages/identity-runtime/src/tenant-http.ts";
 import {
+  parseServicePrincipals,
   servicePrincipalTenantSecurity,
   type TenantCaller,
 } from "../../packages/identity-runtime/src/tenant-security.ts";
@@ -320,5 +321,68 @@ describe("service admission needs an authenticated principal", () => {
   test("a service without a configured token refuses to start the boundary", () => {
     expect(() => servicePrincipalTenantSecurity(new Map(), { requiredPrincipals: [{ principalId }] }))
       .toThrow("service principal is not configured");
+  });
+
+  test("precomputes configured principal digests once at construction without re-reading tokens per request (#1119)", async () => {
+    const configured = new Map<string, string>();
+    for (let i = 0; i < 200; i++) configured.set(`principal-${i}`, `token-${i}`);
+
+    let iterations = 0;
+    const trackedMap = new Proxy(configured, {
+      get(target, prop, receiver) {
+        if (prop === Symbol.iterator) {
+          iterations++;
+          return () => target[Symbol.iterator]();
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const security = servicePrincipalTenantSecurity(trackedMap);
+    expect(iterations).toBe(1);
+
+    // Caller-side Map mutation after boundary construction cannot add, drop, or alter configured tokens.
+    configured.set("injected-later", "later-token");
+    configured.delete("principal-0");
+
+    for (let i = 0; i < 50; i++) {
+      const denied = await security.caller!(new Request("http://127.0.0.1/join", {
+        headers: { authorization: `Bearer wrong-guess-${i}` },
+      }));
+      expect(denied).toEqual({ authenticated: false });
+    }
+    expect(await security.caller!(new Request("http://127.0.0.1/join", {
+      headers: { authorization: "Bearer later-token" },
+    }))).toEqual({ authenticated: false });
+    expect(await security.caller!(new Request("http://127.0.0.1/join", {
+      headers: { authorization: "Bearer token-0" },
+    }))).toEqual({ authenticated: true, kind: "service", principalId: "principal-0" });
+    expect(await security.caller!(new Request("http://127.0.0.1/join", {
+      headers: { authorization: "Bearer token-199" },
+    }))).toEqual({ authenticated: true, kind: "service", principalId: "principal-199" });
+    expect(iterations).toBe(1);
+  });
+
+  test("rejects duplicate tokens across configured service principals at parse and boundary construction (#1117)", () => {
+    expect(() =>
+      parseServicePrincipals(JSON.stringify([
+        { principalId: "poller", token: "shared-secret" },
+        { principalId: "second", token: "shared-secret" },
+      ])),
+    ).toThrow("IDENTITY_RUNTIME_SERVICE_PRINCIPALS repeats a token");
+
+    const valid = parseServicePrincipals(JSON.stringify([
+      { principalId: "poller", token: "poller-secret" },
+      { principalId: "second", token: "second-secret" },
+    ]));
+    expect(valid.size).toBe(2);
+
+    expect(() =>
+      servicePrincipalTenantSecurity(new Map([
+        ["poller", "shared-secret"],
+        ["second", "shared-secret"],
+      ])),
+    ).toThrow("service principal token must be unique per principal");
   });
 });
