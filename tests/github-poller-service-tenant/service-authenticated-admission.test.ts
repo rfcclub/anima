@@ -10,6 +10,7 @@ import type {
 import { StaticServiceContinuity } from "../../packages/identity-runtime/src/service-continuity.ts";
 import { tenantIdentityRuntimeFetch } from "../../packages/identity-runtime/src/tenant-http.ts";
 import {
+  parseServicePrincipals,
   servicePrincipalTenantSecurity,
   type TenantCaller,
 } from "../../packages/identity-runtime/src/tenant-security.ts";
@@ -361,5 +362,27 @@ describe("service admission needs an authenticated principal", () => {
       headers: { authorization: "Bearer token-199" },
     }))).toEqual({ authenticated: true, kind: "service", principalId: "principal-199" });
     expect(iterations).toBe(1);
+  });
+
+  test("rejects duplicate tokens across configured service principals at parse and boundary construction (#1117)", () => {
+    expect(() =>
+      parseServicePrincipals(JSON.stringify([
+        { principalId: "poller", token: "shared-secret" },
+        { principalId: "second", token: "shared-secret" },
+      ])),
+    ).toThrow("IDENTITY_RUNTIME_SERVICE_PRINCIPALS repeats a token");
+
+    const valid = parseServicePrincipals(JSON.stringify([
+      { principalId: "poller", token: "poller-secret" },
+      { principalId: "second", token: "second-secret" },
+    ]));
+    expect(valid.size).toBe(2);
+
+    expect(() =>
+      servicePrincipalTenantSecurity(new Map([
+        ["poller", "shared-secret"],
+        ["second", "shared-secret"],
+      ])),
+    ).toThrow("service principal token must be unique per principal");
   });
 });

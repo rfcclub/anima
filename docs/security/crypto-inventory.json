@@ -3280,8 +3280,7 @@
       "retention": "held in memory; never logged, only digests are compared",
       "externalConstraints": "none declared in code: no rate limit on rejected requests",
       "unknowns": [
-        "how tokens are minted and whether their entropy is enforced",
-        "duplicate tokens across principals are not rejected at parse time"
+        "how tokens are minted and whether their entropy is enforced"
       ],
       "symbols": [
         "servicePrincipalTenantSecurity.principalFor"
