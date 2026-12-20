@@ -612,9 +612,11 @@ export async function createProductionOrderWorker(input: {
         try {
           const prs = await scannerGh.listOpenPrs(repo);
           const pr = prs.find((p) => p.number === number);
-          return Boolean((pr?.labels ?? []).some((label) => label.toLowerCase() === "hold"));
+          // Fail closed: a pull request the list does not show (or a failed read) is treated as held, never merged.
+          if (!pr) return true;
+          return (pr.labels ?? []).some((label) => label.toLowerCase() === "hold");
         } catch {
-          return false;
+          return true;
         }
       },
       // Merge under the merge rule (#1135): the verifier only calls this once the head is approved, clean and green.

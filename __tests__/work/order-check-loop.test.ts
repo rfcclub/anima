@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createOrderDoneVerifier } from "../../src/work/order-production";
+import { countHeadApprovals, createOrderDoneVerifier } from "../../src/work/order-production";
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import { runNextWorkOrder } from "../../src/work/order-runner";
 import { SANDBOX_BINARY } from "../../src/work/sandbox";
@@ -260,6 +260,38 @@ describe("resolve-review verification under the check loop (#1135)", () => {
     const res = await verify({ order: order() as never, workspace: ws, outcome: { status: "done" } });
     expect(res).toEqual({ ok: true, prNumber: 5, prHead: HEAD, noop: true });
     expect(merged).toBe(0);
+  });
+
+  test("a standing change request never merges, though another reviewer approved the moved head", async () => {
+    let merged = 0;
+    const verify = createOrderDoneVerifier({
+      listOpenPrs: async () => [],
+      readPrFeedback: async () => feedback({ headSha: "b".repeat(40), changeRequests: 1 }),
+      readPrReviews: async () => [{ commitId: "b".repeat(40), authorLogin: "cleo-bot", state: "APPROVED" }],
+      authorActorByAgent: { finn: "finn-bot" },
+      checksGreen: async () => true,
+      mergePullRequest: async () => { merged += 1; return { merged: true }; },
+    });
+    const res = await verify({ order: order() as never, workspace: ws, outcome: { status: "done" } });
+    expect(res.ok).toBe(true);
+    expect(merged).toBe(0);
+  });
+
+  test("a later dismissed review clears an earlier approval on the same head", () => {
+    const reviews = [
+      { commitId: HEAD, authorLogin: "cleo-bot", state: "APPROVED" },
+      { commitId: HEAD, authorLogin: "cleo-bot", state: "DISMISSED" },
+    ];
+    expect(countHeadApprovals(reviews, HEAD, "finn-bot")).toBe(0);
+  });
+
+  test("a comment after an approval keeps the approval; the author never counts", () => {
+    const reviews = [
+      { commitId: HEAD, authorLogin: "cleo-bot", state: "APPROVED" },
+      { commitId: HEAD, authorLogin: "cleo-bot", state: "COMMENTED" },
+      { commitId: HEAD, authorLogin: "finn-bot", state: "APPROVED" },
+    ];
+    expect(countHeadApprovals(reviews, HEAD, "finn-bot")).toBe(1);
   });
 
   test("a standing change request still requires a pushed head", async () => {

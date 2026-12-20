@@ -129,7 +129,8 @@ export function countHeadApprovals(
     const login = review.authorLogin.toLowerCase();
     if (!login || login === author) continue;
     const state = review.state.toUpperCase();
-    if (state === "PENDING" || state === "DISMISSED") continue;
+    // A comment (or pending draft) does not change an approval; a dismissed review clears it.
+    if (state === "PENDING" || state === "COMMENTED") continue;
     latest.set(login, state);
   }
   let approvals = 0;
@@ -252,11 +253,12 @@ export function createOrderDoneVerifier(deps: {
         };
       }
       // Clean on the head. With an approval on that head the host merges under the merge rule; otherwise the check
-      // passes with nothing to change and the runner queues the next check order.
+      // passes with nothing to change and the runner queues the next check order. A standing change request never
+      // merges, even when another reviewer approved the head.
       const approvals = deps.readPrReviews
         ? countHeadApprovals(await deps.readPrReviews(order.repo, order.prNumber), fb.headSha, fb.authorLogin)
         : 0;
-      if (approvals > 0 && deps.mergePullRequest) {
+      if (!hasReviewToResolve && approvals > 0 && deps.mergePullRequest) {
         // Merge only when every check on the head is green: pending checks or a failed check read are not green
         // (the next check order is queued instead).
         const green = deps.checksGreen ? await deps.checksGreen(order.repo, order.prNumber).catch(() => false) : false;
