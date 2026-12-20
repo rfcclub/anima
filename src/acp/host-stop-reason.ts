@@ -30,5 +30,7 @@ const ANIMA_TO_ACP_STOP_REASON: Record<StopReason, AcpStopReason> = {
 
 /** Map an ANIMA checkpoint stop reason onto ACP's closed stop-reason union. */
 export function toAcpStopReason(reason: StopReason): AcpStopReason {
-  return ANIMA_TO_ACP_STOP_REASON[reason];
+  // A stored value can fall outside the union (the DB column has no CHECK),
+  // so an unknown reason is a refusal, never undefined or a clean end_turn.
+  return ANIMA_TO_ACP_STOP_REASON[reason] ?? "refusal";
 }

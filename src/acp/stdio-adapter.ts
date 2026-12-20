@@ -122,18 +122,47 @@ function protectedSegment(path: string): string | undefined {
   return path.split(/[\\/]+/).find((segment) => PROTECTED_SEGMENTS.has(segment.toLowerCase()));
 }
 
+/** The `scheme://` prefix that marks a run as naming a remote resource rather than a local path. */
+const SCHEME_URL = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/(?![\\/])/;
+
+/**
+ * A run that names a path: a token boundary, then an optional scheme and one or
+ * more slash-prefixed segments. The boundary is a character that cannot end a
+ * path, so a word like "and/or" and a ratio like "3/4" are left alone.
+ */
+const PATH_RUN = /(?<![\w:/.\\])(?:[A-Za-z][A-Za-z0-9+.-]*:)*(?:[\\/][^\s"'`)\]}>,;]+)+/g;
+
 /**
  * Absolute paths (at a path-start boundary, so URLs, `a/b` and `and/or` are left alone) never reach the client. A room turn can mention its own room
  * directory or a substrate file in text or a tool title; those runs are
  * replaced with `<path>` rather than forwarded.
+ *
+ * A scheme is part of the run, not a boundary the run steps around. The old
+ * lookbehind stopped the match at `:`, so a path written as
+ * `source:/Users/…` or `at:/etc/passwd` — every scheme-prefixed form a turn can
+ * produce — reached the editor verbatim (rfcclub/anima#1110).
+ *
+ * One form is kept: a single `scheme://` URL whose scheme is on an allow-list of
+ * remote schemes (http, https, ws, wss, ftp, ssh) and whose host is not empty
+ * (`https:///etc/passwd` is a path), and whose remainder holds no further
+ * `scheme:/` and no absolute path after `?`, `#`, `&`, `=` or `;`, so `https://example.com/docs` is forwarded unchanged.
+ * Everything else is redacted: `file:` in all its forms, compound schemes such
+ * as `git+file:///…`, and chains such as `jar:file:///…` or `a:b:/etc/passwd`.
  */
+const REMOTE_SCHEMES = new Set(["http", "https", "ws", "wss", "ftp", "ssh"]);
+
+/** A second `scheme:` + slash inside the run, as in `jar:file:///…` or `https://h/?u=file:///…`. */
+const NESTED_SCHEME = /[A-Za-z][A-Za-z0-9+.-]*:[\\/]/;
+
+/** An absolute path riding in a query or fragment, as in `?next=/Users/…` or `#/Users/…`. */
+const EMBEDDED_PATH = /[?#&=;][\\/]/;
+
 function redactPaths(text: string): string {
-  return text
-    // `file:///abs/path` and `label:/abs/path` carry an absolute path after a
-    // colon, which the boundary rule below skips so that `http://host/a` survives.
-    .replace(/\bfile:\/\/[^\s"'`)\]}>,;]*/gi, "<path>")
-    .replace(/(?<=\b[A-Za-z]{2,}:)\/(?!\/)[^\s"'`)\]}>,;]*/g, "<path>")
-    .replace(/(?<![\w:/\\.-])(?:[A-Za-z]:)?(?:[\\/][^\s"'`)\]}>,;]*)+/g, "<path>");
+  return text.replace(PATH_RUN, (run) => {
+    const url = SCHEME_URL.exec(run);
+    if (url && REMOTE_SCHEMES.has(url[1].toLowerCase()) && !NESTED_SCHEME.test(run.slice(url[0].length)) && !EMBEDDED_PATH.test(run.slice(url[0].length))) return run;
+    return "<path>";
+  });
 }
 
 /**
@@ -554,6 +583,8 @@ export class AcpStdioAdapter {
     if (session.controller?.signal.aborted) return Promise.resolve(CANCELLED);
     const id = this.nextRequestId();
     const projected = projectPermission(request, this.clientToolCallId(session, request.toolCall.toolCallId));
+    // Nothing the client may choose from: do not send an unanswerable request.
+    if (projected.request.options.length === 0) return Promise.resolve(CANCELLED);
     return new Promise<AcpPermissionOutcome>((resolve, reject) => {
       const pending: PendingPermission = {
         settle: (outcome) => {

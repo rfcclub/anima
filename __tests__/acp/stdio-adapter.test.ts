@@ -243,6 +243,68 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
     expect(updates[0].params.update.content?.text).toContain("<path>");
   });
 
+  test("a scheme-prefixed path is redacted, and prose that looks like one is not", async () => {
+    // A path is not made safe by the fact that something precedes it with a
+    // colon. `file://`, `source:` and `at:` are all ways a turn can name an
+    // absolute path, and the lookbehind that keeps URLs and "and/or" intact
+    // must not be the reason a substrate path gets through.
+    const leaky = host({
+      prompt: async (request) => {
+        request.onUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: [
+              "wrote file:///Users/user/substrate/agent-a/keys.md",
+              "source:/Users/user/substrate/agent-a/keys.md",
+              "open at:/etc/passwd",
+              "host form file://localhost/Users/user/substrate/agent-a/keys.md",
+              "bare form file://agent-a/keys.md",
+              "jar:file:///Users/user/a.md",
+              "view-source:file:///etc/passwd",
+              "git+file:///Users/user/a.md",
+              "a:b:/etc/passwd",
+              "see https://example.com/docs for details",
+              "and/or",
+            ].join(" "),
+          },
+        });
+        request.onUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "t-3",
+          title: "read at:/etc/substrate/notes.md",
+          kind: "read",
+          status: "pending",
+        });
+        return { stopReason: "end_turn" };
+      },
+    });
+    const { send, out } = harness(leaky);
+    await send({ jsonrpc: "2.0", id: 61, method: "session/new", params: {} });
+    await send({ jsonrpc: "2.0", id: 13, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
+
+    const frames = FRAMES(out);
+    // No form of an absolute path reaches a frame.
+    expect(frames).not.toContain("/Users/user");
+    expect(frames).not.toContain("/etc/passwd");
+
+    const updates = out.filter((line) => line.method === "session/update") as Array<{
+      params: { update: Record<string, unknown> & { content?: { text?: string }; title?: string } };
+    }>;
+    const text = updates[0].params.update.content?.text ?? "";
+    // The matched run starts at the scheme, so the scheme goes with it. All three
+    // `file:` forms name a local file and none of them survives.
+    expect(text.startsWith("wrote <path> <path> open <path> host form <path> bare form <path> <path> <path> <path> <path> see")).toBe(true);
+    // The prose cases the boundary exists for stay untouched.
+    expect(text).toContain("see https://example.com/docs for details");
+    expect(text).toContain("and/or");
+    expect(text).not.toContain("file:");
+    expect(text).not.toContain("source:");
+    expect(text).not.toContain("localhost");
+    // Tool titles go through the same filter.
+    expect(updates[1].params.update.title).toBe("read <path>");
+  });
+
   test("a policy-denied tool is only offered denial options, and no private path is sent", async () => {
     // The host here stands in for a turn whose policy gate already denied the
     // tool. It therefore offers *only* denial options, and it reports the
@@ -953,7 +1015,51 @@ describe("ACP stdio adapter: a host that sends malformed fields does not crash t
     await send({ jsonrpc: "2.0", id: 80, method: "session/new", params: {} });
     await send({ jsonrpc: "2.0", id: 81, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
     const update = out.find((line) => line.method === "session/update") as { params: { update: { content: { text: string } } } };
-    expect(update.params.update.content.text).toBe("open <path> and path:<path> but keep http://x.com/a");
+    expect(update.params.update.content.text).toBe("open <path> and <path> but keep http://x.com/a");
+  });
+
+  test("a URL carrying an absolute path in its query, fragment or empty authority is redacted", async () => {
+    const cases = [
+      ["https://example.com/?next=/Users/user/keys.md", "<path>"],
+      ["https://example.com/#/Users/user", "<path>"],
+      ["https:///etc/passwd", "<path>"],
+      ["http:///Users/user", "<path>"],
+    ];
+    for (const [input, expected] of cases) {
+      const { send, out } = harness(
+        host({
+          prompt: async (request) => {
+            request.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: input } });
+            return { stopReason: "end_turn" };
+          },
+        }),
+      );
+      await send({ jsonrpc: "2.0", id: 1, method: "session/new", params: {} });
+      await send({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
+      const update = out.find((line) => line.method === "session/update") as { params: { update: { content: { text: string } } } };
+      expect(update.params.update.content.text).toBe(expected);
+    }
+  });
+
+  test("a permission request with no forwardable option is settled as cancelled and never sent", async () => {
+    const answers: string[] = [];
+    const { send, out } = harness(
+      host({
+        prompt: async (request) => {
+          const decision = await request.requestPermission({
+            toolCall: { toolCallId: "t-9", title: "run tool" },
+            options: [{ optionId: "x", name: "X", kind: "bogus" as never }],
+          });
+          answers.push(decision.outcome.outcome);
+          return { stopReason: "refusal" };
+        },
+      }),
+    );
+    await send({ jsonrpc: "2.0", id: 1, method: "session/new", params: {} });
+    await send({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
+    expect(out.some((line) => line.method === "session/request_permission")).toBe(false);
+    expect(answers).toEqual(["cancelled"]);
+    expect(out.find((line) => line.id === 2)).toMatchObject({ result: { stopReason: "refusal" } });
   });
 
   test("a permission request after session/cancel settles cancelled and frees the session", async () => {
