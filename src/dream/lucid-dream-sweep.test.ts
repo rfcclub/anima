@@ -497,7 +497,7 @@ test("reflection backups never land among the agent rooms the sweep scans", asyn
   expect(readFileSync(join(roomsDir, "lena", "SOUL.md"), "utf-8")).toContain("exact");
   expect(readdirSync(roomsDir).sort()).toEqual(["hana", "lena", "staging"]);
   // the copy is under the home, per agent
-  expect(readdirSync(join(animaHome, "reflection-backups", "lena")).length).toBeGreaterThan(0);
+  expect(readdirSync(join(animaHome, "reflection-backups")).some((name) => name.startsWith("lena-"))).toBe(true);
 });
 
 // rfcclub/anima#664 — reflections reach the agent's own Hindsight bank, opt-in and failure-soft.

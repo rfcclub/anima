@@ -137,6 +137,22 @@ test("a rejected proposal never reaches the substrate", async () => {
   expect(result.judged).toBe(true);
   expect(result.touched).toEqual([]);
   expect(readdirSync(roomDir).sort()).toEqual(["SOUL.md", "staging"]);
+  // judged and rejected everything: no backup tree is created
+  expect(result.backups).toEqual([]);
+  expect(existsSync(join(animaHome, "reflection-backups"))).toBe(false);
+});
+
+test("edit refuses an old_string that occurs more than once", async () => {
+  await writeInbox(roomDir, "lena", seededProposals);
+  writeFileSync(join(roomDir, "dup.md"), "x\nx\n", "utf-8");
+  const result = await runReflectionTurn({
+    roomDir,
+    agentName: "lena",
+    provider: scriptedProvider([{ name: "edit", args: { path: "dup.md", old_string: "x", new_string: "y" } }]),
+  });
+
+  expect(readFileSync(join(roomDir, "dup.md"), "utf-8")).toBe("x\nx\n");
+  expect(result.touched).toEqual([]);
 });
 
 test("a write outside the agent's own identity directory is refused", async () => {

@@ -2,6 +2,7 @@ import { copyFile, mkdir, unlink } from "node:fs/promises";
 import { existsSync, readdirSync, readFileSync, statSync, type Dirent } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { homedir } from "node:os";
+import { createHash } from "node:crypto";
 import { TurnRunner } from "../agents/turn-runner";
 import { buildToolDefinitions } from "../tools/definitions";
 import { canonicalize, checkPolicy, checkSecretsPath, isPathInside } from "../tools/policy-enforcer";
@@ -32,7 +33,14 @@ import { readInbox, type InboxProposal } from "./inbox";
  * - `touched` is the run's audit note, which is all the memory store keeps.
  *
  * A run that touches nothing is a valid result: nothing kept is a valid
- * judgement.
+ * judgement. `judged` tells it apart from a run that never asked the model
+ * (no inbox): `judged: true` with empty `touched` means every proposal was
+ * rejected; `judged: false` means nothing was judged.
+ *
+ * Backup contract: copies are durable audit artifacts, never cleaned up by the
+ * run. One is created only immediately before the first change to an existing
+ * file, so a run that writes nothing leaves no backup tree. A run that changes
+ * files keeps its copies on success and on failure.
  */
 
 /** Tools the reflection turn may use. Reads/searches are re-implemented below
@@ -142,8 +150,8 @@ function buildPrompt(agentName: string, proposals: readonly InboxProposal[], fil
     "is also fine — rejecting everything is a valid judgement.",
     "",
     "Reading and searching are limited to your own identity directory; paths outside it are",
-    "refused. The room's platform control files (config.yaml, substrate.map.yaml,",
-    "mail-checkpoint.json) are never yours to change and are refused too.",
+    `refused. The room's platform control files (${PROTECTED_ROOM_FILES_TEXT})`,
+    "are never yours to change and are refused too.",
     "",
     "[Proposals in staging/INBOX.md]",
     renderProposals(proposals),
@@ -174,6 +182,8 @@ const PROTECTED_ROOM_FILES: ReadonlySet<string> = new Set([
   "substrate.map.yaml",
   "mail-checkpoint.json",
 ]);
+/** The prompt names the same set, so the refusal and the prompt cannot drift. */
+const PROTECTED_ROOM_FILES_TEXT = [...PROTECTED_ROOM_FILES].join(", ");
 
 /** The agent's identity directory as one access boundary: every tool path is
  *  canonicalized here, so `../`, absolute paths and symlinks are resolved
@@ -181,10 +191,14 @@ const PROTECTED_ROOM_FILES: ReadonlySet<string> = new Set([
 class RoomScope {
   readonly root: string;
   readonly name: string;
+  /** Backup namespace: base name plus a hash of the canonical path, so two
+   *  rooms sharing a base name never share a backup directory. */
+  readonly id: string;
 
   constructor(roomDir: string) {
     this.root = canonicalize(roomDir);
     this.name = basename(this.root);
+    this.id = `${this.name}-${createHash("sha256").update(this.root).digest("hex").slice(0, 12)}`;
   }
 
   /** Canonical absolute target, or `undefined` when it is outside the room.
@@ -288,6 +302,9 @@ class ReflectionWriter {
     const original = await Bun.file(target).text().catch(() => "");
     if (!original.includes(oldString)) {
       return `Error: old_string not found in ${this.scope.relative(target)}`;
+    }
+    if (original.indexOf(oldString, original.indexOf(oldString) + 1) !== -1) {
+      return `Error: old_string occurs more than once in ${this.scope.relative(target)}; include surrounding context so it is unique`;
     }
     await this.prepare(target);
     // A replacer function: `$&`, `$$` and friends in the agent's own text must
@@ -492,7 +509,7 @@ export async function runReflectionTurn(options: ReflectionTurnOptions): Promise
   // own path: the turn may write anywhere in its room, so a rollback copy kept
   // there would be reachable by the very writer it is supposed to undo.
   const backupRoot = options.backupRoot ?? join(process.env.ANIMA_HOME ?? join(homedir(), ".anima"), "reflection-backups");
-  const backupDir = join(backupRoot, scope.name, runStamp);
+  const backupDir = join(backupRoot, scope.id, runStamp);
   const writer = new ReflectionWriter(scope, backupDir);
   const tools: ProviderToolDefinition[] = buildToolDefinitions(REFLECTION_TOOLS);
 
@@ -502,6 +519,11 @@ export async function runReflectionTurn(options: ReflectionTurnOptions): Promise
       provider,
       messages: [{ role: "user", content: buildPrompt(agentName, proposals, listSubstrateFiles(scope.root)) }],
       tools,
+      // Intentionally null: the room policy and room scope are applied in
+      // executeReflectionTool (policyDenial) on every call. All tools here are
+      // re-implemented, and TurnRunner's policy would only see generic tool
+      // names, not the scoped targets. Revisit if TurnRunner gains side
+      // effects that run before `execute`.
       policy: null,
       agentName,
       cwd: scope.root,
