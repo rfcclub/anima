@@ -952,7 +952,7 @@ export async function handleTalk(
   // Built inside the room lock (see the factory below), so a send that queued behind another reads the turns after
   // that one has finished, and the compaction runs under the lock too. Speaker resolution above is done first,
   // so an absent owner or an empty room never triggers a compaction.
-  const makeRunStream = async (signal: AbortSignal) => {
+  async function* makeRunStream(signal: AbortSignal): AsyncGenerator<ProviderChunk> {
     const plan = talkCompaction(sessionStore, {
       sessionId, incomingMessage: body.message ?? "",
       session: agent?.config.session ?? DEFAULT_TALK_SESSION,
@@ -968,7 +968,7 @@ export async function handleTalk(
     turns = useBranching
       ? sessionManager.getActiveBranchTurns(sessionId)
       : sessionManager.getTurns(sessionId);
-    return agentSession.runStream({
+    yield* agentSession.runStream({
       signal,
       agent,
       message: effectiveMessage,
@@ -986,12 +986,6 @@ export async function handleTalk(
       priorSummary: history.summary,
       priorHistoryTokenBudget: history.budget,
     });
-  };
-
-  // `makeRunStream` waits for the compaction this turn triggers before it hands back the provider stream, so the
-  // guarded beat iterates what the settled state produced.
-  async function* watchTalk(signal: AbortSignal): AsyncGenerator<ProviderChunk> {
-    yield* await makeRunStream(signal);
   }
 
   const userMessage = body.message!;
@@ -1088,7 +1082,7 @@ export async function handleTalk(
     const beat = streamBeat({
       signal: lock.signal,
       meta: { room: agentName, speaker: talkAgent, provider: provider!.name, model: agentModel ?? "", lockWaitMs: lock.waitedMs },
-      stream: (signal) => foreground.watch(watchTalk(signal)),
+      stream: (signal) => foreground.watch(makeRunStream(signal)),
     });
     const stream = sseFromGenerator(tracked(wordChunks(withPersistence(beat)), () => { foreground.finish(); finish(); }), isVNSurface ? talkAgent : undefined);
     return {
