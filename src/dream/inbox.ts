@@ -34,6 +34,9 @@ export interface InboxProposal {
   tags: string[];
   /** Memory entry ids the claim was distilled from. */
   sources: string[];
+  /** What each evidence entry says (clipped), so the claim can be checked against
+   *  the entries counted for it. The claim is the newest of these. */
+  supporting?: string[];
   /** How many memory entries back the claim. */
   evidenceCount: number;
   /** Mean confidence of the evidence, 0–1. */
@@ -53,7 +56,8 @@ export const INBOX_MIN_EVIDENCE = 3;
 export const EXCLUDED_TAGS: ReadonlySet<string> = new Set(["reflection-audit"]);
 export const EXCLUDED_SOURCES: ReadonlySet<string> = new Set(["reflection-turn"]);
 
-const NEGATION = /\b(never|not|no longer|stop|avoid)\b/i;
+const NEGATION =
+  /\b(never|not|no longer|stop|avoid|cannot|(?:do|does|did|is|are|was|were|has|have|had|can|could|should|would|must|won|wouldn|shouldn|couldn|isn|aren|wasn|weren|hasn|haven|hadn|doesn|didn|don|ain)['\u2019]?t)\b/i;
 /** Characters either side of an axiom phrase searched for a negation. */
 const NEGATION_WINDOW = 40;
 
@@ -75,8 +79,8 @@ export function loadAxioms(roomDir: string): string[] {
   return text
     .split("\n")
     .map((line) => line.trim())
-    .filter((line) => line.startsWith("- "))
-    .map((line) => line.slice(2).trim())
+    // Accept "-", "*" and "+" bullets and "1." / "1)" numbered items.
+    .map((line) => /^(?:[-*+]|\d+[.)])\s+(.*)$/.exec(line)?.[1]?.trim() ?? "")
     .filter((line) => line.length > 0);
 }
 
@@ -174,6 +178,7 @@ export function extractProposals(
       claim: clipLine(newest.content),
       tags: [tag],
       sources: supported.map((entry) => entry.id),
+      supporting: supported.map((entry) => clipLine(entry.content, 120)),
       evidenceCount: supported.length,
       confidence: Math.round(confidence * 1000) / 1000,
     });
@@ -201,6 +206,9 @@ export function renderInbox(agentName: string, proposals: readonly InboxProposal
       `- confidence: ${proposal.confidence}`,
       `- evidence: ${proposal.evidenceCount}`,
       `- sources: ${proposal.sources.join(", ")}`,
+      ...(proposal.supporting?.length
+        ? [`- supporting: ${proposal.supporting.map((text) => clipLine(text, 120)).join(" | ")}`]
+        : []),
       "",
     );
   });
@@ -238,6 +246,7 @@ export async function readInbox(roomDir: string): Promise<InboxProposal[] | unde
         claim: current.claim,
         tags: current.tags ?? [],
         sources: current.sources ?? [],
+        ...(current.supporting ? { supporting: current.supporting } : {}),
         evidenceCount: current.evidenceCount ?? (current.sources ?? []).length,
         confidence: current.confidence ?? 0,
       });
@@ -269,6 +278,9 @@ export async function readInbox(roomDir: string): Promise<InboxProposal[] | unde
         break;
       case "evidence":
         current.evidenceCount = Number(value);
+        break;
+      case "supporting":
+        current.supporting = value!.split(" | ").map((text) => text.trim()).filter(Boolean);
         break;
       case "sources":
         current.sources = value!.split(",").map((source) => source.trim()).filter(Boolean);

@@ -215,3 +215,31 @@ test("a negation far from the axiom phrase does not count as a contradiction", (
   );
   expect(near.length).toBe(0);
 });
+
+test("the proposal lists what every counted entry says, not only the newest", async () => {
+  const proposals = extractProposals([
+    entry({ id: "a", content: "A1", confidence: 0.9 }),
+    entry({ id: "b", content: "A2", confidence: 0.9 }),
+    entry({ id: "c", content: "A3", confidence: 0.9 }),
+  ]);
+  expect(proposals[0]!.supporting).toEqual(["A1", "A2", "A3"]);
+  await writeInbox(roomDir, "tester", proposals);
+  const back = await readInbox(roomDir);
+  expect(back![0]!.supporting).toEqual(["A1", "A2", "A3"]);
+});
+
+test("axioms in any bullet style load", () => {
+  writeFileSync(join(roomDir, "AXIOMS.md"), "- one\n* two\n+ three\n1. four\n2) five\nplain\n", "utf-8");
+  expect(loadAxioms(roomDir)).toEqual(["one", "two", "three", "four", "five"]);
+});
+
+test("contractions and cannot count as negation near an axiom", () => {
+  const axioms = ["share memory freely"];
+  for (const phrase of ["Don't share memory freely.", "We cannot share memory freely.", "We won\u2019t share memory freely."]) {
+    const proposals = extractProposals(
+      ["a", "b", "c"].map((id) => entry({ id, content: phrase + id, confidence: 0.9 })),
+      { axioms },
+    );
+    expect(proposals.length).toBe(0);
+  }
+});
