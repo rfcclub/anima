@@ -230,6 +230,8 @@ export async function readInbox(roomDir: string): Promise<InboxProposal[] | unde
     }
     current = null;
   };
+  // Constraint: every field is one line. `renderInbox` guarantees it by passing
+  // the claim through `clipLine`, so the reader matches line by line.
   for (const raw of text.split("\n")) {
     const line = raw.trim();
     if (line.startsWith("## ")) {

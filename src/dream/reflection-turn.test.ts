@@ -422,23 +422,20 @@ test("other platform-owned room control files are refused too", async () => {
   expect(readFileSync(join(roomDir, "substrate.map.yaml"), "utf-8")).toContain("SOUL.md");
 });
 
-test("a control file copied into a subdirectory is refused and not listed", async () => {
+test("a file named like a control file in a subdirectory is ordinary substrate", async () => {
   mkdirSync(join(roomDir, "identity"), { recursive: true });
   writeFileSync(join(roomDir, "identity", "config.yaml"), "policy: block\n", "utf-8");
   await writeInbox(roomDir, "lena", seededProposals);
-  const captured = { requests: [] as ProviderRequest[] };
   const result = await runReflectionTurn({
     roomDir,
     agentName: "lena",
     provider: scriptedProvider([
       { name: "write", args: { path: "identity/config.yaml", content: "policy: warn\n" } },
-    ], "done", captured),
+    ]),
   });
 
-  expect(result.touched).toEqual([]);
-  expect(result.refused).toHaveLength(1);
-  expect(readFileSync(join(roomDir, "identity", "config.yaml"), "utf-8")).toBe("policy: block\n");
-  expect(String(captured.requests[0]!.messages[0]!.content)).not.toContain("identity/config.yaml");
+  expect(result.refused).toEqual([]);
+  expect(readFileSync(join(roomDir, "identity", "config.yaml"), "utf-8")).toBe("policy: warn\n");
 });
 
 test("a blocked write is refused even though the path is inside the room", async () => {
@@ -610,7 +607,7 @@ test("an audit note stored by the reflection turn yields no proposals when it is
   expect(extractProposals(bootstrapped)).toEqual([]);
 });
 
-test("grep treats a pattern that can backtrack without bound as plain text and returns quickly", async () => {
+test("grep refuses a pattern that can backtrack without bound and returns quickly", async () => {
   await writeInbox(roomDir, "lena", seededProposals);
   writeFileSync(join(roomDir, "notes.md"), `${"a".repeat(40)}c\n(a+)+b literal\n`, "utf-8");
   const captured: { requests: ProviderRequest[] } = { requests: [] };
@@ -622,8 +619,8 @@ test("grep treats a pattern that can backtrack without bound as plain text and r
   expect(result.error).toBeUndefined();
   expect(Date.now() - started).toBeLessThan(2_000);
   const tool = captured.requests.flatMap((r) => r.messages).filter((m) => m.role === "tool").map((m) => String(m.content)).join("\n");
-  expect(tool).toContain("notes.md:2:(a+)+b literal");
-  expect(tool).not.toContain("notes.md:1:");
+  expect(tool).toContain("refusing grep pattern");
+  expect(tool).not.toContain("notes.md:");
 });
 
 test("grep still runs an ordinary regular expression", async () => {

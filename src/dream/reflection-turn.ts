@@ -220,10 +220,12 @@ class RoomScope {
     return target === this.root ? undefined : target;
   }
 
-  /** True when `target` is a platform-owned control file of the room (only
-   *  meaningful for a path `resolve` allowed). */
+  /** True when `target` is a platform-owned control file of the room: one of the
+   *  protected names sitting at the room root (only meaningful for a path
+   *  `resolve` allowed). A file with the same name deeper in the tree is
+   *  ordinary substrate, because the platform reads only the root copies. */
   isProtectedFile(target: string): boolean {
-    return PROTECTED_ROOM_FILES.has(basename(this.relative(target)));
+    return dirname(target) === this.root && PROTECTED_ROOM_FILES.has(basename(target));
   }
 
   /** `target` relative to the room; only meaningful for paths `resolve` allowed. */
@@ -378,10 +380,6 @@ function filesUnder(scope: RoomScope, base: string): string[] {
   return found;
 }
 
-function literalPattern(pattern: string): string {
-  return pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 /** `read`, scoped to the room. Never delegates to the general executor: `cwd`
  *  there is a default, not a boundary. */
 async function scopedRead(scope: RoomScope, path: string, offset?: unknown, limit?: unknown): Promise<string> {
@@ -441,12 +439,16 @@ async function scopedGrep(scope: RoomScope, pattern: string, path: string, flags
   if (unsupported.length > 0) {
     return `Error: unsupported grep flag(s) in reflection: ${unsupported.join(" ")}`;
   }
+  // A pattern that can backtrack without bound is refused, never reinterpreted
+  // as literal text: that would silently change what the model asked for.
+  if (!isSafeRegexSource(pattern)) {
+    return `Error: refusing grep pattern that may backtrack without bound: ${pattern}`;
+  }
   let source: RegExp;
   try {
-    if (!isSafeRegexSource(pattern)) throw new Error("pattern may backtrack without bound");
     source = new RegExp(pattern, requested.includes("-i") ? "i" : "");
   } catch {
-    source = new RegExp(literalPattern(pattern), requested.includes("-i") ? "i" : "");
+    return `Error: invalid grep pattern: ${pattern}`;
   }
   let isFile = false;
   try {
