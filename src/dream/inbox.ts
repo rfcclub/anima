@@ -53,6 +53,8 @@ export const EXCLUDED_TAGS: ReadonlySet<string> = new Set(["reflection-audit"]);
 export const EXCLUDED_SOURCES: ReadonlySet<string> = new Set(["reflection-turn"]);
 
 const NEGATION = /\b(never|not|no longer|stop|avoid)\b/i;
+/** Characters either side of an axiom phrase searched for a negation. */
+const NEGATION_WINDOW = 40;
 
 function clipLine(text: string, max = 240): string {
   const oneLine = text.replace(/\s+/g, " ").trim();
@@ -79,8 +81,28 @@ export function loadAxioms(roomDir: string): string[] {
 
 /** True when `content` states the opposite of `axiom` (mentions it under a negation). */
 function contradicts(content: string, axiom: string): boolean {
-  if (!content.toLowerCase().includes(axiom.toLowerCase())) return false;
-  return NEGATION.test(content);
+  const lower = content.toLowerCase();
+  const needle = axiom.toLowerCase();
+  let at = lower.indexOf(needle);
+  while (at !== -1) {
+    // Only a negation in the same sentence and within a short window of the
+    // axiom phrase counts; unrelated negations elsewhere do not.
+    const sentenceStart = Math.max(
+      lower.lastIndexOf(".", at - 1),
+      lower.lastIndexOf("!", at - 1),
+      lower.lastIndexOf("?", at - 1),
+      lower.lastIndexOf("\n", at - 1),
+    ) + 1;
+    const ends = [".", "!", "?", "\n"]
+      .map((c) => lower.indexOf(c, at + needle.length))
+      .filter((i) => i !== -1);
+    const sentenceEnd = ends.length ? Math.min(...ends) : lower.length;
+    const from = Math.max(sentenceStart, at - NEGATION_WINDOW);
+    const to = Math.min(sentenceEnd, at + needle.length + NEGATION_WINDOW);
+    if (NEGATION.test(content.slice(from, to))) return true;
+    at = lower.indexOf(needle, at + 1);
+  }
+  return false;
 }
 
 /** Normalized text used to recognise repeated observations of the same claim. */

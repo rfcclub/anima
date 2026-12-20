@@ -185,3 +185,27 @@ test("reflection bookkeeping is never extracted, however recent it is", () => {
 
   expect(proposals).toHaveLength(0);
 });
+
+test("a negation far from the axiom phrase does not count as a contradiction", () => {
+  const axioms = ["share memory freely"];
+  const mk = (id: string, content: string) =>
+    entry({ id, content, tags: ["craft"], confidence: 0.9 });
+  const unrelated = extractProposals(
+    [
+      mk("a", "We share memory freely with the room. Do not forget the tea."),
+      mk("b", "We share memory freely with the room. Never mind the weather."),
+      mk("c", "We share memory freely with the room. Avoid loud noise."),
+    ],
+    { axioms },
+  );
+  expect(unrelated.length).toBe(1);
+  const near = extractProposals(
+    [
+      mk("a", "Never share memory freely."),
+      mk("b", "We should not share memory freely."),
+      mk("c", "Avoid share memory freely."),
+    ],
+    { axioms },
+  );
+  expect(near.length).toBe(0);
+});
