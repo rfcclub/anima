@@ -126,6 +126,6 @@ This repository is public. Everything committed, and every issue, pull request a
 
 ## Merge standard
 
-Every pull request is judged by [docs/merge-standard.md](docs/merge-standard.md): normal operation and the main flows decide a merge, only a severe finding blocks it, non-severe findings become bugs, and review stops after two rounds. The same document has the review-thread rule: resolve every comment locally before a push; after the push reply on every thread (even an already resolved one) and resolve it.
+Every pull request is judged by [docs/merge-standard.md](docs/merge-standard.md): normal operation and the main flows decide a merge, only a severe finding blocks it, non-severe findings become bugs, and review stops after two rounds. The same document has the review-thread rule: resolve every comment locally before a push; after the push reply on every thread (even an already resolved one) and resolve it. It also has the GitHub review-posting rule: blocking findings go through the review tool as a `REQUEST_CHANGES` review with inline comments (review threads), never as a plain pull-request comment or a `COMMENT` review body, which GitHub does not enforce.
 
 Before working an `orca:approved` issue outside the work lane, follow the `claimed:<agent>` claim workflow in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#claiming-an-approved-issue) (check no `claimed:*` / `orca:assigned` label or open PR exists, apply `claimed:<agent>` + a short claim comment, and remove only your own claim when done or giving up).
