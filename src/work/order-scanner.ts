@@ -551,8 +551,8 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         if (excess > 0) {
           const droppable = remaining
             .filter((o) => o.state === "open" && o.assignee !== null && eligibleByAgent.has(o.assignee.toLowerCase()) && !reviewedAgents.has(o.assignee.toLowerCase()))
-            // Drop retries first, then the oldest excess order so the newer slots stay queued.
-            .sort((a, b) => b.reviewRound - a.reviewRound || (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
+            // Withdraw the newest open slots first (never a claimed one), after any open retry orders.
+            .sort((a, b) => b.reviewRound - a.reviewRound || (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
           for (const extra of droppable) {
             if (excess <= 0) break;
             const res = deps.queue.drop(extra.orderId, "dropped: review slot no longer needed");

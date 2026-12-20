@@ -937,7 +937,7 @@ describe("scanWorkOrders (#917)", () => {
     expect(scan.created.filter((o) => o.kind === "review" && o.prNumber === 609).map((o) => o.assignee)).toEqual(["carin"]);
   });
 
-  test("trims the oldest excess open review order before the newer ones", async () => {
+  test("trims the newest excess open review order before the older ones", async () => {
     gh.prs.set("org/anima", [
       { repo: "org/anima", number: 611, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false },
     ]);
@@ -961,9 +961,9 @@ describe("scanWorkOrders (#917)", () => {
         requiredReviews: 2,
       };
       const scan = await scanWorkOrders(deps as never);
-      expect(scan.dropped.filter((o) => o.prNumber === 611).map((o) => o.assignee)).toEqual(["carin"]);
+      expect(scan.dropped.filter((o) => o.prNumber === 611).map((o) => o.assignee)).toEqual(["miriam"]);
       const open = timedQueue.list({ kind: "review", state: "open" }).filter((o) => o.prNumber === 611).map((o) => o.assignee);
-      expect(open.sort()).toEqual(["miriam", "samus"]);
+      expect(open.sort()).toEqual(["carin", "samus"]);
     } finally {
       timedQueue.close();
     }
