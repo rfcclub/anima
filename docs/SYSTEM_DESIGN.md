@@ -4,7 +4,14 @@ ANIMA is the life support system for a colony of AI agents. It provides rooms, b
 
 ## 1. System Purpose
 
-ANIMA is NOT an orchestrator or task dispatcher. It is **life support** -- a castle for agents to live in. Each agent has:
+ANIMA primarily provides **life support**: persistent rooms, identity,
+memory and session services. Its optional **work control plane** also dispatches
+repository jobs through Colony Mesh and reconciles work against GitHub PR and
+review evidence. That plane does not replace the room runtime or execute work
+on behalf of the external worker. The diagrams below retain design context;
+see [Architecture](ARCHITECTURE.md) for current module boundaries.
+
+Each agent has:
 
 - **Identity** (`SOUL.md`) -- who they are, their axioms and values
 - **Operational rules** (`AGENTS.md` / `GENE`) -- how they operate, their instructions
