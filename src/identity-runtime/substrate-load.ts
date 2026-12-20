@@ -260,18 +260,22 @@ function escapeRegExp(value: string): string {
 }
 
 /**
- * Replace every host path under the substrate root in a compiled prompt: a
- * declared file becomes its virtual id, anything else under the root becomes a
- * fixed placeholder, so a remote projection never carries the host layout.
+ * Replace host paths in a compiled prompt: `~/` forms are expanded to the home
+ * directory first, a declared file under the substrate root becomes its virtual
+ * id, and anything else under the substrate root or the home directory (the
+ * bare home directory included) becomes a fixed placeholder. Other absolute
+ * host paths (for example /opt or /var) are not rewritten.
  */
 export function rewriteProjectionPaths(
   prompt: string,
   rewriter: SubstratePathRewriter,
   substrateRoot: string,
 ): string {
+  const home = homedir();
+  const hasHome = home.length > 1;
   const roots = [...new Set([resolve(substrateRoot), safeRealpath(resolve(substrateRoot))])]
     .sort((a, b) => b.length - a.length);
-  let result = prompt;
+  let result = hasHome ? prompt.replace(/(?<![\w~])~(?=[\\/])/g, () => home) : prompt;
   for (const root of roots) {
     const pattern = new RegExp(`${escapeRegExp(root)}(?:[\\\\/][^\\s"'\`<>)\\]]*)?`, "g");
     result = result.replace(pattern, (match) => {
@@ -280,11 +284,9 @@ export function rewriteProjectionPaths(
       return `${rewriter.virtualIdFor(trimmed) ?? UNDECLARED_PATH}${tail}`;
     });
   }
-  // Host layout outside the substrate root (home directory, `~/` forms) never reaches a remote client.
-  const home = homedir();
-  const homeAlt = home.length > 1 ? `${escapeRegExp(home)}|` : "";
+  if (!hasHome) return result;
   const homePattern = new RegExp(
-    `(?:${homeAlt}(?<![\\w~])~)(?=[\\\\/])[\\\\/][^\\s"'\`<>)\\]]*`,
+    `(?<![\\w.~/-])${escapeRegExp(home)}(?![\\w~-]|\\.\\w)(?:[\\\\/][^\\s"'\`<>)\\]]*)?`,
     "g",
   );
   return result.replace(homePattern, (match) => {

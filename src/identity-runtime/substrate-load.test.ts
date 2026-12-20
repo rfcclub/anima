@@ -195,6 +195,19 @@ describe("rewriteProjectionPaths", () => {
       "Read [undeclared substrate path] and [undeclared substrate path]. Keep a~b and /api/x.",
     );
   });
+
+  test("respects the home boundary and hides the bare home directory", async () => {
+    const { root, loader } = makeSubstrate();
+    const rewriter = await buildPathRewriter(loader, "bruno", root, ["identity_core"]);
+    const home = homedir();
+    const prompt = `${home}-backup/keys.pem ${home}2/x home=${home}. ${home}/k`;
+
+    const rewritten = rewriteProjectionPaths(prompt, rewriter, root);
+
+    expect(rewritten).toBe(
+      `${home}-backup/keys.pem ${home}2/x home=[undeclared substrate path]. [undeclared substrate path]`,
+    );
+  });
 });
 
 describe("granted-scope trust and load content", () => {
