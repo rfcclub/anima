@@ -3,7 +3,7 @@
  * CI entry point for agent provenance and cross-agent review.
  *
  *   bun scripts/agent-provenance.ts generate        # rewrite allowed_signers from data/agent-signers.json
- *   bun scripts/agent-provenance.ts signers [<file>] # fail when a committed file is out of date
+ *   bun scripts/agent-provenance.ts signers [<file>] [<registry>] # fail when a committed file is out of date
  *   bun scripts/agent-provenance.ts commits <branch> <base>[ <head>]
  *   bun scripts/agent-provenance.ts review <branch> <paths-file> <approvals-json>
  *
@@ -121,13 +121,25 @@ function generate(): number {
 
 /**
  * The committed file must be exactly what the registry renders; a stale copy is a failure, never a rewrite.
- * The path defaults to this checkout's copy; CI passes the candidate head's copy so a pull request can be
- * judged against the trusted registry rather than against its own file.
+ * Both paths default to this checkout's copy. CI passes the candidate head's copy of both, because the
+ * question this check answers is "is the committed allowed_signers stale?", and only the candidate's own
+ * registry can answer it: the pull request that provisions a key registers it in that same commit, so
+ * comparing against the trusted base registry would fail exactly the correct change and pass a stale file.
+ *
+ * Taking the registry from the candidate trusts it only for this report, never for a verdict: the file is
+ * inert (verification always renders from the trusted registry into a temp dir), and an edit to
+ * `data/agent-signers.json` is not on the auto-merge allowlist, so the `review` job already requires a
+ * human maintainer for the pull request that would make a lying registry reach `master`.
  */
-function signers(path: string): number {
+export function signers(path: string, registryPath?: string): number {
+  let registry = context.registry;
+  if (registryPath) {
+    try { registry = JSON.parse(readFileSync(registryPath, "utf8")) as AgentSigners; }
+    catch { console.error(`agent-provenance: cannot read the candidate registry at ${registryPath}`); return 1; }
+  }
   let current = "";
   try { current = readFileSync(path, "utf8"); } catch { current = ""; }
-  const result = auditAllowedSigners(current, context.registry);
+  const result = auditAllowedSigners(current, registry);
   if (!result.ok) console.error("allowed_signers is out of date; run: bun scripts/agent-provenance.ts generate");
   return report(result.problems);
 }
@@ -175,7 +187,7 @@ if (import.meta.main) {
   try {
     const code =
       command === "generate" ? generate()
-      : command === "signers" ? signers(rest[0] ?? context.signersPath)
+      : command === "signers" ? signers(rest[0] ?? context.signersPath, rest[1])
       : command === "commits" ? commits(arg(0), arg(1), rest[2] ?? arg(0))
       : command === "review" ? review(arg(0), arg(1), arg(2))
       : 2;

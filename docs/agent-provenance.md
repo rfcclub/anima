@@ -12,7 +12,7 @@ GitHub App deliberately does not have.
 
 | Job | Rule |
 |-----|------|
-| `signers` | The committed `allowed_signers` is exactly what `data/agent-signers.json` renders. A rotated, added, removed or malformed entry fails. |
+| `signers` | The committed `allowed_signers` is exactly what the `data/agent-signers.json` committed beside it renders. A rotated, added, removed or malformed entry, or a registry edit that did not regenerate the file, fails. |
 | `provenance` | Every commit a `<agent>/*` branch adds has the `Agent: <agent>` trailer of the branch's agent and a good signature from that agent's registered key. Verification trusts the registry render, never the `allowed_signers` copy the pull request carries. |
 | `review` | A pull request from `<agent>/*` is approved by a different agent or by a human maintainer. A protected path (`.github/`, policy, secrets configuration) always needs a human maintainer, on any branch, including a `work/` lane. Only an `APPROVED` review of the exact head counts. |
 | `secret-scan` | The commits the pull request publishes pass the repository's own `scripts/publish-guard.ts`. |
@@ -33,10 +33,22 @@ only supplies Git and GitHub facts through `scripts/agent-provenance.ts`.
 Every job checks out the pull request **base** revision and runs the verifier, the
 policy, `data/agent-signers.json` and `scripts/publish-guard.ts` from there. The
 head is a second checkout under `candidate/`, inspected as data only: its commits
-are read and its `allowed_signers` is compared against the trusted registry. A
-pull request that edits its own registry, policy or guard therefore cannot vouch
-for itself, and the verdict is bound to that exact head. Installing the workflow
-from a trusted revision is what makes these checks enforcement rather than advice.
+are read, and signature verification renders `allowed_signers` from the trusted
+registry into a temporary file. A pull request that edits its own registry, policy
+or guard therefore cannot vouch for itself, and the verdict is bound to that exact
+head. Installing the workflow from a trusted revision is what makes these checks
+enforcement rather than advice.
+
+`signers` is the one check that reads the candidate's own registry, because the
+question it answers is whether the committed `allowed_signers` is **stale**: the
+pull request that provisions or rotates a key changes `data/agent-signers.json`
+and the regenerated file in the same commit, so comparing against the base
+registry would fail exactly that correct change while passing a registry edit
+whose file was never regenerated. Trusting the candidate registry for this report
+opens no bypass: the committed file is inert (verification never reads it), and
+`data/agent-signers.json` is not on the auto-merge allowlist, so the `review` job
+requires a human maintainer for the pull request that would make a wrong registry
+reach `master`.
 
 ## Provisioning a key
 

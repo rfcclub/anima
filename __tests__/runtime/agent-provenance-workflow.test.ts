@@ -51,7 +51,12 @@ test("AP-6 the review job reads the PR number from the event, not from prose", (
 
 test("AP-6 the signer job fails when allowed_signers is stale", () => {
   const signers = workflow().jobs.signers.steps.map((s: any) => s.run ?? "").join("\n");
-  expect(signers).toContain("bun scripts/agent-provenance.ts signers");
+  // Staleness is judged inside the pull request: the committed file against the registry committed beside
+  // it. Against the trusted base registry the documented provisioning flow (register a key, regenerate,
+  // commit both) would always fail while a registry edit with a stale file would pass.
+  expect(signers).toContain(
+    "bun scripts/agent-provenance.ts signers candidate/allowed_signers candidate/data/agent-signers.json",
+  );
 });
 
 test("AP-6 the secret scan reuses the repository guard from the trusted base on the pull request's commits", () => {
@@ -76,7 +81,10 @@ test("AP-6 approvals count only on the exact head, aggregated across every page"
   const collect = steps.map((s: any) => s.run ?? "").join("\n");
   const env = Object.assign({}, ...steps.map((s: any) => s.env ?? {}));
   // One aggregated collection before grouping: `--slurp` + `add`, never a per-page group_by.
+  // `gh` rejects `--slurp` together with `--jq`, so the pages are slurped to a scratch file and a
+  // separate `jq` aggregates them: the slurped call must not carry `--jq`.
   expect(collect).toContain("gh api --paginate --slurp \"repos/$REPO/pulls/$PR/reviews?per_page=100\"");
+  expect(collect).not.toMatch(/--slurp[^\n]*--jq/);
   expect(collect).toContain("add");
   expect(collect).toContain("commit_id == env.HEAD_SHA");
   expect(collect).toContain("state == \"APPROVED\"");

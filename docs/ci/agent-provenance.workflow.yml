@@ -7,8 +7,9 @@ name: Agent provenance
 # Trust root: every job first checks out the pull request's base revision into the workspace root and
 # runs the verifier, the policy, the signer registry and the secret guard from that checkout. The head
 # is checked out separately under `candidate/` and is only inspected data: its commits are read and its
-# allowed_signers is compared against the trusted registry. A pull request that edits its own registry,
-# policy or guard therefore cannot vouch for itself.
+# allowed_signers is compared against the registry committed beside it. A pull request that edits its own
+# registry, policy or guard therefore cannot vouch for itself: signature verification always renders from
+# the trusted registry, and editing `data/agent-signers.json` is a protected path for the `review` job.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -26,7 +27,9 @@ env:
   GIT_CONFIG_NOSYSTEM: "1"
 jobs:
   signers:
-    # A committed allowed_signers that differs from the trusted data/agent-signers.json is a failure.
+    # A committed allowed_signers that differs from the data/agent-signers.json committed beside it is stale.
+    # Both are the candidate's: the question is staleness, and only the candidate's registry can answer it,
+    # because a pull request that provisions or rotates a key changes both files in the same commit.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -44,8 +47,8 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version-file: .bun-version
-      - name: allowed_signers matches the trusted registry
-        run: bun scripts/agent-provenance.ts signers candidate/allowed_signers
+      - name: allowed_signers is not stale against the committed registry
+        run: bun scripts/agent-provenance.ts signers candidate/allowed_signers candidate/data/agent-signers.json
   provenance:
     # Every commit added by an `<agent>/*` branch must be signed by that agent's key and carry its Agent trailer.
     runs-on: ubuntu-latest
@@ -103,13 +106,16 @@ jobs:
             | jq -R . | jq -s . > "$RUNNER_TEMP/agent-provenance/paths.json"
           # One aggregated collection for all pages, latest review per reviewer, and only an approval
           # of this exact head counts: an approval of an earlier revision is not a verdict on this one.
+          # `gh` refuses to slurp and filter in one invocation, so collect the raw pages, then aggregate.
           gh api --paginate --slurp "repos/$REPO/pulls/$PR/reviews?per_page=100" \
-            --jq 'add
+            > "$RUNNER_TEMP/agent-provenance/reviews-pages.json"
+          jq '(add // [])
               | sort_by(.submitted_at)
               | group_by(.user.login)
               | map(.[-1])
               | map(select(.state == "APPROVED" and .commit_id == env.HEAD_SHA))
               | map({login: .user.login, state})' \
+            "$RUNNER_TEMP/agent-provenance/reviews-pages.json" \
             > "$RUNNER_TEMP/agent-provenance/reviews.json"
       - name: Require cross-agent or maintainer approval
         env:

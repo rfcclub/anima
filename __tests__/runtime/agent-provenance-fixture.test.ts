@@ -6,7 +6,8 @@ import {
   auditAllowedSigners, auditCommits, renderAllowedSigners, type AgentSigners, type CommitFacts,
 } from "../../src/review-loop/agent-provenance";
 import {
-  context, git, inspectedContext, loadContext, readCommits, releaseTrustedSigners, withCandidate, type Context,
+  context, git, inspectedContext, loadContext, readCommits, releaseTrustedSigners, signers, withCandidate,
+  type Context,
 } from "../../scripts/agent-provenance";
 
 const roots: string[] = [];
@@ -194,6 +195,28 @@ test("AP-5 the inspected repository comes from the environment, the registry nev
   expect(inspected.root).toBe(f.root);
   expect(inspected.registry).toBe(context.registry);
   expect(inspectedContext({}).registry).toBe(context.registry);
+});
+
+test("AP-5 staleness is judged inside the pull request, not against the trusted registry", () => {
+  const f = fixture(["jade"]);
+  // The provisioning pull request registers jade's key and regenerates the committed file in one commit;
+  // judged against the trusted base registry (which registers nothing) that correct change would fail.
+  const dir = mkdtempSync(join(tmpdir(), "agent-provenance-stale-"));
+  roots.push(dir);
+  const registryPath = join(dir, "agent-signers.json");
+  writeFileSync(registryPath, JSON.stringify(f.ctx.registry));
+  writeFileSync(join(dir, "allowed_signers"), renderAllowedSigners(f.ctx.registry));
+  expect(signers(join(dir, "allowed_signers"), registryPath)).toBe(0);
+  // A registry edit that leaves the committed file stale is the failure this check exists for.
+  const rotated: AgentSigners = {
+    ...f.ctx.registry,
+    agents: { ...f.ctx.registry.agents,
+      jade: { ...f.ctx.registry.agents.jade!, publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixtureRotatedKey" } },
+  };
+  writeFileSync(registryPath, JSON.stringify(rotated));
+  expect(signers(join(dir, "allowed_signers"), registryPath)).toBe(1);
+  // An unreadable registry is a failure, never an empty registry that would accept anything.
+  expect(signers(join(dir, "allowed_signers"), join(dir, "missing.json"))).toBe(1);
 });
 
 test("AP-5 a real ssh-keygen -C public key round-trips through render and audit", () => {
