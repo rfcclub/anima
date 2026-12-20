@@ -32,6 +32,16 @@ describe("buildReviewMessage", () => {
     expect(message).toContain("Generated files were removed on purpose (1 files");
   });
 
+  test("asks for the exact verdict line, a matching event, and inline comments for SEVERE findings", () => {
+    const diff = fileDiff("src/a.ts", "+export const a = 1;");
+    const message = buildReviewMessage({ ...base, diff, intent: null });
+    expect(message).toContain("next line the exact verdict word");
+    expect(message).toContain("event MUST match the verdict");
+    expect(message).toContain("event=REQUEST_CHANGES");
+    expect(message).toContain("comments=[");
+    expect(message).toContain('"path"');
+  });
+
   test("tells a reviewer with a checkout where repository-relative paths resolve, and never claims a tree it has (#725)", () => {
     const diff = fileDiff("src/a.ts", "+export const a = 1;");
     const readable = buildReviewMessage({ ...base, diff, intent: null, readable: true });
