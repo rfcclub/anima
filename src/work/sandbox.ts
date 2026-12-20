@@ -223,6 +223,29 @@ export const UNIX_SOCKET_PROBE_TIMEOUT_REASON = "isolation unavailable: Unix soc
 export const UNIX_SOCKET_PROBE_EXTRA_RETRIES = 2;
 export const UNIX_SOCKET_PROBE_RETRY_PAUSE_MS = 250;
 
+export function classifyUnixSocketProbeResult(outcome: {
+  exitCode: number | null;
+  signalCode: string | null;
+  timerTriggeredKill: boolean;
+  stdout: string;
+  stderr: string;
+}): ProbeResult {
+  const stderrDetail = outcome.stderr.trim().slice(0, 200);
+  const stdoutTrimmed = outcome.stdout.trim();
+  const violationDetail = stderrDetail || (stdoutTrimmed && stdoutTrimmed !== "ok" ? stdoutTrimmed.slice(0, 200) : "");
+  const failed = outcome.exitCode !== 0 || outcome.stdout !== "ok";
+  if (failed && violationDetail) {
+    return { ok: false, reason: `isolation unavailable: Unix socket boundary: ${violationDetail}` };
+  }
+  if (outcome.timerTriggeredKill && outcome.signalCode === "SIGKILL") {
+    return { ok: false, reason: UNIX_SOCKET_PROBE_TIMEOUT_REASON };
+  }
+  if (failed) {
+    return { ok: false, reason: "isolation unavailable: Unix socket boundary: probe did not complete" };
+  }
+  return { ok: true };
+}
+
 /**
  * Check the exact work-tool socket policy against real listeners and alias paths on this host. A missing tool,
  * timeout, unexpected output or unenforced boundary all fail closed; no network service is contacted.
@@ -249,10 +272,10 @@ export async function probeWorkUnixSockets(options: { binary?: string; timeoutMs
       stdout: "pipe",
       stderr: "pipe",
     });
-    let timedOut = false;
+    let timerTriggeredKill = false;
     const timer = setTimeout(() => {
-      // Only a child that is still running counts as a timeout; one that already exited keeps its own verdict.
-      if (child.exitCode === null && child.signalCode === null) timedOut = true;
+      // Only a child killed by this timer's SIGKILL (and without printed violation output) counts as a timeout (#1087).
+      if (child.exitCode === null && child.signalCode === null) timerTriggeredKill = true;
       try { process.kill(-child.pid, "SIGKILL"); } catch {
         try { child.kill("SIGKILL"); } catch { /* already stopped */ }
       }
@@ -265,12 +288,13 @@ export async function probeWorkUnixSockets(options: { binary?: string; timeoutMs
     } finally {
       clearTimeout(timer);
     }
-    if (timedOut) return { ok: false, reason: UNIX_SOCKET_PROBE_TIMEOUT_REASON };
-    if (exitCode !== 0 || stdout !== "ok") {
-      const detail = stderr.trim().slice(0, 200) || "probe did not complete";
-      return { ok: false, reason: `isolation unavailable: Unix socket boundary: ${detail}` };
-    }
-    return { ok: true };
+    return classifyUnixSocketProbeResult({
+      exitCode,
+      signalCode: child.signalCode,
+      timerTriggeredKill,
+      stdout,
+      stderr,
+    });
   } catch (error) {
     return { ok: false, reason: `isolation unavailable: Unix socket probe failed (${error instanceof Error ? error.message : String(error)})` };
   } finally {

@@ -14,6 +14,11 @@ Anima is a runtime for hosting AI agents ("rooms") that:
 - Run an inter-agent event bus (Agora) for colony coordination
 - Provide a Web UI ("Agent Town") for visual monitoring
 
+The optional work control plane dispatches repository jobs through Colony Mesh
+and reconciles GitHub PR and review evidence. It is separate from the room
+runtime that provides identity, memory and session continuity. The
+[documentation map](docs/README.md) links to current guides and design history.
+
 ## Quickstart
 
 ### Prerequisites

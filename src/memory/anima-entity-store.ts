@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { GoogleGenerativeAI, TaskType } from "@google/generative-ai";
 import type { AgentMemoryStore, AgentMemoryEntry, RecallOptions, BootstrapOptions, MemoryScope, RecentFilterOptions } from "./contract";
 import { configureMemoryWal } from "./sqlite-wal";
-import { NO_EGRESS_SCOPES, type StoredScopeMarkers, effectiveScope, isHeldScope } from "./embedding-policy";
+import { CONFIDENTIAL_METADATA_FLAGS, NO_EGRESS_SCOPES, type StoredScopeMarkers, effectiveScope, isHeldScope } from "./embedding-policy";
 import { addColumnIfMissing, applyMigrations } from "./schema-version";
 import { embeddingEgressDecision } from "./embedding-egress";
 
@@ -568,7 +568,7 @@ export class AnimaEntityStore implements AgentMemoryStore {
         const decision = embeddingEgressDecision({
           scope: row.scope,
           type: row.type,
-          metadata: parseMeta(row.metadata ?? undefined),
+          metadata: row.metadata,
         });
         if (!decision.eligible) continue;
         // Content is read only for a row that may leave the process.
@@ -1220,6 +1220,9 @@ function mergeMetaPreservingLocks(
   const merged: Record<string, unknown> = { ...stored };
   if (!update) return merged;
   for (const [key, value] of Object.entries(update)) {
+    if ((CONFIDENTIAL_METADATA_FLAGS as readonly string[]).includes(key) && stored[key] === true) {
+      continue;
+    }
     const isScopeKey = (SCOPE_META_KEYS as readonly string[]).includes(key);
     const storedMarker = stored[key];
     if (isScopeKey && storedMarker !== undefined && storedMarker !== null) {

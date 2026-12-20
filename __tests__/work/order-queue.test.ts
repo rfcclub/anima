@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_MAX_HANDOFF_DEPTH, WorkOrderQueue, orderUniqueKey } from "../../src/work/order-queue";
+import { DEFAULT_MAX_HANDOFF_DEPTH, REVIEW_RETRY_MAX_ROUND, WorkOrderQueue, orderUniqueKey } from "../../src/work/order-queue";
 import { parseWorkOrdersArgs, runWorkOrdersCommand } from "../../src/work/order-cli";
 import { loadWorkConfig } from "../../src/work/config";
 import { WorkStore } from "../../src/work/store";
@@ -421,5 +421,28 @@ describe("claims left by an earlier lane process", () => {
     clock += 120_000;
 
     expect(queue.releaseOrphanedLaneClaims("lane:now", 90_000)).toBe(0);
+  });
+});
+
+describe("review retry exhaustion", () => {
+  test("marks a reviewer exhausted on a head only after a retry drop at the retry cap", () => {
+    const target = { repo: "org/repo", prNumber: 90, prHead: HEAD1 };
+    expect([...queue.reviewRetriesExhaustedByAgent(target)]).toEqual([]);
+
+    const low = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 90, prHead: HEAD1, reviewRound: 0, assignee: "miriam" }).order;
+    queue.drop(low.orderId, "dropped: retry after rate limit");
+    expect([...queue.reviewRetriesExhaustedByAgent(target)]).toEqual([]);
+
+    const capped = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 90, prHead: HEAD1, reviewRound: REVIEW_RETRY_MAX_ROUND, assignee: "samus" }).order;
+    queue.drop(capped.orderId, "dropped: retry after gateway timeout");
+    expect([...queue.reviewRetriesExhaustedByAgent(target)]).toEqual(["samus"]);
+
+    const otherDrop = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 90, prHead: HEAD1, reviewRound: REVIEW_RETRY_MAX_ROUND, assignee: "carin" }).order;
+    queue.drop(otherDrop.orderId, "dropped: pull request head changed");
+    expect([...queue.reviewRetriesExhaustedByAgent(target)]).toEqual(["samus"]);
+
+    // Other heads and other pull requests do not inherit the exhaustion.
+    expect([...queue.reviewRetriesExhaustedByAgent({ ...target, prHead: HEAD2 })]).toEqual([]);
+    expect([...queue.reviewRetriesExhaustedByAgent({ ...target, prNumber: 91 })]).toEqual([]);
   });
 });
