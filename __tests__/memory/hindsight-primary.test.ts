@@ -197,6 +197,7 @@ memory:
         stateHash: "state-1",
         compiledAt: "2026-12-11T00:00:00Z",
         content: "core",
+        prompt: "core",
         writeScopes: ["fact"],
         readScopes: ["fact"],
         declaredSubstrateScopes: [],
