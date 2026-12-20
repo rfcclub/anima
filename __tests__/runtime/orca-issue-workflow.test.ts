@@ -365,7 +365,7 @@ describe("orca issue workflow: events and safety", () => {
 
 describe("orca issue workflow: the owner's hand label transitions", () => {
   const LABEL_EVENT = (applied: boolean, sender = "rfcclub"): WorkflowEvent =>
-    ({ kind: "label", number: 7, sender, applied, label: LABEL });
+    ({ kind: "label", number: 7, sender, applied, label: LABEL, revision: revisionOf(issueOf()) });
 
   test("the owner's own grant is recorded for this revision and the label is left alone", async () => {
     const port = new FakePort(issueOf({ labels: ["orca:intent", LABEL] }));
@@ -391,11 +391,21 @@ describe("orca issue workflow: the owner's hand label transitions", () => {
     // the event left reviewers unable to record an approval until some unrelated edit or comment arrived (#783
     // review). The button write is idempotent, and no owner marker is written.
     const port = new FakePort(issueOf({ labels: ["orca:intent"] }));
-    const steps = await runOrcaIssue(port, { kind: "label", number: 7, sender: "rfcclub", applied: true, label: "triage" }, OPTIONS);
+    const steps = await runOrcaIssue(port, { kind: "label", number: 7, sender: "rfcclub", applied: true, label: "triage", revision: "" }, OPTIONS);
     expect(port.commentsList.filter((comment) => comment.body.includes(APPROVAL_BOX_MARKER))).toHaveLength(1);
     expect(port.commentsList.some((comment) => comment.body.includes(ownerGrantLabelMarker(revisionOf(port.record))))).toBe(false);
     expect(port.writes.filter((write) => !write.startsWith("comment:"))).toEqual([]);
     expect(steps).toEqual([{ step: "button", issue: 7 }, { step: "skipped", reason: "not-approval-label", issue: 7 }]);
+  });
+
+  test("an edit between the owner's label and this run records nothing (#783 review)", async () => {
+    const port = new FakePort(issueOf({ labels: ["orca:intent", LABEL], body: "EDITED" }));
+    const steps = await runOrcaIssue(port, LABEL_EVENT(true), OPTIONS);
+    expect(steps).toEqual([{ step: "skipped", reason: "stale-label-event", issue: 7 }]);
+    expect(port.writes).toEqual([]);
+    const veto = await runOrcaIssue(port, LABEL_EVENT(false), OPTIONS);
+    expect(veto).toEqual([{ step: "skipped", reason: "stale-label-event", issue: 7 }]);
+    expect(port.writes).toEqual([]);
   });
 
   test("the owner's removal is recorded as the veto for this revision", async () => {
@@ -407,10 +417,10 @@ describe("orca issue workflow: the owner's hand label transitions", () => {
 
   test("the payload carries the label name and the sender, and only those are trusted", () => {
     const event = eventFromPayload("issues", {
-      action: "labeled", issue: { number: 7, title: "IGNORED" },
+      action: "labeled", issue: { number: 7, title: "Intent", body: "BODY" },
       label: { name: LABEL }, sender: { login: "rfcclub" }, repository: { full_name: "evil/other" },
     });
-    expect(event).toEqual({ kind: "label", number: 7, sender: "rfcclub", applied: true, label: LABEL });
+    expect(event).toEqual({ kind: "label", number: 7, sender: "rfcclub", applied: true, label: LABEL, revision: revisionOf(issueOf()) });
   });
 });
 

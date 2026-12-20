@@ -75,7 +75,12 @@ export type WorkflowEvent =
    * trusted on its own: the handler compares the sender with the repository owner the API reports and the name with
    * the one label this workflow owns (rfcclub/anima#780).
    */
-  | { kind: "label"; number: number; sender: string; applied: boolean; label: string };
+  | { kind: "label"; number: number; sender: string; applied: boolean; label: string;
+    /**
+     * The revision of the issue text in the event's own snapshot, i.e. the text the owner saw when they acted. It is
+     * used only to compare with the issue fetched now, never as the text to record (#783 review).
+     */
+    revision: string };
 
 export interface WorkflowOptions {
   /** The label the workflow applies and withdraws. */
@@ -88,7 +93,7 @@ export type WorkflowStep =
   | { step: "button" | "apply" | "withdraw" | "owner"; issue: number }
   | {
     step: "skipped";
-    reason: "bot" | "not-a-button-edit" | "nothing-to-do" | "not-owner" | "not-approval-label";
+    reason: "bot" | "not-a-button-edit" | "nothing-to-do" | "not-owner" | "not-approval-label" | "stale-label-event";
     issue: number;
   };
 
@@ -181,6 +186,12 @@ export async function runOrcaIssue(
     // later run can never restore a label the owner removed or withdraw one the owner applied (#780).
     const issue = await port.issue(event.number);
     const revision = intentRevision(issue.title, issue.body);
+    // The owner acted on the snapshot the event carries. When the issue was edited since, the fetched text is not what
+    // they approved or vetoed, so nothing is recorded: a grant marker for new text would admit work on text the owner
+    // never saw (fail-open). A missing snapshot fails closed the same way (#783 review).
+    if (!event.revision || event.revision !== revision) {
+      return [{ step: "skipped", reason: "stale-label-event", issue: event.number }];
+    }
     await port.createComment(event.number, event.applied
       ? `The owner applied the approval label to this revision by hand; the workflow leaves it alone.\n\n${ownerGrantLabelMarker(revision)}`
       : `The owner removed the approval label from this revision by hand; the workflow will not restore it.\n\n${ownerVetoLabelMarker(revision)}`);
@@ -275,6 +286,7 @@ export function eventFromPayload(eventName: string, payload: any): WorkflowEvent
     return {
       kind: "label", number, sender, applied: payload.action === "labeled",
       label: String(payload?.label?.name ?? ""),
+      revision: intentRevision(String(payload?.issue?.title ?? ""), String(payload?.issue?.body ?? "")),
     };
   }
   if (eventName === "issues") return { kind: "issue", number, sender };
