@@ -130,7 +130,7 @@ describe("backfill survives a provider failure on one neuron", () => {
     }
 
     // Write-time remember with confidentiality boolean must stay local.
-    const confidentialId = await store.remember({
+    const confidentialEntry = await store.remember({
       content: "therapy notes",
       scope: "fact",
       tags: [],
@@ -138,7 +138,7 @@ describe("backfill survives a provider failure on one neuron", () => {
       source: "t",
       metadata: { confidential: true },
     });
-    const noEgressId = await store.remember({
+    const noEgressEntry = await store.remember({
       content: "locked secret",
       scope: "fact",
       tags: [],
@@ -150,17 +150,19 @@ describe("backfill survives a provider failure on one neuron", () => {
     expect(sent).toEqual([]);
 
     // Updating content or trying to flip confidential:false must still hold the row.
-    store.updateNeuron(confidentialId, "updated therapy notes", { confidential: false });
+    store.updateNeuron(confidentialEntry.id, "updated therapy notes", { confidential: false });
     await store.flushEmbeddings();
     expect(sent).toEqual([]);
+    expect(store.getNeuron(confidentialEntry.id)?.content).toBe("updated therapy notes");
+    expect(store.getNeuron(confidentialEntry.id)?.metadata.confidential).toBe(true);
 
     // Hourly backfill must skip both the unreadable blob and confidential rows.
     const filled = await store.backfillEmbeddings();
     expect(filled).toEqual([]);
     expect(sent).toEqual([]);
     expect(store.getEmbedding(corruptId)).toBeNull();
-    expect(store.getEmbedding(confidentialId)).toBeNull();
-    expect(store.getEmbedding(noEgressId)).toBeNull();
+    expect(store.getEmbedding(confidentialEntry.id)).toBeNull();
+    expect(store.getEmbedding(noEgressEntry.id)).toBeNull();
 
     // Retention sweep finds no leaked embeddings to delete.
     const report = await runMemoryRetention({ sessionStores: [], memoryStores: [store], now: Date.now() });
