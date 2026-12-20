@@ -1435,6 +1435,30 @@
       ]
     },
     {
+      "id": "reflection-room-backup-namespace",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of the canonical room path, first 12 hex characters (48 bits)",
+      "purpose": "Names the backup directory for one reflection room so rooms with the same base name do not share backups",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the room's backup files",
+      "trustBoundary": "none: a local directory name inside the agent's own data, never compared for authorization",
+      "retention": "the directory name on disk",
+      "externalConstraints": "none: no other service depends on its shape",
+      "rotation": "not a secret; the value changes only if the room path changes",
+      "owner": "src/dream",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "truncatedDigest": "correlation",
+      "file": "src/dream/reflection-turn.ts",
+      "symbols": [
+        "RoomScope.constructor"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
       "id": "mesh-work-id-random",
       "category": "random-correlation",
       "algorithm": "CSPRNG random bytes (40 bits) rendered as hex into the work id",

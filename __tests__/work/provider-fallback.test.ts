@@ -207,10 +207,107 @@ describe("providerErrorText", () => {
     expect(text).not.toContain("a1B2c3D4");
   });
 
+  test("replaces bare addresses and host names", () => {
+    const cases = [
+      "connect ECONNREFUSED 192.0.2.10:8080",
+      "getaddrinfo ENOTFOUND gateway.internal.example",
+      "host=192.0.2.10:8080 refused",
+      "connect ECONNREFUSED [2001:db8::1]:443",
+      "dial gateway.internal.example:8443 failed",
+      "connect ECONNREFUSED 2001:db8::1",
+      "connect ETIMEDOUT 2001:db8::1:443",
+      "connect ECONNREFUSED ::1:8080",
+      "connect ECONNREFUSED 2001:db8:0:0:0:0:0:1",
+      "connect ECONNREFUSED 192.0.2.10.",
+      "connect ECONNREFUSED ::ffff:192.0.2.128",
+      "connect ECONNREFUSED [::ffff:192.0.2.128]:8080",
+      "connect ECONNREFUSED 127.0.0.1.",
+      "Connect ECONNREFUSED redis",
+      "dial gateway:8443 failed",
+      "connect ECONNREFUSED redis:6379",
+      "dial gateway.internal.example:8 failed",
+    ];
+    for (const m of cases) {
+      const text = providerErrorText(new Error(m));
+      expect(text).not.toMatch(/192\.0\.2|internal\.example:8|2001:db8|::1|8080|127\.0\.0|:8443|:6379|redis/);
+    }
+    expect(providerErrorText(new Error("connect ECONNREFUSED 192.0.2.10:8080"))).toContain("ECONNREFUSED");
+    expect(providerErrorText(new Error("::ffff:192.0.2.128"))).toBe("<host>");
+    expect(providerErrorText(new Error("getaddrinfo gateway.internal.example"))).toBe("getaddrinfo <host>");
+    expect(providerErrorText(new Error("connect ECONNREFUSED localhost:8"))).toBe("connect ECONNREFUSED <host>");
+    expect(providerErrorText(new Error("429 too many requests"))).toBe("429 too many requests");
+    expect(providerErrorText(new Error("server error at 12:30:45"))).toBe("server error at 12:30:45");
+    expect(providerErrorText(new Error("fetch failed: api.example.com"))).toBe("fetch failed: <host>");
+  });
+
+  test("replaces a host named without an error code, and a single-label host with a one-digit port", () => {
+    expect(providerErrorText(new Error("dial tcp: lookup db.internal.example: no such host"))).toBe("dial tcp: lookup <host>: no such host");
+    expect(providerErrorText(new Error("connect ECONNREFUSED gateway.internal.example"))).toBe("connect ECONNREFUSED <host>");
+    expect(providerErrorText(new Error("lookup cache.internal.example: i/o timeout"))).toBe("lookup <host>: i/o timeout");
+    expect(providerErrorText(new Error("redis:8"))).toBe("<host>");
+    expect(providerErrorText(new Error("gateway:8"))).toBe("<host>");
+  });
+
+  test("keeps a field name with a number, so a status or a length is not taken for an endpoint", () => {
+    expect(providerErrorText(new Error("status:500"))).toBe("status:500");
+    expect(providerErrorText(new Error("Content-Length:1234"))).toBe("Content-Length:1234");
+    expect(providerErrorText(new Error("line:42 parse error"))).toBe("line:42 parse error");
+    expect(providerErrorText(new Error("version 1.2.3 unsupported"))).toBe("version 1.2.3 unsupported");
+  });
+
+  test("replaces a one-label host after an errno or lookup, and keeps errnos and diagnostics", () => {
+    expect(providerErrorText(new Error("connect ECONNREFUSED redis"))).toBe("connect ECONNREFUSED <host>");
+    expect(providerErrorText(new Error("dial tcp: lookup redis: no such host"))).toBe("dial tcp: lookup <host>: no such host");
+    expect(providerErrorText(new Error("getaddrinfo EAI_AGAIN"))).toBe("getaddrinfo EAI_AGAIN");
+    expect(providerErrorText(new Error("retry-after:60 x-ratelimit-remaining-tokens:0 upstream:502"))).toBe("retry-after:60 x-ratelimit-remaining-tokens:0 upstream:502");
+    expect(providerErrorText(new Error("version 1.2.3.4 unsupported"))).toBe("version 1.2.3.4 unsupported");
+  });
+
+  test("keeps an English diagnostic after an errno instead of taking it for a host", () => {
+    expect(providerErrorText(new Error("EACCES permission denied"))).toBe("EACCES permission denied");
+    expect(providerErrorText(new Error("ENOENT no such file or directory"))).toBe("ENOENT no such file or directory");
+    expect(providerErrorText(new Error("connect ECONNREFUSED permission denied"))).toBe("connect ECONNREFUSED permission denied");
+  });
+
+  test("keeps a plural rate-limit field and a timing field with its number", () => {
+    expect(providerErrorText(new Error("429 rate limited: retries:3 elapsed:120"))).toBe("429 rate limited: retries:3 elapsed:120");
+    expect(providerErrorText(new Error("attempts:2 errors:1"))).toBe("attempts:2 errors:1");
+  });
+
+  test("replaces a named host that has neither a keyword nor a port", () => {
+    expect(providerErrorText(new Error("unable to reach cache.internal.example"))).toBe("unable to reach <host>");
+    expect(providerErrorText(new Error("TLS handshake failed with gateway.example.com"))).toBe("TLS handshake failed with <host>");
+    expect(providerErrorText(new Error("upstream api.example.com is slow"))).toBe("upstream <host> is slow");
+  });
+
+  test("a host= field keeps its spacing", () => {
+    expect(providerErrorText(new Error("host=db.example"))).toBe("host=<host>");
+    expect(providerErrorText(new Error("hostname=db.example"))).toBe("hostname=<host>");
+    expect(providerErrorText(new Error("host: db.example"))).toBe("host: <host>");
+  });
+
   test("is one bounded line", () => {
     const text = providerErrorText(new Error("upstream failed\n" + "x".repeat(2000)));
 
     expect(text).not.toContain("\n");
+    expect(text.length).toBeLessThanOrEqual(300);
+  });
+
+  test("keeps file names and clock times, redacts underscore hosts and bare single-label hosts", () => {
+    const keep = ["Error in provider-fallback.ts:42", "Cannot find module 'package.json'", "server error at 12:30:45"];
+    for (const m of keep) expect(providerErrorText(new Error(m))).toBe(m);
+    expect(providerErrorText(new Error("db_master.internal.example"))).toBe("<host>");
+    expect(providerErrorText(new Error("connect ECONNREFUSED REDIS"))).toBe("connect ECONNREFUSED <host>");
+    expect(providerErrorText(new Error("lookup DB_HOST: no such host"))).toBe("lookup <host>: no such host");
+    expect(providerErrorText(new Error("host=redis"))).toBe("host=<host>");
+    expect(providerErrorText(new Error("connect ECONNREFUSED 1:2:3:4:5:6:1.2.3.4"))).toBe("connect ECONNREFUSED <host>");
+  });
+
+  test("a very long message is scanned in bounded time, not quadratic backtracking", () => {
+    const started = performance.now();
+    const text = providerErrorText(new Error("a.".repeat(64000) + " connect ECONNREFUSED gateway.internal.example"));
+
+    expect(performance.now() - started).toBeLessThan(1000);
     expect(text.length).toBeLessThanOrEqual(300);
   });
 });
