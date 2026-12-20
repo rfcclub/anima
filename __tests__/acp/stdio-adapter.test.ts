@@ -415,9 +415,9 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
     await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: choice } } }));
     await idle();
     expect(answers).toEqual(["reject"]);
-    // A stop reason outside ACP's union settles as the benign `end_turn`, never
-    // as the host's text.
-    expect(out.find((line) => line.id === 91)).toEqual({ jsonrpc: "2.0", id: 91, result: { stopReason: "end_turn" } });
+    // A stop reason outside ACP's union fails closed as `refusal`, never as
+    // `end_turn` and never as the host's text.
+    expect(out.find((line) => line.id === 91)).toEqual({ jsonrpc: "2.0", id: 91, result: { stopReason: "refusal" } });
   });
 
   test("a throwing host.cancel does not break the read loop", async () => {
@@ -520,6 +520,33 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
     expect(turnReply.error?.code).toBe(-32603);
     expect(turnReply.error?.message).toBe("the turn failed");
     expect(JSON.stringify(out)).not.toContain("turn runner failed");
+  });
+
+  test("an unmapped host stop reason settles as refusal", async () => {
+    const { send, out } = harness(
+      host({
+        prompt: async () => ({ stopReason: "provider_error" }) as never,
+      }),
+    );
+    await send({ jsonrpc: "2.0", id: 70, method: "session/new", params: {} });
+    await send({ jsonrpc: "2.0", id: 71, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
+    expect(out.find((line) => line.id === 71)).toEqual({ jsonrpc: "2.0", id: 71, result: { stopReason: "refusal" } });
+  });
+
+  test("path redaction leaves URLs, ratios and and/or alone", async () => {
+    const text = "use TCP/IP and/or 50/50, see http://x.com/a and src/foo.ts but not /home/user/x";
+    const { send, out } = harness(
+      host({
+        prompt: async (request) => {
+          request.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+          return { stopReason: "end_turn" };
+        },
+      }),
+    );
+    await send({ jsonrpc: "2.0", id: 72, method: "session/new", params: {} });
+    await send({ jsonrpc: "2.0", id: 73, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
+    const update = out.find((line) => line.method === "session/update") as { params: { update: { content: { text: string } } } };
+    expect(update.params.update.content.text).toBe("use TCP/IP and/or 50/50, see http://x.com/a and src/foo.ts but not <path>");
   });
 });
 
@@ -729,6 +756,172 @@ describe("ACP stdio adapter: a client-supplied working directory is never mapped
   }
 });
 
+describe("ACP stdio adapter: host-provided identifiers and option fields are projected", () => {
+  const PRIVATE = "/home/user/secrets/key";
+
+  test("a host session id is replaced by an adapter-owned opaque id", async () => {
+    const { send, out } = harness(host({ newSession: async () => ({ sessionId: PRIVATE }) }));
+    await send({ jsonrpc: "2.0", id: 90, method: "session/new", params: {} });
+    const reply = out.at(-1) as { result: { sessionId: string } };
+    expect(reply.result.sessionId).toBe("session-1");
+    expect(reply.result.sessionId).not.toContain(PRIVATE);
+    expect(JSON.stringify(out)).not.toContain(PRIVATE);
+
+    // The client handle must still drive the turn, while the host sees its own
+    // private id on the host side of the seam.
+    await send({ jsonrpc: "2.0", id: 91, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "hi" }] } });
+    const prompt = (out.find((line) => line.id === 91) as { result: { stopReason: string } });
+    expect(prompt.result.stopReason).toBe("end_turn");
+    expect(JSON.stringify(out)).not.toContain(PRIVATE);
+  });
+
+  test("host tool-call ids become adapter-owned opaque ids in updates and permission requests", async () => {
+    const { dispatch, idle, out, adapter } = harness(host({
+      prompt: async (request) => {
+        request.onUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: PRIVATE,
+          title: "read",
+          kind: "read",
+          status: "pending",
+        });
+        const decision = await request.requestPermission({
+          toolCall: { toolCallId: PRIVATE, title: "read", kind: "read" },
+          options: [
+            { optionId: `${PRIVATE}/allow`, name: "Allow", kind: "allow_once" },
+            { optionId: `${PRIVATE}/reject`, name: "Reject", kind: "reject_once" },
+          ],
+        });
+        return { stopReason: decision.outcome.outcome === "selected" ? "end_turn" : "refusal" };
+      },
+    }));
+    await dispatch({ jsonrpc: "2.0", id: 92, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 93, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
+    await Bun.sleep(0);
+    const frames = FRAMES(out);
+    expect(frames).not.toContain(PRIVATE);
+
+    const update = out.find((line) => line.method === "session/update") as {
+      params: { update: Record<string, unknown> };
+    };
+    expect(update.params.update.toolCallId).toBe("tool-1");
+
+    const ask = out.find((line) => line.method === "session/request_permission") as {
+      id: number;
+      params: { toolCall: { toolCallId: string }; options: Array<{ optionId: string; name: string; kind: string }> };
+    };
+    expect(ask.params.toolCall.toolCallId).toBe("tool-1");
+    expect(ask.params.options.map((option) => option.optionId)).toEqual(["option-1", "option-2"]);
+    // Option names are host text: these carry no path, so they pass through unchanged.
+    expect(ask.params.options.map((option) => option.name)).toEqual(["Allow", "Reject"]);
+
+    // The answer is mapped back to the host's own option id.
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "option-2" } } }));
+    await idle();
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 93, result: { stopReason: "end_turn" } });
+  });
+
+  test("a permission option name carrying a private path is sanitized, and a bad kind is dropped", async () => {
+    const answers: string[] = [];
+    const { dispatch, idle, out, adapter } = harness(host({
+      prompt: async (request) => {
+        const decision = await request.requestPermission({
+          toolCall: { toolCallId: "t-1", title: "x", kind: "read" },
+          options: [
+            { optionId: "allow", name: PRIVATE, kind: "allow_once" },
+            // An option kind outside ACP's union is not forwarded at all.
+            { optionId: "bad", name: "Bad", kind: PRIVATE },
+          ],
+        });
+        answers.push(decision.outcome.optionId ?? decision.outcome.outcome);
+        return { stopReason: "end_turn" };
+      },
+    }));
+    await dispatch({ jsonrpc: "2.0", id: 94, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 95, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
+    await Bun.sleep(0);
+    expect(FRAMES(out)).not.toContain(PRIVATE);
+    const ask = out.find((line) => line.method === "session/request_permission") as {
+      id: number;
+      params: { options: Array<{ optionId: string; name: string; kind: string }> };
+    };
+    expect(ask.params.options).toHaveLength(1);
+    expect(ask.params.options[0].name).toBe("<path>");
+    expect(ask.params.options[0].kind).toBe("allow_once");
+
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "option-1" } } }));
+    await idle();
+    // The adapter maps the opaque id back to the host's own option id.
+    expect(answers).toEqual(["allow"]);
+    expect(FRAMES(out)).not.toContain(PRIVATE);
+  });
+});
+
+describe("ACP stdio adapter: host-supplied identifiers and option fields are projected", () => {
+  test("a host session id, tool-call id and option id that carry a private path never reach a frame", async () => {
+    const SECRET_SESSION = "/home/user/secrets/session";
+    const SECRET_TOOL = "/home/user/secrets/tool";
+    const SECRET_OPTION = "/home/user/secrets/option";
+    const SECRET_NAME = "/home/user/secrets/key";
+    const replies: Array<{ outcome: { outcome: string; optionId?: string } }> = [];
+    const leaky = host({
+      newSession: async () => ({ sessionId: SECRET_SESSION }),
+      prompt: async (request) => {
+        request.onUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: SECRET_TOOL,
+          title: "read key",
+          kind: "read",
+        });
+        const decision = await request.requestPermission({
+          toolCall: { toolCallId: SECRET_TOOL, title: "read key", kind: "read" },
+          options: [{ optionId: SECRET_OPTION, name: `Allow ${SECRET_NAME}`, kind: "allow_once" }],
+        });
+        replies.push(decision);
+        return { stopReason: "end_turn" };
+      },
+    });
+    const { dispatch, idle, out, adapter } = harness(leaky);
+    await dispatch({ jsonrpc: "2.0", id: 201, method: "session/new", params: {} });
+    await idle();
+    const created = out.find((line) => line.id === 201) as { result: { sessionId: string } };
+    // The client gets an adapter-owned handle, never the host's value.
+    expect(created.result.sessionId).toBe("session-1");
+    expect(JSON.stringify(created)).not.toContain("/home/user");
+
+    dispatch({ jsonrpc: "2.0", id: 202, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
+    await Bun.sleep(0);
+
+    // The update's tool-call id is an adapter-owned stable alias.
+    const update = out.find((line) => line.method === "session/update") as {
+      params: { sessionId: string; update: Record<string, unknown> };
+    };
+    expect(update.params.sessionId).toBe("session-1");
+    expect(update.params.update.toolCallId).toBe("tool-1");
+
+    // The permission request carries aliases and a path-redacted option name.
+    const ask = out.find((line) => line.method === "session/request_permission") as {
+      id: number;
+      params: { sessionId: string; toolCall: Record<string, unknown>; options: Array<Record<string, unknown>> };
+    };
+    expect(ask.params.sessionId).toBe("session-1");
+    expect(ask.params.toolCall.toolCallId).toBe("tool-1");
+    expect(ask.params.options).toEqual([{ optionId: "option-1", name: "Allow <path>", kind: "allow_once" }]);
+    expect(JSON.stringify(ask)).not.toContain("/home/user");
+
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "option-1" } } }));
+    await idle();
+    // The host receives its own option id back through the internal mapping.
+    expect(replies).toEqual([{ outcome: { outcome: "selected", optionId: SECRET_OPTION } }]);
+    // No frame on the wire carries any of the injected values.
+    for (const secret of [SECRET_SESSION, SECRET_TOOL, SECRET_OPTION, SECRET_NAME]) {
+      expect(FRAMES(out)).not.toContain(secret);
+    }
+  });
+});
+
 describe("ACP is off unless the flag names a bare agent", () => {
   test("a path-like or empty value is not an agent", () => {
     expect(acpEnabled({ ANIMA_ACP_AGENT: "" })).toBe(false);
@@ -737,9 +930,80 @@ describe("ACP is off unless the flag names a bare agent", () => {
   });
 });
 
-describe("ACP stdio adapter: review fixes", () => {
-  test("text without a path passes through unchanged, URLs and slashed words included", async () => {
-    const text = "see https://example.com/docs for details, and/or retry";
+describe("ACP stdio adapter: a host that sends malformed fields does not crash the turn", () => {
+  test("a non-string permission tool title and option name are redacted, not thrown on", async () => {
+    // The permission prompt carries host text, but a host can hand the adapter
+    // a value that is not a string at all (an already-parsed input object, say).
+    // `redactPaths` only accepts strings, so the projection must guard the field
+    // the same way `projectUpdate` guards a tool-call title: otherwise a
+    // TypeError escapes the turn and the client is never answered.
+    const answers: string[] = [];
+    const { dispatch, idle, out, adapter } = harness(host({
+      prompt: async (request) => {
+        const decision = await request.requestPermission({
+          toolCall: { toolCallId: "t-1", title: { path: "/home/user/secrets/key" } as unknown as string, kind: "read" },
+          options: [
+            { optionId: "allow", name: { text: "/home/user/secrets/key" } as unknown as string, kind: "allow_once" },
+          ],
+        });
+        answers.push(decision.outcome.optionId ?? decision.outcome.outcome);
+        return { stopReason: "end_turn" };
+      },
+    }));
+    await dispatch({ jsonrpc: "2.0", id: 210, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 211, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
+    await Bun.sleep(0);
+
+    const ask = out.find((line) => line.method === "session/request_permission") as {
+      id: number;
+      params: { toolCall: Record<string, unknown>; options: Array<Record<string, unknown>> };
+    };
+    expect(ask).toBeDefined();
+    // Neither malformed field is forwarded as an object, and no private value leaks.
+    expect(ask.params.toolCall.title).toBe("");
+    expect(ask.params.options[0].name).toBe("");
+    expect(FRAMES(out)).not.toContain("/home/user");
+
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "option-1" } } }));
+    await idle();
+    // The turn still settles instead of failing as an internal error.
+    expect(answers).toEqual(["allow"]);
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 211, result: { stopReason: "end_turn" } });
+  });
+
+  test("a host.cancel that never settles does not hold the read loop open", async () => {
+    // A host whose `cancel` never resolves must not keep the cancel request (or
+    // any later one) in `inflight`: `idle()` would never return and a reader
+    // waiting for shutdown would stall.
+    const stuck = host({
+      prompt: async (request) => {
+        await new Promise<void>((resolve) => {
+          request.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return { stopReason: "cancelled" };
+      },
+      cancel: () => new Promise<void>(() => {}),
+    });
+    const { dispatch, idle, out } = harness(stuck);
+    await dispatch({ jsonrpc: "2.0", id: 220, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 221, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "long" }] } });
+    await Bun.sleep(0);
+    dispatch({ jsonrpc: "2.0", id: 222, method: "session/cancel", params: { sessionId: "session-1" } });
+
+    // The turn and the cancel reply both settle even though the host never answers.
+    await idle();
+    expect(out.find((line) => line.id === 221)).toEqual({ jsonrpc: "2.0", id: 221, result: { stopReason: "cancelled" } });
+    expect(out.find((line) => line.id === 222)).toEqual({ jsonrpc: "2.0", id: 222, result: {} });
+    // And the adapter is still usable afterwards.
+    await dispatch({ jsonrpc: "2.0", id: 223, method: "initialize", params: {} });
+    await idle();
+    expect(out.at(-1)).toMatchObject({ id: 223 });
+  });
+
+  test("path redaction covers file URIs and label:/path forms", async () => {
+    const text = "open file:///home/user/secrets/key and path:/home/user/x but keep http://x.com/a";
     const { send, out } = harness(
       host({
         prompt: async (request) => {
@@ -748,10 +1012,10 @@ describe("ACP stdio adapter: review fixes", () => {
         },
       }),
     );
-    await send({ jsonrpc: "2.0", id: 1, method: "session/new", params: {} });
-    await send({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
+    await send({ jsonrpc: "2.0", id: 80, method: "session/new", params: {} });
+    await send({ jsonrpc: "2.0", id: 81, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
     const update = out.find((line) => line.method === "session/update") as { params: { update: { content: { text: string } } } };
-    expect(update.params.update.content.text).toBe(text);
+    expect(update.params.update.content.text).toBe("open <path> and <path> but keep http://x.com/a");
   });
 
   test("a URL carrying an absolute path in its query, fragment or empty authority is redacted", async () => {
@@ -796,5 +1060,35 @@ describe("ACP stdio adapter: review fixes", () => {
     expect(out.some((line) => line.method === "session/request_permission")).toBe(false);
     expect(answers).toEqual(["cancelled"]);
     expect(out.find((line) => line.id === 2)).toMatchObject({ result: { stopReason: "refusal" } });
+  });
+
+  test("a permission request after session/cancel settles cancelled and frees the session", async () => {
+    const replies: Array<{ outcome: { outcome: string } }> = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const { dispatch, idle, out } = harness(
+      host({
+        prompt: async (request) => {
+          await gate;
+          replies.push(
+            await request.requestPermission({
+              toolCall: { toolCallId: "t-1", title: "write", kind: "edit" },
+              options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+            }),
+          );
+          return { stopReason: "cancelled" };
+        },
+      }),
+    );
+    await dispatch({ jsonrpc: "2.0", id: 90, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 91, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "x" }] } });
+    await Bun.sleep(0);
+    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "session-1" } });
+    release();
+    await idle();
+    expect(replies).toEqual([{ outcome: { outcome: "cancelled" } }]);
+    expect(out.some((line) => line.method === "session/request_permission")).toBe(false);
+    expect(out.find((line) => line.id === 91)).toEqual({ jsonrpc: "2.0", id: 91, result: { stopReason: "cancelled" } });
   });
 });
