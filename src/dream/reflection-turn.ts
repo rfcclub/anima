@@ -114,7 +114,7 @@ function listSubstrateFiles(roomDir: string): string[] {
         // The inbox itself and its backups are inputs, not substrate.
         if (relativePath === "staging") continue;
         walk(join(dir, name), relativePath);
-      } else if (entry.isFile() && !PROTECTED_ROOM_FILES.has(name)) {
+      } else if (entry.isFile() && !isProtectedRoomFile(name)) {
         // A platform-owned control file is listed nowhere: offering it as an
         // identity file would only invite a write that is refused.
         files.push(relativePath);
@@ -185,6 +185,11 @@ const PROTECTED_ROOM_FILES: ReadonlySet<string> = new Set([
   "substrate.map.yaml",
   "mail-checkpoint.json",
 ]);
+/** Case-insensitive: case-insensitive filesystems (APFS, NTFS) resolve a
+ *  differently capitalised name to the same guarded file. */
+function isProtectedRoomFile(name: string): boolean {
+  return PROTECTED_ROOM_FILES.has(name.toLowerCase());
+}
 /** The prompt names the same set, so the refusal and the prompt cannot drift. */
 const PROTECTED_ROOM_FILES_TEXT = [...PROTECTED_ROOM_FILES].join(", ");
 
@@ -225,7 +230,7 @@ class RoomScope {
    *  `resolve` allowed). A file with the same name deeper in the tree is
    *  ordinary substrate, because the platform reads only the root copies. */
   isProtectedFile(target: string): boolean {
-    return dirname(target) === this.root && PROTECTED_ROOM_FILES.has(basename(target));
+    return dirname(target) === this.root && isProtectedRoomFile(basename(target));
   }
 
   /** `target` relative to the room; only meaningful for paths `resolve` allowed. */
@@ -398,6 +403,8 @@ async function scopedRead(scope: RoomScope, path: string, offset?: unknown, limi
   return clipOutput(slice);
 }
 
+const MAX_UNBOUNDED_QUANTIFIERS = 2;
+
 /** A model-supplied pattern runs in an unattended turn and JavaScript regexes
  *  cannot be interrupted, so a pattern that can backtrack without bound is
  *  searched as plain text instead. Refused: very long patterns, backreferences,
@@ -407,6 +414,7 @@ function isSafeRegexSource(pattern: string): boolean {
   if (pattern.length > MAX_GREP_PATTERN_CHARS) return false;
   if (/\\[1-9]|\\k</.test(pattern)) return false;
   const groups: { quantified: boolean }[] = [];
+  let unbounded = 0;
   let inClass = false;
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i];
@@ -416,6 +424,8 @@ function isSafeRegexSource(pattern: string): boolean {
     if (ch === "(") { groups.push({ quantified: false }); continue; }
     if (ch === "|" && groups.length > 0) { groups[groups.length - 1]!.quantified = true; continue; }
     if (ch === "*" || ch === "+" || ch === "{") {
+      // Sequential unbounded quantifiers (`.*.*.*x`) backtrack polynomially.
+      if (++unbounded > MAX_UNBOUNDED_QUANTIFIERS) return false;
       if (groups.length > 0) groups[groups.length - 1]!.quantified = true;
       continue;
     }

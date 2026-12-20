@@ -632,3 +632,27 @@ test("grep still runs an ordinary regular expression", async () => {
   const tool = captured.requests.flatMap((r) => r.messages).filter((m) => m.role === "tool").map((m) => String(m.content)).join("\n");
   expect(tool).toContain("notes.md:1:alpha 12");
 });
+
+test("grep refuses a chain of unbounded quantifiers", async () => {
+  await writeInbox(roomDir, "lena", seededProposals);
+  writeFileSync(join(roomDir, "notes.md"), `${"a".repeat(500)}\n`, "utf-8");
+  const captured: { requests: ProviderRequest[] } = { requests: [] };
+  const provider = scriptedProvider([{ name: "grep", args: { pattern: ".*.*.*.*.*.*.*.*x", path: "." } }], "done", captured);
+  const started = Date.now();
+  await runReflectionTurn({ roomDir, agentName: "lena", provider });
+  expect(Date.now() - started).toBeLessThan(2_000);
+  const tool = captured.requests.flatMap((r) => r.messages).filter((m) => m.role === "tool").map((m) => String(m.content)).join("\n");
+  expect(tool).toContain("refusing grep pattern");
+});
+
+test("a control file is refused under a different capitalisation", async () => {
+  writeFileSync(join(roomDir, "config.yaml"), "policy: strict\n", "utf-8");
+  await writeInbox(roomDir, "lena", seededProposals);
+  const result = await runReflectionTurn({
+    roomDir,
+    agentName: "lena",
+    provider: scriptedProvider([{ name: "write", args: { path: "Config.YAML", content: "policy: open\n" } }]),
+  });
+  expect(result.touched).toEqual([]);
+  expect(readFileSync(join(roomDir, "config.yaml"), "utf-8")).toContain("strict");
+});
