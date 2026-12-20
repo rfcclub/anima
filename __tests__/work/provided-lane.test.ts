@@ -287,6 +287,28 @@ describe("a provided claimer carries the work", () => {
     expect(handoff.detail).toMatchObject({ head: HEAD_1, note: "first checkpoint" });
   });
 
+  test("an empty or oversized note is refused before the publisher moves the branch", async () => {
+    providedWork();
+    let published = 0;
+    const results: ProvidedCheckpointResult[] = [];
+    const { jobs, consumer } = build({
+      publish: async () => { published++; return { ok: true as const, head: HEAD_1 }; },
+      runner: async (input) => {
+        results.push(await input.checkpoint("   "));
+        results.push(await input.checkpoint("x".repeat(100_000)));
+        return { cause: "out_of_budget" };
+      },
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(results.map((r) => r.ok)).toEqual([false, false]);
+    expect(published).toBe(0);
+  });
+
+  test("an explicit null provided cap is rejected, not defaulted", () => {
+    expect(() => parseProvidedCaps({ maxSilentMs: null as unknown as number })).toThrow(RangeError);
+  });
+
   test("a driver that never settles after the host stops it does not hold the work", async () => {
     providedWork();
     const { jobs, consumer } = build({

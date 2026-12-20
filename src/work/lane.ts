@@ -263,7 +263,7 @@ export function parseProvidedCaps(input: Partial<ProvidedCaps> = {}): ProvidedCa
   }
   const out = {} as ProvidedCaps;
   for (const key of PROVIDED_CAP_KEYS) {
-    const value = input[key] ?? DEFAULT_PROVIDED_CAPS[key];
+    const value = input[key] === undefined ? DEFAULT_PROVIDED_CAPS[key] : input[key];
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
       throw new RangeError(`provided cap ${key} must be a finite positive integer, got ${String(value)}`);
     }

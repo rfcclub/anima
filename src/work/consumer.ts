@@ -797,8 +797,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     // there, under this session's generation. Only an acknowledged head is recorded, so every head a next claimer is
     // told to resume at is one the host can open. When the acknowledgement fails the earlier checkpoint stands.
     let ended = false;
-    const checkpoint = async (note: string): Promise<ProvidedCheckpointResult> => {
+    const checkpoint = async (rawNote: string): Promise<ProvidedCheckpointResult> => {
       if (ended || controller.signal.aborted) return { ok: false, reason: "session is over" };
+      // Validate the untrusted note before the publisher moves the branch: the store would refuse it only afterwards.
+      const note = typeof rawNote === "string" ? rawNote.trim() : "";
+      if (note.length === 0) return { ok: false, reason: "a checkpoint needs a note" };
+      if (note.length > HANDOFF_MAX_CHARS) return { ok: false, reason: `a checkpoint note is at most ${HANDOFF_MAX_CHARS} characters` };
       const publisher = deps.providedCheckpoint;
       if (!publisher) return { ok: false, reason: "this host cannot publish a checkpoint" };
       // Fence before the push, not only before the record: a superseded session must not write the work branch.
@@ -886,67 +890,75 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       // Fenced off before anything is decided: a straggler that wakes up later cannot push or record another checkpoint.
       ended = true;
       if (silence) clearTimeout(silence);
-      clearInterval(heartbeat);
       await capability.close().catch(() => {});
       await settle();
     }
+    // The heartbeat keeps the lease until the work is reported, so evidence collection cannot outlive it unseen.
+    try {
     if (hostStopped) {
       log("info", "provided session did not settle after the host stopped it", {
         workId: work.workId, sessionId: session.sessionId, stopGraceMs,
       });
     }
 
-    const cause: ProvidedStopCause | "silent" = silent ? "silent" : isProvidedStopCause(end.cause) ? end.cause : "blocked";
-    const checkpointed = store.lastCheckpoint(work.workId);
-    const finalNote = typeof end.finalNote === "string" && end.finalNote.trim() !== "" ? end.finalNote.trim().slice(0, HANDOFF_MAX_CHARS) : undefined;
-    store.closeSession(session.sessionId, { iterations: 0, execMs: 0, stopCause: cause === "silent" ? "interrupted" : cause });
+      const cause: ProvidedStopCause | "silent" = silent ? "silent" : isProvidedStopCause(end.cause) ? end.cause : "blocked";
+      const checkpointed = store.lastCheckpoint(work.workId);
+      const finalNote = typeof end.finalNote === "string" && end.finalNote.trim() !== "" ? end.finalNote.trim().slice(0, HANDOFF_MAX_CHARS) : undefined;
+      store.closeSession(session.sessionId, { iterations: 0, execMs: 0, stopCause: cause === "silent" ? "interrupted" : cause });
 
-    const sameGeneration = store.getWork(work.workId)?.generation === generation;
-    if (leaseLost) {
-      // Only record the handoff while this run's generation still owns the work; otherwise it already moved on.
-      if (sameGeneration) {
-        store.appendEvent(work.workId, "provided-handoff", {
-          sessionId: session.sessionId, cause, leaseLost: true,
-          ...(checkpointed ? { head: checkpointed.head, note: checkpointed.note, seq: checkpointed.seq } : {}),
-        });
+      const sameGeneration = store.getWork(work.workId)?.generation === generation;
+      if (leaseLost) {
+        // Only record the handoff while this run's generation still owns the work; otherwise it already moved on.
+        if (sameGeneration) {
+          store.appendEvent(work.workId, "provided-handoff", {
+            sessionId: session.sessionId, cause, leaseLost: true,
+            ...(checkpointed ? { head: checkpointed.head, note: checkpointed.note, seq: checkpointed.seq } : {}),
+          });
+        }
+        return { kind: "lease-lost" };
       }
-      return { kind: "lease-lost" };
-    }
-    if (!sameGeneration) return failed;
+      if (!sameGeneration) return failed;
 
-    if (cause === "done" && !finalPublished) {
-      return blockWork(work.workId, "provided agent reported done but its final checkpoint could not be published");
-    }
-    if (cause === "done") {
-      try {
-        const evidence = await deps.collectEvidence(work.workId, { revise });
-        if (!evidence.ok) return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
-        store.setState(work.workId, "in-review");
-        store.appendEvent(work.workId, "job-reported", { jobId: job.id, type: job.type, lane: "provided" });
-        if (!revise) store.setStartJob(work.workId, job.id);
-        return { kind: "report", report: { outcome: "done", evidenceRef: evidence.url } };
-      } catch (error) {
-        if (error instanceof LeaseLostError) return { kind: "lease-lost" };
-        throw error;
+      if (cause === "done" && !finalPublished) {
+        return blockWork(work.workId, "provided agent reported done but its final checkpoint could not be published");
       }
-    }
+      if (cause === "done") {
+        try {
+          const evidence = await deps.collectEvidence(work.workId, { revise });
+        // The lease may have lapsed during collection: recheck the fence before touching the work.
+        await settle();
+        if (leaseLost) return { kind: "lease-lost" };
+        if (store.getWork(work.workId)?.generation !== generation) return failed;
+          if (!evidence.ok) return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
+          store.setState(work.workId, "in-review");
+          store.appendEvent(work.workId, "job-reported", { jobId: job.id, type: job.type, lane: "provided" });
+          if (!revise) store.setStartJob(work.workId, job.id);
+          return { kind: "report", report: { outcome: "done", evidenceRef: evidence.url } };
+        } catch (error) {
+          if (error instanceof LeaseLostError) return { kind: "lease-lost" };
+          throw error;
+        }
+      }
 
-    if (cause === "blocked") {
-      return blockWork(work.workId, `provided agent reported blocked: ${finalNote ?? "unspecified blocker"}`);
-    }
+      if (cause === "blocked") {
+        return blockWork(work.workId, `provided agent reported blocked: ${finalNote ?? "unspecified blocker"}`);
+      }
 
-    // out_of_budget or silent: the work returns to the queue at the last checkpoint, with its note for the next
-    // claimer. The provided session cap is what eventually stops a work whose sessions never checkpoint.
-    store.appendEvent(work.workId, "provided-handoff", {
-      sessionId: session.sessionId,
-      cause,
-      ...(checkpointed ? { head: checkpointed.head, note: checkpointed.note, seq: checkpointed.seq } : {}),
-      ...(finalNote ? { finalNote } : {}),
-    });
-    log("info", "provided work handed back at its last checkpoint", {
-      workId: work.workId, cause, ...(checkpointed ? { head: checkpointed.head } : {}),
-    });
-    return { kind: "release" };
+      // out_of_budget or silent: the work returns to the queue at the last checkpoint, with its note for the next
+      // claimer. The provided session cap is what eventually stops a work whose sessions never checkpoint.
+      store.appendEvent(work.workId, "provided-handoff", {
+        sessionId: session.sessionId,
+        cause,
+        ...(checkpointed ? { head: checkpointed.head, note: checkpointed.note, seq: checkpointed.seq } : {}),
+        ...(finalNote ? { finalNote } : {}),
+      });
+      log("info", "provided work handed back at its last checkpoint", {
+        workId: work.workId, cause, ...(checkpointed ? { head: checkpointed.head } : {}),
+      });
+      return { kind: "release" };
+    } finally {
+      clearInterval(heartbeat);
+    }
   }
 
   /** Runs one session and, once its publication outcome is known, counts the round it made for a revise (#712). */
