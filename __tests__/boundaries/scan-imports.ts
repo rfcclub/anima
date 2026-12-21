@@ -99,23 +99,20 @@ export interface ResolvedImport {
   resolved: string;
 }
 
-/**
- * Relative module specifiers of `source` (a file at `filePath`), resolved to absolute paths so
- * callers can check directory containment instead of matching substrings. Uses the TypeScript
- * parser, so comments, strings and whitespace cannot hide or fake a dependency. Covers
- * `import`/`export ... from`, side-effect `import "x"`, `import x = require("x")`, literal
- * `import("x")` and `require("x")`. Bare specifiers are ignored. Non-literal `import(expr)`
- * cannot be resolved statically.
- */
-export function extractResolvedImports(source: string, filePath: string): ResolvedImport[] {
+export interface BareImport {
+  line: number;
+  specifier: string;
+  /** Normalized package name (e.g. `@scope/pkg` or `pkg`), with any subpath stripped. */
+  packageName: string;
+}
+
+function extractModuleSpecifiers(source: string, filePath: string): Array<{ line: number; specifier: string }> {
   const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  const out: ResolvedImport[] = [];
+  const out: Array<{ line: number; specifier: string }> = [];
   const add = (literal: ts.Node | undefined, statement: ts.Node) => {
     if (!literal || !ts.isStringLiteralLike(literal)) return;
-    const specifier = literal.text;
-    if (!specifier.startsWith(".")) return;
     const line = sf.getLineAndCharacterOfPosition(statement.getStart(sf)).line + 1;
-    out.push({ line, specifier, resolved: resolve(dirname(filePath), specifier) });
+    out.push({ line, specifier: literal.text });
   };
   const visit = (node: ts.Node) => {
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
@@ -134,4 +131,50 @@ export function extractResolvedImports(source: string, filePath: string): Resolv
   };
   visit(sf);
   return out.sort((a, b) => a.line - b.line);
+}
+
+function normalizeBarePackageName(specifier: string): string | undefined {
+  if (
+    specifier.startsWith(".") ||
+    specifier.startsWith("/") ||
+    specifier.startsWith("node:") ||
+    specifier.startsWith("bun:") ||
+    specifier === "bun"
+  ) {
+    return undefined;
+  }
+  if (specifier.startsWith("@")) {
+    const parts = specifier.split("/");
+    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : specifier;
+  }
+  return specifier.split("/")[0];
+}
+
+/**
+ * Relative module specifiers of `source` (a file at `filePath`), resolved to absolute paths so
+ * callers can check directory containment instead of matching substrings. Uses the TypeScript
+ * parser, so comments, strings and whitespace cannot hide or fake a dependency. Covers
+ * `import`/`export ... from`, side-effect `import "x"`, `import x = require("x")`, literal
+ * `import("x")` and `require("x")`. Bare specifiers are ignored. Non-literal `import(expr)`
+ * cannot be resolved statically.
+ */
+export function extractResolvedImports(source: string, filePath: string): ResolvedImport[] {
+  return extractModuleSpecifiers(source, filePath)
+    .filter((item) => item.specifier.startsWith("."))
+    .map((item) => ({ ...item, resolved: resolve(dirname(filePath), item.specifier) }));
+}
+
+/**
+ * Bare external package specifiers of `source` (a file at `filePath`), normalized to their
+ * package name (keeping `@scope/name` and stripping subpaths). Excludes relative `.` paths,
+ * absolute `/` paths, and `node:`/`bun`/`bun:` built-ins.
+ */
+export function extractBareImports(source: string, filePath: string): BareImport[] {
+  const out: BareImport[] = [];
+  for (const item of extractModuleSpecifiers(source, filePath)) {
+    const packageName = normalizeBarePackageName(item.specifier);
+    if (!packageName) continue;
+    out.push({ ...item, packageName });
+  }
+  return out;
 }
