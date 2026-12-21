@@ -736,4 +736,79 @@ describe("check-consistency.sh", () => {
     expect(result.code).toBe(0);
     expect(result.report).toContain("Mismatches: 0");
   });
+
+  test("rejects residue followed by '?' and negation as in issue #891", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# status: deploy: approved\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- status: deploy: approved? no, rejected\n", "utf-8");
+
+    const result = run();
+
+    expect(result.code).toBe(1);
+    expect(result.report).toContain("Mismatches: 1");
+    expect(result.report).toContain("diverged");
+  });
+
+  test("rejects residue followed immediately by 'not' as in issue #891", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# deploy: done\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- deploy: done not\n", "utf-8");
+
+    const result = run();
+
+    expect(result.code).toBe(1);
+    expect(result.report).toContain("Mismatches: 1");
+    expect(result.report).toContain("diverged");
+  });
+
+  test("rejects case variants of no, not, and never after a residue", () => {
+    for (const word of ["NO", "Not", "NEVER"]) {
+      writeFileSync(join(scent, "2026-05-01.md"), "# deploy: done\n", "utf-8");
+      writeFileSync(memory, `# MEMORY\n\n- deploy: done ${word}\n`, "utf-8");
+
+      const result = run();
+
+      expect(result.code).toBe(1);
+      expect(result.report).toContain("Mismatches: 1");
+      expect(result.report).toContain("diverged");
+    }
+  });
+
+  test("rejects punctuation before a trailing negation word", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# deploy: done\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- deploy: done, not yet\n", "utf-8");
+
+    const result = run();
+
+    expect(result.code).toBe(1);
+    expect(result.report).toContain("Mismatches: 1");
+    expect(result.report).toContain("diverged");
+  });
+
+  test("rejects '?' immediately after residue or after whitespace", () => {
+    for (const entry of ["done? unclear", "done ? later"]) {
+      writeFileSync(join(scent, "2026-05-01.md"), "# deploy: done\n", "utf-8");
+      writeFileSync(memory, `# MEMORY\n\n- deploy: ${entry}\n`, "utf-8");
+
+      const result = run();
+
+      expect(result.code).toBe(1);
+      expect(result.report).toContain("Mismatches: 1");
+      expect(result.report).toContain("diverged");
+    }
+  });
+
+  test("allows non-negating words starting with 'no' or 'not' after residue", () => {
+    const cases: Array<[string, string, string]> = [
+      ["status", "deploy: approved", "deploy: approved, noted in log"],
+      ["voice", "held em stance", "held em stance, notably in reviews"],
+    ];
+    for (const [topic, residue, entry] of cases) {
+      writeFileSync(join(scent, "2026-05-01.md"), `# ${topic}: ${residue}\n`, "utf-8");
+      writeFileSync(memory, `# MEMORY\n\n- ${topic}: ${entry}\n`, "utf-8");
+
+      const result = run();
+
+      expect(result.code).toBe(0);
+      expect(result.report).toContain("Mismatches: 0");
+    }
+  });
 });
