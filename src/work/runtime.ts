@@ -226,6 +226,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     // readable tree no baseline is claimed, and a later request is treated as unproven (#776 review).
     ...(deps.treeRead ? { readStartHead: (work: WorkRecord) => readWorkHead(deps.treeRead!, work) } : {}),
     authors: (config.extraAuthors ?? []).map((extra) => extra.agent),
+    extraAuthors: config.extraAuthors ?? [],
     providedClaimers: config.providedClaimers,
     providedCaps: config.providedCaps,
     ...(deps.providedSession ? { providedSession: deps.providedSession } : {}),

@@ -317,13 +317,14 @@ export function profileFor(config: WorkConfig, name?: string | null): {
 
 /**
  * The adapter one author's sessions run on. With no per-author adapter configured the host default is used, so
- * existing configurations behave as before.
+ * existing configurations behave as before. Returns `undefined` when the host config itself omitted the field,
+ * so the consumer can distinguish "no preference" from "explicitly off".
  */
-export function resolveAuthorAdapter(config: WorkConfig, author: string, extraAuthors: WorkExtraAuthor[] = []): "off" | "low" {
+export function resolveAuthorAdapter(config: WorkConfig, author: string, extraAuthors: WorkExtraAuthor[] = []): "off" | "low" | undefined {
   for (const entry of extraAuthors) {
     if (entry.agent === author && entry.adapter !== undefined) return entry.adapter;
   }
-  return config.externalAdapter;
+  return config.externalAdapter ?? undefined;
 }
 
 /**

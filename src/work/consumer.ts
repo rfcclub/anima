@@ -13,7 +13,7 @@ import { mkdirSync } from "node:fs";
 import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob } from "../mesh-jobs/client";
 import type { GitHubReader, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog } from "../mesh-jobs/consumer";
 import { ASSIGNED_LABEL, claimLabelFor, findClaimedLabels, hasForeignClaimLabel, issueDigest12, parseWorkRef } from "./approval";
-import { loadWorkConfig, profileFor, profileNameFromLabels, type WorkCaps, type WorkConfig } from "./config";
+import { loadWorkConfig, profileFor, profileNameFromLabels, resolveAuthorAdapter, type WorkCaps, type WorkConfig } from "./config";
 import { DEFAULT_PROVIDED_CAPS, isProvidedStopCause, laneMismatch, type LaneKind, type ProvidedCaps, type ProvidedStopCause } from "./lane";
 import { NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX } from "./evidence";
 import type { IssueClaimPort } from "./issue-claims";
@@ -173,6 +173,8 @@ export interface WorkHandlerDeps {
   config?: WorkConfig;
   /** Agents that may carry works besides `config.author`; each work is pinned to the one that first claims it. */
   authors?: string[];
+  /** Per-author adapter overrides for extra authors (rfcclub/anima#...). */
+  extraAuthors?: import("../mesh-jobs/config").WorkExtraAuthor[];
   maxConcurrentWorks?: number;
   /**
    * Host-side safety net for a session that committed but did not publish. It returns
