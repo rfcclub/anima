@@ -102,7 +102,11 @@ export function git(ctx: Context, args: string[], allowFailure = false): string 
 function isCleanMerge(ctx: Context, sha: string): boolean {
   const parents = git(ctx, ["rev-list", "--parents", "-n", "1", sha]).trim().split(" ").slice(1);
   if (parents.length !== 2) return false;
-  const merged = git(ctx, ["merge-tree", "--write-tree", parents[0]!, parents[1]!], true).split("\n")[0]!.trim();
+  // A conflicted automatic merge still prints a tree on the first line while exiting non-zero, so only a
+  // merge-tree that exits 0 describes a merge that added nothing of its own.
+  let merged: string;
+  try { merged = git(ctx, ["merge-tree", "--write-tree", parents[0]!, parents[1]!]).split("\n")[0]!.trim(); }
+  catch { return false; }
   const tree = git(ctx, ["rev-parse", `${sha}^{tree}`]).trim();
   return merged !== "" && merged === tree;
 }
