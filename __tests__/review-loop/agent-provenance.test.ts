@@ -132,6 +132,15 @@ describe("AP-4 cross-agent review", () => {
     expect(value.ok).toBe(false);
     expect(value.problems).toEqual(["changes_requested"]);
   });
+  test("a standing CHANGES_REQUESTED from a non-owner registry App blocks even with another App's approval", () => {
+    expect(review({
+      apps: { ...apps, "eli2[bot]": "eli2" },
+      approvals: [
+        { login: "eli[bot]", state: "APPROVED" },
+        { login: "eli2[bot]", state: "CHANGES_REQUESTED" },
+      ],
+    })).toEqual({ ok: false, required: true, problems: ["changes_requested"] });
+  });
   test("a block from an account outside the registry and maintainers does not count", () => {
     const value = review({ approvals: [{ login: "eli[bot]", state: "APPROVED" }, { login: "stranger", state: "CHANGES_REQUESTED" }] });
     expect(value.problems).toEqual([]);
