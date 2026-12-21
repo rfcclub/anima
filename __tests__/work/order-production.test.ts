@@ -403,6 +403,122 @@ describe("order-production & cutover config (#917)", () => {
     expect(splitOrderLaneConcurrency(4, false, 6)).toEqual({ work: 4, review: 4 });
     expect(splitOrderLaneConcurrency(4, true, 5)).toEqual({ work: 2, review: 2 });
     expect(splitOrderLaneConcurrency(4, true, 1)).toEqual({ work: 3, review: 1 });
+    expect(splitOrderLaneConcurrency(1, true, 1)).toEqual({ work: 1, review: 0 });
+    expect(splitOrderLaneConcurrency(1, true, 5)).toEqual({ work: 1, review: 0 });
+    expect(splitOrderLaneConcurrency(1, false, 1)).toEqual({ work: 1, review: 1 });
+    expect(splitOrderLaneConcurrency(2, true, 1)).toEqual({ work: 1, review: 1 });
+    expect(splitOrderLaneConcurrency(3, true, 2)).toEqual({ work: 2, review: 1 });
+    expect(splitOrderLaneConcurrency(4, true, 0)).toEqual({ work: 4, review: 0 });
+    for (let total = 1; total <= 8; total++) {
+      for (let pool = 0; pool <= 6; pool++) {
+        const split = splitOrderLaneConcurrency(total, true, pool);
+        expect(split.work + split.review).toBeLessThanOrEqual(total);
+        expect(split.work).toBeGreaterThanOrEqual(1);
+        expect(split.review).toBeGreaterThanOrEqual(0);
+        expect(split.review).toBeLessThanOrEqual(pool);
+      }
+    }
+  });
+
+  test("shared lane budget caps two active ticks at 1 session and alternates without starving review (#1103)", async () => {
+    const { createSharedLaneBudget } = await import("../../src/work/production");
+    for (let i = 0; i < 3; i++) {
+      queue.enqueue({ kind: "implement", repo: "org/anima", issue: 200 + i, assignee: "author" });
+      queue.enqueue({
+        kind: "review",
+        repo: "org/anima",
+        prNumber: 300 + i,
+        prHead: "b".repeat(40),
+        assignee: "reviewer",
+      });
+    }
+
+    const sharedBudget = createSharedLaneBudget(1);
+    const sequence: string[] = [];
+    let active = 0;
+    let peak = 0;
+    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const runSessionFor = (lane: "work" | "review") => async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      sequence.push(lane);
+      await wait(15);
+      active -= 1;
+      return { status: "done" as const, prNumber: 300, prHead: "b".repeat(40) };
+    };
+
+    const stopWork = startWorkOrderWorkerTick({
+      queue,
+      agents: ["author"],
+      lane: "work",
+      concurrency: 1,
+      sharedBudget,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      runOnStart: true,
+      intervalMs: 60_000,
+      runSession: runSessionFor("work"),
+    });
+    const stopReview = startWorkOrderWorkerTick({
+      queue,
+      agents: ["reviewer"],
+      lane: "review",
+      concurrency: 1,
+      sharedBudget,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      runOnStart: true,
+      intervalMs: 60_000,
+      runSession: runSessionFor("review"),
+    });
+
+    for (let i = 0; i < 400 && sequence.length < 6; i++) await wait(10);
+    await wait(50);
+    await Promise.all([stopWork(), stopReview()]);
+
+    expect(peak).toBe(1);
+    expect(sequence).toEqual(["work", "review", "work", "review", "work", "review"]);
+    expect(queue.list({ state: "open", lane: "work" })).toHaveLength(0);
+    expect(queue.list({ state: "open", lane: "review" })).toHaveLength(0);
+  });
+
+  test("stop releases a waiting lane from sharedBudget without stranding other waiters (#1103)", async () => {
+    const { createSharedLaneBudget } = await import("../../src/work/production");
+    const sharedBudget = createSharedLaneBudget(1);
+    const releaseFirst = sharedBudget.tryAcquire();
+    expect(releaseFirst).not.toBeNull();
+
+    queue.enqueue({
+      kind: "review",
+      repo: "org/anima",
+      prNumber: 400,
+      prHead: "c".repeat(40),
+      assignee: "reviewer",
+    });
+    let reviewRan = false;
+    const stopReview = startWorkOrderWorkerTick({
+      queue,
+      agents: ["reviewer"],
+      lane: "review",
+      concurrency: 1,
+      sharedBudget,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      runOnStart: true,
+      intervalMs: 60_000,
+      runSession: async () => {
+        reviewRan = true;
+        return { status: "done", prNumber: 400, prHead: "c".repeat(40) };
+      },
+    });
+
+    let nextWoken = 0;
+    sharedBudget.tryAcquire(() => { nextWoken += 1; });
+    await stopReview();
+    releaseFirst!();
+
+    expect(reviewRan).toBe(false);
+    expect(nextWoken).toBe(1);
   });
 });
 

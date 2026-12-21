@@ -12,7 +12,12 @@ import type { ReviewTree } from "../mesh-jobs/review-tree";
 import type { ReviewVerdict } from "../mesh-jobs/verdict-retain";
 import type { ReviewInfo } from "./evidence";
 import { laneAgents } from "./lane-agents";
-import { createOrderDoneVerifier, orderConcurrencyFromEnv, startWorkOrderWorkerTick } from "./order-production";
+import {
+  createOrderDoneVerifier,
+  orderConcurrencyFromEnv,
+  startWorkOrderWorkerTick,
+  type SharedLaneBudget,
+} from "./order-production";
 import type { WorkOrderQueue } from "./order-queue";
 import type { OrderSessionOutcome } from "./order-runner";
 import type { OpenPrCandidate, PrFeedbackSummary } from "./order-scanner";
@@ -61,6 +66,7 @@ export interface ReviewOrderWorkerDeps {
   turnTimeoutMs?: number;
   intervalMs?: number;
   concurrency?: number;
+  sharedBudget?: SharedLaneBudget;
   runOnStart?: boolean;
   signal?: AbortSignal;
   log: ConsumerLog;
@@ -167,6 +173,7 @@ export async function createReviewOrderWorkerTick(
     ...(input.runOnStart !== undefined ? { runOnStart: input.runOnStart } : {}),
     ...(input.signal ? { signal: input.signal } : {}),
     concurrency: input.concurrency ?? Math.max(1, Math.min(Math.max(1, reviewAgents.length), orderConcurrencyFromEnv())),
+    ...(input.sharedBudget ? { sharedBudget: input.sharedBudget } : {}),
     verifyDone: createOrderDoneVerifier({
       listOpenPrs,
       readPrFeedback,
