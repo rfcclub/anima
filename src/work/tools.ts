@@ -9,7 +9,7 @@ import { lstatSync } from "node:fs";
 import type { LoopHostTools } from "../agents/loop";
 import type { ProviderToolCall, ProviderToolDefinition } from "../providers/interface";
 import { bashCommandRecord, defaultLogCommand, defaultLogViolation, type PolicyViolationRecord, type ToolCommandRecord } from "../tools/executor";
-import { checkBroadScan } from "../tools/policy-enforcer";
+import { checkBroadScan, checkKillByName } from "../tools/policy-enforcer";
 import { sandboxCommand, sanitizedEnv, SANDBOX_BINARY } from "./sandbox";
 import { spawnSession, sweepRoot, type SessionHandle, type StopResult } from "./supervisor";
 import { CODE_MAP_DEFINITION, runFovea, type FoveaAction, type FoveaConfig } from "./fovea";
@@ -282,11 +282,13 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
           // The sandbox confines writes, not reads: a scan of / or the owner's Library still makes macOS ask the
           // owner for access on behalf of the server. ~ here is the session's own home, so it is not a broad root.
           const scan = checkBroadScan({ tool: "bash", args: { command }, cwd: input.tree, shellHome: input.home });
-          if (!scan.allowed) {
+          // It does not confine signals either: killing by name would reach the runtime and the other workers.
+          const refused = scan.allowed ? checkKillByName({ tool: "bash", args: { command } }) : scan;
+          if (!refused.allowed) {
             (input.logViolation ?? defaultLogViolation)({
-              event: "policy_violation", agent: input.agent, tool: "bash", target: scan.target, rule: scan.rule, reason: scan.reason, mode: "block",
+              event: "policy_violation", agent: input.agent, tool: "bash", target: refused.target, rule: refused.rule, reason: refused.reason, mode: "block",
             });
-            return { text: `Error: policy violation (${scan.rule}): ${scan.reason}`, ok: false };
+            return { text: `Error: policy violation (${refused.rule}): ${refused.reason}`, ok: false };
           }
           const r = await run(["bash", "-c", command], { signal });
           return { text: describe(r), ok: !failed(r) };
