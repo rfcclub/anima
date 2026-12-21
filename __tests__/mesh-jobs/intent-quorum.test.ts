@@ -602,6 +602,6 @@ describe("intent label: a standing objection withdraws a workflow-applied label 
       verdict(REV_A, REVIEWERS[0]!),
     ];
     expect(labelAction({ ...base, labels: ["orca:approved"], comments: applied, revision: REV_A }))
-      .toEqual({ action: "withdraw", revision: REV_A });
+      .toEqual({ action: "withdraw", revision: REV_A, previous: REV_A });
   });
 });
