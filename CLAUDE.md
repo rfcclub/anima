@@ -74,6 +74,7 @@ bun run dev:ui       # backend + UI server (port 3000 + 3700)
 bun run start:ui     # UI-enabled server
 bun run test         # full test suite
 bun run typecheck    # tsc --noEmit
+bun run lint         # import-boundary and provider-literal rules (lint/rules.json, lint/baseline.json)
 bun run deploy       # build + sync to the runtime directory (scripts/deploy.sh)
 bun run build        # build server.js + cli.js only
 ```
@@ -81,7 +82,7 @@ bun run build        # build server.js + cli.js only
 ## React UI Conventions
 
 - **SPA entry:** `src/ui/app/main.tsx` -> `App.tsx` -> `routes.tsx` (react-router-dom). Server is `src/ui/app/server.ts` (Bun.serve, port 3000).
-- **Feature folders** (`src/ui/features/<name>/`): React pages and components only. Server route handlers belong in `src/ui/app/` or a dedicated routes module; API client functions belong in `src/ui/services/` or `src/api/`.
+- **Feature folders** (`src/ui/features/<name>/`): React pages and components only. Server route handlers belong in `src/ui/app/`, a dedicated routes module, or `src/ui/features/<name>/api/` (the server-handler location for a feature); API client functions belong in `src/ui/services/` or `src/api/`.
 - **Styling:** Tailwind + CSS, no CSS-in-JS. No hard-coded hex colors: repeated colors are Tailwind v4 `@theme` tokens in `src/ui/styles/tailwind.css`.
 - **Data fetching:** fetch from `/api/*` in service modules or hooks, not inline in render.
 
