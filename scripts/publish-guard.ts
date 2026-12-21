@@ -207,9 +207,12 @@ export function runGuard(opts: GuardOptions): Finding[] {
   const checkText = (where: string, text: string, options: { alsoOk?: RegExp; emailField?: ColonyLocalField } = {}): void => {
     for (const m of text.matchAll(EMAIL)) {
       const e = m[0];
-      if (NOREPLY.test(e) || options.alsoOk?.test(e) || seenEmail.has(e)) continue;
-      seenEmail.add(e);
-      const suffix = COLONY_LOCAL.test(e) && options.emailField ? COLONY_LOCAL_REMEDIES[options.emailField] : "";
+      if (NOREPLY.test(e) || options.alsoOk?.test(e)) continue;
+      const field = COLONY_LOCAL.test(e) ? options.emailField : undefined;
+      const seenKey = `${e}\0${field ?? ""}`;
+      if (seenEmail.has(seenKey)) continue;
+      seenEmail.add(seenKey);
+      const suffix = field ? COLONY_LOCAL_REMEDIES[field] : "";
       add("error", "email", where, "address " + e.replace(/^(.).*@/, "$1***@") + " is not a GitHub noreply address" + suffix);
     }
     for (const m of text.matchAll(new RegExp(HOME_PATH, "g"))) {
