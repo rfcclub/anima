@@ -133,10 +133,10 @@ export class ContinuityProbeStore {
   runs(agent: string, model: string, measure: MeasureName): { runId: string; hits: number; total: number }[] {
     return this.db
       .query(
-        `SELECT run_id AS runId, SUM(hits) AS hits, SUM(total) AS total, MIN(first_seen) AS seen
+        `SELECT run_id AS runId, SUM(hits) AS hits, SUM(total) AS total, MIN(first_seen) AS seen, MIN(rowid) AS ord
          FROM continuity_probe_counters
          WHERE agent = ? AND model = ? AND measure = ? AND measure_version = ?
-         GROUP BY run_id ORDER BY seen ASC, run_id ASC`,
+         GROUP BY run_id ORDER BY seen ASC, ord ASC`,
       )
       .all(agent, model, measure, MEASURE_VERSIONS[measure]) as { runId: string; hits: number; total: number }[];
   }
