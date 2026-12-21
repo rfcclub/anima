@@ -724,6 +724,7 @@ export async function createProductionOrderWorker(input: {
           workId: order.orderId,
           repo: order.repo,
           issue: order.issue ?? 0,
+          lane: "anima",
           approvedDigest: "0".repeat(12),
           author: agentName,
           provider: lane.provider,
@@ -760,6 +761,7 @@ export async function createProductionOrderWorker(input: {
           iterations: 0,
           execMs: 0,
           endedUnknown: false,
+          handoffNote: null,
           kind: order.kind === "resolve-review" ? "revise" : "start-work",
         };
         const adapter = createKiroAdapter({
@@ -917,6 +919,7 @@ export async function createProductionOrderWorker(input: {
         workId: order.orderId,
         repo: order.repo,
         issue: order.issue ?? 0,
+        lane: "anima",
         approvedDigest: "0".repeat(12),
         author: agentName,
         provider: use.provider,

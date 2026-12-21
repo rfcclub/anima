@@ -221,7 +221,7 @@ export interface CreateWorkResult {
 
 export type ReserveResult =
   | { ok: true; session: SessionRecord; maxIterations: number; deadlineMs: number }
-  | { ok: false; reason: "no-work" | "state" | "stalled" | "budget" };
+  | { ok: false; reason: "no-work" | "state" | "stalled" | "budget" | "sessions" };
 
 export type BudgetRequestStatus = "pending" | "granted" | "refused";
 

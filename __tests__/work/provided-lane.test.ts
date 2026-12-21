@@ -285,7 +285,7 @@ describe("a provided claimer carries the work", () => {
 
   test("a checkpoint the host cannot verify is not acknowledged, and the earlier accepted checkpoint stands", async () => {
     providedWork();
-    let second: ProvidedCheckpointResult | null = null;
+    let second!: ProvidedCheckpointResult;
     const { jobs, consumer } = build({
       publish: async (note) => note === "first checkpoint"
         ? { ok: true as const, head: HEAD_1 }
@@ -408,7 +408,7 @@ describe("a provided claimer carries the work", () => {
 
   test("a checkpoint after the fence moved is refused", async () => {
     providedWork();
-    let refused: boolean | null = null;
+    let refused!: boolean;
     const { jobs, consumer } = build({
       runner: async (input) => {
         // Another writer takes the work: the generation moves and the old claim may no longer checkpoint.
