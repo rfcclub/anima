@@ -186,9 +186,11 @@ export function toolFaultNextProvider(input: { hasFallback: boolean; ranOnFallba
 
 export async function checkWorkIsolation(deps: {
   probeSandbox?: () => ProbeResult;
-  probeUnixSockets?: () => Promise<ProbeResult> | ProbeResult;
+  probeUnixSockets?: (timeoutMs: number) => Promise<ProbeResult> | ProbeResult;
   maxRetries?: number;
   pauseMs?: number;
+  totalTimeoutMs?: number;
+  now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 } = {}): Promise<ProbeResult> {
   const boundary = (deps.probeSandbox ?? probeSandbox)();
@@ -197,6 +199,8 @@ export async function checkWorkIsolation(deps: {
     probe: deps.probeUnixSockets,
     maxRetries: deps.maxRetries,
     pauseMs: deps.pauseMs,
+    totalTimeoutMs: deps.totalTimeoutMs,
+    now: deps.now,
     sleep: deps.sleep,
   });
 }
