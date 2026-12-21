@@ -1137,6 +1137,8 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
   ): Promise<WorkOutcome> {
     const effectiveAdapter = resolveAuthorAdapter(config, work.author, deps.extraAuthors);
     const adapter = executor.adapterKind ?? "loop";
+    // An author set to "low" must never run in-process: the executor is host-wide, so a loop executor cannot honour it.
+    if (adapter === "loop" && effectiveAdapter === "low") return blockWork(work.workId, "author requires the external adapter but the host runs the in-process loop");
     if (adapter !== "loop") {
       if (effectiveAdapter !== "low") return blockWork(work.workId, "external adapter is disabled");
       const continuation = deps.continuation?.(work) ?? { ok: false as const, reason: "continuation check unavailable" };
