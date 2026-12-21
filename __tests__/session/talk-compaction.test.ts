@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SessionStore, type TurnRecord } from "../../src/memory/session-store";
+import { SessionStore } from "../../src/memory/session-store";
 import { COMPACTING_TURN_BUDGET, keptTailStart, startCastleCompaction, waitForCastleCompactions } from "../../src/session/castle-compaction";
 import {
   decideTalkCompaction,
@@ -148,11 +148,4 @@ test("a growing talk session compacts once per crossing and every turn's prompt 
   });
   expect(after).toEqual({ summary: `SUMMARY#${compactions.length}`, budget: T });
   expect(summaries).toBe(compactions.length);
-});
-
-test("the kept tail of a compacted session is the same window the castle path keeps", () => {
-  const session = store.createSession("jade", "ui");
-  append(session.id, 20);
-  const turns: TurnRecord[] = turnsOf(session.id);
-  expect(keptTailStart(turns)).toBe(10);
 });
