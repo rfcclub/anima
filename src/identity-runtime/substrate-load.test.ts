@@ -322,6 +322,10 @@ describe("rewriteProjectionPaths declared-first resolution", () => {
       .toBe("see [undeclared substrate path] now");
     expect(rewriteProjectionPaths(`see ${root}/notes/a.mdを参照/x.md now`, rewriter, root))
       .toBe("see [undeclared substrate path] now");
+    expect(rewriteProjectionPaths(`see ${root}/notes/a.md._x now`, rewriter, root))
+      .toBe("see [undeclared substrate path] now");
+    expect(rewriteProjectionPaths(`see ${root}/notes/a.md\u{1D400} now`, rewriter, root))
+      .toBe("see [undeclared substrate path] now");
     // Punctuation and whitespace still end the declared path.
     expect(rewriteProjectionPaths(`see ${root}/notes/a.md, then`, rewriter, root))
       .toBe("see bruno/notes/a.md, then");
