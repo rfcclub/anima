@@ -416,6 +416,16 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     presence: input.presence, reviewers: [], ownerMeshId: config.budgetOwnerMeshId, from: config.enqueuer,
   }) : undefined;
 
+  // The provided lane has no transport on this host yet (anima #741): no provided session runner, capability issuer
+  // or checkpoint publisher is wired here, and dispatch never routes a new work to it. A provided work therefore
+  // cannot run in production; the lane is disabled groundwork, and a configured allow-list says so plainly rather
+  // than leaving an operator to wonder why nothing happens.
+  if (config.providedClaimers.length > 0) {
+    log("error", "work.providedClaimers is configured but this host has no provided lane transport; provided works will not run", {
+      claimers: config.providedClaimers.length,
+    });
+  }
+
   log("info", "work loop enabled", { author: config.author, base: config.base, orderMode: config.orderMode ?? "shadow", ...(config.repoBases ? { repoBases: config.repoBases } : {}), reviewers: config.reviewers.map((r) => r.agent) });
   return buildWorkRuntime(config, {
     store, executor, github, workGithub, enqueuer, heartbeatMs: input.heartbeatMs, log,
@@ -716,6 +726,7 @@ export async function createProductionOrderWorker(input: {
           workId: order.orderId,
           repo: order.repo,
           issue: order.issue ?? 0,
+          lane: "anima",
           approvedDigest: "0".repeat(12),
           author: agentName,
           provider: lane.provider,
@@ -757,6 +768,7 @@ export async function createProductionOrderWorker(input: {
           iterations: 0,
           execMs: 0,
           endedUnknown: false,
+          handoffNote: null,
           kind: order.kind === "resolve-review" ? "revise" : "start-work",
         };
         const adapter = createKiroAdapter({
@@ -914,6 +926,7 @@ export async function createProductionOrderWorker(input: {
         workId: order.orderId,
         repo: order.repo,
         issue: order.issue ?? 0,
+        lane: "anima",
         approvedDigest: "0".repeat(12),
         author: agentName,
         provider: use.provider,

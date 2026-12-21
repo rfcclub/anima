@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dispatchPrReviews, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
+import { DEFAULT_PROVIDED_CAPS } from "../../src/work/lane";
 import { reviewerMarker } from "../../src/mesh-jobs/pr-review-team";
 import { HIGH_PRIORITY } from "../../src/work/priority";
 import { WorkStore } from "../../src/work/store";
@@ -27,6 +28,8 @@ const WORK: MeshJobsWorkConfig = {
   releaseBackoffMs: 30_000,
   reconcileIntervalMs: 60_000,
   perToolCallMs: 120_000,
+  providedClaimers: [],
+  providedCaps: DEFAULT_PROVIDED_CAPS,
   cloneUrl: "/Users/user/work/{repo}",
 };
 

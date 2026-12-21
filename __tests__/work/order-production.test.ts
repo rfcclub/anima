@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadMeshJobsConfig, type MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import { loadWorkConfig } from "../../src/work/config";
+import { DEFAULT_PROVIDED_CAPS } from "../../src/work/lane";
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import {
   buildPullOrderPrompt,
@@ -370,6 +371,8 @@ describe("order-production & cutover config (#917)", () => {
         releaseBackoffMs: 30_000,
         reconcileIntervalMs: 60_000,
         perToolCallMs: 120_000,
+        providedClaimers: [],
+        providedCaps: DEFAULT_PROVIDED_CAPS,
         cloneUrl: "https://github.com/{repo}.git",
       };
       let treeReadCalled = false;

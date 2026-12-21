@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { issueDigest12 } from "../../src/work/approval";
 import { loadWorkConfig } from "../../src/work/config";
+import { DEFAULT_PROVIDED_CAPS } from "../../src/work/lane";
 import { createWorkHandler } from "../../src/work/consumer";
 import { Reconciler, type ReconcilerConfig } from "../../src/work/reconciler";
 import { requestRevisionRetry } from "../../src/work/retry-revise";
@@ -62,6 +63,8 @@ function makeWorkCfg(): MeshJobsWorkConfig {
     releaseBackoffMs: 60_000,
     reconcileIntervalMs: 60_000,
     perToolCallMs: 30_000,
+    providedClaimers: [],
+    providedCaps: DEFAULT_PROVIDED_CAPS,
     cloneUrl: "https://github.com/{repo}.git",
   };
 }
