@@ -62,15 +62,22 @@ export function createLowAdapter(deps: LowAdapterDeps): WorkerAdapter {
         else input.signal.addEventListener("abort", abortListener, { once: true });
         timer = setTimeout(() => resolve("deadline"), Math.max(0, input.deadlineMs));
       });
+      // The consumer tells its own deadline abort from an unknown interruption by this provenance: the abort signal
+      // is the only source the host sets here. A fence loss without an abort carries none, so it stays interrupted.
+      const stopped = (cause: StopCause, iterations: number, cessation: "proven" | "unproven", cessationCheck?: string): WorkerAdapterResult => ({
+        stopCause: cause,
+        ...(cause === "interrupted" && input.signal.aborted ? { interruptionSource: "abort" as const } : {}),
+        iterations, cessation, ...(cessationCheck ? { cessationCheck } : {}),
+      });
       try {
         if (!fence()) {
-          return { stopCause: "interrupted", iterations: 0, cessation: "proven" };
+          return stopped("interrupted", 0, "proven");
         }
         const provider = await Promise.race([
           deps.createProvider(work).then((value) => ({ value } as const)),
           stop.then((cause) => ({ cause } as const)),
         ]);
-        if ("cause" in provider) return { stopCause: provider.cause, iterations: 0, cessation: "proven" };
+        if ("cause" in provider) return stopped(provider.cause, 0, "proven");
         gateway = createSessionGateway({
           provider: provider.value, model: work.model, budget: input.maxIterations,
           link: { workId: work.workId, jobId: input.claim.jobId, claimId: input.claim.id, sessionNo: session.no },
@@ -84,14 +91,14 @@ export function createLowAdapter(deps: LowAdapterDeps): WorkerAdapter {
         if ("cause" in startedGateway) {
           const lateGateway = gateway;
           void ready.then(() => lateGateway.stop()).catch(() => {});
-          return { stopCause: startedGateway.cause, iterations: 0, cessation: "proven" };
+          return stopped(startedGateway.cause, 0, "proven");
         }
         const order = await Promise.race([
           deps.buildTask(input).then((task) => ({ task } as const)),
           stop.then((cause) => ({ cause } as const)),
         ]);
-        if ("cause" in order) return { stopCause: order.cause, iterations: gateway.stats().admitted, cessation: "proven" };
-        if (!fence()) return { stopCause: "interrupted", iterations: gateway.stats().admitted, cessation: "proven" };
+        if ("cause" in order) return stopped(order.cause, gateway.stats().admitted, "proven");
+        if (!fence()) return stopped("interrupted", gateway.stats().admitted, "proven");
         let startingHead: string;
         try {
           startingHead = deps.treeGit(input.workspace.tree, ["rev-parse", "--verify", `refs/heads/${work.branch}^{commit}`]).trim();
@@ -119,7 +126,7 @@ export function createLowAdapter(deps: LowAdapterDeps): WorkerAdapter {
               await vm.gone();
             }
           }).catch(() => {});
-          return { stopCause: started.cause, iterations: gateway.stats().admitted, cessation: "unproven", cessationCheck: "vm-start-unsettled" };
+          return stopped(started.cause, gateway.stats().admitted, "unproven", "vm-start-unsettled");
         }
         const vm = started.vm;
         const outcome = await Promise.race([
@@ -182,11 +189,7 @@ export function createLowAdapter(deps: LowAdapterDeps): WorkerAdapter {
             return { stopCause: "worker_error", iterations: gateway.stats().admitted, cessation: "proven" };
           }
         }
-        return {
-          stopCause: outcome.cause, iterations: gateway.stats().admitted,
-          cessation: gone ? "proven" : "unproven",
-          ...(gone ? {} : { cessationCheck: "vm-not-gone" }),
-        };
+        return stopped(outcome.cause, gateway.stats().admitted, gone ? "proven" : "unproven", gone ? undefined : "vm-not-gone");
       } finally {
         if (timer) clearTimeout(timer);
         if (abortListener) input.signal.removeEventListener("abort", abortListener);
