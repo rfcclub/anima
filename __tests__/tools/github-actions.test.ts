@@ -168,11 +168,14 @@ describe("the review profile fail-closed (review Turn allowed / forbidden)", () 
 describe("the intent-review profile fail-closed (allowed / forbidden)", () => {
   test("approving an intent is granted", async () => {
     route("GET", /\/issues\/56$/, { user: { login: "example-author" } });
-    route("GET", /\/issues\/56\/comments/, [{ id: 42, body: "<!-- orca-approve -->\n- [ ] Approve" }]);
-    route("PATCH", /\/issues\/comments\/42$/, { id: 42 });
+    // The box is the workflow's own comment: a lookalike posted by anyone else is not evidence (#780).
+    route("GET", /\/issues\/56\/comments/, [{ id: 42, user: { login: "github-actions[bot]" }, body: "<!-- orca-approve -->\n- [ ] Approve" }]);
+    // The reviewer records its own decision in its own comment, so GitHub attributes the vote to this App (#780);
+    // the workflow's shared box is display only and is never edited by an agent.
+    route("POST", /\/issues\/56\/comments$/, { id: 43 }, 201);
     const out = await run("intent-review", { action: "approve_intent", repo: "rfcclub/anima", issue: 56 });
     expect(out).toContain("ok");
-    expect(calls.some((c) => c.method === "PATCH")).toBe(true);
+    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/issues/56/comments"))).toBe(true);
   });
 
   test("commenting on the issue is granted", async () => {

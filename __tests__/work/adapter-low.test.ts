@@ -8,6 +8,7 @@ import { createSessionExecutor } from "../../src/work/executor";
 import { createWorkHandler } from "../../src/work/consumer";
 import { issueDigest12 } from "../../src/work/approval";
 import { WorkStore } from "../../src/work/store";
+import { approvedSnapshot } from "../helpers/approved-issue";
 
 const workerInput = (root: string, signal: AbortSignal, deadlineMs = 1000) => {
   const work = {
@@ -494,7 +495,9 @@ describe("low adapter (cartridge-worker-dispatch S7)", () => {
       const handler = createWorkHandler({
         store, executor: executor(adapterKind), heartbeatMs: 1000,
         config: loadWorkConfig({ externalAdapter: adapterKind === "low" ? "low" : "off" }),
-        github: { issue: async () => ({ title: "issue", body }) } as never,
+        // The claim-time approval gate reads the issue snapshot for evidence bound to the revision (#780); without it
+        // the start is refused before the continuation gate this test is about is ever reached.
+        github: { issue: async () => ({ title: "issue", body }), issueState: async () => approvedSnapshot("issue", body) } as never,
         collectEvidence: async () => ({ ok: false, reason: "not used" }),
         continuation: () => ({ ok: false, reason: "recovery required" }),
       } as never);

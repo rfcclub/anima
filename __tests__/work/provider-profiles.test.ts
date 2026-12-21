@@ -13,8 +13,10 @@ import { join } from "node:path";
 import { loadWorkConfig, profileFor, profileNameFromLabels, type WorkProfiles } from "../../src/work/config";
 import { WorkStore } from "../../src/work/store";
 import { issueDigest12 } from "../../src/work/approval";
+import { APPROVAL_LABEL } from "../../src/mesh-jobs/intent-quorum";
 import { createWorkHandler } from "../../src/work/consumer";
 import { legacyFallback } from "../../src/work/provider-fallback";
+import { approvedSnapshot } from "../helpers/approved-issue";
 
 const stores: Array<{ store: WorkStore; root: string }> = [];
 function open(budget?: { defaultGrantMs: number; ceilingMs: number }): WorkStore {
@@ -282,6 +284,8 @@ describe("the handler runs the pinned profile", () => {
     };
     const github = {
       async issue() { return { title: "t", body: BODY, labels: [over.label ?? "profile:quick"] }; },
+      // The claim-time approval gate reads the issue snapshot for evidence bound to the revision (rfcclub/anima#780).
+      async issueState() { return approvedSnapshot("t", BODY, { labels: [over.label ?? "profile:quick", APPROVAL_LABEL] }); },
       async pullRequest() { throw new Error("unused"); },
       async diff() { throw new Error("unused"); },
       async reviews() { return []; },
@@ -313,6 +317,8 @@ describe("the handler runs the pinned profile", () => {
       },
       github: {
         async issue() { return { title: "t", body: BODY, labels: ["profile:quick"] }; },
+        // The claim-time approval gate reads the issue snapshot for evidence bound to the revision (rfcclub/anima#780).
+        async issueState() { return approvedSnapshot("t", BODY, { labels: ["profile:quick", APPROVAL_LABEL] }); },
         async pullRequest() { throw new Error("unused"); },
         async diff() { throw new Error("unused"); },
         async reviews() { return []; },
@@ -518,7 +524,10 @@ describe("review follow-ups (issue #740)", () => {
       executor: { ready: () => ({ ok: true as const }), async runSession(input: { work: { provider: string } }) {
         started.push(input.work.provider); return { stopCause: "max_reached" as const, iterations: 1, execMs: 1, cessation: "proven" as const };
       } },
-      github: { async issue() { return { title: "t", body, labels: [] }; }, async pullRequest() { throw new Error("unused"); },
+      github: { async issue() { return { title: "t", body, labels: [] }; },
+        // The claim-time approval gate reads the issue snapshot for evidence bound to the revision (rfcclub/anima#780).
+        async issueState() { return approvedSnapshot("t", body); },
+        async pullRequest() { throw new Error("unused"); },
         async diff() { throw new Error("unused"); }, async reviews() { return []; } } as never,
       heartbeatMs: 10_000, config,
       collectEvidence: async () => ({ ok: false, reason: "unused" }),
@@ -555,7 +564,10 @@ describe("review follow-ups (issue #740)", () => {
       executor: { ready: () => ({ ok: true as const }), async runSession(input: { work: { provider: string } }) {
         started.push(input.work.provider); return { stopCause: "max_reached" as const, iterations: 1, execMs: 1, cessation: "proven" as const };
       } },
-      github: { async issue() { return { title: "t", body, labels: [] }; }, async pullRequest() { throw new Error("unused"); },
+      github: { async issue() { return { title: "t", body, labels: [] }; },
+        // The claim-time approval gate reads the issue snapshot for evidence bound to the revision (rfcclub/anima#780).
+        async issueState() { return approvedSnapshot("t", body); },
+        async pullRequest() { throw new Error("unused"); },
         async diff() { throw new Error("unused"); }, async reviews() { return []; } } as never,
       heartbeatMs: 10_000, config,
       collectEvidence: async () => ({ ok: false, reason: "unused" }),
@@ -637,6 +649,8 @@ describe("review follow-ups (issue #740)", () => {
       },
       github: {
         async issue() { return { title: "t", body: "approved intent", labels: ["profile:quick"] }; },
+        // The claim-time approval gate reads the issue snapshot for evidence bound to the revision (rfcclub/anima#780).
+        async issueState() { return approvedSnapshot("t", "approved intent", { labels: ["profile:quick", APPROVAL_LABEL] }); },
         async pullRequest() { throw new Error("unused"); }, async diff() { throw new Error("unused"); }, async reviews() { return []; },
       } as never,
       heartbeatMs: 10_000, config: loadWorkConfig({}),
