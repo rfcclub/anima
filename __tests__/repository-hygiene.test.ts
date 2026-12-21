@@ -43,39 +43,65 @@ test("RH-6: CLAUDE.md documents local graph regeneration and ignored graph outpu
   expect(guide).toMatch(/graphify update/);
   expect(guide).toMatch(/graphify-out\//);
 });
-// RH-7 matcher: split a script on shell separators (&&, ||, ;, |, newline) and
-// ask whether any segment *executes* a foreign package manager. Leading
-// wrappers that still run their argument, and `VAR=value` assignments, are
-// peeled off first: `(npm run build)`, `env CI=1 pnpm build`, `exec yarn build`
-// and `NODE_ENV=production npm run build` all run npm/pnpm/yarn, while
-// `echo npm pnpm yarn` and `bunx npm-viewer` do not.
+// RH-7 matcher: split a script on shell separators (&&, ||, ;, &, |, newline,
+// command substitution $( and backtick) and ask whether any segment *executes*
+// a foreign package manager. Leading wrappers that still run their argument,
+// shell -c launchers (sh, bash, zsh, dash), and `VAR=value` assignments are
+// peeled off first: `(npm run build)`, `env CI=1 pnpm build`, `exec yarn build`,
+// `NODE_ENV=production npm run build`, `sh -c 'npm ci'`, `$(npm run build)`
+// and `bun test & npm run build` all run npm/pnpm/yarn, while
+// `echo npm pnpm yarn`, `sh -c 'echo npm pnpm yarn'` and `bunx npm-viewer` do not.
 const FOREIGN_MANAGERS = new Set(["npm", "pnpm", "yarn"]);
 const FOREIGN_WRAPPERS = new Set(["env", "exec", "command", "sudo", "nohup", "time"]);
+const SHELL_WRAPPERS = new Set(["sh", "bash", "zsh", "dash"]);
+const SHELL_COMMAND_FLAG = /^-[a-zA-Z]*c[a-zA-Z]*$/;
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const FOREIGN_COMMAND = /&&|\|\||[;&|\n\r]|\$\(|`/;
 const basename = (token: string) => token.slice(token.lastIndexOf("/") + 1);
-const segmentRuns = (segment: string) => {
+const stripOuterQuotes = (value: string) =>
+  value.length >= 2 &&
+  ((value.startsWith("'") && value.endsWith("'")) ||
+    (value.startsWith('"') && value.endsWith('"')))
+    ? value.slice(1, -1)
+    : value;
+const extractShellScript = (raw: string): string => {
+  if (raw.startsWith("'") || raw.startsWith('"')) {
+    const end = raw.indexOf(raw[0]!, 1);
+    return end > 0 ? raw.slice(1, end) : raw.slice(1);
+  }
+  return raw;
+};
+const commandRuns = (command: string): boolean =>
+  command.split(FOREIGN_COMMAND).some(segmentRuns);
+const segmentRuns = (segment: string): boolean => {
   const tokens = segment
     .split(/\s+/)
     .map(token => token.replace(/^\(+/, "").replace(/\)+$/, ""))
     .filter(Boolean);
   let sawWrapper = false;
   for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i]!;
+    const token = stripOuterQuotes(tokens[i]!);
     if (ASSIGNMENT.test(token)) continue;
-    if (FOREIGN_WRAPPERS.has(basename(token))) {
+    const name = basename(token);
+    if (FOREIGN_WRAPPERS.has(name)) {
       sawWrapper = true;
       continue;
     }
+    if (SHELL_WRAPPERS.has(name)) {
+      const flagIndex = tokens.findIndex((t, idx) => idx > i && SHELL_COMMAND_FLAG.test(t));
+      if (flagIndex === -1) return false;
+      const inner = extractShellScript(tokens.slice(flagIndex + 1).join(" "));
+      return commandRuns(inner);
+    }
     if (token.startsWith("-")) continue;
-    if (FOREIGN_MANAGERS.has(basename(token))) return true;
+    if (FOREIGN_MANAGERS.has(name)) return true;
     if (!sawWrapper) return false;
   }
   return false;
 };
-const FOREIGN_COMMAND = /&&|\|\||[;|\n\r]/;
 const foreignScripts = (scripts: Record<string, string>) =>
   Object.entries(scripts)
-    .filter(([, command]) => command.split(FOREIGN_COMMAND).some(segmentRuns))
+    .filter(([, command]) => commandRuns(command))
     .map(([name]) => name);
 
 test("RH-7: only Bun remains the package manager of record", () => {
@@ -112,12 +138,24 @@ test("RH-8: the foreign-manager matcher catches chained and bare commands", () =
     "sudo-user": "sudo -u root yarn build",
     "env-argument-chained": "bun run prepare && env -u FOO npm run build",
     "sudo-argument-chained": "bun run prepare || sudo -u root yarn build",
+    // blame: shell -c wrappers, command substitutions, and background & still run the foreign manager.
+    "sh-c": "sh -c 'npm ci'",
+    "bash-lc": 'bash -lc "pnpm exec tsc"',
+    "cmd-sub": "$(npm run build)",
+    "backtick": "`npm run build`",
+    "background-and": "bun test & npm run build",
+    "sh-c-chained": "sh -c 'bun test && npm ci'",
+    "sh-c-followed-and": "sh -c 'npm ci && bun test'",
+    "zsh-c": "zsh -c 'yarn build'",
+    "dash-c": "dash -c 'pnpm build'",
   };
   expect(foreignScripts(foreign)).toEqual(Object.keys(foreign));
   const bunOnly = {
     "bun": "bun run build && bun test",
     "bun-newline": "bun run build\nbun test",
     "names-only": "echo npm pnpm yarn",
+    "sh-echo": "sh -c 'echo npm pnpm yarn'",
+    "sh-echo-and": "sh -c 'echo npm && bun test'",
     "similar-name": "bunx npm-viewer check",
     "assignment-value": "NPM_CONFIG=1 bun run build && REVIEW=pnpm bun test",
   };
