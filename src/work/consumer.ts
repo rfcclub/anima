@@ -1068,9 +1068,10 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     blockWork: (workId: string, reason: string) => WorkOutcome,
     round: RoundState,
   ): Promise<WorkOutcome> {
+    const effectiveAdapter = resolveAuthorAdapter(config, work.author, deps.extraAuthors);
     const adapter = executor.adapterKind ?? "loop";
     if (adapter !== "loop") {
-      if (config.externalAdapter !== "low") return blockWork(work.workId, "external adapter is disabled");
+      if (effectiveAdapter !== "low") return blockWork(work.workId, "external adapter is disabled");
       const continuation = deps.continuation?.(work) ?? { ok: false as const, reason: "continuation check unavailable" };
       if (!continuation.ok) return blockWork(work.workId, continuation.reason);
     }
