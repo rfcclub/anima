@@ -569,3 +569,79 @@ describe("structured drop_reason for handoff depth cap (#1106)", () => {
     legacyDb.close();
   });
 });
+
+describe("JSON excluded_agents storage (#1098)", () => {
+  test("rejects commas at the write/claim boundary while storing valid excluded agents as JSON", () => {
+    expect(() =>
+      queue.enqueue({ kind: "implement", repo: "org/repo", issue: 1098, excludedAgents: ["a,b"] }),
+    ).toThrow(RangeError);
+    expect(() => queue.pullAndClaim("a,b")).toThrow(RangeError);
+
+    const db = new Database(":memory:");
+    const q = WorkOrderQueue.fromDatabase(db, { now: () => ++clock });
+    const ord = q.enqueue({ kind: "implement", repo: "org/repo", issue: 1098, excludedAgents: ["Finn", "miriam"] }).order;
+    expect(() => q.setExcludedAgents(ord.orderId, ["a,b"])).toThrow(RangeError);
+
+    const stored = db.query("SELECT excluded_agents FROM work_orders WHERE order_id = ?").get(ord.orderId) as { excluded_agents: string | null };
+    expect(stored.excluded_agents).toBe('["finn","miriam"]');
+    expect(q.get(ord.orderId)!.excludedAgents).toEqual(["finn", "miriam"]);
+
+    const cleared = q.setExcludedAgents(ord.orderId, []);
+    expect(cleared?.excludedAgents).toEqual([]);
+    const clearedRow = db.query("SELECT excluded_agents FROM work_orders WHERE order_id = ?").get(ord.orderId) as { excluded_agents: string | null };
+    expect(clearedRow.excluded_agents).toBeNull();
+    db.close();
+  });
+
+  test("round-trips comma-bearing JSON entries across get/handoff and avoids false exclusion in pullAndClaim", () => {
+    const db = new Database(":memory:");
+    const q = WorkOrderQueue.fromDatabase(db, { now: () => ++clock });
+
+    const o1 = q.enqueue({ kind: "implement", repo: "org/repo", issue: 1099 }).order;
+    const o2 = q.enqueue({ kind: "implement", repo: "org/repo", issue: 1100 }).order;
+    db.run("UPDATE work_orders SET excluded_agents = ? WHERE order_id IN (?, ?)", ['["a,b","c"]', o1.orderId, o2.orderId]);
+
+    expect(q.get(o1.orderId)!.excludedAgents).toEqual(["a,b", "c"]);
+
+    // Exact JSON match still blocks "c" in both pullAndClaim and claim, even with different casing.
+    expect(q.pullAndClaim("C")).toBeNull();
+    const blockedClaim = q.claim(o1.orderId, "c");
+    expect(blockedClaim.ok).toBe(false);
+    if (!blockedClaim.ok) expect(blockedClaim.reason).toBe("excluded-author");
+
+    // Substrings of "a,b" are not falsely excluded.
+    const claimedA = q.pullAndClaim("a");
+    expect(claimedA?.orderId).toBe(o1.orderId);
+    const claimedB = q.pullAndClaim("b");
+    expect(claimedB?.orderId).toBe(o2.orderId);
+
+    // handoff carries existing.excludedAgents through serializeExcludedAgents without splitting commas.
+    const handed = q.handoff(o1.orderId, "a", "preserving excluded_agents");
+    expect(handed.ok).toBe(true);
+    if (!handed.ok) throw new Error("expected handoff ok");
+    expect(handed.next.excludedAgents).toEqual(["a,b", "c"]);
+    const childRow = db.query("SELECT excluded_agents FROM work_orders WHERE order_id = ?").get(handed.next.orderId) as { excluded_agents: string | null };
+    expect(childRow.excluded_agents).toBe('["a,b","c"]');
+    db.close();
+  });
+
+  test("handles legacy comma-delimited rows and malformed JSON strings without SQLite JSON errors", () => {
+    const db = new Database(":memory:");
+    const q = WorkOrderQueue.fromDatabase(db, { now: () => ++clock });
+
+    const legacy = q.enqueue({ kind: "implement", repo: "org/repo", issue: 1101 }).order;
+    db.run("UPDATE work_orders SET excluded_agents = ? WHERE order_id = ?", [",finn,miriam,", legacy.orderId]);
+    expect(q.get(legacy.orderId)!.excludedAgents).toEqual(["finn", "miriam"]);
+    expect(q.pullAndClaim("finn")).toBeNull();
+    const legacyClaim = q.claim(legacy.orderId, "miriam");
+    expect(legacyClaim.ok).toBe(false);
+    if (!legacyClaim.ok) expect(legacyClaim.reason).toBe("excluded-author");
+    expect(q.pullAndClaim("samus")?.orderId).toBe(legacy.orderId);
+
+    const malformed = q.enqueue({ kind: "implement", repo: "org/repo", issue: 1102 }).order;
+    db.run("UPDATE work_orders SET excluded_agents = ? WHERE order_id = ?", ["[not-json", malformed.orderId]);
+    expect(q.get(malformed.orderId)!.excludedAgents).toEqual([]);
+    expect(q.pullAndClaim("finn")?.orderId).toBe(malformed.orderId);
+    db.close();
+  });
+});
