@@ -243,12 +243,27 @@ function normalizeExcludedAgents(agents: readonly string[] | undefined): string[
   return [...unique].sort();
 }
 
+// Legacy rows stored comma-delimited ",a,b,"; only pass valid JSON arrays to json_each (#1098).
+const NOT_EXCLUDED_SQL = `(excluded_agents IS NULL OR CASE WHEN substr(excluded_agents, 1, 1) = '[' AND json_valid(excluded_agents) THEN NOT EXISTS (SELECT 1 FROM json_each(work_orders.excluded_agents) WHERE typeof(value) = 'text' AND lower(trim(value)) = lower(?)) ELSE instr(excluded_agents, ',' || lower(?) || ',') = 0 END)`;
+
 function serializeExcludedAgents(agents: readonly string[]): string | null {
-  return agents.length > 0 ? `,${agents.join(",")},` : null;
+  return agents.length > 0 ? JSON.stringify(agents) : null;
 }
 
 function parseExcludedAgents(raw: unknown): string[] {
   if (typeof raw !== "string" || !raw) return [];
+  if (raw.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .filter((s): s is string => typeof s === "string")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
   return raw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
 }
 
@@ -733,7 +748,7 @@ export class WorkOrderQueue {
            WHERE state = 'open'
              AND (not_before IS NULL OR not_before <= ?)
              AND (assignee IS NULL OR lower(assignee) = lower(?))
-             AND (excluded_agents IS NULL OR instr(excluded_agents, ',' || lower(?) || ',') = 0)
+             AND ${NOT_EXCLUDED_SQL}
              AND ${kinds.sql}${repoClause}
            ORDER BY
              CASE WHEN lower(assignee) = lower(?) THEN 0 ELSE 1 END ASC,
@@ -742,7 +757,7 @@ export class WorkOrderQueue {
              rowid ASC
            LIMIT 1`,
         )
-        .get(due, claimant, claimant, ...kinds.params, ...repoParams, claimant) as Row | null;
+        .get(due, claimant, claimant, claimant, ...kinds.params, ...repoParams, claimant) as Row | null;
       if (!candidate) return null;
       const orderId = candidate.order_id as string;
       const pullTs = this.stamp();
@@ -752,8 +767,8 @@ export class WorkOrderQueue {
          WHERE order_id = ?
            AND state = 'open'
            AND (assignee IS NULL OR lower(assignee) = lower(?))
-           AND (excluded_agents IS NULL OR instr(excluded_agents, ',' || lower(?) || ',') = 0)`,
-        [claimant, pullTs, pullTs, source ?? null, orderId, claimant, claimant],
+           AND ${NOT_EXCLUDED_SQL}`,
+        [claimant, pullTs, pullTs, source ?? null, orderId, claimant, claimant, claimant],
       );
       return res.changes > 0 ? this.get(orderId) : null;
     }).immediate();
