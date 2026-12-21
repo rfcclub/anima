@@ -294,6 +294,8 @@ function joinContinuations(text: string): string[] {
     const run = /\\+$/.exec(line);
     const trailing = run?.[0].length ?? 0;
     if (trailing % 2 === 1 && run!.index < scan.comment) {
+      // Only the current line's trailing backslash is dropped; the next line is appended whole, so its
+      // leading whitespace survives into the value exactly as Git keeps it.
       current += line.slice(0, -1);
       quoted = scan.quoted;
       continue;

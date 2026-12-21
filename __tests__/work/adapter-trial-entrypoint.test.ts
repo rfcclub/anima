@@ -315,16 +315,20 @@ describe("work-adapter-scratch entrypoint", () => {
     }
   });
 
-  for (const [name, config] of [
-    ["an unquoted include path split by a backslash continuation", "path = extra\\\n.conf"],
-    ["a quoted include path split by a backslash continuation", "path = \"extra\\\n.conf\""],
-    ["an include path with whitespace before a continuation", "path = extra \\\n    .conf"],
+  for (const [name, config, file] of [
+    ["an unquoted include path split by a backslash continuation", "path = extra\\\n.conf", "extra.conf"],
+    ["a quoted include path split by a backslash continuation", "path = \"extra\\\n.conf\"", "extra.conf"],
+    ["an include path with whitespace before a continuation", "path = extra \\\n    .conf", "extra     .conf"],
+    // A continuation keeps the next line's leading whitespace the way Git keeps it, so a quoted path that
+    // spans an indented continuation names a file with those spaces in it. Collapsing them would resolve
+    // `extra     .conf` to `extra.conf` and let a remote hide in a filename this harness never reads.
+    ["a quoted include path with an indented continuation", "path = \"extra \\\n    .conf\"", "extra     .conf"],
+    ["an unquoted include path with an indented continuation", "path = extra \\\n    .conf", "extra     .conf"],
   ] as const) {
     test(`${name} is followed the way Git follows it`, async () => {
       const root = fixture();
       let runs = 0;
       try {
-        const file = name.includes("whitespace") ? "extra     .conf" : "extra.conf";
         writeFileSync(join(root, "git", file), "[remote \"origin\"]\n  url = https://example.invalid/repo.git\n");
         writeFileSync(join(root, "git", "config"), `[core]\n  bare = false\n[include]\n  ${config}\n`);
         const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
@@ -338,6 +342,25 @@ describe("work-adapter-scratch entrypoint", () => {
       }
     });
   }
+
+  test("a continuation's leading whitespace is kept, so a collapsed filename is not the one Git reads", async () => {
+    const root = fixture();
+    let runs = 0;
+    try {
+      // Git reads `extra     .conf` here; `extra.conf` is a different file. A remote planted in the
+      // collapsed name must not be what the harness inspects, and the fixture is admitted instead.
+      writeFileSync(join(root, "git", "extra.conf"), "[remote \"origin\"]\n  url = https://example.invalid/repo.git\n");
+      writeFileSync(join(root, "git", "config"), "[core]\n  bare = false\n[include]\n  path = \"extra \\\n    .conf\"\n");
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => { runs++; return [...passingChecks]; },
+      }));
+      expect(result.outcome).toBe("pass");
+      expect(runs).toBe(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   for (const [name, before] of [
     ["a full-line comment", "# note \\\n"],
