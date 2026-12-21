@@ -405,3 +405,164 @@ describe("Unix socket probe timeout retry (#932)", () => {
     expect(realSleeps).toEqual([]);
   }, 20_000);
 });
+
+describe("Unix socket probe shared total timeout (#1086)", () => {
+  test("exports the 10s shared total timeout constant", () => {
+    expect(sandbox.UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS).toBe(10_000);
+  });
+
+  test("shrinks each attempt timeoutMs and stops without sleeping when remaining budget <= pauseMs", async () => {
+    let clock = 1_000;
+    const seenTimeouts: number[] = [];
+    const sleeps: number[] = [];
+    const result = await sandbox.probeWorkUnixSocketsWithRetry({
+      totalTimeoutMs: 400,
+      pauseMs: 50,
+      maxRetries: 2,
+      now: () => clock,
+      probe: async (timeoutMs) => {
+        seenTimeouts.push(timeoutMs);
+        // Attempt 0 spends 150ms (250ms left > 50ms pause); attempt 1 spends 160ms (40ms left <= 50ms pause).
+        clock += seenTimeouts.length === 1 ? 150 : 160;
+        return { ok: false, reason: sandbox.UNIX_SOCKET_PROBE_TIMEOUT_REASON };
+      },
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+      },
+    });
+    expect(result).toEqual({ ok: false, reason: sandbox.UNIX_SOCKET_PROBE_TIMEOUT_REASON });
+    expect(seenTimeouts).toEqual([400, 200]);
+    expect(sleeps).toEqual([50]);
+  });
+
+  test("fails closed immediately without probing when totalTimeoutMs <= 0 or non-finite", async () => {
+    for (const totalTimeoutMs of [0, -1, Number.NaN]) {
+      let calls = 0;
+      const sleeps: number[] = [];
+      const result = await sandbox.probeWorkUnixSocketsWithRetry({
+        totalTimeoutMs,
+        probe: () => {
+          calls += 1;
+          return { ok: true };
+        },
+        sleep: async (ms) => { sleeps.push(ms); },
+      });
+      expect(result).toEqual({ ok: false, reason: sandbox.UNIX_SOCKET_PROBE_TIMEOUT_REASON });
+      expect(calls).toBe(0);
+      expect(sleeps).toEqual([]);
+    }
+  });
+
+  test("caps each attempt timeoutMs at UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS", async () => {
+    const seenTimeouts: number[] = [];
+    let clock = 0;
+    const result = await sandbox.probeWorkUnixSocketsWithRetry({
+      totalTimeoutMs: sandbox.UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS + 5_000,
+      now: () => clock,
+      probe: (timeoutMs) => {
+        seenTimeouts.push(timeoutMs);
+        return { ok: true };
+      },
+    });
+    expect(result).toEqual({ ok: true });
+    expect(seenTimeouts).toEqual([sandbox.UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS]);
+  });
+
+  test("does not start another attempt when sleep overshoots the deadline", async () => {
+    let clock = 0;
+    const seenTimeouts: number[] = [];
+    const sleeps: number[] = [];
+    const result = await sandbox.probeWorkUnixSocketsWithRetry({
+      totalTimeoutMs: 400,
+      pauseMs: 50,
+      maxRetries: 2,
+      now: () => clock,
+      probe: (timeoutMs) => {
+        seenTimeouts.push(timeoutMs);
+        clock += 100;
+        return { ok: false, reason: sandbox.UNIX_SOCKET_PROBE_TIMEOUT_REASON };
+      },
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += 350;
+      },
+    });
+    expect(result).toEqual({ ok: false, reason: sandbox.UNIX_SOCKET_PROBE_TIMEOUT_REASON });
+    expect(seenTimeouts).toEqual([400]);
+    expect(sleeps).toEqual([50]);
+  });
+
+  test("a fast transient timeout followed by quick recovery succeeds within totalTimeoutMs", async () => {
+    let clock = 500;
+    const seenTimeouts: number[] = [];
+    const sleeps: number[] = [];
+    const result = await executor.checkWorkIsolation({
+      probeSandbox: () => ({ ok: true }),
+      totalTimeoutMs: 400,
+      pauseMs: 50,
+      maxRetries: 2,
+      now: () => clock,
+      probeUnixSockets: async (timeoutMs) => {
+        seenTimeouts.push(timeoutMs);
+        clock += 40;
+        return seenTimeouts.length === 1
+          ? { ok: false, reason: sandbox.UNIX_SOCKET_PROBE_TIMEOUT_REASON }
+          : { ok: true };
+      },
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+      },
+    });
+    expect(result).toEqual({ ok: true });
+    expect(seenTimeouts).toEqual([400, 310]);
+    expect(sleeps).toEqual([50]);
+  });
+
+  test("a real hanging sandbox binary stays within the shared total bound instead of multiplying retries", async () => {
+    const fake = join(base, "hanging-sandbox-total");
+    const pidFile = join(base, "total-pid");
+    writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$$" >> '${pidFile}'\nexec /bin/sleep 30\n`, { mode: 0o755 });
+    const attemptTimeouts: number[] = [];
+    const pids = new Set<number>();
+    const readPids = () => {
+      if (!existsSync(pidFile)) return;
+      for (const line of readFileSync(pidFile, "utf8").split("\n")) {
+        const pid = Number(line.trim());
+        if (Number.isInteger(pid) && pid > 0) pids.add(pid);
+      }
+    };
+    try {
+      const started = performance.now();
+      const result = await sandbox.probeWorkUnixSocketsWithRetry({
+        probe: (timeoutMs) => {
+          attemptTimeouts.push(timeoutMs);
+          return sandbox.probeWorkUnixSockets({ binary: fake, timeoutMs });
+        },
+        totalTimeoutMs: 400,
+        pauseMs: 50,
+        maxRetries: 2,
+      });
+      const elapsed = performance.now() - started;
+      expect(result).toEqual({ ok: false, reason: sandbox.UNIX_SOCKET_PROBE_TIMEOUT_REASON });
+      expect(attemptTimeouts.length).toBeGreaterThanOrEqual(1);
+      expect(attemptTimeouts.length).toBeLessThanOrEqual(2);
+      expect(attemptTimeouts.every((ms) => ms >= 1 && ms <= 400)).toBe(true);
+      expect(elapsed).toBeLessThan(1_000);
+      readPids();
+      for (const pid of pids) {
+        let alive = true;
+        for (let i = 0; i < 25 && alive; i++) {
+          try { process.kill(pid, 0); await Bun.sleep(20); } catch { alive = false; }
+        }
+        expect(alive).toBe(false);
+      }
+    } finally {
+      readPids();
+      for (const pid of pids) {
+        try { process.kill(pid, "SIGKILL"); } catch {}
+      }
+    }
+  }, 20_000);
+});

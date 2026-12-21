@@ -20,11 +20,11 @@
 # topic, so "- a : done" is an entry for topic "a"; an earlier literal
 # "- a:" parse rejected that form. The looser parse is the documented rule.
 #
-# Known limitation: because MEMORY.md may extend a residue, a residue that is
-# itself the negated part of an entry is not detected. Residue "deploy:
-# approved" is consistent with "deploy: approved? no, rejected", and "done"
-# with "done not". Only an entry that negates before or within the residue text
-# ("not done") is reported.
+# A residue followed by '?' (after optional whitespace) or by an immediate
+# negation word (no, not, or never, case-insensitive, at a word boundary) does
+# not match. Residue "deploy: approved" diverges from "deploy: approved? no,
+# rejected", and "done" diverges from "done not", while longer words such as
+# "noted" or "notably" still match.
 #
 # Detection and report only: MEMORY.md and the SCENT residues are never
 # written by this script. REPORT_FILE is rejected (exit 2) when it resolves to
@@ -280,16 +280,26 @@ done < "$MEMORY_FILE"
 unset line body topic mem_lineno
 
 # A residue is consistent with a MEMORY.md entry when it equals the entry text
-# or is a whole-word prefix of it. Substring containment is deliberately not
-# enough: residue "done" must not pass against "not done".
+# or is a whole-word prefix of it, unless the remainder starts with '?' (after
+# optional whitespace) or the immediate next word is no, not, or never
+# (case-insensitive). Substring containment is deliberately not enough:
+# residue "done" must not pass against "not done", "done not", or "done? unclear".
 residue_matches() {
-  local mem="$1" residue="$2"
+  local mem="$1" residue="$2" tail token
   mem="${mem#"${mem%%[![:space:]]*}"}"
   mem="${mem%"${mem##*[![:space:]]}"}"
   [[ "$mem" == "$residue" ]] && return 0
   [[ "$mem" == "$residue"* ]] || return 1
-  mem="${mem#"$residue"}"
-  [[ "$mem" == [[:space:][:punct:]]* ]]
+  tail="${mem#"$residue"}"
+  [[ "$tail" == [[:space:][:punct:]]* ]] || return 1
+  tail="${tail#"${tail%%[![:space:]]*}"}"
+  [[ "$tail" == \?* ]] && return 1
+  tail="${tail#"${tail%%[![:space:][:punct:]]*}"}"
+  token="${tail%%[[:space:][:punct:]]*}"
+  case "$token" in
+    [nN][oO]|[nN][oO][tT]|[nN][eE][vV][eE][rR]) return 1 ;;
+  esac
+  return 0
 }
 
 mismatch_count=0
