@@ -17,7 +17,7 @@ import {
   eligibleRoster, evaluateRevision, intentRevision as reviewIntentRevision, joinRosters, nextIntentReviewer,
   parseActorLogins, workApproved, type IntentComment,
 } from "./intent-quorum";
-import { spawnGh, type GhRunner } from "./github";
+import { parseJsonValues, spawnGh, type GhRunner } from "./github";
 import type { ConsumerLog } from "./consumer";
 import type { MeshJobsPresence } from "./start";
 import type { MeshJobsWorkConfig } from "./config";
@@ -348,14 +348,26 @@ function labelledFirst<T>(items: T[], labelsOf: (item: T) => Array<{ name?: stri
   return [...items.filter((item) => hasHighPriority(labelsOf(item))), ...items.filter((item) => !hasHighPriority(labelsOf(item)))];
 }
 
-/** The comments on one issue, as every reader of an intent decision sees them. */
+/**
+ * The comments on one issue, as every reader of an intent decision sees them. The values are framed by their own
+ * braces, not by newlines: `--jq '.[]'` pretty-prints an object across many lines, and a line-split read threw on the
+ * first fragment, losing every comment on the issue (rfcclub/anima#783 review). `updated_at` is carried through
+ * because an edited comment keeps its original position in the list, and only its edit time says when the reviewer
+ * last spoke (#783 review).
+ */
 async function readIssueComments(gh: GhRunner, repo: string, number: number): Promise<IntentComment[]> {
   const out = await gh([
     "api", `repos/${repo}/issues/${number}/comments?per_page=100`, "--paginate", "--jq", ".[]",
   ]);
-  return out.split("\n").filter((line) => line.trim()).map((line) => {
-    const comment = JSON.parse(line) as { id?: number; body?: string; user?: { login?: string }; html_url?: string };
-    return { id: Number(comment.id), body: String(comment.body ?? ""), author: String(comment.user?.login ?? ""), ...(comment.html_url ? { url: String(comment.html_url) } : {}) };
+  return parseJsonValues(out).map((value) => {
+    const comment = value as { id?: number; body?: string; user?: { login?: string }; html_url?: string; updated_at?: string };
+    return {
+      id: Number(comment.id),
+      body: String(comment.body ?? ""),
+      author: String(comment.user?.login ?? ""),
+      ...(comment.html_url ? { url: String(comment.html_url) } : {}),
+      ...(typeof comment.updated_at === "string" && comment.updated_at ? { updatedAt: comment.updated_at } : {}),
+    };
   });
 }
 

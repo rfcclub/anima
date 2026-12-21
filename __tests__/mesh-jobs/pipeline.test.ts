@@ -20,7 +20,7 @@ import {
   type PipelineConfig,
 } from "../../src/mesh-jobs/pipeline";
 import { issueDigest12 } from "../../src/work/approval";
-import { ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
+import { approvalMarker, objectionMarker, ownerGrantLabelMarker, revisionMarker } from "../../src/mesh-jobs/intent-quorum";
 import type { IssueClaimPort } from "../../src/work/issue-claims";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import { DEFAULT_PROVIDED_CAPS } from "../../src/work/lane";
@@ -1007,6 +1007,104 @@ describe("intent review dispatch", () => {
     expect(logs.some((line) => line.message === "intent review finished for this revision")).toBe(true);
     const mismatch = logs.find((line) => line.message === "intent reviewer roster differs from the default branch");
     expect(mismatch?.fields).toMatchObject({ configuredOnly: ["pia-gotako[bot]"], branchOnly: ["jade-gotako[bot]"] });
+  });
+
+  // `gh api --paginate --jq '.[]'` prints an indented object across many lines, and a line-split read threw on the
+  // first fragment: every intent with comments was skipped (rfcclub/anima#783 review).
+  test("reads pretty-printed comments, so a quorum on the issue ends the revision", async () => {
+    const OTHER = { ...WORK, reviewers: [
+      ...WORK.reviewers,
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const revision = intentRevision("issue 7", "body");
+    const approval = (login: string) => JSON.stringify({
+      id: 1, user: { login }, html_url: "u",
+      body: `Approved.\n\n${approvalMarker(revision, login)}`,
+    }, null, 2);
+    const enqueued: unknown[] = [];
+    const errors: string[] = [];
+    const count = await dispatchIntentReviews({
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh: async (args) => {
+        if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+          return `${approval("cleo-gotako[bot]")}\n${approval("pia-gotako[bot]")}`;
+        }
+        return JSON.stringify([issue(7, "body", ["orca:intent"])]);
+      },
+      log: (level, message) => { if (level === "error") errors.push(message); },
+    });
+    expect(errors).toEqual([]);
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+  });
+
+  // GitHub keeps an edited comment at its original position, so only `updated_at` says when the reviewer last spoke:
+  // without it an objection edited into an old comment is read as the approval it used to be (#783 review).
+  test("an edit that turns an old approval into an objection is the reviewer's last word", async () => {
+    const OTHER = { ...WORK, reviewers: [
+      ...WORK.reviewers,
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const revision = intentRevision("issue 7", "body");
+    const comments = [
+      // Position 0, edited last: the reviewer's latest word is a "not ready".
+      JSON.stringify({
+        id: 1, user: { login: "cleo-gotako[bot]" }, html_url: "u1", updated_at: "2026-11-01T12:00:00Z",
+        body: `Not ready after all.\n\n${revisionMarker(revision)}\n${objectionMarker(revision)}`,
+      }),
+      // Position 1, written earlier than that edit: an approval that no longer stands.
+      JSON.stringify({
+        id: 2, user: { login: "cleo-gotako[bot]" }, html_url: "u2", updated_at: "2026-11-01T10:00:00Z",
+        body: `Approved.\n\n${approvalMarker(revision, "cleo-gotako[bot]")}`,
+      }),
+    ];
+    const enqueued: unknown[] = [];
+    const logs: Array<{ message: string; fields?: Record<string, unknown> }> = [];
+    const count = await dispatchIntentReviews({
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh: async (args) => {
+        if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) return comments.join("\n");
+        return JSON.stringify([issue(7, "body", ["orca:intent"])]);
+      },
+      log: (_level, message, fields) => logs.push({ message, fields }),
+    });
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    expect(logs.find((line) => line.message === "intent review finished for this revision")?.fields?.reason).toBe("not-ready");
+  });
+
+  // The issue dispatcher reads the same comments through the same reader: a pretty-printed approval quorum must admit
+  // work instead of being skipped as an unreadable evidence read (rfcclub/anima#783 review).
+  test("dispatchApprovedIssues reads pretty-printed approval comments", async () => {
+    const OTHER = { ...WORK, reviewers: [
+      ...WORK.reviewers,
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const revision = intentRevision("issue 7", "body");
+    const approval = (login: string) => JSON.stringify({
+      id: 1, user: { login }, html_url: "u",
+      body: `Approved.\n\n${approvalMarker(revision, login)}`,
+    }, null, 2);
+    const enqueued: Array<Record<string, unknown>> = [];
+    const errors: string[] = [];
+    const count = await dispatchApprovedIssues({
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
+      gh: async (args) => {
+        if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+          return `${approval("cleo-gotako[bot]")}\n${approval("pia-gotako[bot]")}`;
+        }
+        if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) return JSON.stringify(["orca:intent", "orca:approved"]);
+        return JSON.stringify([issue(7, "body")]);
+      },
+      log: (level, message) => { if (level === "error") errors.push(message); },
+      now: () => 1_000,
+    });
+    expect(errors).toEqual([]);
+    expect(count).toBe(1);
+    expect(enqueued[0]).toMatchObject({ type: "start-work", target: { repo: "rfcclub/anima", kind: "issue", number: 7 } });
   });
 
   test("does not re-review an already approved intent", async () => {

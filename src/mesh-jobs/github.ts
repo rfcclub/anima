@@ -3,6 +3,54 @@ import type { GitHubReader, PullRequestReview } from "./consumer";
 /** Runs `gh <args>` and returns stdout; throws on a non-zero exit. */
 export type GhRunner = (args: string[]) => Promise<string>;
 
+/**
+ * The JSON values in one `gh api --paginate --jq '.[]'` response, framed by their own braces rather than by newlines.
+ *
+ * `--jq '.[]'` prints one object per item, but it prints an item pretty-printed across many lines whenever the CLI (or
+ * a `--jq` filter) emits indented JSON, and a single JSON array when a page is one document. Splitting on newlines
+ * reads a pretty-printed object as line fragments and throws on the first one, which loses every comment on the issue
+ * (rfcclub/anima#783 review). Each top-level value is therefore cut out by its own nesting depth, and an array value
+ * contributes its items: every framing yields the same list of items.
+ */
+export function parseJsonValues(text: string): unknown[] {
+  const values: unknown[] = [];
+  let index = 0;
+  while (index < text.length) {
+    while (index < text.length && /[\s,]/.test(text[index]!)) index++;
+    if (index >= text.length) break;
+    const start = index;
+    const first = text[index]!;
+    if (first === "{" || first === "[") {
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      for (; index < text.length; index++) {
+        const char = text[index]!;
+        if (inString) {
+          if (escaped) escaped = false;
+          else if (char === "\\") escaped = true;
+          else if (char === '"') inString = false;
+          continue;
+        }
+        if (char === '"') inString = true;
+        else if (char === "{" || char === "[") depth++;
+        else if (char === "}" || char === "]") {
+          depth--;
+          if (depth === 0) { index++; break; }
+        }
+      }
+      if (depth !== 0) throw new SyntaxError("unterminated JSON value in gh output");
+    } else {
+      // A scalar (a bare number, true, false or null) ends at whitespace or a comma.
+      while (index < text.length && !/[\s,]/.test(text[index]!)) index++;
+    }
+    const value = JSON.parse(text.slice(start, index)) as unknown;
+    if (Array.isArray(value)) values.push(...value);
+    else values.push(value);
+  }
+  return values;
+}
+
 /** Read-only GitHub access through the `gh` CLI (already logged in for request-review.sh). */
 export function ghReader(run: GhRunner): GitHubReader {
   return {
@@ -39,8 +87,10 @@ export function ghReader(run: GhRunner): GitHubReader {
         title: string; body: string | null; labels: Array<{ name?: string }>; user?: { login?: string };
       };
       const out = await run(["api", `repos/${repo}/issues/${n}/comments?per_page=100`, "--paginate", "--jq", ".[]"]);
-      const comments = out.split("\n").filter((line) => line.trim()).map((line) => JSON.parse(line) as {
-        id: number; body: string; user?: { login?: string }; updated_at?: string; html_url?: string;
+      // Framed by the JSON values themselves, never by newlines: an indented object would otherwise be read as line
+      // fragments and throw (#783 review).
+      const comments = parseJsonValues(out).map((value) => value as {
+        id?: number; body?: string; user?: { login?: string }; updated_at?: string; html_url?: string;
       });
       return {
         title: String(issue.title ?? ""),
