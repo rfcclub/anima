@@ -599,11 +599,11 @@ describe("JSON excluded_agents storage (#1098)", () => {
 
     const o1 = q.enqueue({ kind: "implement", repo: "org/repo", issue: 1099 }).order;
     const o2 = q.enqueue({ kind: "implement", repo: "org/repo", issue: 1100 }).order;
-    db.run("UPDATE work_orders SET excluded_agents = ? WHERE order_id IN (?, ?)", ['["a,b","c"]', o1.orderId, o2.orderId]);
+    db.run("UPDATE work_orders SET excluded_agents = ? WHERE order_id IN (?, ?)", ['[" a,b "," c "]', o1.orderId, o2.orderId]);
 
     expect(q.get(o1.orderId)!.excludedAgents).toEqual(["a,b", "c"]);
 
-    // Exact JSON match still blocks "c" in both pullAndClaim and claim, even with different casing.
+    // Trimmed JSON match blocks padded " c " in both pullAndClaim and claim, even with different casing.
     expect(q.pullAndClaim("C")).toBeNull();
     const blockedClaim = q.claim(o1.orderId, "c");
     expect(blockedClaim.ok).toBe(false);

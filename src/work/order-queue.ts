@@ -244,7 +244,7 @@ function normalizeExcludedAgents(agents: readonly string[] | undefined): string[
 }
 
 // Legacy rows stored comma-delimited ",a,b,"; only pass valid JSON arrays to json_each (#1098).
-const NOT_EXCLUDED_SQL = `(excluded_agents IS NULL OR CASE WHEN substr(excluded_agents, 1, 1) = '[' AND json_valid(excluded_agents) THEN NOT EXISTS (SELECT 1 FROM json_each(work_orders.excluded_agents) WHERE lower(value) = lower(?)) ELSE instr(excluded_agents, ',' || lower(?) || ',') = 0 END)`;
+const NOT_EXCLUDED_SQL = `(excluded_agents IS NULL OR CASE WHEN substr(excluded_agents, 1, 1) = '[' AND json_valid(excluded_agents) THEN NOT EXISTS (SELECT 1 FROM json_each(work_orders.excluded_agents) WHERE typeof(value) = 'text' AND lower(trim(value)) = lower(?)) ELSE instr(excluded_agents, ',' || lower(?) || ',') = 0 END)`;
 
 function serializeExcludedAgents(agents: readonly string[]): string | null {
   return agents.length > 0 ? JSON.stringify(agents) : null;
