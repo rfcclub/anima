@@ -385,7 +385,13 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
           const { ghOrderScannerGitHub } = await import("../work/gh-adapter");
           const { computeStaleClaimTimeoutMs, startWorkOrderScanner } = await import("../work/order-scanner");
           const { startWorkOrderBackops } = await import("../work/order-workspace");
-          const { createProductionOrderWorker, createProductionReviewOrderWorker, orderConcurrencyFromEnv, splitOrderLaneConcurrency } = await import("../work/production");
+          const {
+            createProductionOrderWorker,
+            createProductionReviewOrderWorker,
+            createSharedLaneBudget,
+            orderConcurrencyFromEnv,
+            splitOrderLaneConcurrency,
+          } = await import("../work/production");
           const { laneAgents } = await import("../work/lane-agents");
           const { DEFAULT_CAPS } = await import("../work/config");
           const orderQueue = WorkOrderQueue.open();
@@ -427,13 +433,22 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
             log,
           });
           const reviewPoolCount = work.reviewers.filter((r) => r.pool !== false).length;
-          const laneConcurrency = splitOrderLaneConcurrency(
-            orderConcurrencyFromEnv(),
-            work.orderMode === "active" && work.reviewOrderMode === "active",
-            reviewPoolCount,
-          );
+          const totalConcurrency = orderConcurrencyFromEnv();
+          const bothActive = work.orderMode === "active" && work.reviewOrderMode === "active";
+          const laneConcurrency = splitOrderLaneConcurrency(totalConcurrency, bothActive, reviewPoolCount);
+          // Share one slot between both active lanes when total budget is 1 so review is not starved (#1103).
+          const sharedBudget = bothActive && laneConcurrency.review === 0 && reviewPoolCount > 0
+            ? createSharedLaneBudget(totalConcurrency)
+            : undefined;
           const stopWorker = work.orderMode === "active"
-            ? await createProductionOrderWorker({ config: work, queue: orderQueue, workRootBase, concurrency: laneConcurrency.work, log })
+            ? await createProductionOrderWorker({
+                config: work,
+                queue: orderQueue,
+                workRootBase,
+                concurrency: sharedBudget ? 1 : laneConcurrency.work,
+                ...(sharedBudget ? { sharedBudget } : {}),
+                log,
+              })
             : null;
           const stopReviewWorker = work.reviewOrderMode === "active"
             ? await createProductionReviewOrderWorker({
@@ -442,7 +457,8 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
                 queue: orderQueue,
                 workRootBase,
                 roomsDir,
-                concurrency: laneConcurrency.review,
+                concurrency: sharedBudget ? 1 : laneConcurrency.review,
+                ...(sharedBudget ? { sharedBudget } : {}),
                 turnTimeoutMs: config.turnTimeoutMs,
                 log,
                 runTurn: cliTurnRunner(undefined, log),
