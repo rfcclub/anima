@@ -16,6 +16,7 @@ import { issueDigest12 } from "../../src/work/approval";
 import { loadWorkConfig } from "../../src/work/config";
 import { spawnGitSync } from "../../src/work/publish-host";
 import { checkContinuation, createStopRecorder, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_COMMITTING, LIMIT_CHECKPOINT_PENDING, LIMIT_CHECKPOINT_REFUSED, reconcileLimitCheckpoints, recordInterruptedStops, type TreeRead } from "../../src/work/stops";
+import { approvedSnapshot } from "../helpers/approved-issue";
 
 const BODY = "Intent body v1";
 const DIGEST = issueDigest12(BODY);
@@ -70,6 +71,8 @@ const github: GitHubReader = {
   async pullRequest() { throw new Error("not used"); },
   async diff() { throw new Error("not used"); },
   async issue() { return { title: "t", body: BODY }; },
+  // The claim-time approval gate reads the snapshot before any session is reserved (rfcclub/anima#780).
+  async issueState() { return approvedSnapshot("t", BODY); },
   async reviews() { return []; },
 };
 

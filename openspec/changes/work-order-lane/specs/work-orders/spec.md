@@ -12,12 +12,12 @@ WHEN a session ends with work left THEN the host commits only what passes the pu
 WHEN the handoff chain for an issue reaches the depth cap THEN the order is dropped with a reason and reported, and no new order is created.
 
 ### Requirement: review feedback becomes an order
-WHEN a lane PR has a change request or an unresolved review comment on its current head THEN the scan creates exactly one resolve-review order for that PR, head and review round, assigned to the PR author.
+WHEN a lane PR has a change request or an unresolved review comment on its current head THEN the scan creates exactly one resolve-review order for that PR, head and review round, assigned to the PR author, without calling a model (the `handoff` field is either omitted or carries bounded raw review text).
 WHEN the scan runs again with the same PR state THEN it creates no second order.
 
 ### Requirement: the scan is idempotent and needs no model
 WHEN the scan runs twice over the same GitHub state THEN the second run creates and changes nothing.
-WHEN the scan runs THEN it makes no model call.
+WHEN the scan runs THEN it makes no model call; any model-written summary of review text is produced by a separate step after the scan.
 
 ### Requirement: dead orders are dropped
 WHEN the issue of an open or claimed order is closed, or the PR is closed or merged, or the assignee is not in the roster THEN the order is dropped (a claimed order of an assignee who left is handed off as an open order with no assignee, which any agent may claim).
@@ -41,9 +41,9 @@ WHEN the head changes again before the order is claimed THEN the old order is su
 ### Requirement: the review lane pulls by priority and never blocks
 WHEN a reviewer asks for the next review order THEN review-cr orders come first, oldest first, then reviews nobody has started, and when none exist the lane is idle and no order is created to fill it.
 WHEN the assigned reviewer has not claimed a review-cr order within the claim window THEN any free reviewer may claim it, still at the highest priority, and the author of the PR never receives it.
-WHEN a claimed review order is not finished within the completion deadline, or its claimant stops, THEN it returns to the queue.
-WHEN a claimed review order passes the completion deadline and the head already has a review from an account that is neither an ANIMA agent account nor the PR author (a cloud reviewer) THEN the order closes as satisfied and no further agent review is requested.
-WHEN a claimed review order passes the completion deadline and the cloud reviewers have not reviewed that head THEN the order goes to a harness reviewer (Aura or Rina) or to a VPS reviewer (Vesta, Lila or Samus), never to the PR author.
+WHEN a claimed review order's claimant stops before the completion deadline THEN it returns to the queue.
+WHEN a claimed review order passes the completion deadline THEN check first whether the head already has a review from an account that is neither an ANIMA agent account nor the PR author (a cloud reviewer); if so, the order closes as satisfied, does not return to the queue, and no further agent review is requested.
+WHEN a claimed review order passes the completion deadline and that cloud review check finds no cloud review on that head THEN the order returns to the queue open only to a harness reviewer (Aura or Rina) or a VPS reviewer (Vesta, Lila or Samus), never to the PR author.
 WHEN a review is posted on the head named by the order THEN the order is done.
 
 

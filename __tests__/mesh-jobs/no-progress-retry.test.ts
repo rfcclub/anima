@@ -10,16 +10,20 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { dispatchApprovedIssues, issueDigest, needsRetry, transferIsSafe } from "../../src/mesh-jobs/pipeline";
+import { dispatchApprovedIssues, intentRevision, issueDigest, needsRetry, transferIsSafe } from "../../src/mesh-jobs/pipeline";
+import { ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import { loadWorkConfig } from "../../src/work/config";
 import { WorkStore, type StopRecord } from "../../src/work/store";
 
+// The reviewers are part of the approval decision the dispatch takes against the issue's own comments (#780), so a
+// work config carries them even here: a real config refuses a lane without reviewers.
+const reviewers = [{ agent: "cleo", meshId: "cleo@mesh", login: "cleo-gotako[bot]" }];
 const workConfig = {
   author: "worker", authorMeshId: "worker@mesh",
-  extraAuthors: [{ agent: "vesta", meshId: "vesta@mesh" }],
+  extraAuthors: [{ agent: "vesta", meshId: "vesta@mesh" }], reviewers,
 } as unknown as MeshJobsWorkConfig;
-const solo = { author: "worker", authorMeshId: "worker@mesh" } as MeshJobsWorkConfig;
+const solo = { author: "worker", authorMeshId: "worker@mesh", reviewers } as MeshJobsWorkConfig;
 
 let root: string;
 let store: WorkStore;
@@ -226,9 +230,20 @@ describe("the retry dispatch is durable and independently keyed", () => {
     return { workId: work.workId, head, number };
   }
 
+  /**
+   * The approval label names no text, so it starts work only with evidence bound to the revision (rfcclub/anima#780):
+   * here the owner's own hand label, as the installed workflow records it.
+   */
+  const ownerGrant = (title: string, issueBody: string) => JSON.stringify({
+    id: 900, user: { login: "github-actions[bot]" }, html_url: "u",
+    body: `By hand.\n\n${ownerGrantLabelMarker(intentRevision(title, issueBody))}`,
+  });
+
   // The label re-read before the first enqueue is a plain `api` call; the issue snapshot is the GraphQL one.
   const ghFor = (numbers: number[]) => async (args: string[]) =>
     (args[0] === "issue" ? JSON.stringify(numbers.map((n) => ({ number: n, title: `issue ${n}`, body, createdAt: "2026-11-01T00:00:00Z", labels: [{ name: "orca:approved" }] })))
+      : args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")
+        ? ownerGrant(`issue ${Number(/\/issues\/(\d+)\//.exec(args[1] ?? "")?.[1])}`, body)
       : args[0] === "api" && args[1] !== "graphql" ? JSON.stringify(["orca:approved"])
       : JSON.stringify({ data: { repository: { issue: { state: "OPEN", body, labels: { nodes: [{ name: "orca:approved" }], pageInfo: { hasNextPage: false } },
         closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } } } } } }));
@@ -320,6 +335,8 @@ describe("the retry dispatch is durable and independently keyed", () => {
     const gh = async (args: string[]) => (args[0] === "issue"
       ? JSON.stringify([{ number: store.getWork(workId)!.issue, title: "edited", body: edited, createdAt: "2026-11-01T00:00:00Z",
         labels: [{ name: "orca:approved" }] }])
+      // The fresh approval is evidence bound to the edited revision: the label alone starts nothing (#780).
+      : args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "") ? ownerGrant("edited", edited)
       : args[0] === "api" && args[1] !== "graphql" ? JSON.stringify(["orca:approved"])
       : JSON.stringify({ data: { repository: { issue: { state: "OPEN", body: edited, labels: { nodes: [{ name: "orca:approved" }], pageInfo: { hasNextPage: false } },
         closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } } } } } }));

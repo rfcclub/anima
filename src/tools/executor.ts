@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { homedir } from "node:os";
+import { animaPaths } from "../core/paths";
 import { promises as dns } from "node:dns";
 import type { ProviderToolCall } from "../providers/interface";
 import { runMeshTool } from "../mesh-a2a/agent-tools";
@@ -150,6 +150,14 @@ export function bashCommandRecord(agent: string | undefined, cwd: string | undef
   return { event: "tool_command", agent, tool: "bash", cwd, command: redactCommand(command).slice(0, MAX_LOGGED_COMMAND_CHARS) };
 }
 
+/** Redact secret-shaped values from tool output before returning it to the model, preserving hex commit IDs. */
+export function redactToolOutput(text: string): string {
+  const masked = text
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1[redacted]@")
+    .replace(/\b(Bearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[redacted]");
+  return redactSecrets(masked, { allowHexIds: true, allowFilePaths: true });
+}
+
 /** Execute a single tool call and return its string result. */
 export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptions): Promise<string> {
   const { cwd, agentName, memoryStore, contextEngine, policy } = opts;
@@ -158,7 +166,7 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
   try {
     args = JSON.parse(call.arguments);
   } catch {
-    return `Error: could not parse tool arguments: ${call.arguments}`;
+    return redactToolOutput(`Error: could not parse tool arguments: ${call.arguments}`);
   }
 
   const boundary = currentToolBoundary();
@@ -208,7 +216,8 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
   }
 
   try {
-    switch (call.name) {
+    const result = await (async (): Promise<string> => {
+      switch (call.name) {
       case ACTIVATE_TOOL:
         return await activateSkill(opts.skillCatalog, args);
       case "anima_web_chat":
@@ -279,9 +288,11 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
 
       default:
         return `Error: unknown tool: ${call.name}`;
-    }
+      }
+    })();
+    return redactToolOutput(result);
   } catch (err) {
-    return `Error: ${err instanceof Error ? err.message : String(err)}`;
+    return redactToolOutput(`Error: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -948,13 +959,13 @@ async function handleAnimaMemoryTool(
   }
 }
 
-async function handleLcmTool(
+export async function handleLcmTool(
   toolName: string,
   args: Record<string, unknown>,
   agentName?: string,
 ): Promise<string> {
   if (!agentName) return JSON.stringify({ status: "error", message: "agent name required for lcm tools" });
-  const dbPath = join(homedir(), ".anima", "rooms", agentName, "context.db");
+  const dbPath = animaPaths().contextDb(agentName);
   let db: import("bun:sqlite").Database | null = null;
   try {
     db = new (await import("bun:sqlite")).Database(dbPath, { readonly: true });

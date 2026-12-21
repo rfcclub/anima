@@ -38,6 +38,12 @@ interface Pending {
   timer: ReturnType<typeof setTimeout>;
   running: boolean;
 }
+const PRIVATE_LIMIT = 80_000;
+/** One owner can hold at most a quarter of the shared index. */
+const PRIVATE_OWNER_QUOTA = 20_000;
+// Agent keys are prefixed with "agent:", so this key never collides with one.
+const OPERATOR_OWNER = "operator";
+
 export class WebChatService {
   private readonly store: ChatStore;
   private readonly accounts: Map<string, ChatAccount>;
@@ -52,6 +58,9 @@ export class WebChatService {
   private readonly validationOwners = new Map<string, ChatOwner>();
   private readonly privateContent = new Map<number, Set<string>>();
   private privateEntries = 0;
+  private readonly privateByOwner = new Map<string, Map<string, true>>();
+  private readonly privateRefs = new Map<string, number>();
+  private readonly privateEvictions = new Map<string, number>();
   private stopping = false;
   private lastPurge = -Infinity;
   private shutdownTask?: Promise<void>;
@@ -158,33 +167,66 @@ export class WebChatService {
     const expected = this.validationOwners.get(account);
     return !!expected && same(expected, owner);
   }
-  registerPrivateContent(content: string) {
+  /**
+   * Register private excerpts for egress detection. Trusted operator sources
+   * (no owner) are never evicted. Agent registrations have a per-owner quota:
+   * past it, that owner's least recently registered excerpts
+   * are evicted, never another owner's. Each eviction logs a content-free
+   * diagnostic so a shrunken coverage window is visible. The global ceiling
+   * still fails closed.
+   */
+  registerPrivateContent(content: string, ownerKey?: string) {
     if (content.length > 1_000_000)
       throw Error("private source registration full");
     const normalized = content.normalize("NFKC").trim();
+    const key = ownerKey === undefined ? OPERATOR_OWNER : `agent:${ownerKey}`;
+    let owned = this.privateByOwner.get(key);
+    if (!owned) this.privateByOwner.set(key, (owned = new Map()));
+    const mine = owned;
+    const quota = ownerKey === undefined ? Infinity : PRIVATE_OWNER_QUOTA;
+    let evictedNow = 0;
     // Index bounded excerpts by length. A prompt is scanned once per length,
     // instead of once per registered excerpt; long sources cannot stall sends.
     const add = (text: string) => {
       const excerpt = text.slice(0, 64);
       if (!excerpt) return;
+      if (mine.has(excerpt)) {
+        // Refresh recency: re-registered content stays covered.
+        mine.delete(excerpt);
+        mine.set(excerpt, true);
+        return;
+      }
+      if (mine.size >= quota) {
+        const oldest = mine.keys().next().value as string;
+        mine.delete(oldest);
+        this.releaseExcerpt(oldest);
+        evictedNow++;
+        this.privateEvictions.set(
+          key,
+          (this.privateEvictions.get(key) ?? 0) + 1,
+        );
+      }
       let entries = this.privateContent.get(excerpt.length);
-      if (entries?.has(excerpt)) return;
-      if (this.privateEntries >= 80_000)
-        throw Error(
-          `private source registry full (${this.privateEntries}/80000 entries); restart the web-chat bridge or reduce registered boot content`,
-        );
-      if (!entries)
-        this.privateContent.set(excerpt.length, (entries = new Set()));
-      entries.add(excerpt);
-      this.privateEntries++;
-      if (this.privateEntries === 40_001)
-        console.warn(
-          JSON.stringify({
-            event: "web_chat_private_registry_capacity",
-            entries: this.privateEntries,
-            limit: 80_000,
-          }),
-        );
+      if (!entries?.has(excerpt)) {
+        if (this.privateEntries >= PRIVATE_LIMIT)
+          throw Error(
+            `private source registry full (${this.privateEntries}/${PRIVATE_LIMIT} entries); restart the web-chat bridge or reduce registered boot content`,
+          );
+        if (!entries)
+          this.privateContent.set(excerpt.length, (entries = new Set()));
+        entries.add(excerpt);
+        this.privateEntries++;
+        if (this.privateEntries === PRIVATE_LIMIT / 2 + 1)
+          console.warn(
+            JSON.stringify({
+              event: "web_chat_private_registry_capacity",
+              entries: this.privateEntries,
+              limit: PRIVATE_LIMIT,
+            }),
+          );
+      }
+      this.privateRefs.set(excerpt, (this.privateRefs.get(excerpt) ?? 0) + 1);
+      mine.set(excerpt, true);
     };
     const register = (text: string) => {
       add(text);
@@ -193,8 +235,48 @@ export class WebChatService {
     if (normalized.length >= 24) register(normalized);
     for (const line of normalized.split(/\r?\n/))
       if (line.trim().length >= 24) register(line.trim());
-    for (let i = 0; i + 64 <= normalized.length; i += 32)
-      register(normalized.slice(i, i + 64));
+    try {
+      for (let i = 0; i + 64 <= normalized.length; i += 32)
+        register(normalized.slice(i, i + 64));
+    } finally {
+      this.reportEviction(key, evictedNow);
+    }
+  }
+  private releaseExcerpt(excerpt: string) {
+    const refs = (this.privateRefs.get(excerpt) ?? 1) - 1;
+    if (refs > 0) {
+      this.privateRefs.set(excerpt, refs);
+      return;
+    }
+    this.privateRefs.delete(excerpt);
+    const entries = this.privateContent.get(excerpt.length);
+    if (entries?.delete(excerpt)) this.privateEntries--;
+    if (entries?.size === 0) this.privateContent.delete(excerpt.length);
+  }
+  private reportEviction(ownerKey: string, evicted: number) {
+    if (!evicted) return;
+    console.warn(
+      JSON.stringify({
+        event: "web_chat_private_registry_eviction",
+        evicted,
+        totalEvicted: this.privateEvictions.get(ownerKey) ?? 0,
+        retained: this.privateByOwner.get(ownerKey)?.size ?? 0,
+        quota: PRIVATE_OWNER_QUOTA,
+      }),
+    );
+  }
+  /** Content-free coverage: per owner retained entries and cumulative evictions. */
+  privateRegistryStatus() {
+    return {
+      entries: this.privateEntries,
+      limit: PRIVATE_LIMIT,
+      ownerQuota: PRIVATE_OWNER_QUOTA,
+      owners: [...this.privateByOwner].map(([owner, m]) => ({
+        owner,
+        retained: m.size,
+        evicted: this.privateEvictions.get(owner) ?? 0,
+      })),
+    };
   }
   private owner(owner: ChatOwner) {
     if (

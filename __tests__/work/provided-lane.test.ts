@@ -24,6 +24,7 @@ import {
 import { issueDigest12 } from "../../src/work/approval";
 import { loadWorkConfig } from "../../src/work/config";
 import { laneMismatch, parseProvidedCaps } from "../../src/work/lane";
+import { approvedSnapshot } from "../helpers/approved-issue";
 
 const BODY = "Provided lane intent";
 const DIGEST = issueDigest12(BODY);
@@ -80,6 +81,10 @@ const github: GitHubReader = {
   async pullRequest() { return { headSha: HEAD_2, state: "open", merged: false, title: "PR", body: "", author: "author" }; },
   async diff() { throw new Error("not used"); },
   async issue() { return { title: "t", body: BODY }; },
+  // These lanes are about a provided claimer carrying an approved work, so the snapshot carries the approval evidence
+  // for exactly the title and body the reader serves above (rfcclub/anima#780). The gate's own refusals live in
+  // intent-approval-claim.test.ts; a reader without a snapshot would fail the claim closed before any session starts.
+  async issueState() { return approvedSnapshot("t", BODY); },
   async reviews() { return []; },
 };
 

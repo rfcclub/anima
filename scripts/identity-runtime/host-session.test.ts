@@ -173,6 +173,46 @@ describe("directRecall()", () => {
   });
 });
 
+describe("substrate loading", () => {
+  const loadPath = "/identity-runtime/substrate-load/bruno";
+  const join = { "/identity-runtime/bruno/join": (_b: any, n: number) => Response.json(joinBody(n, clock + 1_800_000)) };
+
+  test("listSubstrate sends only the lease credentials and returns the mapping", async () => {
+    const mapping = [{ id: "bruno/notes/active.md", scope: "notes", trust: "high", size: 3 }];
+    const { rt, session } = make({ ...join, [loadPath]: () => Response.json(mapping) });
+    expect(await session.listSubstrate()).toEqual(mapping);
+    expect(rt.calls.find((c) => c.path === loadPath)!.body).toEqual({ leaseId: "lease1", clientId: "claude-mac", sessionToken: "token1", stateHash: "hash1" });
+  });
+
+  test("loadSubstrate adds the virtual id as path", async () => {
+    const file = { id: "bruno/notes/active.md", scope: "notes", trust: "high", content: "hi" };
+    const { rt, session } = make({ ...join, [loadPath]: () => Response.json(file) });
+    expect(await session.loadSubstrate("bruno/notes/active.md")).toEqual(file);
+    expect(rt.calls.find((c) => c.path === loadPath)!.body.path).toBe("bruno/notes/active.md");
+  });
+
+  test("a stale stateHash re-joins and retries once", async () => {
+    const { rt, session } = make({
+      ...join,
+      [loadPath]: (b, n) => n === 1 ? Response.json({ error: "substrate-load stateHash is stale" }, { status: 409 }) : Response.json([{ id: b.stateHash, scope: "s", trust: "t", size: 1 }]),
+    });
+    expect((await session.listSubstrate())[0]!.id).toBe("hash2");
+    expect(rt.calls.filter((c) => c.path === loadPath)).toHaveLength(2);
+  });
+
+  test("a refused file surfaces the runtime error without retry", async () => {
+    const { rt, session } = make({ ...join, [loadPath]: () => Response.json({ error: "substrate file is not declared: x" }, { status: 404 }) });
+    await expect(session.loadSubstrate("bruno/x")).rejects.toThrow("substrate file is not declared");
+    expect(rt.calls.filter((c) => c.path === loadPath)).toHaveLength(1);
+  });
+
+  test("an empty path is rejected before any request", async () => {
+    const { rt, session } = make(join);
+    await expect(session.loadSubstrate(" ")).rejects.toThrow("path is required");
+    expect(rt.calls).toHaveLength(0);
+  });
+});
+
 describe("remember()", () => {
   const rememberPath = "/identity-runtime/continuity/remember";
   const okJoin = { "/identity-runtime/bruno/join": (_b: any, n: number) => Response.json(joinBody(n, clock + 1_800_000)) };

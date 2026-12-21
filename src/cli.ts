@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { animaPaths } from "./core/paths";
 import { existsSync, statSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -29,6 +30,7 @@ import { isAsyncGenerator } from "./utils/async-generator";
 import { ProviderError, type Provider, type ProviderMessage, type ProviderResponse } from "./providers/interface";
 import { ProviderRegistry } from "./providers/registry";
 import { Compactor } from "./session/compactor";
+import { compactOverThreshold } from "./session/castle-compaction";
 import { SessionManager } from "./session/manager";
 import { buildSessionEndHandler } from "./session/cross-session-memory";
 import { rotateTalkSession } from "./session/rotate-talk-session";
@@ -295,7 +297,7 @@ async function talk(args: ParsedArgs): Promise<void> {
     ? await (async () => {
       const config = await loader.loadConfig(agentName);
       const policy = reviewTurnPolicy(config.policy, reviewTree);
-      const roomDir = join(process.env.ANIMA_ROOMS_DIR ?? join(process.env.HOME ?? "~", ".anima", "rooms"), agentName);
+      const roomDir = join(animaPaths().roomsDir, agentName);
       return headlessAgent({ name: config.identity.name, label: config.identity.label }, { ...config, policy }, roomDir);
     })()
     : await (async () => {
@@ -367,10 +369,12 @@ async function talk(args: ParsedArgs): Promise<void> {
     closeReviewSession();
   };
   if (headlessReview) process.once("SIGTERM", onReviewTerm);
+  let priorSummary: string | undefined;
   const { turns, mailContext, effectiveMode, autoGuard } = await (async () => {
     try {
       if (headlessReview) sessionStore.ensureMainBranch(sessionId);
       const turns = headlessReview ? [] : sessionManager.getTurns(sessionId);
+      priorSummary = headlessReview ? undefined : sessionStore.getSummary(sessionId)?.summary;
 
       let mailContext: string | undefined;
       if (!headlessReview) {
@@ -462,7 +466,7 @@ async function talk(args: ParsedArgs): Promise<void> {
       cachePrefix: staticPrefix,
       staticHash,
       ...(headlessReview ? { promptCacheKey: headlessCacheKey(staticPrefix, toolDefinitions) } : {}),
-      messages: buildSessionMessagesFromTurns(turns, message, mailContext),
+      messages: buildSessionMessagesFromTurns(turns, message, mailContext, priorSummary),
       tools: toolDefinitions,
       canUseTool: autoGuard?.handler,
     })) as ProviderResponse;
@@ -472,7 +476,7 @@ async function talk(args: ParsedArgs): Promise<void> {
 
     sessionManager.appendTurn(sessionId, "user", message);
 
-    const conversation = buildSessionMessagesFromTurns(turns, message, mailContext);
+    const conversation = buildSessionMessagesFromTurns(turns, message, mailContext, priorSummary);
     // The last model response that completed in this turn: if a later tool execution throws, the review keeps the
     // text the model wrote last, not only the first response (rfcclub/anima#729 review).
     let lastResponse: ProviderResponse = providerResult;
@@ -552,17 +556,15 @@ async function talk(args: ParsedArgs): Promise<void> {
     if (providerResult.usage) {
       const compaction = sessionManager.checkCompaction(sessionId);
       if (compaction.needed) {
-        const currentTurns = sessionManager.getTurns(sessionId);
-        const compactor = new Compactor({
-          provider,
+        await compactOverThreshold({
           store: sessionStore,
           sessionId,
+          agent: agent.name,
+          provider,
           model: modelOverride ?? agent.config.provider.model,
+          branching: agent.config.contextManagement?.mode === "branching",
         });
-        await compactor.summarize(currentTurns.map(t => ({ timestamp: t.ts, type: "turn", sessionId: t.sessionId, role: t.role, content: t.content })));
-        if (compaction.level === "hard") {
-          await sessionManager.compact(sessionId, "hard");
-        }
+        priorSummary = sessionStore.getSummary(sessionId)?.summary;
       }
     }
   } finally {
@@ -1213,7 +1215,7 @@ async function budgetCommand(rest: string[]): Promise<void> {
   const usd = Number(amount);
   if (sub !== "approve" || !agent || !(Number.isFinite(usd) && usd > 0)) usage();
   const { approveBudget } = await import("./cost/budget");
-  const result = await approveBudget({ agent, usd, roomsDir: Bun.env.ANIMA_ROOMS_DIR ?? join(process.cwd(), "rooms") });
+  const result = await approveBudget({ agent, usd, roomsDir: animaPaths().roomsDir });
   process.stdout.write(`${agent}: approved $${usd} more for ${result.day}; today's cap is now $${result.capUsd} ($${result.dailyUsd} configured + $${result.approvedUsd} approved).\n`);
 }
 

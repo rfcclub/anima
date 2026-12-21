@@ -1,3 +1,4 @@
+import { animaPaths } from "../core/paths";
 import { AgentLoader } from "../agents/loader";
 import { DualStore } from "../memory/dual-store";
 import { SqliteStore } from "../memory/sqlite-store";
@@ -674,7 +675,7 @@ export class TelegramMeetingSession {
 
   private async getRegistry(): Promise<ProviderRegistry | null> {
     if (this.registryPromise) return this.registryPromise;
-    const dir = join(process.env.ANIMA_ROOMS_DIR ?? join(process.cwd(), "rooms"), "..", "providers.d");
+    const dir = join(animaPaths().roomsDir, "..", "providers.d");
     this.registryPromise = ProviderRegistry.load(dir).catch(() => null);
     return this.registryPromise;
   }
