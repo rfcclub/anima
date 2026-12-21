@@ -618,7 +618,10 @@ test("WB-10: private registry capacity warns once before full and preserves fail
   try {
     expect(() => {
       for (let i = 0; i < 400; i++)
-        s.registerPrivateContent(randomBytes(4032).toString("hex"));
+        s.registerPrivateContent(
+          randomBytes(4032).toString("hex"),
+          `owner-${i % 8}`,
+        );
     }).toThrow(
       "private source registry full (80000/80000 entries); restart the web-chat bridge or reduce registered boot content",
     );
@@ -630,7 +633,10 @@ test("WB-10: private registry capacity warns once before full and preserves fail
       limit: 80000,
     });
     expect(() =>
-      s.registerPrivateContent("another new private source after the cap"),
+      s.registerPrivateContent(
+        "another new private source after the cap",
+        "owner-0",
+      ),
     ).toThrow("restart the web-chat bridge");
     // Existing registrations survive overflow; nothing is evicted or silently skipped.
     const c = s.create(alice, "gpt");
@@ -642,6 +648,54 @@ test("WB-10: private registry capacity warns once before full and preserves fail
       }),
     ).toThrow("egress denied");
     expect(warning).toHaveBeenCalledTimes(1);
+  } finally {
+    warning.mockRestore();
+  }
+});
+
+test("WB-10: private registry evicts only the over-quota owner and reports shrunken coverage", () => {
+  const s = make();
+  const warning = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const keep = randomBytes(4032).toString("hex");
+    s.registerPrivateContent(keep, "quiet");
+    const oldest = randomBytes(4032).toString("hex");
+    s.registerPrivateContent(oldest, "busy");
+    for (let i = 0; i < 100; i++)
+      s.registerPrivateContent(randomBytes(4032).toString("hex"), "busy");
+    const status = s.privateRegistryStatus();
+    const busy = status.owners.find((o) => o.owner === "agent:busy")!;
+    const quiet = status.owners.find((o) => o.owner === "agent:quiet")!;
+    expect(busy.retained).toBeLessThanOrEqual(status.ownerQuota);
+    expect(busy.evicted).toBeGreaterThan(0);
+    expect(quiet.evicted).toBe(0);
+    const events = warning.mock.calls
+      .map((c) => JSON.parse(c[0]))
+      .filter((e) => e.event === "web_chat_private_registry_eviction");
+    expect(events.length).toBeGreaterThan(0);
+    expect(events[0]).toEqual({
+      event: "web_chat_private_registry_eviction",
+      evicted: expect.any(Number),
+      totalEvicted: expect.any(Number),
+      retained: expect.any(Number),
+      quota: 20000,
+    });
+    const c = s.create(alice, "gpt");
+    // Other owner's source is still covered; the busy owner's oldest window is not.
+    expect(() =>
+      s.send(alice, {
+        conversationId: c.id,
+        retryKey: "quiet",
+        prompt: keep.slice(0, 64),
+      }),
+    ).toThrow("egress denied");
+    expect(() =>
+      s.send(alice, {
+        conversationId: c.id,
+        retryKey: "old",
+        prompt: oldest.slice(0, 64),
+      }),
+    ).not.toThrow();
   } finally {
     warning.mockRestore();
   }
