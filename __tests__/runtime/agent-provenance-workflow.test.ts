@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { auditAgentReview } from "../../src/review-loop/agent-provenance";
 
 const workflowFile = () => resolve(import.meta.dir, "../../docs/ci/agent-provenance.workflow.yml");
 const workflow = () => Bun.YAML.parse(readFileSync(workflowFile(), "utf8")) as any;
@@ -90,11 +92,54 @@ test("AP-6 approvals count only on the exact head, aggregated across every page"
   expect(collect).toContain("commit_id == env.HEAD_SHA");
   expect(collect).toContain("state == \"APPROVED\"");
   expect(collect).toContain("state == \"CHANGES_REQUESTED\"");
+  expect(collect).toContain('state == "DISMISSED"');
   // The state filter must precede the grouping, or a COMMENTED review would void a verdict.
   expect(collect.indexOf('.state == "APPROVED" or .state == "CHANGES_REQUESTED"'))
     .toBeLessThan(collect.indexOf("group_by(.user.login)"));
+  expect(collect.indexOf('.state == "DISMISSED"'))
+    .toBeLessThan(collect.indexOf("group_by(.user.login)"));
   expect(collect).not.toContain('.state == "COMMENTED"');
   expect(env.HEAD_SHA).toBe("${{ github.event.pull_request.head.sha }}");
+});
+
+test("AP-6 the review jq filter preserves a later DISMISSED verdict across pages on HEAD_SHA", () => {
+  const steps = workflow().jobs.review.steps;
+  const collect = steps.map((s: any) => s.run ?? "").join("\n");
+  const match = collect.match(/(?:^|\s)jq '([^']+)'/);
+  expect(match).not.toBeNull();
+  const jqFilter = match![1]!;
+  const HEAD_SHA = "head-sha-1172";
+  const pages = [
+    [
+      { user: { login: "eli[bot]" }, commit_id: HEAD_SHA, state: "APPROVED", submitted_at: "2026-12-01T10:00:00Z" },
+      { user: { login: "eli[bot]" }, commit_id: "old", state: "APPROVED", submitted_at: "2026-12-01T12:00:00Z" },
+    ],
+    [
+      { user: { login: "eli[bot]" }, commit_id: HEAD_SHA, state: "COMMENTED", submitted_at: "2026-12-01T10:30:00Z" },
+      { user: { login: "eli[bot]" }, commit_id: HEAD_SHA, state: "DISMISSED", submitted_at: "2026-12-01T11:00:00Z" },
+    ],
+  ];
+  const dir = mkdtempSync(join(tmpdir(), "agent-provenance-jq-"));
+  try {
+    const pagesPath = join(dir, "reviews-pages.json");
+    writeFileSync(pagesPath, JSON.stringify(pages));
+    const result = Bun.spawnSync(["jq", jqFilter, pagesPath], {
+      env: { ...process.env, HEAD_SHA },
+    });
+    expect(result.stderr.toString()).toBe("");
+    expect(result.exitCode).toBe(0);
+    const approvals = JSON.parse(result.stdout.toString());
+    expect(approvals).toEqual([{ login: "eli[bot]", state: "DISMISSED" }]);
+    expect(auditAgentReview({
+      branch: "jade/fix",
+      maintainers: ["maintainer"],
+      apps: { "jade[bot]": "jade", "eli[bot]": "eli" },
+      paths: ["src/a.ts"],
+      approvals,
+    })).toEqual({ ok: false, required: true, problems: ["approval_missing"] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("AP-6 a review submission or dismissal re-evaluates the verdict without a push", () => {
