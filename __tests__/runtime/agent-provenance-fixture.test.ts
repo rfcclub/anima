@@ -248,3 +248,25 @@ test("AP-5 a clean merge is skipped and a hand-resolved merge is audited", () =>
   f.run(["commit", "-q", "-m", "Merge evil"]);
   expect(reasons("master..jade/fixture")).toContain("Merge evil");
 });
+
+test("AP-5 a merge at the conflicted merge-tree tree is audited, not skipped", () => {
+  const f = fixture(["jade"]);
+  f.commit("jade", "one", true);
+  f.run(["checkout", "-q", "-b", "side", "master"]);
+  writeFileSync(join(f.root, "app.txt"), "line1\nside\n");
+  f.run(["add", "-A"]);
+  f.run(["commit", "-q", "-m", "side"]);
+  f.run(["checkout", "-q", "master"]);
+  writeFileSync(join(f.root, "app.txt"), "line1\nmaster\n");
+  f.run(["add", "-A"]);
+  f.run(["commit", "-q", "-m", "master"]);
+  const p1 = f.run(["rev-parse", "master"]).trim();
+  const p2 = f.run(["rev-parse", "side"]).trim();
+  const conflicted = Bun.spawnSync(["git", "merge-tree", "--write-tree", p1, p2], { cwd: f.root });
+  expect(conflicted.exitCode).not.toBe(0);
+  const tree = conflicted.stdout.toString().split("\n")[0]!.trim();
+  const merge = f.run(["commit-tree", tree, "-p", p1, "-p", p2, "-m", "Merge evil"]).trim();
+  f.run(["branch", "-f", "jade/fixture", merge]);
+  expect(f.run(["show", `${merge}:app.txt`])).toContain("<<<<<<<");
+  expect(readCommits(f.ctx, "master..jade/fixture").map(c => c.sha)).toContain(merge);
+});
