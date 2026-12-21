@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { createAutoGuard, type AutoGuard } from "./auto-guard";
 import { TurnRunner, type TurnContext } from "./turn-runner";
 import { bootstrapTurnMemory } from "./turn-memory-bootstrap";
-import { assembleTurnMessages, assembleTurnPrompt } from "./turn-prompt-assembler";
+import { assembleTurnMessages, assembleTurnPrompt, historySection } from "./turn-prompt-assembler";
 import { buildTurnToolset, type McpManagerLike } from "./turn-toolset-builder";
 import { ACTIVATE_SKILL_TOOL_NAME, resolveSkillSessionFromConfig } from "./skill-tool";
 import type { SkillSessionManager } from "../skills";
@@ -580,10 +580,16 @@ export class AgentSession {
         }
       }
     }
-    const { system, staticPrefix, staticHash, substrateView } = await assembleTurnPrompt(options, {
+    const { system, staticPrefix, staticHash, substrateView, sections } = await assembleTurnPrompt(options, {
       mode, sessionId, recentEvents, runtimeEnabled, incarnationPortEnabled, memory, memoryStore, skillSession,
     }, hooks);
     const messages = assembleTurnMessages(options, this.log);
+    // Best-effort, read-only record of the section sizes for the Town panel; never alters the prompt.
+    try {
+      options.sessionStore?.recordContextBreakdown?.(sessionId, [...sections, historySection(messages)], options.modelOverride ?? options.agent.config.provider.model);
+    } catch (err) {
+      this.log("error", "context breakdown not recorded", { error: String(err) });
+    }
 
     // Phase 0 (`continuity-ports`) mint hook — manifest + lease over the prompt
     // just finalized above. Default off; a join() failure never blocks the turn.

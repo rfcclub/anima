@@ -1,5 +1,5 @@
 import { useState, useEffect, createElement } from 'react';
-import type { AgentStatus, ModelOption, SessionResponse } from './types.ts';
+import type { AgentStatus, ModelOption, SessionResponse, SessionContext } from './types.ts';
 
 interface SessionInfoProps {
   selectedAgent: string | null;
@@ -27,6 +27,26 @@ interface NarrativeChoice {
 }
 
 const MODES = ['plan', 'edit', 'auto'];
+
+function receivedText(c: SessionContext): string {
+  if (c.receivedTokens === null) return 'unavailable';
+  if (c.maxTokens === null) return String(c.receivedTokens);
+  return `${c.receivedTokens} / ${c.maxTokens} (${c.percent}%)`;
+}
+
+function sectionRows(c: SessionContext): ReturnType<typeof createElement>[] {
+  if (!c.sections) return [createElement('div', { key: 'ctx-none', className: 'session-stat' }, 'Context sections: unavailable')];
+  const age = c.recordedAt ? ` (recorded ${c.recordedAt})` : '';
+  return [
+    createElement('div', { key: 'ctx-head', className: 'session-stat-label' }, `Context sections, estimated${age}`),
+    ...c.sections.map((s) =>
+      createElement('div', { key: `ctx-${s.name}`, className: 'session-stat' },
+        createElement('span', { className: 'session-stat-label' }, s.name),
+        createElement('span', { className: 'session-stat-value' }, String(s.tokens)),
+      ),
+    ),
+  ];
+}
 
 export function SessionInfo(props: SessionInfoProps) {
   const { selectedAgent, agents, mode, onModeChange, availableModels, onModelChange } = props;
@@ -119,9 +139,8 @@ export function SessionInfo(props: SessionInfoProps) {
     ? [
         { label: 'Session', value: session.sessionId.slice(0, 8) + '…' },
         { label: 'Turns', value: String(session.turnCount) },
-        { label: 'Est. Tokens', value: String(session.estimatedTokens) },
-        { label: 'Baseline', value: session.hasBaseline ? 'Yes' : 'No' },
-        { label: 'Unread Mail', value: String(session.unreadMailCount) },
+        { label: 'Received (measured)', value: receivedText(session.context) },
+        { label: 'Sections (estimated)', value: session.context.sectionTotalEstimated === null ? 'unavailable' : String(session.context.sectionTotalEstimated) },
       ]
     : [];
 
@@ -199,6 +218,7 @@ export function SessionInfo(props: SessionInfoProps) {
         createElement('span', { className: 'session-stat-value' }, s.value),
       ),
     ),
+    ...(session ? sectionRows(session.context) : []),
     createElement('div', { className: 'mode-selector' },
       createElement('label', null, 'Mode'),
       createElement('select', {

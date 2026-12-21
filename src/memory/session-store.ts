@@ -168,6 +168,15 @@ export class SessionStore {
     addColumnIfMissing(this.db, "sessions", "cache_read_tokens", "INTEGER NOT NULL DEFAULT 0");
     addColumnIfMissing(this.db, "sessions", "cache_write_tokens", "INTEGER NOT NULL DEFAULT 0");
     addColumnIfMissing(this.db, "sessions", "foreground_version", "INTEGER NOT NULL DEFAULT 0");
+    // Latest per-turn context breakdown per session (one row, overwritten each turn).
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS session_context_breakdowns (
+        session_id  TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        sections    TEXT NOT NULL,
+        model       TEXT,
+        recorded_at TEXT NOT NULL
+      )
+    `);
     this.db.run(`
       CREATE TABLE IF NOT EXISTS session_foreground_turns (
         token TEXT PRIMARY KEY,
@@ -662,6 +671,20 @@ export class SessionStore {
       );
       return Number(result.changes);
     });
+  }
+
+  recordContextBreakdown(sessionId: string, sections: Array<{ name: string; tokens: number }>, model: string | null | undefined): void {
+    this.db.run(
+      `INSERT INTO session_context_breakdowns (session_id, sections, model, recorded_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(session_id) DO UPDATE SET sections = excluded.sections, model = excluded.model, recorded_at = excluded.recorded_at`,
+      [sessionId, JSON.stringify(sections), model ?? null, new Date().toISOString()],
+    );
+  }
+
+  getContextBreakdown(sessionId: string): { sections: Array<{ name: string; tokens: number }>; model: string | null; recordedAt: string } | null {
+    const row = this.db.query("SELECT sections, model, recorded_at FROM session_context_breakdowns WHERE session_id = ?")
+      .get(sessionId) as { sections: string; model: string | null; recorded_at: string } | null;
+    return row ? { sections: JSON.parse(row.sections), model: row.model, recordedAt: row.recorded_at } : null;
   }
 
   addCacheTokens(sessionId: string, cacheRead: number, cacheWrite: number): void {
