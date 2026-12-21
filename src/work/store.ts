@@ -2609,6 +2609,28 @@ export class WorkStore {
     return retired;
   }
 
+  /**
+   * Close every review and revise operation still pending for a work that has ended: accepted, or its pull request
+   * closed without merge. There is no head left to review and no author left to revise, so neither may be retried.
+   * Confirm, contact and owner-notice rows are never touched: acceptance itself queues a confirmation that still has
+   * to run. Returns the keys that were closed; the rows stay in the table as audit and nothing is deleted.
+   */
+  supersedeTerminalOutbox(workId: string): string[] {
+    const retired: string[] = [];
+    for (const entry of this.listOutbox(workId)) {
+      if (entry.status !== "pending" || (entry.purpose !== "review" && entry.purpose !== "revise")) continue;
+      this.supersedeOutbox(entry.key);
+      retired.push(entry.key);
+    }
+    return retired;
+  }
+
+  /** Retire a terminal work's pending review/revise operations and record the closed keys once. */
+  private retireTerminalOutbox(workId: string, state: "accepted" | "closed"): void {
+    const retired = this.supersedeTerminalOutbox(workId);
+    if (retired.length > 0) this.writeEvent(workId, "terminal-jobs-retired", { state, keys: retired });
+  }
+
 
   /**
    * Settle terminal PR evidence without replacing a newer work decision.
@@ -2621,6 +2643,9 @@ export class WorkStore {
    * A pull request the reconciler saw closed without merge is how a work ends unfinished: the outcome is the final
    * `closed` row, not the recoverable `blocked` snapshot the transition stores — the work's own state stays
    * `blocked`, so scheduling and recovery keep their rules.
+   *
+   * Either terminal end retires the review and revise operations still pending for the work: an accepted work or a
+   * closed pull request has no head left to review and nobody left to revise.
    */
   settleObservedWork(input: {
     expected: WorkRecord; eventSeq: number; pr: { number: number; head: string; state?: string; merged?: boolean };
@@ -2635,11 +2660,15 @@ export class WorkStore {
           if (pr.state === "closed" && !pr.merged && this.getOutcomeTelemetry(expected.workId)?.state !== "closed") {
             this.recordClosedOutcome(expected.workId, decision.reason);
           }
+          if (pr.state === "closed" && !pr.merged) this.retireTerminalOutbox(expected.workId, "closed");
           return true;
         }
         this.setState(expected.workId, "blocked", decision.reason);
         this.writeEvent(expected.workId, "not-accepted", { reason: decision.reason, number: pr.number });
-        if (pr.state === "closed" && !pr.merged) this.recordClosedOutcome(expected.workId, decision.reason);
+        if (pr.state === "closed" && !pr.merged) {
+          this.recordClosedOutcome(expected.workId, decision.reason);
+          this.retireTerminalOutbox(expected.workId, "closed");
+        }
       } else {
         this.writeEvent(expected.workId, "accepted", { number: pr.number, head: pr.head, approvals: decision.approvals });
         this.setState(expected.workId, "accepted");
@@ -2648,6 +2677,7 @@ export class WorkStore {
           .map((event) => (event.detail as { jobId?: string }).jobId)
           .filter((id): id is string => typeof id === "string");
         this.enqueueOutbox({ key: `confirm:${expected.workId}`, workId: expected.workId, purpose: "confirm", payload: { jobIds: [...new Set(jobIds)] } });
+        this.retireTerminalOutbox(expected.workId, "accepted");
       }
       return true;
     }).immediate();
