@@ -42,7 +42,7 @@ Transitions: `open -> claimed` (atomic, by the assignee), `claimed -> done`, `cl
 
 ## 4. Review feedback
 
-The scan finds PRs by lane authors that have a change request or unresolved review comment on the current head. For each it creates one `resolve-review` order keyed by (PR, head, review round), assigned to the PR author, with the review text summarised into the handoff field. The author's next `next()` returns it. When the author pushes, the order is `done`. A PR is finished only when CI is green, approvals are present and it is merged; that is checked by the scan, not by the agent.
+The scan finds PRs by lane authors that have a change request or unresolved review comment on the current head. For each it creates one `resolve-review` order keyed by (PR, head, review round), assigned to the PR author, with no model call: the scan either omits `handoff` or populates it with bounded raw review text. Any model-written summary of the review text is written by a separate step after the scan (for example by the orchestrator). The author's next `next()` returns it. When the author pushes, the order is `done`. A PR is finished only when CI is green, approvals are present and it is merged; that is checked by the scan, not by the agent.
 
 ## 4b. Review lane
 

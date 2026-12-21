@@ -12,12 +12,12 @@ WHEN a session ends with work left THEN the host commits only what passes the pu
 WHEN the handoff chain for an issue reaches the depth cap THEN the order is dropped with a reason and reported, and no new order is created.
 
 ### Requirement: review feedback becomes an order
-WHEN a lane PR has a change request or an unresolved review comment on its current head THEN the scan creates exactly one resolve-review order for that PR, head and review round, assigned to the PR author.
+WHEN a lane PR has a change request or an unresolved review comment on its current head THEN the scan creates exactly one resolve-review order for that PR, head and review round, assigned to the PR author, without calling a model (the `handoff` field is either omitted or carries bounded raw review text).
 WHEN the scan runs again with the same PR state THEN it creates no second order.
 
 ### Requirement: the scan is idempotent and needs no model
 WHEN the scan runs twice over the same GitHub state THEN the second run creates and changes nothing.
-WHEN the scan runs THEN it makes no model call.
+WHEN the scan runs THEN it makes no model call; any model-written summary of review text is produced by a separate step after the scan.
 
 ### Requirement: dead orders are dropped
 WHEN the issue of an open or claimed order is closed, or the PR is closed or merged, or the assignee is not in the roster THEN the order is dropped (a claimed order of an assignee who left is handed off as an open order with no assignee, which any agent may claim).
