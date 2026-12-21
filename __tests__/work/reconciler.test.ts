@@ -15,6 +15,7 @@ import type { IssueClaimPort } from "../../src/work/issue-claims";
 import { dispatchApprovedIssues, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import type { CheckInfo, PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
+import { intentRevision, ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
 import { fallbackHeadNotVisible, fallbackPushedHead, isActorMismatchBlock, isFallbackHeadBlock, NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX, verifyPullRequest } from "../../src/work/evidence";
 
 const HEAD1 = "a".repeat(40);
@@ -606,7 +607,15 @@ describe("revise cycle", () => {
       gh: async (args) => {
         // The guard re-reads the issue labels right before the first enqueue.
         if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) return JSON.stringify(["orca:approved"]);
-        return JSON.stringify([{ number: 8, body: "approved", labels: [{ name: "orca:approved" }], createdAt: "2026-01-01T00:00:00Z" }]);
+        // The label names no text, so the comment read answers the one approval it can carry: the installed workflow's
+        // record of the owner's own hand grant for this issue's text (rfcclub/anima#780).
+        if (args[0] === "api" && /^repos\/.+\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+          return JSON.stringify({
+            id: 900, user: { login: "github-actions[bot]" },
+            body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision("", "approved"))}`,
+          });
+        }
+        return JSON.stringify([{ number: 8, title: "", body: "approved", labels: [{ name: "orca:approved" }], createdAt: "2026-01-01T00:00:00Z" }]);
       },
       log: () => {}, now: () => clock,
     });

@@ -16,6 +16,7 @@ import { issueDigest12 } from "../../src/work/approval";
 import type { PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
 import type { GitHubReader, JobsPort } from "../../src/mesh-jobs/consumer";
 import type { MeshClaim, MeshJob } from "../../src/mesh-jobs/client";
+import { approvedSnapshot } from "../helpers/approved-issue";
 
 const BODY = "Intent body v1";
 const DIGEST = issueDigest12(BODY);
@@ -58,6 +59,8 @@ const issues: GitHubReader = {
   async pullRequest() { return { headSha: github.current.headSha, state: github.current.state, merged: github.current.merged, title: "PR", body: "", author: "author" }; },
   async diff() { throw new Error("not used"); },
   async issue() { return { title: "t", body: BODY }; },
+  // The claim-time approval gate reads the snapshot before any session is reserved (rfcclub/anima#780).
+  async issueState() { return approvedSnapshot("t", BODY); },
   async reviews() { return []; },
 };
 

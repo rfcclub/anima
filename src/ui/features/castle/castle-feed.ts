@@ -8,6 +8,7 @@
  * from the latest event (live tail only).
  */
 
+import { animaPaths } from "../../../core/paths";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { JsonlGardenEventStore } from "../../../garden/event-store";
@@ -29,7 +30,7 @@ export interface CastleFeedOptions {
   since?: string;
 }
 
-const DEFAULT_ROOMS_DIR = () => process.env.ANIMA_ROOMS_DIR ?? join(homedir(), ".anima", "rooms");
+const DEFAULT_ROOMS_DIR = () => animaPaths().roomsDir;
 
 function eventsPath(roomsDir: string): string {
   return join(roomsDir, "_shared", "garden", "events.jsonl");

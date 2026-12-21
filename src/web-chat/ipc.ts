@@ -63,7 +63,7 @@ export async function dispatch(
       throw Error("missing operation field");
   switch (v.operation) {
     case "register_private":
-      service.registerPrivateContent(v.content);
+      service.registerPrivateContent(v.content, owner.agent);
       return { registered: true };
     case "list":
       return service.list();

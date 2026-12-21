@@ -19,8 +19,11 @@ import { AbelMemService } from "../services/abel-mem";
 export class AbelMemAdapter implements AgentMemoryStore {
   private readonly service: AbelMemService;
 
-  constructor(service?: AbelMemService) {
+  private readonly agentName: string;
+
+  constructor(service?: AbelMemService, agentName = "abel-mem") {
     this.service = service ?? new AbelMemService();
+    this.agentName = agentName;
   }
 
   async remember(entry: Omit<AgentMemoryEntry, "id" | "createdAt">): Promise<AgentMemoryEntry> {
@@ -66,7 +69,7 @@ export class AbelMemAdapter implements AgentMemoryStore {
 
   async bootstrap(options?: { currentPrompt?: string; maxEntries?: number }): Promise<AgentMemoryEntry[]> {
     const result = await this.service.bootstrap({
-      agent: "abel",
+      agent: this.agentName,
     });
 
     if (result.status === "bootstrapped" || result.status === "stub_ok") {

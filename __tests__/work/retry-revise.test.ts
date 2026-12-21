@@ -9,6 +9,7 @@ import { createWorkHandler } from "../../src/work/consumer";
 import { issueDigest12 } from "../../src/work/approval";
 import { reviewFeedback } from "../../src/work/runtime";
 import type { PullRequestInfo, ReviewInfo } from "../../src/work/evidence";
+import { approvedSnapshot } from "../helpers/approved-issue";
 
 const HEAD = "a".repeat(40);
 const JOB = "52a16701-2060-4ab5-9afd-920e45131d44";
@@ -344,6 +345,8 @@ describe("operator retry of a recovered revision", () => {
       },
       github: {
         issue: async () => ({ title: "issue", body: BODY }),
+        // The claim-time approval gate reads the snapshot before the pull request is checked (rfcclub/anima#780).
+        issueState: async () => approvedSnapshot("issue", BODY),
         pullRequest: async () => { checkedPr = true; return { headSha: "b".repeat(40), state: "open", merged: false, title: "PR", body: "", author: "author" }; },
         diff: async () => "", reviews: async () => [],
       },
@@ -378,6 +381,8 @@ describe("operator retry of a recovered revision", () => {
       },
       github: {
         issue: async () => ({ title: "issue", body: BODY }),
+        // The claim-time approval gate reads the snapshot before the pull request is checked (rfcclub/anima#780).
+        issueState: async () => approvedSnapshot("issue", BODY),
         pullRequest: async () => { checkedPr = true; return { headSha: HEAD, state, merged, title: "PR", body: "", author: "author" }; },
         diff: async () => "", reviews: async () => [],
       },
@@ -406,6 +411,8 @@ describe("operator retry of a recovered revision", () => {
       },
       github: {
         issue: async () => ({ title: "issue", body: BODY }),
+        // The claim-time approval gate reads the snapshot before the pull request is checked (rfcclub/anima#780).
+        issueState: async () => approvedSnapshot("issue", BODY),
         pullRequest: async () => ({ headSha: HEAD, state: "open", merged: false, title: "PR", body: "", author: "author" }),
         diff: async () => "", reviews: async () => [],
       },

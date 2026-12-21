@@ -1,5 +1,5 @@
 import type { SessionStore, TurnRecord } from "../memory/session-store";
-import type { Provider, ProviderMessage } from "../providers/interface";
+import type { Provider, ProviderMessage, WorkCallLink } from "../providers/interface";
 import { estimateTokens } from "../utils/tokens";
 
 /**
@@ -203,7 +203,7 @@ const SUMMARY_SYSTEM_PROMPT = [
  * asks for a bounded answer (effort "normal") and carries the deadline's signal; a stream that grows past
  * SUMMARY_MAX_CHARS is stopped.
  */
-export function providerSummarizer(provider: Provider, model?: string): Summarizer {
+export function providerSummarizer(provider: Provider, model?: string, work?: WorkCallLink): Summarizer {
   return async ({ previousSummary, turns, signal }) => {
     const body = [
       previousSummary ? `PREVIOUS SUMMARY:\n${previousSummary}` : "",
@@ -212,6 +212,7 @@ export function providerSummarizer(provider: Provider, model?: string): Summariz
     const result = provider.query({
       agent: "compactor", mode: "plan", model, system: SUMMARY_SYSTEM_PROMPT, effort: "normal", signal,
       messages: [{ role: "user", content: body }],
+      ...(work ? { work } : {}),
     });
     if (Symbol.asyncIterator in result) {
       let text = "";
@@ -230,6 +231,39 @@ export function providerSummarizer(provider: Provider, model?: string): Summariz
 
 function structuredLog(level: "info" | "error", msg: string, fields: Record<string, unknown> = {}): void {
   console[level === "error" ? "error" : "log"](JSON.stringify({ level, ts: new Date().toISOString(), msg, ...fields }));
+}
+
+/**
+ * The `anima talk` and agent-loop compaction: the caller found the session over its size threshold, so fold the
+ * turns before the kept tail into the stored summary (one model call, `publishSummary`), or make no call when
+ * nothing is eligible. A failed compaction is not retried for COMPACT_RETRY_MS.
+ */
+export async function compactOverThreshold(input: {
+  store: SessionStore;
+  sessionId: string;
+  agent: string;
+  provider: Provider;
+  model?: string;
+  work?: WorkCallLink;
+  branching?: boolean;
+  failures?: Map<string, number>;
+  now?: () => number;
+  log?: Log;
+}): Promise<CompactionResult> {
+  const failures = input.failures ?? recentFailures;
+  const now = input.now?.() ?? Date.now();
+  const failedAt = failures.get(input.sessionId);
+  if (failedAt !== undefined && now - failedAt < COMPACT_RETRY_MS) return { status: "nothing" };
+  const result = await compactSession(
+    { store: input.store, summarize: providerSummarizer(input.provider, input.model, input.work), log: input.log ?? structuredLog, now: () => now },
+    { sessionId: input.sessionId, agent: input.agent, reason: "size", branching: input.branching },
+  ).catch((error: unknown): CompactionResult => {
+    (input.log ?? structuredLog)("error", "session compaction failed", { agent: input.agent, error: error instanceof Error ? error.message : String(error) });
+    return { status: "failed", reason: "size" };
+  });
+  if (result.status === "failed") failures.set(input.sessionId, now);
+  else failures.delete(input.sessionId);
+  return result;
 }
 
 const inFlight = new Map<string, Promise<CompactionResult>>();
