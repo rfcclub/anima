@@ -1,0 +1,31 @@
+{
+  "R1": {
+    "title": "layer boundary",
+    "origin": "CLAUDE.md React UI Conventions: UI code must not be pulled into core layers",
+    "fromDir": "src/ui/",
+    "forbiddenTargets": ["src/agents/", "src/session/", "src/memory/", "src/channels/", "src/garden/", "src/continuity/", "src/work/"],
+    "ignoreSourceUnder": ["src/ui/app/", "src/ui/features/*/api/"],
+    "wrongSide": "src/ui/** imports a core layer",
+    "fix": "Move the shared code into a core module that does not import src/ui, or use `import type` if only types are needed. Server handlers belong in src/ui/app/ or src/ui/features/<name>/api/."
+  },
+  "R2": {
+    "title": "no provider endpoint literals",
+    "origin": "seal-gate hardcoded a MiniMax default (found 2026-11-14); the LLM layer must be generic",
+    "hosts": [
+      "api.openai.com",
+      "api.anthropic.com",
+      "generativelanguage.googleapis.com",
+      "openrouter.ai",
+      "api.deepseek.com",
+      "api.minimax.io",
+      "api.minimaxi.com",
+      "api.z.ai",
+      "api.moonshot.ai",
+      "api.mistral.ai",
+      "api.groq.com",
+      "api.x.ai"
+    ],
+    "allowedUnder": ["src/config/", "src/providers/"],
+    "fix": "Read the endpoint from config (src/config/) or go through the generic provider client in src/providers/ instead of writing the host in code."
+  }
+}
