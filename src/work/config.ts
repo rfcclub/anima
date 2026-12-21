@@ -27,6 +27,7 @@ export interface BudgetConfig {
   autoGrantMax: number;
   /** After the automatic grants are used up, how many more the orchestrating agent may grant. */
   orchestratorGrantMax: number;
+<<<<<<< HEAD
 }
 
 /**
@@ -59,6 +60,8 @@ export interface WorkProviderCaps {
 export interface WorkProfiles {
   defaultProfile: string;
   profiles: Record<string, WorkProfile>;
+=======
+>>>>>>> origin/pr-784
 }
 
 export interface WorkConfig {
@@ -73,12 +76,15 @@ export interface WorkConfig {
   /** Optional Agent Skills (agentskills.io) configuration for work sessions (rfcclub/anima#274). Clean profile by default. */
   skills?: SkillsConfig;
   caps: WorkCaps;
+<<<<<<< HEAD
   /** The name of the profile a work is pinned to; absent when no profiles are configured. */
   profile?: string;
   /** Every configured profile; absent when none are configured (the single host-wide pair is the default). */
   profiles?: WorkProfiles;
   /** Per-provider capacity, keyed by provider name; absent means no pool narrower than the host's own. */
   providerCaps?: Record<string, WorkProviderCaps>;
+=======
+>>>>>>> origin/pr-784
   budget: BudgetConfig;
 }
 
@@ -182,6 +188,7 @@ export interface WorkConfigInput {
   skills?: SkillsConfig;
   caps?: Partial<WorkCaps>;
   budget?: Partial<BudgetConfig>;
+<<<<<<< HEAD
   /** Named provider profiles; absent means the single configured pair is the default and nothing else. */
   profiles?: WorkProfiles;
   /** Per-provider session capacity shared by every profile that names the provider. */
@@ -330,6 +337,26 @@ export function loadWorkConfig(input: WorkConfigInput = {}): WorkConfig {
     if ((LEGACY_CAP_KEYS as readonly string[]).includes(key)) continue;
     if (!(CAP_KEYS as string[]).includes(key)) throw new RangeError(`unknown work cap ${key}`);
   }
+=======
+}
+
+/**
+ * Builds a complete, validated config. Omitted fields take the defaults; supplied ones must be valid.
+ *
+ * A deployment config written before #776 still names a per-work allowance (`maxSessions`, `workWallMs`,
+ * `maxContinuations`). Those keys are accepted and dropped rather than rejected, so an existing config keeps
+ * loading while a work no longer carries an allowance; the budget is what bounds an agent.
+ */
+export function loadWorkConfig(input: WorkConfigInput = {}): WorkConfig {
+  if (input.caps !== undefined && (typeof input.caps !== "object" || input.caps === null || Array.isArray(input.caps))) {
+    throw new RangeError("work caps must be an object");
+  }
+  const givenCaps = input.caps ?? {};
+  for (const key of Object.keys(givenCaps)) {
+    if ((LEGACY_CAP_KEYS as readonly string[]).includes(key)) continue;
+    if (!(CAP_KEYS as string[]).includes(key)) throw new RangeError(`unknown work cap ${key}`);
+  }
+>>>>>>> origin/pr-784
   const givenBudget = input.budget ?? {};
   for (const key of Object.keys(givenBudget)) {
     if (!(BUDGET_KEYS as string[]).includes(key)) throw new RangeError(`unknown work budget ${key}`);
@@ -365,8 +392,11 @@ export function loadWorkConfig(input: WorkConfigInput = {}): WorkConfig {
     ...(skills ? { skills } : {}),
     caps,
     budget,
+<<<<<<< HEAD
     ...(profiles ? { profiles } : {}),
     ...(providerCaps ? { providerCaps } : {}),
+=======
+>>>>>>> origin/pr-784
   };
 }
 
