@@ -17,6 +17,25 @@ echo ""
 echo "[0/9] Checking working tree..."
 (cd "$PROJECT_DIR" && bun scripts/deploy-guard.ts)
 
+# 0b. Private overlay (rfcclub/anima#649). The public default branch carries
+# placeholder identities. When ANIMA_OVERLAY_DIR names a directory outside
+# every repository (colony.json, mapping.json, optional files/), the build
+# runs on a COPY of the source with the overlay applied. SOURCE_DIR stays the
+# git checkout; PROJECT_DIR becomes the copy. Nothing is copied to the
+# runtime until the roster check below passes.
+SOURCE_DIR="$PROJECT_DIR"
+STAGE_DIR=""
+if [ -n "${ANIMA_OVERLAY_DIR:-}" ]; then
+  echo ""
+  echo "[0b] Applying private overlay to a copy of the source..."
+  STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/anima-deploy.XXXXXX")"
+  trap 'rm -rf "$STAGE_DIR"' EXIT
+  bun "$SOURCE_DIR/scripts/deploy-overlay.ts" stage "$SOURCE_DIR" "$STAGE_DIR/src" "$ANIMA_OVERLAY_DIR"
+  PROJECT_DIR="$STAGE_DIR/src"
+fi
+echo "[0c] Checking roster against the runtime roster..."
+bun "$SOURCE_DIR/scripts/deploy-overlay.ts" check-roster "$PROJECT_DIR/data/colony.json" "$ANIMA_HOME/data/colony.json"
+
 # 1. Build
 echo ""
 echo "[1/4] Building server..."
@@ -146,6 +165,11 @@ echo "[build] building client bundle..."
 
 # data/ — sync static colony metadata used by server startup
 mkdir -p "$ANIMA_HOME/data"
+# Keep a backup of the previous roster so a wrong overlay can be undone.
+if [ -f "$ANIMA_HOME/data/colony.json" ]; then
+  mkdir -p "$ANIMA_HOME/backups"
+  cp "$ANIMA_HOME/data/colony.json" "$ANIMA_HOME/backups/colony.json.$BUILD_VERSION"
+fi
 cp "$PROJECT_DIR/data/colony.json" "$ANIMA_HOME/data/colony.json"
 echo "  ✓ data/colony.json synced"
 
@@ -205,9 +229,9 @@ echo "[7/8] Writing deploy stamp..."
 
 cat > "$ANIMA_HOME/state/deploy.json" << EOF
 {
-  "version": "$(cd "$PROJECT_DIR" && git describe --always --dirty 2>/dev/null || echo '0.1.0')",
+  "version": "$(cd "$SOURCE_DIR" && git describe --always --dirty 2>/dev/null || echo '0.1.0')",
   "deployedAt": "$(date -u -Iseconds)",
-  "sourceCommit": "$(cd "$PROJECT_DIR" && git rev-parse HEAD 2>/dev/null || echo 'unknown')"
+  "sourceCommit": "$(cd "$SOURCE_DIR" && git rev-parse HEAD 2>/dev/null || echo 'unknown')"
 }
 EOF
 echo "  ✓ deploy stamp written"
@@ -326,7 +350,17 @@ case "$RETIRE_STATUS" in
     ;;
 esac
 
-echo "[11/11] Done."
+# Verify: print the deployed commit and the branch head, then append a work-log entry.
+echo "[11/11] Verifying deployed commit..."
+DEPLOYED_COMMIT="$(cd "$SOURCE_DIR" && git rev-parse HEAD 2>/dev/null || echo unknown)"
+bun "$SOURCE_DIR/scripts/deploy-overlay.ts" verify "$SOURCE_DIR" "$DEPLOYED_COMMIT"
+bun "$SOURCE_DIR/scripts/deploy-overlay.ts" log "${ANIMA_WORK_LOG:-$ANIMA_HOME/logs/deploy-work-log.md}" \
+  "time=$BUILD_AT" "commit=$DEPLOYED_COMMIT" "version=$BUILD_VERSION" \
+  "why=${DEPLOY_REASON:-unspecified (set DEPLOY_REASON)}" \
+  "evidence=health ok at $HEALTH_URL" \
+  "undo=check out the previous commit and run scripts/deploy.sh again"
+
+echo "Done."
 echo ""
 echo "=== ~/.anima/ structure ==="
 echo "  dist/          — compiled server.js + cli.js"
