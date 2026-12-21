@@ -225,6 +225,13 @@ export function mappedSubstrateLoader(options: MappedSubstrateLoaderOptions): Su
 export interface SubstratePathRewriter {
   /** The virtual id for a real path, or undefined when the map does not declare it. */
   virtualIdFor(realPath: string): string | undefined;
+  /**
+   * The longest declared file whose host path begins at `start` in `text` (the
+   * text there already starts with `root`), or undefined. A declared path is
+   * evidence the map owns, so it is matched verbatim rather than guessed by the
+   * span rule, which only sees letter case and slashes.
+   */
+  declaredPathAt(text: string, start: number, root: string): { end: number; id: string } | undefined;
 }
 
 export function buildPathRewriter(
@@ -246,9 +253,27 @@ function rewriterFromEntries(
     safeRealpath(join(realRoot, entry.id.slice(agentId.length + 1))),
     entry.id,
   ]));
+  // Longest first, so a path with spaces wins over a shorter declared prefix.
+  const declared = entries
+    .map((entry) => ({ relative: entry.id.slice(agentId.length + 1), id: entry.id }))
+    .sort((a, b) => b.relative.length - a.relative.length);
   return {
     virtualIdFor(realPath: string): string | undefined {
       return byPath.get(safeRealpath(resolve(realPath)));
+    },
+    declaredPathAt(text: string, start: number, root: string) {
+      for (const { relative, id } of declared) {
+        const candidate = join(root, relative);
+        if (!text.startsWith(candidate, start)) continue;
+        // A declared file ends at a boundary: a word character, a slash or a
+        // dash after it names a different path. A period followed by a word
+        // character is a longer extension (`plain.md.bak`), not a sentence end.
+        const next = text[start + candidate.length];
+        if (next !== undefined && /[\w~\\/-]/.test(next)) continue;
+        if (next === "." && /\w/.test(text[start + candidate.length + 1] ?? "")) continue;
+        return { end: start + candidate.length, id };
+      }
+      return undefined;
     },
   };
 }
@@ -278,11 +303,27 @@ export function rewriteProjectionPaths(
   let result = hasHome ? prompt.replace(/(?<![\w./~])~(?=[\\/])/g, () => home) : prompt;
   for (const root of roots) {
     const pattern = new RegExp(`${escapeRegExp(root)}(?![\\w~-])(?:[\\\\/](?:[^\\s"'\`<>)\\]]| (?=[A-Z0-9][^\\s"'\`<>)\\]]*[\\\\/]))*)?`, "g");
-    result = result.replace(pattern, (match) => {
-      const trimmed = match.replace(/[.,:;]+$/, "");
-      const tail = match.slice(trimmed.length);
-      return `${rewriter.virtualIdFor(trimmed) ?? UNDECLARED_PATH}${tail}`;
-    });
+    let out = "";
+    let last = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(result)) !== null) {
+      const start = match.index;
+      // A path the map declares is resolved from the mapping, not from the
+      // letter-case guess: `reads <root>/notes/plain.md 2026/12/20` keeps the
+      // file as its virtual id and the date as prose.
+      const declared = rewriter.declaredPathAt(result, start, root);
+      if (declared) {
+        out += result.slice(last, start) + declared.id;
+        last = declared.end;
+        pattern.lastIndex = declared.end;
+        continue;
+      }
+      const trimmed = match[0].replace(/[.,:;]+$/, "");
+      const tail = match[0].slice(trimmed.length);
+      out += result.slice(last, start) + (rewriter.virtualIdFor(trimmed) ?? UNDECLARED_PATH) + tail;
+      last = start + match[0].length;
+    }
+    result = out + result.slice(last);
   }
   if (!hasHome) return result;
   const homePattern = new RegExp(

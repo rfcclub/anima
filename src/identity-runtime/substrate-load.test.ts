@@ -222,6 +222,105 @@ describe("rewriteProjectionPaths", () => {
   });
 });
 
+describe("rewriteProjectionPaths declared-first resolution", () => {
+  /** A substrate with declared files whose names or neighbours defeat a letter-case guess. */
+  function makeNotesSubstrate() {
+    const base = mkdtempSync(join(tmpdir(), "substrate-notes-"));
+    roots.push(base);
+    const root = join(base, "substrate");
+    mkdirSync(join(root, "notes"), { recursive: true });
+    mkdirSync(join(root, "my keys"), { recursive: true });
+    writeFileSync(join(root, "notes", "plain.md"), "plain\n");
+    writeFileSync(join(root, "notes", "My Notes.md"), "notes\n");
+    writeFileSync(join(root, "notes", "a.md"), "a\n");
+    writeFileSync(join(root, "my keys", "id_rsa"), "key\n");
+    writeFileSync(join(root, "notes", "index.md"), `See ${root}/notes/plain.md I/O handling notes.\n`);
+    writeFileSync(join(root, "secret.md"), "undeclared\n");
+    const map = {
+      agent_id: "bruno",
+      root,
+      scopes: {
+        identity_core: {
+          sources: [{ type: "paths", paths: ["notes/", "my keys/"], trust: "high" }],
+        },
+      },
+    };
+    const loader = mappedSubstrateLoader({ mapContent: JSON.stringify(map), rootOverride: root });
+    return { root, loader };
+  }
+
+  test("keeps a declared file as its virtual id when prose after it looks like a path", async () => {
+    const { root, loader } = makeNotesSubstrate();
+    const rewriter = await buildPathRewriter(loader, "bruno", root, ["identity_core"]);
+    const prompt = [
+      `Keep ${root}/notes/plain.md I/O errors, and the rest survives`,
+      `reads ${root}/notes/plain.md 2026/12/20`,
+      `see ${root}/notes/plain.md CI/CD pipeline`,
+    ].join("\n");
+
+    const rewritten = rewriteProjectionPaths(prompt, rewriter, root);
+
+    expect(rewritten).toBe([
+      "Keep bruno/notes/plain.md I/O errors, and the rest survives",
+      "reads bruno/notes/plain.md 2026/12/20",
+      "see bruno/notes/plain.md CI/CD pipeline",
+    ].join("\n"));
+  });
+
+  test("resolves declared files with spaces and lowercase continuations verbatim", async () => {
+    const { root, loader } = makeNotesSubstrate();
+    const rewriter = await buildPathRewriter(loader, "bruno", root, ["identity_core"]);
+    const prompt = [
+      `see ${root}/notes/My Notes.md here`,
+      `see ${root}/my keys/id_rsa now`,
+      `see ${root}/notes/plain.md now`,
+    ].join("\n");
+
+    const rewritten = rewriteProjectionPaths(prompt, rewriter, root);
+
+    expect(rewritten).toBe([
+      "see bruno/notes/My Notes.md here",
+      "see bruno/my keys/id_rsa now",
+      "see bruno/notes/plain.md now",
+    ].join("\n"));
+  });
+
+  test("does not take a longer name that merely starts with a declared path", async () => {
+    const { root, loader } = makeNotesSubstrate();
+    const rewriter = await buildPathRewriter(loader, "bruno", root, ["identity_core"]);
+
+    expect(rewriteProjectionPaths(`see ${root}/notes/a.md.bak now`, rewriter, root))
+      .toBe("see [undeclared substrate path] now");
+    expect(rewriteProjectionPaths(`see ${root}/notes/a.md-2 now`, rewriter, root))
+      .toBe("see [undeclared substrate path] now");
+  });
+
+  test("pins over-capture for undeclared paths, where no mapping evidence exists", async () => {
+    const { root, loader } = makeNotesSubstrate();
+    const rewriter = await buildPathRewriter(loader, "bruno", root, ["identity_core"]);
+    const home = homedir();
+
+    // Declared-path resolution does not apply to a file the map does not
+    // declare, so the span rule still decides: the date and the uppercase
+    // token are treated as part of the path and hidden with it.
+    expect(rewriteProjectionPaths(`reads ${root}/secret.md 2026/12/20`, rewriter, root))
+      .toBe("reads [undeclared substrate path]");
+    expect(rewriteProjectionPaths(`reads ${home}/notes 2026/12/20`, rewriter, root))
+      .toBe("reads [undeclared substrate path]");
+    expect(rewriteProjectionPaths(`reads ${home}/notes now`, rewriter, root))
+      .toBe("reads [undeclared substrate path] now");
+  });
+
+  test("rewrites declared paths in served file content the same way as in a projection", async () => {
+    const { root, loader } = makeNotesSubstrate();
+
+    const file = await loader.load("bruno/notes/index.md", ["identity_core"]);
+
+    expect(file.content).toBe("See bruno/notes/plain.md I/O handling notes.\n");
+    expect(file.content).not.toContain(root);
+  });
+});
+
 describe("granted-scope trust and load content", () => {
   test("reports the trust of the scope that granted the read", async () => {
     const base = mkdtempSync(join(tmpdir(), "substrate-trust-"));
