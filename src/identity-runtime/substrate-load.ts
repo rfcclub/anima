@@ -307,7 +307,7 @@ function buildPathSpanTail(stopTokens: readonly string[]): string {
   const segChar = `[^\\s"'\`<>()\\]/\\\\]`;
   const apostrophe = `'(?=[\\p{L}\\p{N}_-])`;
   const parenGroup = `\\((?:${stopGuard}[^"'\`<>()\\r\\n])*\\)`;
-  const nonSpaceUnit = `[^\\s"'\`<>()\\]]|${apostrophe}|${parenGroup}`;
+  const nonSpaceUnit = `[/\\\\]|${segChar}|${apostrophe}|${parenGroup}`;
   const space = `(?:(?<![.,;:?!])|(?<=[.,;:?!])(?=[ ][^\\s/\\\\]*[/\\\\])) (?![\\s/\\\\])`;
   const spaceWord = `(?:${stopGuard}${segChar}|${apostrophe}|${parenGroup})+`;
   const spaceContinuation = `${space}${spaceWord}(?:${space}${spaceWord})*${stopGuard}[/\\\\]`;
