@@ -1,6 +1,7 @@
 import type { SessionContext } from "../session/types";
 import type { ProviderMessage } from "../providers/interface";
 import type { TurnRecord } from "../memory/session-store";
+import { priorSummaryMessages } from "../session/castle-compaction";
 
 export function buildSessionMessages(
   context: SessionContext,
@@ -32,11 +33,13 @@ export function buildSessionMessagesFromTurns(
   turns: TurnRecord[],
   message: string,
   mailContext?: string,
+  priorSummary?: string,
 ): ProviderMessage[] {
   const messages: ProviderMessage[] = [];
   if (mailContext) {
     messages.push({ role: "system", content: mailContext });
   }
+  if (priorSummary) messages.push(...priorSummaryMessages(priorSummary));
   for (const turn of turns) {
     messages.push({ role: turn.role, content: turn.content });
   }
