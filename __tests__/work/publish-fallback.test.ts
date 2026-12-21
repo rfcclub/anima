@@ -7,7 +7,7 @@ const OLD = "b".repeat(40);
 
 function work(over: Partial<WorkRecord> = {}): WorkRecord {
   return {
-    workId: "w1", repo: "rfcclub/anima", issue: 7, approvedDigest: "abcdef123456",
+    workId: "w1", repo: "rfcclub/anima", issue: 7, lane: "anima", approvedDigest: "abcdef123456",
     author: "finn", provider: "hypercharm", model: "glm-5.3", state: "running",
     generation: 1, branch: "work/7-w1", root: "/tmp/w1", caps: {} as WorkRecord["caps"],
     sessionsUsed: 0, iterationsUsed: 0, execMsUsed: 0, blockedReason: null,

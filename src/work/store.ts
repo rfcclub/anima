@@ -16,6 +16,8 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { hasLegacyAllowance, loadWorkConfig, parseStoredCaps, type BudgetConfig, type WorkCaps, type WorkConfig } from "./config";
 import { isCleanStopStatus } from "./generated-excludes";
+import { laneOf, type LaneKind } from "./lane";
+import { HANDOFF_MAX_CHARS } from "./work-order";
 import type { QuarantinedFile } from "./quarantine";
 import { rereviewNoticeKey } from "./rereview";
 import { verifiedMeshSender } from "../mesh-a2a/inbox-envelope";
@@ -30,6 +32,8 @@ export interface WorkRecord {
   workId: string;
   repo: string;
   issue: number;
+  /** Which lane kind carries the work (anima #741); a record without a value is an `anima` work. */
+  lane: LaneKind;
   approvedDigest: string;
   author: string;
   provider: string;
@@ -90,6 +94,8 @@ export interface SessionRecord {
   iterations: number;
   execMs: number;
   endedUnknown: boolean;
+  /** A provided session's last checkpoint note (anima #741); null for an in-process session. */
+  handoffNote: string | null;
   /** `start-work` for the first pass, `revise` when a review asked for changes (rfcclub/anima#715). */
   kind: "start-work" | "revise";
 }
@@ -111,6 +117,16 @@ export interface StopRecord {
   /** Written by recovery after a host crash, not observed. */
   interrupted: boolean;
   recordedAt: string;
+}
+
+/** One checkpoint of a provided session (anima #741): the pushed head and the note that came with it. */
+export interface WorkCheckpoint {
+  workId: string;
+  sessionId: string;
+  seq: number;
+  head: string;
+  note: string;
+  at: string;
 }
 
 /**
@@ -192,6 +208,8 @@ export interface CreateWorkInput {
   config: WorkConfig;
   /** The id from the job's work reference; generated when absent. */
   workId?: string;
+  /** Which lane kind carries the work; omitted is `anima`, as for every record that predates the lane. */
+  lane?: LaneKind;
 }
 
 export interface CreateWorkResult {
@@ -203,7 +221,7 @@ export interface CreateWorkResult {
 
 export type ReserveResult =
   | { ok: true; session: SessionRecord; maxIterations: number; deadlineMs: number }
-  | { ok: false; reason: "no-work" | "state" | "stalled" | "budget" };
+  | { ok: false; reason: "no-work" | "state" | "stalled" | "budget" | "sessions" };
 
 export type BudgetRequestStatus = "pending" | "granted" | "refused";
 
@@ -322,6 +340,7 @@ function toWork(r: Row): WorkRecord {
     workId: r.work_id as string,
     repo: r.repo as string,
     issue: r.issue as number,
+    lane: laneOf(r.lane),
     approvedDigest: r.approved_digest as string,
     author: r.author as string,
     provider: r.provider as string,
@@ -377,7 +396,19 @@ function toSession(r: Row): SessionRecord {
     iterations: r.iterations as number,
     execMs: r.exec_ms as number,
     endedUnknown: (r.ended_unknown as number) === 1,
+    handoffNote: (r.handoff_note as string | null) ?? null,
     kind: (r.kind as string | null) === "revise" ? "revise" : "start-work",
+  };
+}
+
+function toCheckpoint(r: Row): WorkCheckpoint {
+  return {
+    workId: r.work_id as string,
+    sessionId: r.session_id as string,
+    seq: r.seq as number,
+    head: r.head as string,
+    note: r.note as string,
+    at: r.at as string,
   };
 }
 
@@ -734,7 +765,7 @@ export class WorkStore {
     this.db.run("CREATE INDEX IF NOT EXISTS idx_work_events_work ON work_events(work_id, seq)");
     // Columns added after the first schema: nullable, added on open when missing.
     const workColumns = (this.db.query("PRAGMA table_info(works)").all() as Array<{ name: string }>).map((c) => c.name);
-    for (const column of ["pr_number INTEGER", "pr_head TEXT", "pr_url TEXT", "start_job_id TEXT", "walker_provider TEXT", "walker_model TEXT"]) {
+    for (const column of ["pr_number INTEGER", "pr_head TEXT", "pr_url TEXT", "start_job_id TEXT", "walker_provider TEXT", "walker_model TEXT", "lane TEXT"]) {
       if (!workColumns.includes(column.split(" ")[0]!)) this.db.run(`ALTER TABLE works ADD COLUMN ${column}`);
     }
     // Operations that reach outside (enqueue a review, enqueue a revise, confirm a job). The key makes each one
@@ -1004,6 +1035,20 @@ export class WorkStore {
     if (!sessionColumns.includes("adapter")) this.db.run("ALTER TABLE work_sessions ADD COLUMN adapter TEXT");
     // Extra time past the deadline the executor may use for the handoff task; charged in full if the host crashes.
     if (!sessionColumns.includes("grace_ms")) this.db.run("ALTER TABLE work_sessions ADD COLUMN grace_ms INTEGER NOT NULL DEFAULT 0");
+    // A provided session's own handoff note (anima #741); in-process sessions keep theirs in the work tree.
+    if (!sessionColumns.includes("handoff_note")) this.db.run("ALTER TABLE work_sessions ADD COLUMN handoff_note TEXT");
+    // Checkpoints of a provided session (anima #741): each pushed head with the note that came with it.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS work_checkpoints (
+        work_id TEXT NOT NULL REFERENCES works(work_id),
+        session_id TEXT NOT NULL REFERENCES work_sessions(session_id),
+        seq INTEGER NOT NULL,
+        head TEXT NOT NULL,
+        note TEXT NOT NULL,
+        at TEXT NOT NULL,
+        PRIMARY KEY (work_id, session_id, seq)
+      )
+    `);
     // What the session was for: its kind must survive a restart, so recovery records it as what it was (#715).
     if (!sessionColumns.includes("kind")) this.db.run("ALTER TABLE work_sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'start-work'");
     // The budget this session holds from the agent's balance while it runs (rfcclub/anima#776 review). An open
@@ -1074,17 +1119,17 @@ export class WorkStore {
       }
       const at = this.stamp();
       this.db.run(
-        `INSERT INTO works (work_id, repo, issue, approved_digest, author, provider, model, walker_provider, walker_model, state, branch, root, caps_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`,
+        `INSERT INTO works (work_id, repo, issue, approved_digest, author, provider, model, walker_provider, walker_model, state, branch, root, caps_json, lane, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)`,
         [
           workId, input.repo, input.issue, input.approvedDigest.toLowerCase(),
           input.config.author, input.config.provider, input.config.model,
           input.config.walker?.provider ?? null, input.config.walker?.model ?? null,
           `work/${input.issue}-${workId}`, join(this.rootBase, input.repo, workId),
-          JSON.stringify(input.config.caps), at, at,
+          JSON.stringify(input.config.caps), laneOf(input.lane), at, at,
         ],
       );
-      this.writeEvent(workId, "created", { repo: input.repo, issue: input.issue, author: input.config.author });
+      this.writeEvent(workId, "created", { repo: input.repo, issue: input.issue, author: input.config.author, lane: laneOf(input.lane) });
       return { created: true, work: this.mustGet(workId) };
     })();
   }
@@ -1446,17 +1491,29 @@ export class WorkStore {
       const open = (this.db.query("SELECT * FROM work_sessions WHERE ended_at IS NULL ORDER BY started_at").all() as Row[]).map(toSession);
       for (const s of open) {
         const w = this.mustGet(s.workId);
+        // A provided session never spends the in-process allowance (anima #741): a crash ends it at its last accepted
+        // checkpoint, hands the work back with that note, and charges nothing to the work's session or wall counters.
+        const provided = this.sessionAdapter(s.sessionId) === "provided";
         // The handoff grace runs only after the working deadline, so a session that crashed before it is charged the deadline alone.
         const elapsedMs = this.now() - Date.parse(s.startedAt);
-        const chargedMs = s.deadlineMs + (elapsedMs > s.deadlineMs ? s.graceMs : 0);
+        const chargedMs = provided ? 0 : s.deadlineMs + (elapsedMs > s.deadlineMs ? s.graceMs : 0);
+        const iterations = provided ? 0 : w.caps.maxIterationsPerSession;
         this.db.run(
-          "UPDATE work_sessions SET ended_at = ?, stop_cause = 'unknown', iterations = ?, exec_ms = ?, ended_unknown = 1 WHERE session_id = ?",
-          [this.stamp(), w.caps.maxIterationsPerSession, chargedMs, s.sessionId],
+          "UPDATE work_sessions SET ended_at = ?, stop_cause = ?, iterations = ?, exec_ms = ?, ended_unknown = 1 WHERE session_id = ?",
+          [this.stamp(), provided ? "interrupted" : "unknown", iterations, chargedMs, s.sessionId],
         );
-        this.charge(s.workId, w.caps.maxIterationsPerSession, chargedMs);
-        this.settleBudget(w.author, s.heldMs, chargedMs);
+        this.charge(s.workId, iterations, chargedMs);
+        // A provided session holds no agent budget (anima #741): it never spends the in-process allowance, so it
+        // has no held time to settle either.
+        if (!provided) this.settleBudget(w.author, s.heldMs, chargedMs);
         this.demoteRunning(s.workId);
-        this.writeEvent(s.workId, "session-recovered", { no: s.no, chargedMs, outcome: "unknown" });
+        if (provided) {
+          const last = this.lastCheckpoint(s.workId);
+          this.writeEvent(s.workId, "provided-handoff", {
+            sessionId: s.sessionId, cause: "silent", ...(last ? { head: last.head, note: last.note, seq: last.seq } : {}),
+          });
+        }
+        this.writeEvent(s.workId, "session-recovered", { no: s.no, chargedMs, outcome: "unknown", ...(provided ? { lane: "provided" } : {}) });
       }
       return open.map((s) => this.mustSession(s.sessionId));
     })();
@@ -2770,6 +2827,115 @@ export class WorkStore {
     for (const stepId of stepIds) {
       this.db.run("UPDATE work_steps SET outcome = 'verified', ended_at = COALESCE(ended_at, ?) WHERE step_id = ? AND outcome IN ('in-progress', 'unknown')", [this.stamp(), stepId]);
     }
+  }
+
+  // ---- provided lane (anima #741) -----------------------------------------------
+
+  /** How many provided sessions a work has had. Provided sessions never spend the in-process counters. */
+  providedSessionsUsed(workId: string): number {
+    const row = this.db.query(
+      "SELECT COUNT(*) AS n FROM work_sessions WHERE work_id = ? AND adapter = 'provided'",
+    ).get(workId) as { n: number };
+    return row.n;
+  }
+
+  /**
+   * Whether the work has a provided session that is still open (anima #741). A checkpoint returns the work to
+   * `checkpointed`, which is reservable, so the state alone does not say the work is free: this does.
+   */
+  openProvidedSession(workId: string): boolean {
+    const row = this.db.query(
+      "SELECT COUNT(*) AS n FROM work_sessions WHERE work_id = ? AND adapter = 'provided' AND ended_at IS NULL",
+    ).get(workId) as { n: number };
+    return row.n > 0;
+  }
+
+  /**
+   * Reserves a provided session: it is fenced by the claim and the work's current generation, counted against the
+   * provided caps only (`maxSessionsPerWork`), and never against the work's session or wall allowance. A work
+   * without a lane value is an `anima` work and refuses a provided session.
+   */
+  reserveProvidedSession(
+    workId: string, claim: { jobId: string; claimId: string },
+    caps: { maxSessionsPerWork: number; maxSilentMs: number },
+  ): ReserveResult {
+    return this.db.transaction((): ReserveResult => {
+      const w = this.getWork(workId);
+      if (!w) return { ok: false, reason: "no-work" };
+      if (w.lane !== "provided") return { ok: false, reason: "state" };
+      if (!RESERVABLE.has(w.state)) return { ok: false, reason: "state" };
+      // A provided session that is still open owns the work. A checkpoint returns the work to `checkpointed`, which is
+      // reservable, so the state alone would let a second claimer start a parallel provided session on the same work;
+      // recovery closes the row it ended, and this check fences any open one either way (anima #741).
+      if (this.openProvidedSession(workId)) return { ok: false, reason: "state" };
+      const used = this.providedSessionsUsed(workId);
+      if (used >= caps.maxSessionsPerWork) {
+        this.blockIfOpen(workId, `provided sessions exhausted (${used} of ${caps.maxSessionsPerWork} used)`);
+        return { ok: false, reason: "sessions" };
+      }
+      const no = used + 1;
+      const sessionId = id("s");
+      this.db.run(
+        `INSERT INTO work_sessions (session_id, work_id, no, job_id, claim_id, generation, deadline_ms, started_at, adapter, grace_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'provided', 0)`,
+        [sessionId, workId, no, claim.jobId, claim.claimId, w.generation + 1, caps.maxSilentMs, this.stamp()],
+      );
+      this.db.run(
+        "UPDATE works SET generation = ?, state = 'running', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
+        [w.generation + 1, this.stamp(), workId],
+      );
+      this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, lane: "provided", maxSilentMs: caps.maxSilentMs });
+      return { ok: true, session: this.mustSession(sessionId), maxIterations: w.caps.maxIterationsPerSession, deadlineMs: caps.maxSilentMs };
+    })();
+  }
+
+  /**
+   * Records one checkpoint of a provided session (anima #741): the pushed head and the handoff note, as an event
+   * and as the session's latest checkpoint. It is fenced by the session's claim generation, so a session that lost
+   * the work cannot record one. Returns the stored checkpoint, or null when the fence refused it.
+   */
+  recordCheckpoint(input: { workId: string; sessionId: string; generation: number; head: string; note: string }): WorkCheckpoint | null {
+    return this.db.transaction((): WorkCheckpoint | null => {
+      const work = this.getWork(input.workId);
+      const session = this.getSession(input.sessionId);
+      if (!work || !session || session.workId !== work.workId || session.endedAt !== null) return null;
+      if (work.generation !== input.generation || session.generation !== input.generation) return null;
+      if (!/^[0-9a-f]{40,64}$/i.test(input.head)) return null;
+      const note = input.note.trim();
+      if (note.length === 0 || note.length > HANDOFF_MAX_CHARS) return null;
+      const seq = (this.db.query(
+        "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM work_checkpoints WHERE work_id = ? AND session_id = ?",
+      ).get(input.workId, input.sessionId) as { next: number }).next;
+      const at = this.stamp();
+      this.db.run(
+        "INSERT INTO work_checkpoints (work_id, session_id, seq, head, note, at) VALUES (?, ?, ?, ?, ?, ?)",
+        [input.workId, input.sessionId, seq, input.head.toLowerCase(), note, at],
+      );
+      this.db.run("UPDATE work_sessions SET handoff_note = ? WHERE session_id = ?", [note, input.sessionId]);
+      this.db.run("UPDATE works SET state = 'checkpointed', updated_at = ? WHERE work_id = ?", [at, input.workId]);
+      this.writeEvent(input.workId, "provided-checkpoint", { sessionId: input.sessionId, seq, head: input.head.toLowerCase(), note });
+      return { workId: input.workId, sessionId: input.sessionId, seq, head: input.head.toLowerCase(), note, at };
+    })();
+  }
+
+  /**
+   * The work's newest checkpoint, whichever session recorded it (anima #741). `seq` counts within one session (the
+   * primary key is work, session, seq), so ordering by it alone compares a later session's first checkpoint against
+   * an earlier session's second one and returns the stale head and note. The work-wide order is the row's insertion
+   * order (`rowid`): rows are never deleted, only an open session may record, and a session is closed before the next
+   * one is reserved, so it orders every checkpoint of the work as it was taken and cannot be skewed by the clock.
+   */
+  lastCheckpoint(workId: string): WorkCheckpoint | null {
+    const r = this.db.query(
+      "SELECT * FROM work_checkpoints WHERE work_id = ? ORDER BY rowid DESC LIMIT 1",
+    ).get(workId) as Row | null;
+    return r ? toCheckpoint(r) : null;
+  }
+
+  /** Every checkpoint of the work in the order its sessions recorded them (the same work-wide order as the last one). */
+  listCheckpoints(workId: string): WorkCheckpoint[] {
+    return (this.db.query("SELECT * FROM work_checkpoints WHERE work_id = ? ORDER BY rowid").all(workId) as Row[])
+      .map(toCheckpoint);
   }
 
   // ---- events ------------------------------------------------------------------
