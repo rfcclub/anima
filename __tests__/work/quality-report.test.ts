@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildReport, median, renderText, type GhRunner } from "../../src/work/quality-report";
+import { buildReport, median, namesPr, renderText, type GhRunner } from "../../src/work/quality-report";
 
 const now = new Date("2026-11-15T12:00:00Z");
 
@@ -59,4 +59,14 @@ test("missing db is unknown and median of nothing is unknown", async () => {
   const r = await buildReport({ dbPath: "/nonexistent/work.db", repo: "o/r", days: 14, now, authors: [], gh });
   expect(r.works.status).toBe("unknown");
   expect(median([])).toBe("unknown");
+});
+
+test("namesPr matches GitHub's owner/repo#N revert body and rejects longer numbers", () => {
+  const target = { number: 10, title: "Add x", body: "", author: "a", mergedAt: "", url: "https://github.com/rfcclub/anima/pull/10" };
+  const mk = (body: string) => ({ number: 11, title: 'Revert "Add x"', body, author: "a", mergedAt: "", url: "" });
+  expect(namesPr(mk("Reverts rfcclub/anima#10"), target)).toBe(true);
+  expect(namesPr(mk("Reverts rfcclub/anima#100"), target)).toBe(false);
+  expect(namesPr(mk("see https://github.com/rfcclub/anima/pull/100"), target)).toBe(false);
+  expect(namesPr(mk("see https://github.com/rfcclub/anima/pull/10"), target)).toBe(true);
+  expect(namesPr(mk("Reverts other/repo#10"), target)).toBe(false);
 });

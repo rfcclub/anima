@@ -87,7 +87,9 @@ export function namesPr(revert: PrInfo, target: PrInfo): boolean {
   if (!/^revert/i.test(revert.title.trim())) return false;
   if (revert.number === target.number) return false;
   const text = `${revert.title}\n${revert.body ?? ""}`;
-  if (target.url && text.includes(target.url)) return true;
+  if (target.url && new RegExp(`${target.url.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}(?!\\d)`).test(text)) return true;
+  const repo = /github\.com\/([^/]+\/[^/]+)\/pull\//.exec(target.url ?? "")?.[1];
+  if (repo && new RegExp(`(?<![\\w/.-])${repo.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}#${target.number}(?!\\d)`).test(text)) return true;
   return new RegExp(`(?<![\\w/])#${target.number}(?!\\d)`).test(text);
 }
 
@@ -185,5 +187,12 @@ export const defaultGh: GhRunner = async (args) => {
   const proc = Bun.spawn(["gh", ...args], { stdout: "pipe", stderr: "pipe" });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   if (code !== 0) throw new Error(err.trim() || `gh exited ${code}`);
-  return JSON.parse(out.trim() === "" ? "null" : out.replace(/\]\s*\[/g, ",")) ?? [];
+  const text = out.trim();
+  if (text === "") return [];
+  try {
+    return JSON.parse(text) ?? [];
+  } catch {
+    // `gh api --paginate` prints one JSON array per page; merge them only when whole-text parsing fails.
+    return JSON.parse(text.replace(/\]\s*\[/g, ",")) ?? [];
+  }
 };
