@@ -3343,6 +3343,29 @@
       "apis": [
         "createHash"
       ]
+    },
+    {
+      "id": "work-adapter-report-snapshot-hash",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters, over the snapshot database file and a checkpointed WAL sidecar",
+      "purpose": "Detect a work database snapshot that changed while the report was reading it",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one report run",
+      "trustBoundary": "local only: a change detector over a file the operator already reads, never an authorization",
+      "retention": "printed in the report header, not stored",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "scripts",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "scripts/work-adapter-report.ts",
+      "symbols": [
+        "snapshotHash"
+      ],
+      "apis": [
+        "createHash"
+      ]
     }
   ]
 }
