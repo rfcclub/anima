@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { glob } from "glob";
 import { load as parseYaml } from "js-yaml";
-import type { TrustLevel } from "../substrate/substrate-adapter";
+import type { TrustLevel } from "./contract/types";
 
 /**
  * On-demand substrate loading for a client that does not share this host.

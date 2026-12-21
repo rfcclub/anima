@@ -1,5 +1,7 @@
 import type { MemoryScope } from "../../memory/contract.ts";
 
+export type TrustLevel = "low" | "medium" | "high";
+
 /**
  * The substrate-map vocabulary a cartridge may declare. This is deliberately
  * distinct from cartridge visibility (`shared`, `agent`, ...) and from
