@@ -15,7 +15,7 @@ New table `orders` in the work database (separate from `works`, which stays read
 | column | meaning |
 | --- | --- |
 | id | text primary key |
-| key | unique: `kind:repo#issue-or-pr:head:round`, makes a scan idempotent |
+| key | unique: `kind:repo#issue-or-pr:head:<round or reviewer>` (`reviewer` for `review-cr` orders, `round` for the other kinds), makes a scan idempotent |
 | kind | `implement`, `resolve-review`, `review` |
 | repo, issue, pr | target; pr is null for a fresh implement order |
 | assignee | agent name, set at creation or at claim |
