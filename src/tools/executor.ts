@@ -18,7 +18,7 @@ import {
 import type { ContextEngine } from "@anima/context-engine";
 import { DEFAULT_POLICY_ENFORCE, type ToolPolicy } from "../config/types";
 import { activateSkill, ACTIVATE_TOOL, type SkillCatalog } from "../skills/activation";
-import { checkBroadScan, checkPolicy, checkSecretsPath, type PolicyRule } from "./policy-enforcer";
+import { checkBroadScan, checkKillByName, checkPolicy, checkSecretsPath, type PolicyRule } from "./policy-enforcer";
 import { handleWebChatTool } from "../web-chat/tool";
 import type { WebChatClient } from "../web-chat/client";
 import { currentToolBoundary, sandboxToolCommand, sandboxToolEnvironment } from "../web-chat/tool-boundary";
@@ -181,10 +181,11 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
     (opts.logCommand ?? defaultLogCommand)(bashCommandRecord(agentName, cwd, String(args.command ?? "")));
   }
 
-  // Hard rules: agent tools never reach the GitHub App keys and never scan the whole home directory,
-  // whatever the room's enforce mode.
+  // Hard rules: agent tools never reach the GitHub App keys, never scan the whole home directory and never
+  // stop processes by name, whatever the room's enforce mode.
   const secretsDecision = checkSecretsPath({ tool: call.name, args, cwd });
-  const secrets = secretsDecision.allowed ? checkBroadScan({ tool: call.name, args, cwd }) : secretsDecision;
+  const scanDecision = secretsDecision.allowed ? checkBroadScan({ tool: call.name, args, cwd }) : secretsDecision;
+  const secrets = scanDecision.allowed ? checkKillByName({ tool: call.name, args }) : scanDecision;
   if (!secrets.allowed) {
     (opts.logViolation ?? defaultLogViolation)({
       event: "policy_violation",
