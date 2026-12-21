@@ -9,6 +9,20 @@ export const HIGH_PRIORITY_LABEL = "orca:high-priority";
 /** Mesh job priority of a labelled item; the queue claims higher values first (see START_WORK_PRIORITY, review 0). */
 export const HIGH_PRIORITY = 100;
 
+/** An approved issue older than this many days is handed to a free worker ahead of newer work. */
+export const AGED_ISSUE_DAYS = 7;
+
+/** Priority added to an implement order for an issue older than AGED_ISSUE_DAYS: above a resolve-review order, below HIGH_PRIORITY. */
+export const AGED_ISSUE_PRIORITY = 50;
+
+/** Extra priority for an approved issue created more than AGED_ISSUE_DAYS before `nowMs`; 0 when the date is unknown or newer. */
+export function agedIssuePriority(createdAt: string | undefined, nowMs: number): number {
+  if (!createdAt) return 0;
+  const createdMs = Date.parse(createdAt);
+  if (!Number.isFinite(createdMs)) return 0;
+  return nowMs - createdMs > AGED_ISSUE_DAYS * 24 * 60 * 60 * 1000 ? AGED_ISSUE_PRIORITY : 0;
+}
+
 /** Mesh job priority of a new work (rfcclub/anima#654): the lowest, so anything already begun is claimed first. */
 export const START_WORK_PRIORITY = -10;
 
