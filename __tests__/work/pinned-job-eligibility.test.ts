@@ -12,6 +12,19 @@ import { Reconciler, type MeshEnqueuer, type WorkGitHub } from "../../src/work/r
 import { loadWorkConfig } from "../../src/work/config";
 import { DEFAULT_PROVIDED_CAPS } from "../../src/work/lane";
 import { WorkStore } from "../../src/work/store";
+import type { IssueState } from "../../src/mesh-jobs/consumer";
+import { intentRevision, ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
+
+/**
+ * The issue snapshot the work handler's claim-time approval gate reads (rfcclub/anima#780): the issue's own text and
+ * the approval evidence bound to it, recorded by the installed workflow as the owner's hand label.
+ */
+function approvedState(title: string, body: string): IssueState {
+  return {
+    title, body, labels: ["orca:approved"], authorLogin: "author",
+    comments: [{ id: 900, author: "github-actions[bot]", updatedAt: "", url: "https://example/900", body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision(title, body))}` }],
+  };
+}
 
 /**
  * In-memory queue with colony-mesh `job-store.ts` semantics:
@@ -271,6 +284,7 @@ describe("work-pinned-job-eligibility (#716)", () => {
       executor,
       github: {
         issue: async (_repo, n) => ({ title: `Issue ${n}`, body: n === 682 ? body682 : body714 }),
+        issueState: async (_repo, n) => approvedState(`Issue ${n}`, n === 682 ? body682 : body714),
         pullRequest: async () => { throw new Error("unused"); },
         diff: async () => "",
         reviews: async () => [],
@@ -343,6 +357,7 @@ describe("work-pinned-job-eligibility (#716)", () => {
       executor,
       github: {
         issue: async (_repo, n) => ({ title: `Issue ${n}`, body: n === 682 ? body682 : body714 }),
+        issueState: async (_repo, n) => approvedState(`Issue ${n}`, n === 682 ? body682 : body714),
         pullRequest: async () => { throw new Error("unused"); },
         diff: async () => "",
         reviews: async () => [],
@@ -447,6 +462,13 @@ describe("work-pinned-job-eligibility (#716)", () => {
       gh: async (args) => {
         // The guard re-reads the issue labels right before the first enqueue.
         if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) return JSON.stringify(["orca:approved"]);
+        // The approval label names no text, so dispatch also reads the evidence bound to this revision (#780).
+        if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+          return JSON.stringify({
+            id: 900, user: { login: "github-actions[bot]" }, html_url: "u",
+            body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision("issue 714", body714))}`,
+          });
+        }
         return JSON.stringify([{
           number: 714, title: "issue 714", body: body714, createdAt: "2026-11-30T00:00:00Z",
           labels: [{ name: "orca:approved" }],
@@ -474,6 +496,7 @@ describe("work-pinned-job-eligibility (#716)", () => {
       executor,
       github: {
         issue: async (_repo, n) => ({ title: `Issue ${n}`, body: n === 714 ? body714 : body711 }),
+        issueState: async (_repo, n) => approvedState(`Issue ${n}`, n === 714 ? body714 : body711),
         pullRequest: async () => { throw new Error("unused"); },
         diff: async () => "",
         reviews: async () => [],
@@ -725,6 +748,13 @@ describe("work-pinned-job-eligibility (#716)", () => {
     const ghIssue714 = async (args: string[]) => {
       // The guard re-reads the issue labels right before the first enqueue.
       if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) return JSON.stringify(["orca:approved"]);
+      // The approval label names no text, so dispatch also reads the evidence bound to this revision (#780).
+      if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+        return JSON.stringify({
+          id: 900, user: { login: "github-actions[bot]" }, html_url: "u",
+          body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision("issue 714", body714))}`,
+        });
+      }
       return JSON.stringify([{
         number: 714, title: "issue 714", body: body714, createdAt: "2026-11-30T00:00:00Z",
         labels: [{ name: "orca:approved" }],
@@ -761,6 +791,7 @@ describe("work-pinned-job-eligibility (#716)", () => {
       executor,
       github: {
         issue: async (_repo, n) => ({ title: `Issue ${n}`, body: body714 }),
+        issueState: async (_repo) => approvedState("Issue 714", body714),
         pullRequest: async () => { throw new Error("unused"); },
         diff: async () => "",
         reviews: async () => [],
@@ -888,6 +919,7 @@ describe("work-pinned-job-eligibility (#716)", () => {
       executor,
       github: {
         issue: async (_repo, n) => ({ title: `Issue ${n}`, body: n === 711 ? body711 : body714 }),
+        issueState: async (_repo, n) => approvedState(`Issue ${n}`, n === 711 ? body711 : body714),
         pullRequest: async () => ({ headSha: head, state: "open", merged: false, title: "PR 711", body: "Fixes #711", author: "europa[bot]" }),
         diff: async () => "",
         reviews: async () => [],
@@ -1049,6 +1081,7 @@ describe("work-pinned-job-eligibility (#716)", () => {
       executor,
       github: {
         issue: async (_repo, n) => ({ title: `Issue ${n}`, body: n === 711 ? body711 : `issue ${n}` }),
+        issueState: async (_repo, n) => approvedState(`Issue ${n}`, n === 711 ? body711 : `issue ${n}`),
         pullRequest: async () => ({ headSha: head, state: "open", merged: false, title: "PR 711", body: "Fixes #711", author: "europa[bot]" }),
         diff: async () => "",
         reviews: async () => [],
@@ -1129,6 +1162,7 @@ describe("work-pinned-job-eligibility (#716)", () => {
       executor,
       github: {
         issue: async (_repo, n) => ({ title: `Issue ${n}`, body: n === 711 ? body711 : `issue ${n}` }),
+        issueState: async (_repo, n) => approvedState(`Issue ${n}`, n === 711 ? body711 : `issue ${n}`),
         pullRequest: async () => ({ headSha: head, state: "open", merged: false, title: "PR 711", body: "Fixes #711", author: "europa[bot]" }),
         diff: async () => "",
         reviews: async () => [],
@@ -1217,6 +1251,7 @@ describe("work-pinned-job-eligibility (#716)", () => {
       executor,
       github: {
         issue: async () => ({ title: "Issue 995", body }),
+        issueState: async () => approvedState("Issue 995", body),
         pullRequest: async () => { throw new Error("unused"); },
         diff: async () => "",
         reviews: async () => [],
@@ -1428,6 +1463,7 @@ describe("work-pinned-job-eligibility (#716)", () => {
       executor,
       github: {
         issue: async () => ({ title: "Issue 996", body }),
+        issueState: async () => approvedState("Issue 996", body),
         pullRequest: async () => { throw new Error("unused"); },
         diff: async () => "",
         reviews: async () => [],

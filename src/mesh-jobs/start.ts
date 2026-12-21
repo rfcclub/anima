@@ -92,6 +92,20 @@ export function issueDispatchOptions(
   };
 }
 
+/**
+ * Whether the work handler's claim-time approval gate must be skipped for the loaded dispatcher config (#780 review).
+ *
+ * The dispatcher applies no review gate in assignee mode (the owner's assignment of the lane account is the
+ * instruction, and an assigned issue carries no approval label), so the claim that follows must not apply one either:
+ * it would block every assignee-mode start as "approval changed". Label mode keeps the gate on both sides, so an edit
+ * between enqueue and claim still spends no session.
+ */
+export function skipClaimApprovalGate(
+  pipelineConfig: Pick<import("./pipeline").PipelineConfig, "dispatchMode"> | null,
+): boolean {
+  return pipelineConfig?.dispatchMode === "assignee";
+}
+
 /** The child's environment: ours, with the intent-review target, its session profile and the reviewed head set per
  *  turn, never inherited. */
 export function intentReviewEnv(intent?: IntentTarget, head?: { repo: string; pr: number; headSha: string }): Record<string, string | undefined> {
@@ -316,20 +330,8 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
       let consumerRef: MeshJobConsumer | null = null;
       // Read-only git in a work tree, so a bounded no-progress transfer can prove its checkpoint before moving.
       let readTree: ((tree: string, args: string[]) => string) | undefined;
-      try {
-        const { createProductionWorkRuntime, defaultDenyReadRoots, gitInTree } = await import("../work/production");
-        denyReadRoots = defaultDenyReadRoots();
-        readTree = gitInTree;
-        const runtime = await createProductionWorkRuntime({
-          config: work, gatewayUrl: config.gatewayUrl, heartbeatMs: config.heartbeatMs, presence, log,
-          busyAgents: () => consumerRef?.busyAgents() ?? [],
-        });
-        handler = runtime.handler;
-        reconcile = singleFlightReconcile(() => runtime.reconciler.tick());
-      } catch (error) {
-        log("error", "work loop could not start — reviews only, work jobs handed back", { error: error instanceof Error ? error.message : String(error) });
-      }
-      if (stopped) return;
+      // Read before the runtime is built: the dispatcher's mode decides whether the work handler's claim-time
+      // approval gate applies at all (assignee mode has none, see `dispatchApprovedIssues`).
       let pipelineConfig: ReturnType<typeof import("./pipeline").loadPipelineConfig> | null = null;
       let stopOrderScanner: (() => void) | null = null;
       try {
@@ -339,6 +341,22 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
       } catch {
         // The pipeline start below reports a bad config; the consumer keeps the default label.
       }
+      try {
+        const { createProductionWorkRuntime, defaultDenyReadRoots, gitInTree } = await import("../work/production");
+        denyReadRoots = defaultDenyReadRoots();
+        readTree = gitInTree;
+        const runtime = await createProductionWorkRuntime({
+          config: work, gatewayUrl: config.gatewayUrl, heartbeatMs: config.heartbeatMs, presence, log,
+          busyAgents: () => consumerRef?.busyAgents() ?? [],
+          // The claim must apply the same review gate the dispatcher did, or an assignee-mode start is blocked here.
+          ...(skipClaimApprovalGate(pipelineConfig) ? { skipApprovalGate: true } : {}),
+        });
+        handler = runtime.handler;
+        reconcile = singleFlightReconcile(() => runtime.reconciler.tick());
+      } catch (error) {
+        log("error", "work loop could not start — reviews only, work jobs handed back", { error: error instanceof Error ? error.message : String(error) });
+      }
+      if (stopped) return;
       const consumer = makeConsumer(handler, denyReadRoots);
       consumerRef = consumer;
       timers.push(setInterval(() => { void consumer.tick(); }, config.intervalMs));

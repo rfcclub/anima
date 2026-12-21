@@ -9,7 +9,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { dispatchApprovedIssues, issueDigest, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
+import { dispatchApprovedIssues, intentRevision, issueDigest, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
+import { ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import { laneStatus } from "../../src/mesh-jobs/lane-status";
 import { raiseBlockedWorks } from "../../src/work/block-raise";
@@ -53,10 +54,24 @@ function feed(state: { approved: unknown[]; intents: unknown[] }) {
       labels: { nodes: [{ name: "orca:approved" }], pageInfo: { hasNextPage: false } },
       closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } } } } } });
   };
-  // The claim-label re-read before the first enqueue is a plain `api` call; the approval gate is the GraphQL one.
+  /**
+   * The approval label names no text, so a start needs evidence bound to the revision (rfcclub/anima#780): the owner's
+   * own hand label, as the installed workflow records it, for the body the listing carried for that issue.
+   */
+  const ownerGrant = (number: number): string => {
+    const matched = (state.approved as Array<{ number?: number; body?: string }>).find((entry) => entry.number === number);
+    return matched?.body === undefined ? "" : JSON.stringify({
+      id: 900 + number, user: { login: "github-actions[bot]" }, html_url: "u",
+      body: `By hand.\n\n${ownerGrantLabelMarker(intentRevision(`issue ${number}`, matched.body))}`,
+    });
+  };
+  // The claim-label re-read before the first enqueue is a plain `api` call; the approval gate is the GraphQL one, and
+  // the approval evidence is the paginated comment read.
   const ghDispatch = async (args: string[]) =>
-    (args[0] === "issue" ? gh(args) : args[0] === "api" && args[1] !== "graphql"
-      ? JSON.stringify(["orca:approved"]) : gated(args));
+    (args[0] === "issue" ? gh(args) : args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")
+      ? ownerGrant(Number(/\/issues\/(\d+)\//.exec(args[1] ?? "")?.[1]))
+      : args[0] === "api" && args[1] !== "graphql"
+        ? JSON.stringify(["orca:approved"]) : gated(args));
   const mesh = {
     async enqueue(input: Record<string, unknown>) {
       enqueued.push(input);
