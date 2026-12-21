@@ -10,8 +10,9 @@ import { buildReport, renderText, type GhRunner } from "../src/work/quality-repo
 import { spawnGh } from "../src/mesh-jobs/github";
 
 /** `spawnGh` returns raw stdout; the report consumes parsed JSON, so parse here. */
+const runGh = spawnGh();
 const gh: GhRunner = async (args) => {
-  const text = (await spawnGh()(args)).trim();
+  const text = (await runGh(args)).trim();
   if (text === "") return [];
   try {
     return JSON.parse(text) ?? [];
