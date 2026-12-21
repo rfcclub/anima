@@ -42,14 +42,22 @@ import { createGhIssueClaimPort } from "./issue-claims";
 import {
   buildPullOrderPrompt,
   createOrderDoneVerifier,
+  createSharedLaneBudget,
   defaultGitRunner,
   createOrderGitCheckpointCommit,
   DEFAULT_ORDER_CONCURRENCY,
   orderConcurrencyFromEnv,
   splitOrderLaneConcurrency,
   startWorkOrderWorkerTick,
+  type SharedLaneBudget,
 } from "./order-production";
-export { DEFAULT_ORDER_CONCURRENCY, orderConcurrencyFromEnv, splitOrderLaneConcurrency };
+export {
+  createSharedLaneBudget,
+  DEFAULT_ORDER_CONCURRENCY,
+  orderConcurrencyFromEnv,
+  splitOrderLaneConcurrency,
+  type SharedLaneBudget,
+};
 import type { WorkOrderQueue } from "./order-queue";
 import { formatUnresolvedThreads } from "./order-threads";
 import type { OrderSessionOutcome } from "./order-runner";
@@ -549,6 +557,8 @@ export async function createProductionOrderWorker(input: {
   maxHandoffDepth?: number;
   /** Agents that may run an order at once; default `ANIMA_WORK_ORDER_CONCURRENCY` or 4. */
   concurrency?: number;
+  /** Optional shared concurrency budget across work and review order workers (#1103). */
+  sharedBudget?: SharedLaneBudget;
 }): Promise<() => Promise<void>> {
   const { config, queue, log } = input;
   const sessionStore = new SessionStore(join(defaultStateDir(), "sessions.db"));
@@ -627,6 +637,7 @@ export async function createProductionOrderWorker(input: {
     ...(input.intervalMs !== undefined ? { intervalMs: input.intervalMs } : {}),
     ...(input.maxHandoffDepth !== undefined ? { maxHandoffDepth: input.maxHandoffDepth } : {}),
     concurrency: input.concurrency ?? orderConcurrencyFromEnv(),
+    ...(input.sharedBudget ? { sharedBudget: input.sharedBudget } : {}),
     ...(lanes ? { lanes } : {}),
     verifyDone: createOrderDoneVerifier({
       listOpenPrs: scannerGh.listOpenPrs,
@@ -1044,6 +1055,7 @@ export interface ProductionReviewOrderWorkerInput {
   turnTimeoutMs?: number;
   intervalMs?: number;
   concurrency?: number;
+  sharedBudget?: SharedLaneBudget;
   runOnStart?: boolean;
   log: ConsumerLog;
   runTurn: TurnRunner;
@@ -1071,6 +1083,7 @@ export async function createProductionReviewOrderWorker(
     ...(input.turnTimeoutMs !== undefined ? { turnTimeoutMs: input.turnTimeoutMs } : {}),
     ...(input.intervalMs !== undefined ? { intervalMs: input.intervalMs } : {}),
     ...(input.concurrency !== undefined ? { concurrency: input.concurrency } : {}),
+    ...(input.sharedBudget ? { sharedBudget: input.sharedBudget } : {}),
     ...(input.runOnStart !== undefined ? { runOnStart: input.runOnStart } : {}),
     log,
     runTurn: input.runTurn,
