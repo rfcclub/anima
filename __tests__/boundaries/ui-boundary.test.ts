@@ -32,8 +32,33 @@ describe("UI import boundary (fixtures, no production files touched)", () => {
   test("no path aliases are configured, so none can bypass the check", () => {
     expect(readFileSync(join(ROOT, "tsconfig.json"), "utf-8")).not.toContain('"paths"');
   });
-  // Enable once #27 removes the UI-hosted server handlers; on the current tree it would fail.
-  test.todo("src/ui/** has no forbidden imports on the production tree", () => {
-    expect(findUiBoundaryViolations(ROOT).map(formatUiBoundaryViolation)).toEqual([]);
+  // Ratchet: these imports exist until #27 moves the UI-hosted server handlers out of src/ui.
+  // New violations fail now; fixing one without removing it here also fails, so the list only shrinks.
+  // When #27 lands, empty this list.
+  const KNOWN_PRE_27 = [
+    "src/ui/types/index.ts -> src/agents/loader",
+    "src/ui/features/town/api/talk.ts -> src/agents/loader",
+    "src/ui/features/town/api/talk.ts -> src/agents/session",
+    "src/ui/features/town/api/talk.ts -> src/agents/messages",
+    "src/ui/features/town/api/talk.ts -> src/agents/prompter",
+    "src/ui/features/town/api/talk.ts -> src/tools/definitions",
+    "src/ui/features/town/api/talk.ts -> src/tools/executor",
+    "src/ui/features/town/api/talk.ts -> src/evaluation/sentinel-gate",
+    "src/ui/features/town/api/talk.ts -> src/memory/session-store",
+    "src/ui/features/town/api/talk.ts -> src/memory/jsonl-store",
+    "src/ui/features/town/api/lifecycle.ts -> src/agents/loader",
+    "src/ui/features/agents/api/agents.ts -> src/agents/loader",
+    "src/ui/features/agents/api/agents.ts -> src/continuity/agent-controls",
+    "src/ui/features/castle/api/status.ts -> src/agents/loader",
+    "src/ui/services/session-store.ts -> src/memory/session-store",
+  ];
+  test("src/ui/** adds no forbidden imports beyond the known pre-#27 set", () => {
+    const found = findUiBoundaryViolations(ROOT);
+    const key = (v: { file: string; target: string }) => `${v.file} -> ${v.target}`;
+    const known = new Set(KNOWN_PRE_27);
+    const added = found.filter((v) => !known.has(key(v))).map(formatUiBoundaryViolation);
+    expect(added).toEqual([]);
+    const present = new Set(found.map(key));
+    expect(KNOWN_PRE_27.filter((k) => !present.has(k))).toEqual([]);
   });
 });
