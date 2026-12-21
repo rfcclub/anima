@@ -114,7 +114,6 @@ describe("loadMeshJobsConfig", () => {
       expect(loadMeshJobsConfig(path)!.work!.budget).toEqual({ autoGrantMax: 4, defaultGrantMs: 7_200_000, ceilingMs: 7_200_000 });
     });
 
-<<<<<<< HEAD
     test("budget decisions require distinct full Mesh installation IDs, not workers", () => {
       const owner = "owner-operator@mesh";
       const coordinator = "coordinator-operator@mesh";
@@ -128,8 +127,6 @@ describe("loadMeshJobsConfig", () => {
       expect(errorOf(() => loadMeshJobsConfig(path))).toContain("budgetOwnerMeshId");
     });
 
-=======
->>>>>>> origin/pr-784
     test.each([
       ["an unknown key", { moneyPerHour: 3 }],
       ["a non-integer", { defaultGrantMs: 1.5 }],

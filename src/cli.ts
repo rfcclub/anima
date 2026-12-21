@@ -9,11 +9,13 @@ import { headlessAgent } from "./agents/headless";
 import { AutoModeNotEnabledError } from "./agents/session";
 import { createAutoGuard } from "./agents/auto-guard";
 import { buildSystemPrompt } from "./agents/prompter";
+import { sharedKnowledgeCatalogText } from "./shared-knowledge/composition";
 import { buildSessionMessages, buildSessionMessagesFromTurns } from "./agents/messages";
 import { runLoopMode } from "./agents/loop";
 import { createTalkProvider, runTalkToolLoop, type TalkProviderDeps } from "./agents/talk-runtime";
 import { buildToolDefinitions } from "./tools/definitions";
 import type { ExecuteToolOptions } from "./tools/executor";
+
 export { buildSessionMessages } from "./agents/messages";
 import { resolveTalkMessage } from "./utils/talk-message";
 import type { ModeMap, PermissionMode, ProviderDef, ProviderType, TaskMode } from "./config/types";
@@ -28,6 +30,8 @@ import { ProviderError, type Provider, type ProviderMessage, type ProviderRespon
 import { ProviderRegistry } from "./providers/registry";
 import { Compactor } from "./session/compactor";
 import { SessionManager } from "./session/manager";
+import { buildSessionEndHandler } from "./session/cross-session-memory";
+import { rotateTalkSession } from "./session/rotate-talk-session";
 import type { SessionContext } from "./session/types";
 import type { TurnRecord } from "./memory/session-store";
 import { MeetingRoom } from "./meeting/room";
@@ -36,8 +40,10 @@ import { MailChecker } from "./meeting/daemon";
 import { CartridgeRegistry } from "./cartridge/registry";
 import { buildHeadlessPromptParts, headlessCacheKey } from "./cartridge/headless-profile";
 import { readReviewTree, reviewTurnPolicy } from "./mesh-jobs/review-policy";
+import { applyGithubProfileEnv, GITHUB_PROFILE_ENV } from "./tools/github-actions";
 import { reviewRound, reviewThread, type ReviewRound } from "./mesh-jobs/review-thread";
 import { runCartridgeCli } from "./cartridge/cli";
+import { runSkillsCli } from "./skills/cli";
 import { runMeshTool } from "./mesh-a2a/agent-tools";
 import { rotateBearerToken } from "./services/abel-mem";
 import { appendBeamEntries, type BeamEntry } from "./dream/light-nap";
@@ -100,49 +106,120 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
     case "status":
       await status();
       return;
+    case "budget":
+      await budgetCommand(rest);
+      return;
     case "work": {
+      if (rest[0] === "orders") {
+        const { parseWorkOrdersArgs, runWorkOrdersCommand, runWorkOrdersMigrateCommand } = await import("./work/order-cli");
+        const { WorkOrderQueue } = await import("./work/order-queue");
+        const cmd = parseWorkOrdersArgs(rest);
+        const queue = WorkOrderQueue.open();
+        try {
+          if (cmd.sub === "migrate") {
+            const { WorkStore } = await import("./work/store");
+            const { spawnGh } = await import("./mesh-jobs/github");
+            const { ghOrderScannerGitHub } = await import("./work/gh-adapter");
+            const store = WorkStore.open();
+            try {
+              process.stdout.write(await runWorkOrdersMigrateCommand({
+                store,
+                queue,
+                github: ghOrderScannerGitHub(spawnGh()),
+              }, cmd));
+            } finally {
+              store.close();
+            }
+          } else {
+            process.stdout.write(runWorkOrdersCommand(queue, cmd));
+          }
+        } finally {
+          queue.close();
+        }
+        return;
+      }
       const { WorkStore } = await import("./work/store");
       const { gitInRecoveryTree } = await import("./work/production");
+      if (rest[0] === "telemetry") {
+        // The lane report (rfcclub/anima#715): per adapter, per author and per model over a window.
+        const { readLaneReport, formatLaneReport } = await import("./work/telemetry");
+        const { resolveWorkDbPath } = await import("./work/store");
+        const flags = parseArgs(rest.slice(1));
+        const range = {
+          ...(typeof flags.flags.since === "string" ? { since: flags.flags.since } : {}),
+          ...(typeof flags.flags.until === "string" ? { until: flags.flags.until } : {}),
+        };
+        const report = readLaneReport(resolveWorkDbPath(), range);
+        process.stdout.write(flags.flags.json === true ? `${JSON.stringify(report, null, 2)}\n` : formatLaneReport(report));
+        return;
+      }
       if (rest[0] === "retry-revise") {
-        const { parseRetryRevisionArgs, requestRevisionRetry } = await import("./work/retry-revise");
-        const input = parseRetryRevisionArgs(rest);
+        const { parseRetryRevisionArgs, runRetryRevisionCommand } = await import("./work/retry-revise");
+        // Parse before opening the store or spawning `gh`: a malformed invocation must not touch either.
+        parseRetryRevisionArgs(rest);
         const { defaultMeshJobsConfigPath, loadMeshJobsConfig } = await import("./mesh-jobs/config");
-        const config = loadMeshJobsConfig(defaultMeshJobsConfigPath())?.work;
-        if (!config) throw new Error("retry refused: the work loop is not configured");
+        const config = loadMeshJobsConfig(defaultMeshJobsConfigPath())?.work ?? null;
         const { ghReader, spawnGh } = await import("./mesh-jobs/github");
         const { ghWorkGitHub } = await import("./work/gh-adapter");
+        if (!config) throw new Error("retry refused: the work loop is not configured");
         const gh = spawnGh();
         const store = WorkStore.open();
         try {
-          const result = await requestRevisionRetry({
+          await runRetryRevisionCommand({
             store, read: gitInRecoveryTree, github: ghWorkGitHub(gh), issue: ghReader(gh).issue, config,
-          }, input);
-          process.stdout.write(`Revision retry ${result.inserted ? "requested" : "already requested"}: ${result.key}; the reconciler validates and dispatches it.\n`);
+            write: (text) => process.stdout.write(text),
+          }, rest);
         } finally {
           store.close();
         }
         return;
       }
       if (rest[0] === "budget") {
-        const { decideBudget, parseBudgetArgs, readBudgetReport } = await import("./work/budget-cli");
+        const { parseBudgetArgs, readBudgetReport } = await import("./work/budget-cli");
         const input = parseBudgetArgs(rest);
         const store = WorkStore.open();
         try {
-          if (input.action === "list") {
-            const report = readBudgetReport(store, input.agent);
-            for (const budget of report.budgets) {
-              process.stdout.write(`budget ${budget.agent}: ${Math.round(budget.remainingMs / 60_000)}m left of ${Math.round(budget.grantedMs / 60_000)}m (${Math.round(budget.spentMs / 60_000)}m spent, ${Math.round(budget.heldMs / 60_000)}m held)\n`);
-            }
-            for (const request of report.openRequests) {
-              process.stdout.write(`request ${request.requestId} on ${request.workId} by ${request.agent}: ${Math.round(request.requestedMs / 60_000)}m${request.needsPerson ? " (needs a person)" : ""}; done ${request.evidence.done ?? "unstated"}; left ${request.evidence.left ?? "unstated"}; head ${request.evidence.head ?? "unstated"}\n`);
-            }
-            for (const waiting of report.waitingWorks) {
-              process.stdout.write(`waiting ${waiting.workId} (${waiting.agent}): ${waiting.reason}\n`);
-            }
-            return;
+          const report = readBudgetReport(store, input.agent);
+          for (const budget of report.budgets) {
+            process.stdout.write(`budget ${budget.agent}: ${Math.round(budget.remainingMs / 60_000)}m left of ${Math.round(budget.grantedMs / 60_000)}m (${Math.round(budget.spentMs / 60_000)}m spent, ${Math.round(budget.heldMs / 60_000)}m held)\n`);
           }
-          const decided = decideBudget(store, input);
-          process.stdout.write(`Budget request ${decided.requestId} ${decided.status}; the waiting works reserve a session on the next claim.\n`);
+          for (const request of report.openRequests) {
+            process.stdout.write(`request ${request.requestId} on ${request.workId} by ${request.agent}: ${Math.round(request.requestedMs / 60_000)}m${request.needsPerson ? " (needs a person)" : ""}; done ${request.evidence.done ?? "unstated"}; left ${request.evidence.left ?? "unstated"}; head ${request.evidence.head ?? "unstated"}\n`);
+          }
+          for (const waiting of report.waitingWorks) {
+            process.stdout.write(`waiting ${waiting.workId} (${waiting.agent}): ${waiting.reason}\n`);
+          }
+        } finally {
+          store.close();
+        }
+        return;
+      }
+      if (rest[0] === "status") {
+        // One read for the orchestrator (rfcclub/anima#801): the slots, every blocked work with its raise status and
+        // the candidates the owner can approve from. It never starts or approves anything.
+        const { defaultPipelineConfigPath, loadPipelineConfig } = await import("./mesh-jobs/pipeline");
+        const { defaultMeshJobsConfigPath, loadMeshJobsConfig } = await import("./mesh-jobs/config");
+        const { spawnGh } = await import("./mesh-jobs/github");
+        const { formatLaneStatus, laneStatus } = await import("./mesh-jobs/lane-status");
+        const { gitInTree } = await import("./work/production");
+        const pipeline = loadPipelineConfig(defaultPipelineConfigPath());
+        const work = loadMeshJobsConfig(defaultMeshJobsConfigPath())?.work;
+        if (!pipeline || !work) throw new Error("work status refused: the pipeline and work loop must be configured");
+        const store = WorkStore.open();
+        try {
+          // The author pool and the tree reader are the same ones the dispatcher uses, so a candidate marked `lane` is
+          // one the dispatcher takes on its own, never a retry it would refuse (rfcclub/anima#801 review).
+          const status = await laneStatus({
+            store, work, readTree: gitInTree, maxStartRedispatch: pipeline.maxStartRedispatch,
+            repos: pipeline.repos, gh: spawnGh(),
+            issueLabel: pipeline.issueLabel, intentLabel: pipeline.intentLabel, parkedLabel: pipeline.parkedLabel,
+            // The dispatcher's own bounds, so this one caller does not read against the defaults (rfcclub/anima#801
+            // review): the same stall window it counts slots with, and the same start gates it applies.
+            ...(pipeline.laneLabel === undefined ? {} : { laneLabel: pipeline.laneLabel }),
+            reviseStallMs: work.reviseStallMs, notBefore: pipeline.notBefore,
+            ...(pipeline.dispatchMode === undefined ? {} : { dispatchMode: pipeline.dispatchMode }),
+          });
+          process.stdout.write(`${formatLaneStatus(status)}\n`);
         } finally {
           store.close();
         }
@@ -167,6 +244,9 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
       return;
     case "cartridge":
       process.exitCode = await runCartridgeCli(rest);
+      break;
+    case "skills":
+      process.exitCode = await runSkillsCli(rest);
       break;
     case "seed":
       await seed(rest);
@@ -218,7 +298,14 @@ async function talk(args: ParsedArgs): Promise<void> {
       const roomDir = join(process.env.ANIMA_ROOMS_DIR ?? join(process.env.HOME ?? "~", ".anima", "rooms"), agentName);
       return headlessAgent({ name: config.identity.name, label: config.identity.label }, { ...config, policy }, roomDir);
     })()
-    : await loader.load(agentName);
+    : await (async () => {
+      // A job that names its session profile in the environment (#280) gets that profile's GitHub action allowlist,
+      // so an intent-review turn can approve or comment and nothing else. The child is where the tool runs.
+      const loaded = await loader.load(agentName);
+      const policy = applyGithubProfileEnv(loaded.config.policy, process.env[GITHUB_PROFILE_ENV]);
+      if (policy === loaded.config.policy) return loaded;
+      return { ...loaded, config: { ...loaded.config, policy } };
+    })();
   // A review turn's tools resolve repository-relative paths inside the checkout of the reviewed head (#725), so
   // `read src/x.ts` there reads the code under review instead of the agent's room. Ordinary talk keeps the room.
   const turnCwd = reviewTree ?? agent.roomDir;
@@ -239,6 +326,22 @@ async function talk(args: ParsedArgs): Promise<void> {
 
   // Only ordinary talk uses the resettable talk channel; loops use their own
   // `loop`/work session and headless reviews use the `review` channel.
+  // A talk session has a bounded life (#631): when it is older than the age limit or holds more
+  // turns than the limit, this call closes it — running the session-end summary first — and opens
+  // a fresh one, so pulse stages and mesh talks cannot grow one context for weeks.
+  if (!headlessReview && !loopMode) {
+    const onEnd = agent.memoryStore
+      ? buildSessionEndHandler(agent.memoryStore, provider, sessionStore, modelOverride ?? agent.config.provider.model, agent.roomDir)
+      : undefined;
+    await rotateTalkSession({
+      store: sessionStore,
+      agent: agent.name,
+      maxAgeMs: agent.config.session.talkRotateAgeMs,
+      maxTurns: agent.config.session.talkRotateTurns,
+      onEnd,
+      log: structuredLog,
+    });
+  }
   const foreground = !headlessReview && !loopMode ? sessionManager.beginForegroundTurn(agent.name, "talk") : null;
   const session = foreground?.session ?? (headlessReview ? sessionStore.createSession(agent.name, "review") : sessionManager.openSession(agent.name, "talk"));
   try {
@@ -331,7 +434,14 @@ async function talk(args: ParsedArgs): Promise<void> {
     const memoryRecall = headlessReview ? [] : await recallTalkMemory(agent, message, sessionStore, sessionId);
     const toolDefinitions = buildToolDefinitions(agent.config.policy.allowedTools ?? []);
     const prompt = () => {
-      if (!headlessReview) return buildSystemPrompt(agent, { mode: effectiveMode, memoryRecall });
+      if (!headlessReview) {
+        return buildSystemPrompt(agent, {
+          mode: effectiveMode,
+          memoryRecall,
+          sharedKnowledgeCatalog: sharedKnowledgeCatalogText(provider),
+          provider,
+        });
+      }
       return buildHeadlessPromptParts({ name: agent.name, label: agent.label, repo: reviewRepo as string, profile: "review" });
     };
     const { full: system, staticPrefix, staticHash } = prompt();
@@ -1097,6 +1207,16 @@ export async function beamCommand(args: ParsedArgs): Promise<void> {
   process.stdout.write(`Beam written for ${agentName} (source=${source})\n`);
 }
 
+/** `anima budget approve <agent> <usd>`: extra budget for the agent's current day (anima #30). */
+async function budgetCommand(rest: string[]): Promise<void> {
+  const [sub, agent, amount] = rest;
+  const usd = Number(amount);
+  if (sub !== "approve" || !agent || !(Number.isFinite(usd) && usd > 0)) usage();
+  const { approveBudget } = await import("./cost/budget");
+  const result = await approveBudget({ agent, usd, roomsDir: Bun.env.ANIMA_ROOMS_DIR ?? join(process.cwd(), "rooms") });
+  process.stdout.write(`${agent}: approved $${usd} more for ${result.day}; today's cap is now $${result.capUsd} ($${result.dailyUsd} configured + $${result.approvedUsd} approved).\n`);
+}
+
 function usage(): never {
   process.stderr.write([
     'Usage:',
@@ -1112,17 +1232,22 @@ function usage(): never {
     '  anima beam <agent> --content "<text>" [--source <source>] [--keywords a,b] [--session <id>]',
     '  anima mode [chatting|programming|image|private|philosophy|creative]',
     '  anima status',
+    '  anima budget approve <agent> <usd>',
+    '  anima work telemetry [--since <ISO>] [--until <ISO>] [--json]',
     '  anima work recover <workId> --base <full SHA> [--caps key=value ...] [--quarantine <path> ...]',
     '  anima work budget list [--agent <agent>]',
-    '  anima work budget <grant|refuse> <requestId> --by <granter> [--ms <n>] [--owner] [--reason <text>]',
+    '  Budget decisions use /work-budget in the authenticated Mesh work-loop inbox.',
     '  anima work retry-revise <workId> --job <failed-job-id> --head <full-sha> [--reviewer <login> ...]',
+    '  anima cartridge <validate|expand <name>|list|preview <agent> [--message <text>] [--mode <plan|edit|auto>]>',
+    '  anima skills eval <skill> --eval-set <path> --agent <room> [--runs N] [--budget N] [--tool <name>] [--description <text>] [--dry-run]',
+    '  anima work orders <create|list|pull|claim|complete|handoff|drop|cleanup|stats|migrate> [options]',
     '  anima seed <agent> <path>',
     '  anima restart [--dev-only]',
   ].join("\n") + "\n");
   process.exit(1);
 }
 
-function structuredLog(level: "info" | "error", msg: string, fields: Record<string, unknown> = {}): void {
+function structuredLog(level: "info" | "warn" | "error", msg: string, fields: Record<string, unknown> = {}): void {
   console.error(JSON.stringify({ level, ts: new Date().toISOString(), msg, ...fields }));
 }
 

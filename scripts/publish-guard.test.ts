@@ -142,6 +142,39 @@ describe("publish guard", () => {
     expect(emails[0]!.detail).not.toContain("git commit --amend --reset-author");
   });
 
+  test("the same colony-local address across distinct fields reports each remedy once while deduping same-field repeats (#1082)", () => {
+    const dir = repo({ "a.txt": "x\n" });
+    git(dir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "ask zorblax@anima.local");
+    const msgSha = git(dir, "log", "-1", "--format=%h").trim();
+    git(dir, "-c", "user.name=t", "-c", "user.email=zorblax@anima.local", "commit", "-q", "--allow-empty", "-m", "clean tip");
+    const idSha = git(dir, "log", "-1", "--format=%h").trim();
+    const emails = runGuard({ repo: dir, publicMode: true, history: true, secretFiles: [] }).filter((f) => f.rule === "email");
+    expect(emails).toHaveLength(2);
+    expect(emails.some((f) => f.where === `commit ${msgSha}` && f.detail.includes("commit message") && f.detail.includes("reword the commit message"))).toBe(true);
+    expect(emails.some((f) => f.where === `commit ${idSha}` && f.detail.includes("set a noreply identity") && f.detail.includes("re-author"))).toBe(true);
+    expect(JSON.stringify(emails)).not.toContain("zorblax@anima.local");
+
+    // Reversed traversal order (newer message visited before older author) plus a same-field duplicate still yields 2 findings.
+    const revDir = repo({ "a.txt": "x\n" });
+    git(revDir, "-c", "user.name=t", "-c", "user.email=zorblax@anima.local", "commit", "-q", "--allow-empty", "-m", "clean older");
+    const revIdSha = git(revDir, "log", "-1", "--format=%h").trim();
+    git(revDir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "first ask zorblax@anima.local");
+    git(revDir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "second ask zorblax@anima.local");
+    const revMsgSha = git(revDir, "log", "-1", "--format=%h").trim();
+    const revEmails = runGuard({ repo: revDir, publicMode: true, history: true, secretFiles: [] }).filter((f) => f.rule === "email");
+    expect(revEmails).toHaveLength(2);
+    expect(revEmails.some((f) => f.where === `commit ${revMsgSha}` && f.detail.includes("commit message") && f.detail.includes("reword the commit message"))).toBe(true);
+    expect(revEmails.some((f) => f.where === `commit ${revIdSha}` && f.detail.includes("set a noreply identity") && f.detail.includes("re-author"))).toBe(true);
+
+    // An annotated tag with the same address in tagger and tag message reports both tag remedies once each.
+    const tagDir = repo({ "a.txt": "x\n" });
+    git(tagDir, "-c", "user.name=t", "-c", "user.email=zorblax@anima.local", "tag", "-a", "v4", "-m", "ask zorblax@anima.local");
+    const tagEmails = runGuard({ repo: tagDir, publicMode: true, history: false, secretFiles: [] }).filter((f) => f.rule === "email");
+    expect(tagEmails).toHaveLength(2);
+    expect(tagEmails.some((f) => f.where === "tag v4" && f.detail.includes("in tagger identity"))).toBe(true);
+    expect(tagEmails.some((f) => f.where === "tag v4" && f.detail.includes("in tag message"))).toBe(true);
+  });
+
   test("tracked evidence, handoff and credential files are errors", () => {
     const dir = repo({ "openspec/changes/x/.orca-verify.json": "{}", "docs/AGENT_HANDOFF_1.md": "x", "x/.harness/red/a.txt": "x", ".env": "A=b", "node_modules/p/index.js": "x" });
     const found = runGuard({ repo: dir, publicMode: false, history: false, secretFiles: [] }).filter((f) => f.rule === "internal-file").map((f) => f.where);

@@ -138,6 +138,35 @@ describe("work caps (WC)", () => {
     expect(() => config({ sessionWallMs: max + 1 })).toThrow("mesh jobs config: invalid work.caps");
   });
 
+  test("the runtime records the tree's HEAD as the session's starting baseline", async () => {
+    // The tree's own HEAD at reservation is the only honest baseline for a work without a pull request; the runtime
+    // reads it through `treeRead` and the store records it as `startHead` (#776 review).
+    const startHead = "a".repeat(40);
+    const workConfig = config();
+    const deps = {
+      store,
+      executor: {
+        ready: () => ({ ok: true as const }),
+        runSession: async () => ({ stopCause: "max_reached" as const, iterations: 1, execMs: 1, cessation: "proven" as const }),
+      },
+      github: { issue: async () => ({ title: "test", body: BODY }) },
+      workGithub: { findPullRequest: async () => null, reviews: async () => [] },
+      enqueuer: { enqueue: async () => ({ id: "j" }), confirm: async () => {} },
+      heartbeatMs: 1000,
+      treeRead: (_tree: string, args: string[]) => (args[0] === "rev-parse" ? `${startHead}\n` : ""),
+      log: () => {},
+    };
+    const { handler } = buildWorkRuntime(workConfig, deps as never);
+    await handler.run({
+      worker: "finn",
+      claim: { id: "claim-1", jobId: "job-1" } as never,
+      job: { id: "job-1", type: "start-work", target: { repo: "rfcclub/anima", kind: "issue", number: 255 }, workRef: `${WORK_ID}.${issueDigest12(BODY)}` } as never,
+      jobs: { heartbeat: async () => ({}) } as never,
+    });
+    const reserved = store.listEvents(WORK_ID).find((e) => e.kind === "session-reserved");
+    expect((reserved?.detail as { startHead?: string } | undefined)?.startHead).toBe(startHead);
+  });
+
   test("stored work caps reject an overflowing session timer", () => {
     const caps = { ...EXPECTED_DEFAULTS, sessionWallMs: 2_147_483_648 };
     expect(() => parseStoredCaps(JSON.stringify(caps))).toThrow(RangeError);
