@@ -25,7 +25,7 @@ const work: MeshJobsWorkConfig = {
 function queued(author: string): WorkRecord {
   return {
     workId: "w1111111111", repo: "rfcclub/anima", issue: 7, lane: "anima", approvedDigest: digest,
-    author, provider: "agnes", model: "agnes-3.0-flash", state: "queued",
+    author, provider: "agnes", model: "agnes-3.0-flash", profile: null, state: "queued",
     generation: 1, branch: "work/7-w1111111111", root: "/tmp/work", caps: {} as WorkRecord["caps"],
     sessionsUsed: 0, iterationsUsed: 0, execMsUsed: 0, blockedReason: null,
     prNumber: null, prHead: null, prUrl: null, startJobId: null,

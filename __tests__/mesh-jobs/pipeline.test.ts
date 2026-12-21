@@ -111,7 +111,7 @@ function intentGh(issues: unknown[]): (args: string[]) => Promise<string> {
 function workRecord(overrides: Partial<WorkRecord> = {}): WorkRecord {
   return {
     workId: "w13873f3ae3", repo: "rfcclub/anima", issue: 7, lane: "anima", approvedDigest: "abcdef123456",
-    author: "finn", provider: "agnes", model: "agnes-3.0-flash", state: "accepted",
+    author: "finn", provider: "agnes", model: "agnes-3.0-flash", profile: null, state: "accepted",
     generation: 1, branch: "work/7-w13873f3ae3", root: "/tmp/work", caps: {} as WorkRecord["caps"],
     sessionsUsed: 0, iterationsUsed: 0, execMsUsed: 0, blockedReason: null,
     prNumber: null, prHead: null, prUrl: null, startJobId: null,
