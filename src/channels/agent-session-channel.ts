@@ -1,3 +1,4 @@
+import { animaPaths } from "../core/paths";
 import { AgentLoader, type LoadedAgent } from "../agents/loader";
 import { AgentSession } from "../agents/session";
 import { CartridgeLoader } from "../cartridge/loader";
@@ -152,7 +153,7 @@ const EMPTY_MODE_MAP: ModeMap = { chatting: [], programming: [], image: [], priv
 let _registry: ProviderRegistry | null | undefined;
 async function getRegistry(): Promise<ProviderRegistry | null> {
   if (_registry !== undefined) return _registry;
-  const dir = join(process.env.ANIMA_ROOMS_DIR ?? join(process.cwd(), "rooms"), "..", "providers.d");
+  const dir = join(animaPaths().roomsDir, "..", "providers.d");
   try {
     _registry = await ProviderRegistry.load(dir);
     return _registry;

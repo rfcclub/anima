@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { homedir } from "node:os";
+import { animaPaths } from "../core/paths";
 import { promises as dns } from "node:dns";
 import type { ProviderToolCall } from "../providers/interface";
 import { runMeshTool } from "../mesh-a2a/agent-tools";
@@ -959,13 +959,13 @@ async function handleAnimaMemoryTool(
   }
 }
 
-async function handleLcmTool(
+export async function handleLcmTool(
   toolName: string,
   args: Record<string, unknown>,
   agentName?: string,
 ): Promise<string> {
   if (!agentName) return JSON.stringify({ status: "error", message: "agent name required for lcm tools" });
-  const dbPath = join(homedir(), ".anima", "rooms", agentName, "context.db");
+  const dbPath = animaPaths().contextDb(agentName);
   let db: import("bun:sqlite").Database | null = null;
   try {
     db = new (await import("bun:sqlite")).Database(dbPath, { readonly: true });

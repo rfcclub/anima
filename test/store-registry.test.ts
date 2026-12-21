@@ -108,7 +108,9 @@ describe("createAgentMemoryStore", () => {
   });
 
   test("returns BrunoEntityAdapter for bruno agent", async () => {
-    const store = await probeFactory(makeConfig("bruno"));
+    const config = makeConfig("bruno");
+    config.memory = { ...config.memory, backend: "bruno-entity" };
+    const store = await probeFactory(config);
     expect(store).toBe("BrunoEntityAdapter");
   });
 

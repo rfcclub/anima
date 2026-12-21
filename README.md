@@ -184,8 +184,9 @@ The `ModeRouter` resolves `type@model` references from room config `modeMap` ent
 
 | Variable | Purpose |
 |----------|---------|
-| `ANIMA_ROOMS_DIR` | Path to the rooms directory (default: `./rooms`) |
-| `ANIMA_STATE_DIR` | Path to state directory for sessions DB and boot ID (default: `./state`) |
+| `ANIMA_ROOMS_DIR` | Path to the rooms directory (default: `~/.anima/rooms`) |
+| `ANIMA_STATE_DIR` | Path to state directory for sessions DB and boot ID (default: `./state`, relative to the working directory) |
+| `ANIMA_SUBSTRATE_DIR` | Default substrate root when a room sets no `memory.substrateDir` (default: `~/substrate`) |
 | `ANIMA_SESSIONS_DB` | Override path to the sessions SQLite database |
 | `ANIMA_UI_ENABLED` | Set to `"true"` to start the Agent Town Web UI alongside the server |
 | `ANIMA_BIND` | Shared bind address for both servers (default `127.0.0.1`). `ANIMA_UI_HOST` / `ANIMA_CORE_HOST` override it; a non-loopback value requires `ANIMA_API_TOKEN` |
@@ -387,3 +388,20 @@ Native event delivery has not been verified on those runtimes, so the skips are 
 when investigating native watcher behavior.
 
 CI supported-host exclusions: 28 Seatbelt integration cases in work/workspace, work/host-git-boundary and web-chat/{tool-boundary,session,startup,tool,host} run on Darwin with `/usr/bin/sandbox-exec`; other hosts print a reason and skip those cases. Unsupported web-chat activation is tested separately and must refuse before spawning. Skipped tests are not passes.
+
+## Per-agent config: memory backend and continuity tenant
+
+Agent names never select behaviour in core code. A room's `config.yaml` does:
+
+```yaml
+memory:
+  backend: entity-store   # abel-mem | bruno-entity | entity-store | module | custom
+  substrateDir: ~/substrate   # source of the substrate.map.yaml lookup
+continuity:
+  tenant: generic         # selects the continuity service config
+```
+
+- Without `memory.backend`, a room with `type: shared` or `crossSessionBootstrap: true` gets `entity-store`; any other room has no cross-session store. An unknown value is rejected when the config loads.
+- `entity-store` keeps its database at `~/.anima/agents/<agent>/memory.db`. The room's context database is `<rooms-dir>/<agent>/context.db`.
+- Rooms that used the old name-based behaviour must set it: `bruno` needs `memory.backend: bruno-entity`, `memory.substrateDir: ~/substrate` and `continuity.tenant: bruno`; `eli` needs `continuity.tenant: eli`. Rooms with no tenant that appear in the roster use the generic continuity service.
+- `src/core/paths.ts` (`AnimaPaths`) is the only module that reads `ANIMA_ROOMS_DIR`, `ANIMA_STATE_DIR` and `ANIMA_SUBSTRATE_DIR` or resolves anima paths from the home directory. The loader logs each agent's resolved backend and paths at load.

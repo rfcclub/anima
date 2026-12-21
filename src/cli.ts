@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { animaPaths } from "./core/paths";
 import { existsSync, statSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -295,7 +296,7 @@ async function talk(args: ParsedArgs): Promise<void> {
     ? await (async () => {
       const config = await loader.loadConfig(agentName);
       const policy = reviewTurnPolicy(config.policy, reviewTree);
-      const roomDir = join(process.env.ANIMA_ROOMS_DIR ?? join(process.env.HOME ?? "~", ".anima", "rooms"), agentName);
+      const roomDir = join(animaPaths().roomsDir, agentName);
       return headlessAgent({ name: config.identity.name, label: config.identity.label }, { ...config, policy }, roomDir);
     })()
     : await (async () => {
@@ -1213,7 +1214,7 @@ async function budgetCommand(rest: string[]): Promise<void> {
   const usd = Number(amount);
   if (sub !== "approve" || !agent || !(Number.isFinite(usd) && usd > 0)) usage();
   const { approveBudget } = await import("./cost/budget");
-  const result = await approveBudget({ agent, usd, roomsDir: Bun.env.ANIMA_ROOMS_DIR ?? join(process.cwd(), "rooms") });
+  const result = await approveBudget({ agent, usd, roomsDir: animaPaths().roomsDir });
   process.stdout.write(`${agent}: approved $${usd} more for ${result.day}; today's cap is now $${result.capUsd} ($${result.dailyUsd} configured + $${result.approvedUsd} approved).\n`);
 }
 

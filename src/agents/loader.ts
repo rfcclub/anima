@@ -1,7 +1,7 @@
 import { currentToolBoundary, sandboxToolCommand, sandboxToolEnvironment } from "../web-chat/tool-boundary";
 import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { animaPaths, AnimaPaths } from "../core/paths";
 import { isAbsolute, join, resolve } from "node:path";
 import { load as loadYaml } from "js-yaml";
 import { fileURLToPath } from "node:url";
@@ -16,7 +16,7 @@ import { CustomMemoryAdapter } from "../memory/custom-adapter";
 import { SharedMemoryAdapter } from "../memory/shared-adapter";
 import { withHindsight } from "../memory/hybrid-adapter";
 import type { AgentMemoryEntry, AgentMemoryStore } from "../memory/contract";
-import { createAgentMemoryStore } from "../memory/store-registry";
+import { createAgentMemoryStore, resolveMemoryBackend } from "../memory/store-registry";
 import { createBunContextEngine, type BunContextEngine } from "../memory/context-store";
 import { loadInvariants, type InvariantsFile } from "../evaluation/invariants";
 import { CartridgeRegistry } from "../cartridge/registry";
@@ -122,8 +122,10 @@ export interface AgentLoaderOptions {
   roomsDir?: string;
   /** Agent source root — defaults to ~/agora/familia. */
   agentSourceDir?: string;
-  /** Bruno-specific source root — defaults to ~/substrate. */
+  /** Default substrate root when a room sets no `memory.substrateDir` — defaults to ~/substrate. */
   substrateDir?: string;
+  /** Path resolver. Built from the options above and the environment when omitted. */
+  paths?: AnimaPaths;
   log?: (level: "info" | "warn", msg: string, fields?: Record<string, unknown>) => void;
 }
 
@@ -140,13 +142,13 @@ export interface AgentLoaderOptions {
 export class AgentLoader {
   private readonly roomsDir: string;
   private readonly agentSourceDir: string;
-  private readonly substrateDir: string;
+  private readonly paths: AnimaPaths;
   private readonly log: (level: "info" | "warn", msg: string, fields?: Record<string, unknown>) => void;
 
   constructor(options: AgentLoaderOptions = {}) {
-    this.roomsDir = resolve(options.roomsDir ?? process.env.ANIMA_ROOMS_DIR ?? join(process.env.HOME ?? "~", ".anima", "rooms"));
+    this.paths = options.paths ?? new AnimaPaths({ roomsDir: options.roomsDir, substrateDir: options.substrateDir });
+    this.roomsDir = this.paths.roomsDir;
     this.agentSourceDir = resolve(options.agentSourceDir ?? process.env.ANIMA_AGENT_SOURCE_DIR ?? join(process.env.HOME ?? "~", "agora", "familia"));
-    this.substrateDir = resolve(options.substrateDir ?? process.env.ANIMA_SUBSTRATE_DIR ?? join(process.env.HOME ?? "~", "substrate"));
     this.log = options.log ?? structuredLog;
   }
 
@@ -236,7 +238,7 @@ export class AgentLoader {
         bootstrapContent: previous.bootstrapContent,
         contextEngine: previous.contextEngine,
         sessionStore: previous.sessionStore,
-        ...(await this.loadSubstrate(name, roomDir)),
+        ...(await this.loadSubstrate(name, roomDir, undefined, undefined, config)),
         sourceFiles,
         sourceStamps,
       };
@@ -267,13 +269,21 @@ export class AgentLoader {
     );
 
     // Create cross-session memory store from registry
-    const memoryStore = await createAgentMemoryStore(config, roomDir);
+    const memoryStore = await createAgentMemoryStore(config, roomDir, undefined, this.paths);
+
+    this.log("info", "agent paths resolved", {
+      agent: name,
+      backend: resolveMemoryBackend(config) ?? config.memory?.type ?? "none",
+      memoryDb: this.paths.memoryDb(config.identity.name),
+      contextDb: this.paths.contextDb(name),
+      substrateDir: this.paths.substrateDir(name, config.memory?.substrateDir),
+    });
 
     // Create DAG context engine for conversation continuity (lcm_* + anima_context_* tools)
     const contextEngine = await createBunContextEngine(config.identity.name);
 
     // Load agent substrate map if present; otherwise synthesize a minimal one from SOUL boot file.
-    const { substrateAdapter, substrateViewLayer } = await this.loadSubstrate(name, roomDir, memoryStore);
+    const { substrateAdapter, substrateViewLayer } = await this.loadSubstrate(name, roomDir, memoryStore, undefined, config);
 
     return {
       name: config.identity.name,
@@ -315,7 +325,9 @@ export class AgentLoader {
     substrateError?: Error;
   }> {
     const roomDir = join(this.roomsDir, name);
-    return this.loadSubstrate(name, roomDir, undefined, await this.canonicalName(join(roomDir, "config.yaml")));
+    const configPath = join(roomDir, "config.yaml");
+    const config = await this.readConfig(name, configPath).catch(() => undefined);
+    return this.loadSubstrate(name, roomDir, undefined, await this.canonicalName(configPath), config);
   }
 
   /** The `identity.name` of a room, when its config is readable: the canonical agent name of a possible alias. */
@@ -345,17 +357,23 @@ export class AgentLoader {
       expandHomePath(config.boot.gene, roomDir),
       ...bootPaths.map((path) => expandHomePath(path, roomDir)),
       handoffPath(roomDir),
-      ...this.substrateMapCandidates(name, roomDir),
+      ...this.substrateMapCandidates(name, roomDir, config),
     ];
     return [...new Set(files)];
   }
 
-  private substrateMapCandidates(name: string, roomDir: string): string[] {
+  /** The room's own `memory.substrateDir` map, when the room sets one. */
+  private configuredSubstrateMap(name: string, config?: RoomConfig): string[] {
+    const configured = config?.memory?.substrateDir;
+    return configured ? [join(this.paths.substrateDir(name, configured), "substrate.map.yaml")] : [];
+  }
+
+  private substrateMapCandidates(name: string, roomDir: string, config: RoomConfig): string[] {
     return [
       join(roomDir, "substrate.map.yaml"),
       join(this.agentSourceDir, name, "substrate.map.yaml"),
-      name === "bruno" ? join(this.substrateDir, "substrate.map.yaml") : "",
-    ].filter(Boolean);
+      ...this.configuredSubstrateMap(name, config),
+    ];
   }
 
   private async loadSubstrate(
@@ -363,6 +381,7 @@ export class AgentLoader {
     roomDir: string,
     memoryStore?: AgentMemoryStore,
     canonicalName?: string,
+    config?: RoomConfig,
   ): Promise<{
     substrateAdapter?: SubstrateAdapter;
     substrateViewLayer?: SubstrateViewLayer;
@@ -380,7 +399,7 @@ export class AgentLoader {
     const candidates = [
       join(roomDir, "substrate.map.yaml"),
       ...names.map((candidate) => join(this.agentSourceDir, candidate, "substrate.map.yaml")),
-      ...names.filter((candidate) => candidate === "bruno").map(() => join(this.substrateDir, "substrate.map.yaml")),
+      ...this.configuredSubstrateMap(name, config),
     ];
 
     const mapPath = candidates.find((p) => existsSync(p));
@@ -678,11 +697,9 @@ function structuredLog(level: "info" | "warn", msg: string, fields: Record<strin
 }
 
 export function expandHomePath(p: string, roomDir: string): string {
-  if (p === "~") {
-    return homedir();
-  }
-  if (p.startsWith("~/")) {
-    return join(homedir(), p.slice(2));
+  const expanded = animaPaths().expand(p);
+  if (expanded !== p) {
+    return expanded;
   }
   if (isAbsolute(p)) {
     return p;

@@ -1,3 +1,4 @@
+import { animaPaths } from "../core/paths";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { MeshJobsClient } from "./client";
@@ -201,7 +202,7 @@ async function captureReviewStderr(stream: ReadableStream<Uint8Array>, agent: st
  */
 export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() => void) | null {
   const { configPath, presence, log } = options;
-  const roomsDir = options.roomsDir ?? process.env.ANIMA_ROOMS_DIR ?? join(process.cwd(), "rooms");
+  const roomsDir = options.roomsDir ?? animaPaths().roomsDir;
   try {
     const config = loadMeshJobsConfig(configPath);
     if (!config) return null;
