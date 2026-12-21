@@ -291,7 +291,7 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
 
     const credits = outcome.credits;
 
-    if (outcome.cancelled || cancelController.signal.aborted) {
+    if (outcome.cancelled || (cancelController.signal.aborted && outcome.status !== "done")) {
       if (takenOver()) return superseded();
       const reason = "reason" in outcome && outcome.reason ? outcome.reason : "order cancelled";
       const current = deps.queue.get(order.orderId);
