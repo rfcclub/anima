@@ -157,6 +157,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     github: deps.workGithub,
     mesh: deps.enqueuer,
     ...(deps.skipLegacyRecovery ? { orderLaneRevises: true } : {}),
+    ...(config.reviewOrderMode === "active" ? { reviewOrderLane: true } : {}),
     config: {
       base: config.base,
       ...(config.repoBases ? { repoBases: config.repoBases } : {}),
