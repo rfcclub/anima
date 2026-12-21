@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_MAX_HANDOFF_DEPTH, REVIEW_RETRY_MAX_ROUND, WorkOrderQueue, orderUniqueKey } from "../../src/work/order-queue";
+import { DEFAULT_MAX_HANDOFF_DEPTH, DROP_REASON_HANDOFF_DEPTH_CAP, REVIEW_RETRY_MAX_ROUND, WorkOrderQueue, orderUniqueKey } from "../../src/work/order-queue";
 import { parseWorkOrdersArgs, runWorkOrdersCommand } from "../../src/work/order-cli";
 import { loadWorkConfig } from "../../src/work/config";
 import { WorkStore } from "../../src/work/store";
@@ -255,6 +255,7 @@ describe("WorkOrderQueue (#917)", () => {
       expect(capped.reason).toBe("depth-cap-reached");
       expect(capped.order?.state).toBe("dropped");
       expect(capped.order?.handoffNote).toContain("depth cap");
+      expect(capped.order?.dropReason).toBe(DROP_REASON_HANDOFF_DEPTH_CAP);
     }
     expect(queue.pullAndClaim("finn")).toBeNull();
 
@@ -444,5 +445,127 @@ describe("review retry exhaustion", () => {
     // Other heads and other pull requests do not inherit the exhaustion.
     expect([...queue.reviewRetriesExhaustedByAgent({ ...target, prHead: HEAD2 })]).toEqual([]);
     expect([...queue.reviewRetriesExhaustedByAgent({ ...target, prNumber: 91 })]).toEqual([]);
+  });
+});
+
+describe("structured drop_reason for handoff depth cap (#1106)", () => {
+  test("counts resolve-review rounds by drop_reason rather than handoff_note wording", () => {
+    const db = new Database(":memory:");
+    const q = WorkOrderQueue.fromDatabase(db, { now: () => ++clock });
+    const target = { repo: "org/repo", prNumber: 1106, prHead: HEAD1 };
+
+    // Depth-capped resolve-review order sets dropReason; ordinary handoff child starts with null.
+    const root = q.enqueue({
+      kind: "resolve-review",
+      repo: "org/repo",
+      prNumber: 1106,
+      prHead: HEAD1,
+      assignee: "finn",
+    }).order;
+    q.claim(root.orderId, "finn");
+    const first = q.handoff(root.orderId, "finn", "part 1", { maxDepth: 1 });
+    expect(first.ok).toBe(true);
+    if (!first.ok) throw new Error("expected handoff ok");
+    expect(q.get(root.orderId)!.dropReason).toBeNull();
+    expect(first.next.dropReason).toBeNull();
+
+    q.claim(first.next.orderId, "finn");
+    const capped = q.handoff(first.next.orderId, "finn", "still blocked", { maxDepth: 1 });
+    expect(capped.ok).toBe(false);
+    if (capped.ok) throw new Error("expected depth cap");
+    expect(capped.reason).toBe("depth-cap-reached");
+    expect(capped.order!.dropReason).toBe(DROP_REASON_HANDOFF_DEPTH_CAP);
+
+    // Rewording handoff_note must not break round counting or droppedOnHead.
+    db.run("UPDATE work_orders SET handoff_note = ? WHERE order_id = ?", ["reworded cap note", capped.order!.orderId]);
+    expect(q.resolveReviewRounds(target)).toMatchObject({ count: 1, droppedOnHead: true });
+    expect(q.resolveReviewRoundsByAgent(target)).toEqual({ finn: 1 });
+
+    // A normal drop or stale-claim drop with forged handoff_note wording and null drop_reason must not count.
+    const forgedTarget = { repo: "org/repo", prNumber: 1107, prHead: HEAD2 };
+    const forged = q.enqueue({
+      kind: "resolve-review",
+      repo: "org/repo",
+      prNumber: 1107,
+      prHead: HEAD2,
+      assignee: "miriam",
+    }).order;
+    q.drop(forged.orderId, "dropped: handoff depth cap (5) reached: forged");
+    expect(q.get(forged.orderId)!.dropReason).toBeNull();
+
+    const stale = q.enqueue({
+      kind: "resolve-review",
+      repo: "org/repo",
+      prNumber: 1107,
+      prHead: HEAD2,
+      assignee: "samus",
+    }).order;
+    q.claim(stale.orderId, "samus");
+    expect(q.releaseStaleClaim(stale.orderId, "handoff depth cap (5) reached: stale").ok).toBe(true);
+    q.claim(stale.orderId, "samus");
+    const staleDropped = q.releaseStaleClaim(stale.orderId, "handoff depth cap (5) reached: stale again");
+    expect(staleDropped.ok).toBe(true);
+    if (!staleDropped.ok) throw new Error("expected stale drop ok");
+    expect(staleDropped.action).toBe("dropped");
+    expect(staleDropped.order.dropReason).toBeNull();
+
+    expect(q.resolveReviewRounds(forgedTarget)).toEqual({ count: 0, latestAt: null, droppedOnHead: false });
+    expect(q.resolveReviewRoundsByAgent(forgedTarget)).toEqual({});
+    db.close();
+  });
+
+  test("backfills drop_reason when upgrading a legacy work_orders table", () => {
+    const legacyDb = new Database(":memory:");
+    legacyDb.run(`
+      CREATE TABLE work_orders (
+        order_id TEXT PRIMARY KEY,
+        unique_key TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        issue INTEGER,
+        pr_number INTEGER,
+        pr_head TEXT,
+        review_round INTEGER NOT NULL DEFAULT 0,
+        assignee TEXT,
+        priority INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL,
+        handoff_note TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    const ts = "2026-01-01T00:00:00.000Z";
+    legacyDb.run(
+      `INSERT INTO work_orders (order_id, unique_key, kind, repo, pr_number, pr_head, review_round, assignee, priority, state, handoff_note, created_at, updated_at)
+       VALUES (?, ?, 'resolve-review', 'org/repo', 200, ?, 5, 'finn', 0, 'dropped', 'dropped: handoff depth cap (5) reached: timeout', ?, ?)`,
+      ["ord_legacy_capped", "legacy-1", HEAD1, ts, ts],
+    );
+    legacyDb.run(
+      `INSERT INTO work_orders (order_id, unique_key, kind, repo, pr_number, pr_head, review_round, assignee, priority, state, handoff_note, created_at, updated_at)
+       VALUES (?, ?, 'resolve-review', 'org/repo', 200, ?, 1, 'miriam', 0, 'dropped', 'dropped: PR closed', ?, ?)`,
+      ["ord_legacy_other", "legacy-2", HEAD1, ts, ts],
+    );
+    legacyDb.run(
+      `INSERT INTO work_orders (order_id, unique_key, kind, repo, pr_number, pr_head, review_round, assignee, priority, state, handoff_note, created_at, updated_at)
+       VALUES (?, ?, 'resolve-review', 'org/repo', 200, ?, 2, 'samus', 0, 'open', 'dropped: handoff depth cap (5) reached: ignored', ?, ?)`,
+      ["ord_legacy_open", "legacy-3", HEAD1, ts, ts],
+    );
+
+    const upgraded = WorkOrderQueue.fromDatabase(legacyDb);
+    expect(upgraded.get("ord_legacy_capped")!.dropReason).toBe(DROP_REASON_HANDOFF_DEPTH_CAP);
+    expect(upgraded.get("ord_legacy_other")!.dropReason).toBeNull();
+    expect(upgraded.get("ord_legacy_open")!.dropReason).toBeNull();
+    expect(upgraded.resolveReviewRounds({ repo: "org/repo", prNumber: 200, prHead: HEAD1 })).toEqual({
+      count: 1,
+      latestAt: ts,
+      droppedOnHead: true,
+    });
+    expect(upgraded.resolveReviewRoundsByAgent({ repo: "org/repo", prNumber: 200 })).toEqual({ finn: 1 });
+
+    // Re-opening after clearing drop_reason must not re-backfill once the column already exists.
+    legacyDb.run("UPDATE work_orders SET drop_reason = NULL WHERE order_id = 'ord_legacy_capped'");
+    const reopened = WorkOrderQueue.fromDatabase(legacyDb);
+    expect(reopened.get("ord_legacy_capped")!.dropReason).toBeNull();
+    legacyDb.close();
   });
 });
