@@ -8,11 +8,13 @@ import { loadWorkConfig } from "../../src/work/config";
 import { buildWorkRuntime, reviewFeedback, validateRevisionFeedback } from "../../src/work/runtime";
 import { authorActorFor, authorActorsByAgent } from "../../src/work/evidence";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
+import { DEFAULT_PROVIDED_CAPS } from "../../src/work/lane";
 
 const config: MeshJobsWorkConfig = {
   author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn-anima-1@mac", enqueuer: "bruno", base: "master",
   reviewers: [{ agent: "cleo", meshId: "cleo-anima-1@mac", login: "cleo-gotako[bot]" }],
   releaseBackoffMs: 30_000, reconcileIntervalMs: 60_000, perToolCallMs: 120_000, cloneUrl: "https://github.com/{repo}.git",
+  providedClaimers: [], providedCaps: DEFAULT_PROVIDED_CAPS,
 };
 
 const fakes = (store: WorkStore, logs: string[] = []) => ({

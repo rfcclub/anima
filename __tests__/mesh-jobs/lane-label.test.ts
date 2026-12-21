@@ -6,6 +6,7 @@ import { join } from "node:path";
 import * as pipeline from "../../src/mesh-jobs/pipeline";
 import { issueDigest, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
+import { DEFAULT_PROVIDED_CAPS } from "../../src/work/lane";
 
 let dir: string;
 let path: string;
@@ -36,6 +37,8 @@ const WORK: MeshJobsWorkConfig = {
   releaseBackoffMs: 30_000,
   reconcileIntervalMs: 60_000,
   perToolCallMs: 120_000,
+  providedClaimers: [],
+  providedCaps: DEFAULT_PROVIDED_CAPS,
   cloneUrl: "/work/{repo}",
 };
 
