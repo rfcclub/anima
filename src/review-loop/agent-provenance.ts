@@ -43,7 +43,7 @@ export interface ReviewFacts {
   apps: Record<string, string>;
   /** Paths the pull request changes; both sides of a rename. */
   paths: string[];
-  approvals: Array<{ login: string; state: string }>;
+  approvals: Array<{ login: string; state: string; submitted_at?: string | null; submittedAt?: string | null }>;
 }
 export interface AgentReviewAudit { ok: boolean; required: boolean; problems: string[] }
 
@@ -162,6 +162,14 @@ export function auditCommits(agent: string, publicKey: string | null, commits: C
   return { ok: problems.length === 0, problems };
 }
 
+const VERDICT_STATES = new Set(["APPROVED", "CHANGES_REQUESTED", "DISMISSED"]);
+
+function parseTimestamp(value: string | null | undefined): number | null {
+  if (typeof value !== "string" || value.length === 0) return null;
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
 /**
  * A pull request from `<agent>/*` needs an approval by a different agent or by a human maintainer.
  * A protected path (`.github/`, policy, secrets configuration) always needs a human maintainer.
@@ -170,19 +178,35 @@ export function auditAgentReview(facts: ReviewFacts): AgentReviewAudit {
   const agent = agentOfBranch(facts.branch);
   const problems = new Set<string>();
   const maintainers = new Set(facts.maintainers.filter(name => typeof name === "string").map(name => name.toLowerCase()));
-  const approvers = facts.approvals
-    .filter(approval => approval.state === "APPROVED")
-    .map(approval => approval.login.toLowerCase());
-  // A block counts only from an account that may approve: a registry App or a maintainer.
-  const standing = (login: string) => Object.keys(facts.apps).some(app => app.toLowerCase() === login) || maintainers.has(login);
-  if (facts.approvals.some(approval => approval.state === "CHANGES_REQUESTED" && standing(approval.login.toLowerCase()))) problems.add("changes_requested");
+  const apps = new Map(Object.entries(facts.apps).map(([login, name]) => [login.toLowerCase(), name]));
+  const owners = agent
+    ? new Set(Object.entries(facts.apps).filter(([, name]) => name === agent).map(([login]) => login.toLowerCase()))
+    : new Set<string>();
+  const latest = new Map<string, { state: string; ts: number | null; index: number }>();
+  for (let index = 0; index < facts.approvals.length; index++) {
+    const approval = facts.approvals[index]!;
+    if (!VERDICT_STATES.has(approval.state)) continue;
+    const login = approval.login.toLowerCase();
+    const ts = parseTimestamp(approval.submitted_at ?? approval.submittedAt);
+    const existing = latest.get(login);
+    const replace = !existing
+      || (existing.ts !== null && ts !== null
+        ? ts > existing.ts || (ts === existing.ts && index > existing.index)
+        : index > existing.index);
+    if (replace) latest.set(login, { state: approval.state, ts, index });
+  }
+  const approvers: string[] = [];
+  // A block counts only from an account that may approve: a maintainer or a non-owner registry App.
+  const standing = (login: string) => maintainers.has(login) || (apps.has(login) && !owners.has(login));
+  for (const [login, verdict] of latest) {
+    if (verdict.state === "APPROVED") approvers.push(login);
+    else if (verdict.state === "CHANGES_REQUESTED" && standing(login)) problems.add("changes_requested");
+  }
   const human = approvers.some(login => maintainers.has(login));
   if (agent) {
-    const owners = new Set(Object.entries(facts.apps)
-      .filter(([, name]) => name === agent).map(([login]) => login.toLowerCase()));
     const others = approvers.filter(login => !owners.has(login));
     const peer = others.some(login => {
-      const reviewer = facts.apps[login];
+      const reviewer = apps.get(login);
       return typeof reviewer === "string" && reviewer !== agent;
     });
     if (!human && !peer) problems.add("approval_missing");
