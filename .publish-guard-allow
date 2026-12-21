@@ -6,3 +6,4 @@ non-english docs-site/adr/0004-post-quantum-readiness.md # The micro sign in "us
 home-path scripts/retire-pulse-launchagent.test.ts # Earlier commits on this change used literal home fixture paths; the current head uses ~/ paths, which only a history rewrite would remove.
 home-path commit*7e0c618* # The merge commit 7e0c6180 names the local clone directory in its message. It is already pushed and a force push is refused, so only a history rewrite would remove it. Widened to match any abbreviated SHA length.
 non-english src/identity-runtime/substrate-load.test.ts # Deliberate non-ASCII file names: the test checks the declared-path boundary against Unicode letters.
+non-english commit*72a2e287* # The commit message quotes the non-ASCII fixture names (e-acute, Japanese, Vietnamese) from the test it adds. It is already pushed and a force push is refused, so only a history rewrite would remove it.
