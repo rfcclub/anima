@@ -3318,6 +3318,31 @@
       "impact": "high",
       "urgency": "P3",
       "file": "packages/identity-runtime/src/tenant-security.ts"
+    },
+    {
+      "id": "agent-provenance-fingerprint",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256 over the raw ssh public-key blob, base64 without padding (the ssh-keygen -l form)",
+      "purpose": "A comparable identity for the public key that signed a commit, so it can be matched against the agent's registered key",
+      "keySource": "no key material: a public key every party already holds and that is committed in data/agent-signers.json",
+      "lifetime": "as long as the registered key stays registered",
+      "trustBoundary": "local only: a public-key identity, never an authorization by itself; the signature check is what authorizes",
+      "retention": "not stored; computed per verification run",
+      "externalConstraints": "must match the SHA256 form ssh-keygen prints (FIDO/BASE64 no padding)",
+      "rotation": "follows the registered key",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "whether a non-base64 ssh key blob can reach this function before it throws"
+      ],
+      "file": "src/review-loop/agent-provenance.ts",
+      "symbols": [
+        "fingerprint"
+      ],
+      "apis": [
+        "createHash"
+      ]
     }
   ]
 }
