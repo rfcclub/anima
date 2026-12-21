@@ -6,7 +6,7 @@ import {
   auditAllowedSigners, auditCommits, renderAllowedSigners, type AgentSigners, type CommitFacts,
 } from "../../src/review-loop/agent-provenance";
 import {
-  context, git, inspectedContext, loadContext, readCommits, releaseTrustedSigners, signers, withCandidate,
+  context, git, inspectedContext, loadContext, readCommits, releaseTrustedSigners, review, signers, withCandidate,
   type Context,
 } from "../../scripts/agent-provenance";
 
@@ -269,4 +269,64 @@ test("AP-5 a merge at the conflicted merge-tree tree is audited, not skipped", (
   f.run(["branch", "-f", "jade/fixture", merge]);
   expect(f.run(["show", `${merge}:app.txt`])).toContain("<<<<<<<");
   expect(readCommits(f.ctx, "master..jade/fixture").map(c => c.sha)).toContain(merge);
+});
+
+test("AP-5 review CLI reports standing changes_requested even on non-protected work/ branches (#1171)", () => {
+  const maintainer = context.registry.maintainers[0];
+  const appEntry = Object.values(context.registry.agents).find(a => typeof a.githubApp === "string");
+  expect(maintainer).toBeTruthy();
+  expect(appEntry?.githubApp).toBeTruthy();
+  const appBot = `${appEntry!.githubApp}[bot]`;
+
+  const dir = mkdtempSync(join(tmpdir(), "agent-provenance-review-"));
+  roots.push(dir);
+  const pathsFile = join(dir, "paths.json");
+  const approvalsFile = join(dir, "approvals.json");
+  writeFileSync(pathsFile, JSON.stringify(["src/a.ts"]));
+
+  const runReview = (approvals: Array<{ login: string; state: string }>) => {
+    writeFileSync(approvalsFile, JSON.stringify(approvals));
+    const logs: string[] = [];
+    const errors: string[] = [];
+    const origLog = console.log;
+    const origError = console.error;
+    console.log = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
+    console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
+    try {
+      const code = review("work/36-x", pathsFile, approvalsFile);
+      return { code, stdout: logs.join("\n"), stderr: errors.join("\n") };
+    } finally {
+      console.log = origLog;
+      console.error = origError;
+    }
+  };
+
+  // Maintainer CHANGES_REQUESTED on a non-agent, non-protected branch must fail and report.
+  const maintainerFn = runReview([{ login: maintainer!, state: "CHANGES_REQUESTED" }]);
+  expect(maintainerFn.code).toBe(1);
+  expect(maintainerFn.stderr).toContain("changes_requested");
+
+  const repo = resolve(import.meta.dir, "../..");
+  const cli = Bun.spawnSync(
+    ["bun", "scripts/agent-provenance.ts", "review", "work/36-x", pathsFile, approvalsFile],
+    { cwd: repo },
+  );
+  expect(cli.exitCode).toBe(1);
+  expect(cli.stderr.toString()).toContain("changes_requested");
+
+  // Registry App CHANGES_REQUESTED on a non-agent, non-protected branch must fail and report.
+  const appFn = runReview([{ login: appBot, state: "CHANGES_REQUESTED" }]);
+  expect(appFn.code).toBe(1);
+  expect(appFn.stderr).toContain("changes_requested");
+
+  // Outsider CHANGES_REQUESTED and empty approvals still pass with the "nothing to check" line.
+  const outsiderFn = runReview([{ login: "random-user", state: "CHANGES_REQUESTED" }]);
+  expect(outsiderFn.code).toBe(0);
+  expect(outsiderFn.stdout).toContain("nothing to check");
+  expect(outsiderFn.stderr).toBe("");
+
+  const emptyFn = runReview([]);
+  expect(emptyFn.code).toBe(0);
+  expect(emptyFn.stdout).toContain("nothing to check");
+  expect(emptyFn.stderr).toBe("");
 });
