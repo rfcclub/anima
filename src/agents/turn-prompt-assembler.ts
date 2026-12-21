@@ -21,6 +21,7 @@ import type { RunAgentSessionOptions } from "./session";
 import { formatSkillsPromptSection } from "./skill-tool";
 import { appendTurnMemory, type TurnMemory, type TurnPreparationHooks } from "./turn-memory-bootstrap";
 import type { SkillSessionManager } from "../skills";
+import type { ContextSection } from "./context-breakdown";
 
 /** Estimated tokens of prior history a turn sends; older messages stay stored but are not sent (rfcclub/anima#125). */
 export const PRIOR_HISTORY_TOKEN_BUDGET = 30_000;
@@ -96,6 +97,11 @@ export async function assembleTurnPrompt(
   }
 
   let system = "";
+  // Read-only record of what each part of `system` weighs; it never feeds back into the prompt text.
+  const sections: ContextSection[] = [];
+  const measure = (name: string, text: string): void => {
+    if (text) sections.push({ name, tokens: estimateTokens(text) });
+  };
   let staticPrefix = "";
   let staticHash = "";
   let substrateView: SubstrateView | undefined;
@@ -127,12 +133,14 @@ export async function assembleTurnPrompt(
       projection,
     });
     system = joined.projection;
+    measure("System prompt", system);
     // The projection owns the full canonical prompt. Keeping it as the cache
     // prefix avoids rebuilding a second prompt shape in the host session.
     staticPrefix = system;
     staticHash = projection.promptStaticHash;
     if (skillsSection) {
       system = `${system}\n\n${skillsSection}`;
+      measure("Skills", skillsSection);
     }
   } else {
 
@@ -198,6 +206,7 @@ export async function assembleTurnPrompt(
       });
     }
     ({ full: system, staticPrefix, staticHash } = systemPromptResult);
+    measure("System prompt", system);
 
     // Assemble scoped substrate view (SOUL, invariants, project history, etc.) if available.
     if (options.agent.substrateViewLayer && options.agent.substrateAdapter) {
@@ -222,6 +231,7 @@ export async function assembleTurnPrompt(
             .map((b) => `## ${b.label}\n\n${b.content}`)
             .join("\n\n");
           system = `${system}\n\n${section}`;
+          measure("Substrate blocks", section);
           log("info", "substrate view assembled", {
             agent: options.agent.name,
             blocks: promptContext.blocks.length,
@@ -237,12 +247,18 @@ export async function assembleTurnPrompt(
     }
 
     for (const section of canonicalHostContext) system = `${system}\n\n${section}`;
+    measure("Host context", canonicalHostContext.join("\n\n"));
     if (skillsSection) system = `${system}\n\n${skillsSection}`;
+    measure("Skills", skillsSection);
 
+    const beforeMemory = system;
     system = await appendTurnMemory(system, options, sessionId, adapter, memoryStore, log);
+    if (system.startsWith(beforeMemory)) measure("Recalled memory", system.slice(beforeMemory.length));
+    const beforeAnchor = system;
     system = injectIdentityAnchor(system, options.agent);
+    if (system.startsWith(beforeAnchor)) measure("Identity anchor", system.slice(beforeAnchor.length));
   }
-  return { system, staticPrefix, staticHash, substrateView };
+  return { system, staticPrefix, staticHash, substrateView, sections };
 }
 
 /** Use the same prior-history sources and budget before appending the current user input. */
@@ -282,4 +298,9 @@ export function assembleTurnMessages(options: RunAgentSessionOptions, log: TurnP
     }
   }
   return messages;
+}
+
+/** Estimated tokens of the messages a turn sends (prior history plus the current user message). */
+export function historySection(messages: ProviderMessage[]): ContextSection {
+  return { name: "History", tokens: messages.reduce((sum, message) => sum + messageTokens(message), 0) };
 }
