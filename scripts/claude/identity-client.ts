@@ -4,6 +4,7 @@
  *   identity-client.ts hook                    UserPromptSubmit hook: recall for this turn, inject as context
  *   identity-client.ts recall <query...>       one recall, prints JSON
  *   identity-client.ts remember --content <text> [--scope observation] [--tags a,b] [--confidence 0.7] [--source claude-code-cli]
+ *   identity-client.ts substrate [<id>]        list the substrate files this lease may load, or print one file by its virtual id
  *   identity-client.ts join                    join (or reuse the stored session), prints a summary
  *
  * Session lives in ~/.agent-runtime/<tenant>/session.json (0600). Recall goes
@@ -368,13 +369,19 @@ async function main(args: string[]): Promise<void> {
     return;
   }
 
+  if (command === "substrate") {
+    const id = rest.join(" ").trim();
+    console.log(JSON.stringify(id ? await session.loadSubstrate(id) : await session.listSubstrate(), null, 2));
+    return;
+  }
+
   if (command === "join") {
     const s = await session.ensure();
     console.log(JSON.stringify({ ok: true, tenant, leaseId: s.leaseId, expiresAt: new Date(s.expiresAt).toISOString(), statePath }));
     return;
   }
 
-  console.error("usage: identity-client.ts <hook|recall <query>|remember --content <text>|join>");
+  console.error("usage: identity-client.ts <hook|recall <query>|remember --content <text>|substrate [id]|join>");
   process.exitCode = 2;
 }
 

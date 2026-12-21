@@ -456,3 +456,12 @@ anima/
 ├── test/                # Tests
 └── openspec/            # Spec registry
 ```
+
+## Deploying the public default branch (private overlay)
+
+`scripts/deploy.sh` can deploy the public default branch. Identity data stays outside every repository.
+
+- Set `ANIMA_OVERLAY_DIR` to a directory holding `colony.json` (the real roster), `mapping.json` (`{"placeholder": "real"}`) and an optional `files/` tree. The mapping is applied to a copy of the source before the build. The overlay is never copied into the repository, a log or a commit.
+- Before anything is copied, the deploy compares the build roster with the runtime roster. If they differ and no overlay is set, it stops and says why. If an overlay roster differs, it stops unless `ANIMA_ALLOW_ROSTER_CHANGE=1`. The previous roster is saved to `backups/colony.json.<version>`.
+- After the health check the deploy prints the deployed commit and the branch head, and appends time, commit, version, why (`DEPLOY_REASON`), evidence and undo to `$ANIMA_WORK_LOG` (default `logs/deploy-work-log.md`).
+- Rollback: check out the previous commit and run `scripts/deploy.sh` again. To restore a roster, copy the file from `backups/`.

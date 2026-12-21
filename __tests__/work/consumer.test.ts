@@ -7,7 +7,7 @@ import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MeshJobConsumer, type JobsPort, type GitHubReader } from "../../src/mesh-jobs/consumer";
+import { MeshJobConsumer, type JobsPort, type GitHubReader, type IssueState } from "../../src/mesh-jobs/consumer";
 import { LeaseLostError, type MeshClaim, type MeshJob, type MeshJobReport } from "../../src/mesh-jobs/client";
 import { WorkStore } from "../../src/work/store";
 import { createWorkHandler, type SessionExecutor, type SessionResult } from "../../src/work/consumer";
@@ -21,6 +21,7 @@ import { createSessionExecutor } from "../../src/work/executor";
 import { createStopRecorder, reconcileLimitCheckpoints } from "../../src/work/stops";
 import { runHostCheckpoint, type HostCheckpointCommit } from "../../src/work/publish-checkpoint";
 import { readTreeGit } from "../../src/work/workspace";
+import { APPROVAL_LABEL, intentRevision, ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
 
 const BODY = "Intent body v1";
 const DIGEST = issueDigest12(BODY);
@@ -90,14 +91,57 @@ class FakeJobs implements JobsPort {
   async release(claimId: string) { this.released.push(claimId); const claim = this.claimsMade.find((c) => c.id === claimId)!; this.queued.push(this.jobsById.get(claim.jobId)!); return { id: claimId } as MeshClaim; }
 }
 
+/** The text the reader serves for an issue number; the snapshot below must carry approval for exactly this. */
+const issueText = (n: number): { title: string; body: string } =>
+  ({ title: "t", body: n === 7 || n === 8 ? currentBody : `PR #${n} body` });
+
 const github: GitHubReader = {
   async pullRequest() { return { headSha: "a".repeat(40), state: "open", merged: false, title: "PR", body: "", author: "author" }; },
   async diff() { throw new Error("not used"); },
-  async issue(_repo, n) { return { title: "t", body: n === 7 || n === 8 ? currentBody : `PR #${n} body`, labels: currentLabels }; },
+  async issue(_repo, n) { return { ...issueText(n), labels: currentLabels }; },
   async reviews() { return []; },
+  /**
+   * The claim-time approval gate (rfcclub/anima#780) reads the issue snapshot and the evidence bound to it. These tests
+   * are about the loop after the approval, so the snapshot carries the owner's revision-scoped grant for the text the
+   * reader serves; the gate's own refusals are covered in intent-approval-claim.test.ts.
+   */
+  async issueState(_repo, n) {
+    const { title, body } = issueText(n);
+    return {
+      // These tests cover the loop after an approval, so the snapshot carries the label the gate requires; the gate's
+      // own refusals (an unlabelled or edited issue) are covered in intent-approval-claim.test.ts.
+      title, body, labels: [...new Set([...currentLabels, APPROVAL_LABEL])], authorLogin: "author",
+      comments: [{
+        id: 900, author: "github-actions[bot]", updatedAt: "", url: "https://example/900",
+        body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision(title, body))}`,
+      }],
+    };
+  },
 };
 let currentBody = BODY;
 let currentLabels: string[] = [];
+
+/** The snapshot the approval gate reads, carrying the owner's revision-scoped grant for `title`/`body`. */
+function approvedSnapshot(title: string, body: string, labels: string[]): IssueState {
+  return {
+    title, body, labels, authorLogin: "author",
+    comments: [{
+      id: 900, author: "github-actions[bot]", updatedAt: "", url: "https://example/900",
+      body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision(title, body))}`,
+    }],
+  };
+}
+
+/**
+ * A reader that serves one fixed issue for every number, with the approval evidence bound to that exact text: a test
+ * that gives its own title must not leave the gate reading the shared snapshot of another revision.
+ */
+function issueServing(title: string, body: string) {
+  return {
+    issue: async () => ({ title, body, labels: [...new Set([...currentLabels, APPROVAL_LABEL])] }),
+    issueState: async () => approvedSnapshot(title, body, [...new Set([...currentLabels, APPROVAL_LABEL])]),
+  };
+}
 beforeEach(() => { currentBody = BODY; currentLabels = []; });
 
 class FakeExecutor implements SessionExecutor {
@@ -181,7 +225,7 @@ test("work-pool-lane-limit: four lanes run six queued works without duplicate wr
     },
   };
   const handler = createWorkHandler({
-    store, executor, github: { ...github, issue: async () => ({ title: "Work", body: BODY }) },
+    store, executor, github: { ...github, ...issueServing("Work", BODY) },
     heartbeatMs: 1000, authors: agents.slice(1), ...{ maxConcurrentWorks: 4 },
     collectEvidence: async () => ({ ok: false, reason: "no pull request" }),
   });
@@ -195,7 +239,9 @@ test("work-pool-lane-limit: four lanes run six queued works without duplicate wr
     workRef: `w${(1000 + index).toString(16).padStart(10, "0")}.${DIGEST}`,
   })));
   const tick = consumer.tick();
-  await new Promise<void>((resolve) => setImmediate(resolve));
+  // The claim-time approval gate (rfcclub/anima#780) reads the issue snapshot before a session is reserved, so reaching
+  // the four running sessions takes more than one turn of the event loop; wait for them instead of counting turns.
+  for (let i = 0; i < 200 && started.length < 4; i++) await new Promise<void>((resolve) => setImmediate(resolve));
   const overlapped = started.length;
   const persisted = store.listWorks().length;
   const returned = jobs.queued.map((job) => job.id).sort();

@@ -9,7 +9,7 @@ import { buildSessionMessagesFromTurns } from "./messages";
 import type { ProviderChunk, ProviderResponse } from "../providers/interface";
 import type { TurnRecord } from "../memory/session-store";
 import type { SessionTurn } from "../session/types";
-import { Compactor } from "../session/compactor";
+import { compactOverThreshold, keptTailStart } from "../session/castle-compaction";
 import type { SessionStore } from "../memory/session-store";
 import { STALE_AFTER_MS, buildResumeMessage, classifyStopError, goalHash, type RunCheckpoint, type StepOutcome, type StopReason } from "./run-checkpoint";
 import type { SkillSessionManager } from "../skills";
@@ -422,7 +422,7 @@ export async function runLoopMode(
         staticHash,
         ...(options.cleanWorkPrompt !== undefined
           ? { promptCacheKey: headlessCacheKey(staticPrefix, turnTools?.definitions ?? []) } : {}),
-        messages: buildSessionMessagesFromTurns(turns, currentMessage, options.mailContext),
+        messages: buildSessionMessagesFromTurns(turns, currentMessage, options.mailContext, store.getSummary(sessionId)?.summary),
       });
 
       if (isAsyncGen(result)) {
@@ -590,16 +590,17 @@ export async function runLoopMode(
           const settleStep = options.host?.beginStep({ seq: i, kind: "compaction", sessionId });
           try {
             const settleLink = options.host?.link ? { ...options.host.link, phase: activePhase } : undefined;
-            const settleCompactor = new Compactor({
-              provider: activeProvider,
+            const settled = await compactOverThreshold({
               store,
               sessionId,
+              agent: agent.name,
+              provider: activeProvider,
               model: activeModel,
+              branching: agent.config.contextManagement?.mode === "branching",
               ...(settleLink ? { work: settleLink } : {}),
             });
-            await settleCompactor.summarize(turnsToSessionTurns(settleTurns));
+            if (settled.status === "failed") throw new Error("settle compaction failed");
             if (settleStep) options.host!.endStep(settleStep, "completed");
-            await sessionManager.compact(sessionId, "hard");
           } catch (err) {
             if (settleStep) {
               try { options.host!.endStep(settleStep, "unknown"); } catch { /* left open */ }
@@ -634,25 +635,28 @@ export async function runLoopMode(
       const compactLink = options.host?.link
         ? { ...options.host.link, ...(activePhase ? { phase: activePhase } : {}) }
         : undefined;
-      const compactor = new Compactor({
-        provider: activeProvider,
-        store,
-        sessionId,
-        model: activeModel,
-        ...(compactLink ? { work: compactLink } : {}),
-      });
-      const compactionStep = options.host?.beginStep({ seq: i, kind: "compaction", sessionId });
+      const compactionStep = keptTailStart(currentTurns) > 0
+        ? options.host?.beginStep({ seq: i, kind: "compaction", sessionId })
+        : undefined;
+      let compacted: Awaited<ReturnType<typeof compactOverThreshold>>;
       try {
-        await compactor.summarize(turnsToSessionTurns(currentTurns));
+        compacted = await compactOverThreshold({
+          store,
+          sessionId,
+          agent: agent.name,
+          provider: activeProvider,
+          model: activeModel,
+          branching: agent.config.contextManagement?.mode === "branching",
+          ...(compactLink ? { work: compactLink } : {}),
+        });
       } catch (error) {
         if (compactionStep) {
           try { options.host!.endStep(compactionStep, "unknown"); } catch { /* left open */ }
         }
         throw error;
       }
-      if (compactionStep) options.host!.endStep(compactionStep, "completed");
-      if (compaction.level === "hard") {
-        await sessionManager.compact(sessionId, "hard");
+      if (compactionStep) {
+        try { options.host!.endStep(compactionStep, compacted.status === "failed" ? "unknown" : "completed"); } catch { /* left open */ }
       }
     }
 

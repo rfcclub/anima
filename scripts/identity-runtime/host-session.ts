@@ -33,6 +33,21 @@ export interface RecallResult {
   content: string;
 }
 
+/** One declared substrate file as the runtime lists it: a virtual id, never a host path. */
+export interface SubstrateEntry {
+  id: string;
+  scope: string;
+  trust: string;
+  size: number;
+}
+
+export interface SubstrateContent {
+  id: string;
+  scope: string;
+  trust: string;
+  content: string;
+}
+
 export interface RememberEntry {
   content: string;
   source: string;
@@ -117,6 +132,29 @@ export class HostSession {
     }));
     if (!Array.isArray(result)) throw new Error("unexpected direct-recall response");
     return result as RecallResult[];
+  }
+
+  /** The substrate files this lease may load, as virtual ids. */
+  async listSubstrate(): Promise<SubstrateEntry[]> {
+    const result = await this.authorized(this.substratePath(), (s) => this.leaseBody(s));
+    if (!Array.isArray(result)) throw new Error("unexpected substrate-load response");
+    return result as SubstrateEntry[];
+  }
+
+  /** One substrate file by the virtual id from `listSubstrate`. */
+  async loadSubstrate(id: string): Promise<SubstrateContent> {
+    if (!id.trim()) throw new Error("path is required");
+    const result = await this.authorized(this.substratePath(), (s) => ({ ...this.leaseBody(s), path: id }));
+    if (!result || typeof result.content !== "string") throw new Error("unexpected substrate-load response");
+    return result as SubstrateContent;
+  }
+
+  private substratePath(): string {
+    return `/identity-runtime/substrate-load/${this.options.tenant}`;
+  }
+
+  private leaseBody(s: SessionState) {
+    return { leaseId: s.leaseId, clientId: s.clientId, sessionToken: s.sessionToken, stateHash: s.stateHash };
   }
 
   async remember(entry: RememberEntry): Promise<{ id: string; createdAt: string }> {

@@ -1,8 +1,9 @@
+import { animaPaths } from "../core/paths";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 
 const BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id";
-const STORED_PATH = join(process.env.ANIMA_STATE_DIR ?? join(process.cwd(), "state"), "boot-id.txt");
+const STORED_PATH = join(animaPaths().stateDir, "boot-id.txt");
 
 function readBootId(): string {
   return readFileSync(BOOT_ID_PATH, "utf-8").trim();

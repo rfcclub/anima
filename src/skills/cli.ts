@@ -7,6 +7,7 @@
  * passed. It never writes memory, inboxes or the work queue: the eval itself has
  * no store handles, and this command only reads a room config and a skill file.
  */
+import { animaPaths } from "../core/paths";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -232,9 +233,7 @@ function defaultLoadRoomConfig(roomsDir: string | undefined): (agent: string) =>
 function defaultRoomsDir(roomsDir: string | undefined): () => string {
   return () => {
     if (roomsDir) return resolve(roomsDir);
-    return process.env.ANIMA_ROOMS_DIR
-      ? resolve(process.env.ANIMA_ROOMS_DIR)
-      : join(process.env.HOME ?? homedir(), ".anima", "rooms");
+    return animaPaths().roomsDir;
   };
 }
 
