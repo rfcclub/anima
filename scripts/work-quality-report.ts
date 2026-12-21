@@ -6,7 +6,20 @@
  * Exit code is 1 when the work.db or GitHub part is unknown.
  */
 import { resolveWorkDbPath } from "../src/work/store";
-import { buildReport, defaultGh, renderText } from "../src/work/quality-report";
+import { buildReport, renderText, type GhRunner } from "../src/work/quality-report";
+import { spawnGh } from "../src/mesh-jobs/github";
+
+/** `spawnGh` returns raw stdout; the report consumes parsed JSON, so parse here. */
+const gh: GhRunner = async (args) => {
+  const text = (await spawnGh()(args)).trim();
+  if (text === "") return [];
+  try {
+    return JSON.parse(text) ?? [];
+  } catch {
+    // `gh api --paginate` prints one JSON array per page; merge them only when whole-text parsing fails.
+    return JSON.parse(text.replace(/\]\s*\[/g, ",")) ?? [];
+  }
+};
 
 const a = process.argv.slice(2);
 const flag = (n: string) => (a.indexOf(n) >= 0 ? a[a.indexOf(n) + 1] : undefined);
@@ -21,7 +34,7 @@ const report = await buildReport({
   repo: flag("--repo") ?? "rfcclub/anima",
   days,
   authors: authors.length ? authors : ["app/finn-gotako"],
-  gh: defaultGh,
+  gh,
 });
 console.log(a.includes("--json") ? JSON.stringify(report, null, 2) : renderText(report));
 process.exit(report.works.status === "ok" && report.github.status === "ok" ? 0 : 1);

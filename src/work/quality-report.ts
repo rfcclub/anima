@@ -182,17 +182,3 @@ export function renderText(r: QualityReport): string {
   } else L.push(`  unknown (${r.github.reason})`);
   return L.join("\n");
 }
-
-export const defaultGh: GhRunner = async (args) => {
-  const proc = Bun.spawn(["gh", ...args], { stdout: "pipe", stderr: "pipe" });
-  const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-  if (code !== 0) throw new Error(err.trim() || `gh exited ${code}`);
-  const text = out.trim();
-  if (text === "") return [];
-  try {
-    return JSON.parse(text) ?? [];
-  } catch {
-    // `gh api --paginate` prints one JSON array per page; merge them only when whole-text parsing fails.
-    return JSON.parse(text.replace(/\]\s*\[/g, ",")) ?? [];
-  }
-};
