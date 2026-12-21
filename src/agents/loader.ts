@@ -706,7 +706,7 @@ async function runExtraAction(label: string, run: string, roomDir: string): Prom
   const proc = Bun.spawn(sandboxToolCommand(["bash", "-c", run], roomDir), {
     stdout: "pipe",
     stderr: "pipe",
-    env: { ...(sandboxToolEnvironment() ?? process.env), ANIMA_ROOM_DIR: roomDir },
+    env: { ...sandboxToolEnvironment(), ANIMA_ROOM_DIR: roomDir },
   });
   let timedOut = false;
   const timeout = setTimeout(() => {
