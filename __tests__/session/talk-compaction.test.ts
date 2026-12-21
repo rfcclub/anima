@@ -86,6 +86,22 @@ test("the rule does not compact when the kept tail is empty, however far over T"
   const foldable = turnsOf(session.id);
   expect(keptTailStart(foldable)).toBe(2);
   expect(decideTalkCompaction({ turns: foldable, incomingMessage: "now", threshold: 7_000 }).compact).toBe(true);
+
+  // Even past 12 messages, the guard must key on the kept tail rather than turn count:
+  // 1 user turn followed by 13 assistant turns (n = 14) still has keptTailStart === 0.
+  const longSession = store.createSession("jade", "ui");
+  store.appendTurn(longSession.id, "user", "u:" + "x".repeat(4 * 5_000 - 2));
+  for (let i = 1; i <= 13; i++) {
+    const tag = `a${i}:`;
+    store.appendTurn(longSession.id, "assistant", tag + "x".repeat(4 * 5_000 - tag.length));
+  }
+  const long = turnsOf(longSession.id);
+  expect(long).toHaveLength(14);
+  expect(keptTailStart(long)).toBe(0);
+  const longHeld = decideTalkCompaction({ turns: long, incomingMessage: "now", threshold: 7_000 });
+  expect(longHeld.preTurnTokens).toBe(70_000);
+  expect(longHeld.predictedPostTurnTokens).toBeGreaterThan(7_000);
+  expect(longHeld.compact).toBe(false);
 });
 
 test("the reply estimate averages the newest assistant turns and falls back to a small default", () => {
