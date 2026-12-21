@@ -19,6 +19,7 @@ import {
   talkCompactionPlan,
 } from "../../src/session/talk-compaction";
 import type { Provider, ProviderResponse } from "../../src/providers/interface";
+import { estimateTokens } from "../../src/utils/tokens";
 
 // the talk path's automatic compaction: T = 50% of min(window, 256,000), the arithmetic rule, and one castle
 // compaction per crossing with a bounded prompt.
@@ -194,7 +195,11 @@ function compareDecisions(input: {
     summary: input.summary,
     systemTokens: input.systemTokens,
   });
+  const replyEstimateTokens = estimateReplyTokens(input.turns);
   expect(ref.preTurnTokens).toBe(preTurnTokens);
+  expect(ref.predictedPostTurnTokens).toBe(
+    preTurnTokens + estimateTokens(input.incomingMessage) + replyEstimateTokens,
+  );
   const prod = decideCompaction({
     turns: input.turns,
     summary: input.summary,
@@ -202,7 +207,7 @@ function compareDecisions(input: {
     now: input.now,
     thresholdTokens: input.threshold,
     preTurnTokens: ref.preTurnTokens,
-    replyEstimateTokens: estimateReplyTokens(input.turns),
+    replyEstimateTokens,
   });
   return { ref, prod };
 }
