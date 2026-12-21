@@ -117,6 +117,9 @@
       "version": "0.1.0",
       "dependencies": {
         "@anima/continuity-core": "workspace:*",
+        "colony-mesh": "git+ssh://git@github.com/rfcclub/colony-mesh.git#7c0ea5e89a4a68d3163dbcd382970e92a4bd2f97",
+        "glob": "^13.0.6",
+        "js-yaml": "^4.1.0",
       },
       "devDependencies": {
         "@types/bun": "latest",
