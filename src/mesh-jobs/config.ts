@@ -29,7 +29,7 @@ export interface WorkReviewer {
  * An agent that may also carry works, besides `author`. It works as its own mesh ID, and its pull requests and
  * reviews carry its own GitHub actor (`actor`), not the primary `authorActor`.
  */
-export interface WorkExtraAuthor { agent: string; meshId: string; actor?: string }
+export interface WorkExtraAuthor { agent: string; meshId: string; actor?: string; adapter?: "loop" | "low" }
 
 /** The castle work loop (anima #135). Absent unless `work.enabled` is true. */
 export interface MeshJobsWorkConfig {

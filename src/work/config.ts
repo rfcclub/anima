@@ -315,6 +315,18 @@ export function profileFor(config: WorkConfig, name?: string | null): {
 }
 
 /**
+ * The adapter one author's sessions run on. With no per-author adapter configured the host default is used, so
+ * existing configurations behave as before.
+ */
+export function resolveAuthorAdapter(config: WorkConfig, author: string, extraAuthors: WorkExtraAuthor[] = []): "loop" | "low" {
+  if (config.author === author) return config.externalAdapter;
+  for (const entry of extraAuthors) {
+    if (entry.author === author && entry.adapter !== undefined) return entry.adapter;
+  }
+  return config.externalAdapter;
+}
+
+/**
  * Builds a complete, validated config. Omitted fields take the defaults; supplied ones must be valid.
  *
  * A deployment config written before #776 still names a per-work allowance (`maxSessions`, `workWallMs`,
