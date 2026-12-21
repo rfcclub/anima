@@ -110,8 +110,8 @@ function stableStringify(value: unknown): string {
 
 /**
  * ASCII lowercasing for identifiers (adapter and stop labels, logins, repo names, object ids). `String.prototype
- * .toLowerCase` applies Unicode locale mappings, so in a Turkish locale `I` becomes `ı` and `Low` or `Istanbul`
- * would not normalize to `low`/`istanbul`. GitHub identifiers are ASCII, and an ASCII-only fold is stable under
+ * .toLowerCase` applies Unicode locale mappings, so in a Turkish locale `I` becomes the dotless i and `Low` or
+ * `Istanbul` would not normalize to `low`/`istanbul`. GitHub identifiers are ASCII, and an ASCII-only fold is stable under
  * every locale.
  */
 function asciiLower(value: string): string {
