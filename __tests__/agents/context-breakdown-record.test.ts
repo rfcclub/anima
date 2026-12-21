@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { LoadedAgent } from "../../src/agents/loader";
 import { AgentSession } from "../../src/agents/session";
 import { JsonlStore } from "../../src/memory/jsonl-store";
+import { NullMemoryAdapter } from "../../src/memory/null-adapter";
 import { SessionStore } from "../../src/memory/session-store";
 import type { ProviderRequest } from "../../src/providers/interface";
 import { estimateTokens } from "../../src/utils/tokens";
@@ -12,7 +13,7 @@ import { estimateTokens } from "../../src/utils/tokens";
 const agent = (dir: string): LoadedAgent => ({
   name: "breakdown-fixture", label: "Breakdown fixture", roomDir: dir, soulPath: "SOUL.md",
   geneContent: "Keep the fixture instructions.", soulContent: "Fixture identity.",
-  sessionContextFiles: [], additionalContent: [],
+  sessionContextFiles: [], additionalContent: [], memoryAdapter: new NullMemoryAdapter(),
   config: {
     identity: { name: "breakdown-fixture", label: "Breakdown fixture" },
     provider: { type: "claude", model: "claude-fixture" },
