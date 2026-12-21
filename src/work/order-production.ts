@@ -479,13 +479,22 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
       );
   };
 
+  const hasOpenCandidate = (agent: string): boolean => {
+    const agentLower = agent.toLowerCase();
+    return options.queue
+      .list({ state: "open", lane: orderLane })
+      .some((o) => o.assignee === null || o.assignee.toLowerCase() === agentLower);
+  };
+
   const findEligibleSlot = (agent: string, exclude: ReadonlySet<number>, skipProvider: boolean): number => {
     if (!lanes) return -1;
+    // A provider slot is only offered to an agent that has an open order to claim: handing the first provider slots
+    // to idle agents in rotation made an agent with work land on a later (kiro) slot, leaving the provider lanes empty.
     return lanes.findIndex((lane, i) => {
       if (exclude.has(i) || busy[i]! >= lane.slots) return false;
       if (!isSlotEligible(lane)) return false;
       if (lane.kind === "kiro") return hasKiroCandidate(agent, lane.repos ?? []);
-      return !skipProvider;
+      return !skipProvider && hasOpenCandidate(agent);
     });
   };
 
