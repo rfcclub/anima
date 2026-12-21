@@ -265,12 +265,14 @@ function rewriterFromEntries(
       for (const { relative, id } of declared) {
         const candidate = join(root, relative);
         if (!text.startsWith(candidate, start)) continue;
-        // A declared file ends at a boundary: a word character, a slash or a
-        // dash after it names a different path. A period followed by a word
-        // character is a longer extension (`plain.md.bak`), not a sentence end.
-        const next = text[start + candidate.length];
-        if (next !== undefined && /[\w~\\/-]/.test(next)) continue;
-        if (next === "." && /\w/.test(text[start + candidate.length + 1] ?? "")) continue;
+        // A declared file ends at a boundary: a word character (any script, not
+        // just ASCII), a slash or a dash after it names a different path. A
+        // period followed by a word character is a longer extension
+        // (`plain.md.bak`), not a sentence end.
+        const after = start + candidate.length;
+        const next = String.fromCodePoint(text.codePointAt(after) ?? 0) || undefined;
+        if (after < text.length && next !== undefined && /[\p{L}\p{N}\p{M}_~\\/-]/u.test(next)) continue;
+        if (next === "." && /[\p{L}\p{N}\p{M}_]/u.test(String.fromCodePoint(text.codePointAt(after + 1) ?? 0))) continue;
         return { end: start + candidate.length, id };
       }
       return undefined;
