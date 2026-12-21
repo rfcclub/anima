@@ -789,8 +789,8 @@ export class MeshJobConsumer {
 
   /**
    * An intent-review job: one independent reviewer reads the issue and records its decision on the revision it read.
-   * The evidence is that reviewer's own marker at or after the claim — an approval marker with its login on the
-   * workflow's box, or its own marked "not ready" comment. One "not ready" completes the job: reviewing a revision
+   * The evidence is that reviewer's own marker at or after the claim — an approval marker in its own posted
+   * comment, or its own marked "not ready" comment. One "not ready" completes the job: reviewing a revision
    * stops there and no other reviewer is spent on it. The workflow applies `orca:approved` once a quorum of
    * independent reviewers approved the same revision, and the issue dispatcher then starts the work.
    */

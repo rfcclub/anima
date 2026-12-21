@@ -470,7 +470,12 @@ export function labelAction(input: {
   // One decision rule, both paths: a "not ready" standing on this text ends the revision here exactly as it stops the
   // dispatcher from spending another reviewer, so reconciliation can never apply the label to text a reviewer rejected
   // (rfcclub/anima#780 review). The owner's own choices above still win.
-  if (decision.status === "not-ready") return { action: "none", reason: "objection" };
+  if (decision.status === "not-ready") {
+    // The workflow's own label for this revision is visible evidence that contradicts "the first not ready ends the
+    // revision". Withdraw it so the issue state and the label stay consistent.
+    if (last?.kind === "applied") return { action: "withdraw", revision, previous: revision };
+    return { action: "none", reason: "objection" };
+  }
   if (decision.status === "approved") {
     if (!labelled) return { action: "apply", revision, approvers: decision.approvals };
     // The quorum alone says nothing about the label that is on: a label is this revision's own only when the last

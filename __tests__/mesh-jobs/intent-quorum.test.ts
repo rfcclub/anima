@@ -581,3 +581,27 @@ describe("actors.yaml", () => {
     expect(parseActorLogins(text)).toEqual(["cleo-gotako[bot]", "pia-gotako[bot]"]);
   });
 });
+
+describe("intent label: a standing objection withdraws a workflow-applied label (#783 review F2)", () => {
+  const base = {
+    label: "orca:approved", authorLogin: "rfcclub", reviewers: REVIEWERS,
+    title: "Intent", body: "BODY",
+  };
+  const twoApprovals: IntentComment[] = [
+    approvalOf(REV_A, REVIEWERS[0]!),
+    approvalOf(REV_A, REVIEWERS[1]!),
+  ];
+  const workflowNote = (marker: string): IntentComment => ({ id: 8, author: BOT, body: `note\n\n${marker}` });
+
+  test("a workflow-applied label is withdrawn when a reviewer's not-ready stands on the same revision", () => {
+    // The workflow applied the label for REV_A, then a roster reviewer posted a "not ready" for REV_A. The label is
+    // withdrawn so the visible state matches "the first not ready ends the revision" (#783 review F2).
+    const applied: IntentComment[] = [
+      ...twoApprovals,
+      workflowNote(appliedLabelMarker(REV_A)),
+      verdict(REV_A, REVIEWERS[0]!),
+    ];
+    expect(labelAction({ ...base, labels: ["orca:approved"], comments: applied, revision: REV_A }))
+      .toEqual({ action: "withdraw", revision: REV_A });
+  });
+});
