@@ -15,7 +15,7 @@
 
 import type { ReviewInfo } from "./evidence";
 import type { WorkOrder, WorkOrderQueue } from "./order-queue";
-import { REVIEW_CR_PRIORITY } from "./priority";
+import { agedIssuePriority, REVIEW_CR_PRIORITY } from "./priority";
 import { standingOnEarlierHeads } from "./rereview";
 
 /** Target cadence (5 minutes) for runtime scheduler wiring in a follow-up slice (#917). */
@@ -39,6 +39,8 @@ export interface ApprovedIssueCandidate {
   hasOpenPr?: boolean;
   /** When the newest comment on the issue was written; an answer to a worker's question lands here. */
   lastCommentAt?: string;
+  /** When the issue was opened; an issue older than the aging threshold is ordered ahead of newer work. */
+  createdAt?: string;
 }
 
 export interface OpenPrCandidate {
@@ -191,6 +193,7 @@ export function repeatedWorkerQuestion(dropped: readonly WorkOrder[], issue: num
 /** Runs one deterministic scan pass over all configured repositories with zero model calls. */
 export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWorkOrdersResult> {
   const basePriority = deps.defaultPriority ?? 0;
+  const nowMs = (deps.now ?? Date.now)();
   const knownAgents = new Set(Array.from(deps.knownAgents, (a) => a.trim().toLowerCase()).filter(Boolean));
   const actorMap = normalizeActorMap(deps.actorToAgent);
   const configuredReviewers = (deps.reviewers ?? [])
@@ -246,7 +249,6 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
 
   // Reclaim stale claims older than staleClaimTimeoutMs: first timeout requeues once, second drops.
   if (deps.staleClaimTimeoutMs !== undefined && deps.staleClaimTimeoutMs > 0) {
-    const nowMs = (deps.now ?? Date.now)();
     for (const order of deps.queue.list({ state: "claimed" })) {
       if (droppedIds.has(order.orderId)) continue;
       const anchor = Date.parse(order.claimedAt ?? order.updatedAt);
@@ -317,7 +319,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           repo,
           issue: issue.number,
           assignee,
-          priority: priorityFromLabels(issue.labels, basePriority),
+          priority: priorityFromLabels(issue.labels, basePriority) + agedIssuePriority(issue.createdAt, nowMs),
           reviewRound: 0,
         });
         if (enq.created) created.push(enq.order);
