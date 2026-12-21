@@ -129,6 +129,50 @@ describe("scanWorkOrders (#917)", () => {
     expect(second.skippedDuplicates).toBeGreaterThanOrEqual(2);
   });
 
+  test("an approved issue older than a week gets priority over newer issues and PR checks", async () => {
+    const now = Date.parse("2026-12-21T12:00:00Z");
+    gh.issues.set("org/anima", [
+      { repo: "org/anima", number: 111, labels: ["orca:approved"], createdAt: "2026-12-01T00:00:00Z" },
+      { repo: "org/anima", number: 112, labels: ["orca:approved"], createdAt: "2026-12-20T00:00:00Z" },
+      { repo: "org/anima", number: 113, labels: ["orca:approved", "orca:high-priority"], createdAt: "2026-12-01T00:00:00Z" },
+      { repo: "org/anima", number: 114, labels: ["orca:approved"], createdAt: "2026-12-14T12:00:00Z" },
+      { repo: "org/anima", number: 115, labels: ["orca:approved"] },
+    ]);
+    const res = await scanWorkOrders({
+      queue,
+      github: gh,
+      repos: ["org/anima"],
+      knownAgents: new Set(["finn"]),
+      now: () => now,
+    });
+    expect(res.errors).toEqual([]);
+    const priorities = new Map(res.created.filter((o) => o.kind === "implement").map((o) => [o.issue, o.priority]));
+    expect(priorities.get(111)).toBe(50);
+    expect(priorities.get(112)).toBe(0);
+    expect(priorities.get(113)).toBe(150);
+    expect(priorities.get(114)).toBe(0);
+    expect(priorities.get(115)).toBe(0);
+  });
+
+  test("an aged implement order is pulled before an unassigned resolve-review check", async () => {
+    const now = Date.parse("2026-12-21T12:00:00Z");
+    gh.issues.set("org/anima", [
+      { repo: "org/anima", number: 121, labels: ["orca:approved"], createdAt: "2026-12-01T00:00:00Z" },
+    ]);
+    await scanWorkOrders({
+      queue,
+      github: gh,
+      repos: ["org/anima"],
+      knownAgents: new Set(["finn"]),
+      now: () => now,
+    });
+    queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 221, prHead: HEAD1, priority: 10, reviewRound: 1 });
+    const pulled = queue.pullAndClaim("finn", "work");
+    expect(pulled?.kind).toBe("implement");
+    expect(pulled?.issue).toBe(121);
+    expect(pulled?.priority).toBe(50);
+  });
+
   test("enqueues the next check order when the first check order finished, even before new feedback", async () => {
     gh.prs.set("org/anima", [
       { repo: "org/anima", number: 205, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false },
@@ -293,7 +337,7 @@ describe("scanWorkOrders (#917)", () => {
       calls.push(args);
       if (args[0] === "issue" && args[1] === "list") {
         return JSON.stringify([
-          { number: 1, title: "Ready issue", labels: [{ name: "orca:approved" }, { name: "assigned:finn" }] },
+          { number: 1, title: "Ready issue", labels: [{ name: "orca:approved" }, { name: "assigned:finn" }], createdAt: "2026-12-01T08:00:00Z" },
           { number: 2, title: "Has open PR", labels: [{ name: "orca:approved" }] },
           { number: 3, title: "Backlog draft", labels: [{ name: "orca:approved" }, { name: "orca:backlog" }] },
         ]);
@@ -328,9 +372,9 @@ describe("scanWorkOrders (#917)", () => {
     }, { reviewerLogins: ["cleo-bot"] });
 
     const issues = await adapter.listApprovedIssues("org/anima");
-    expect(issues.map((i) => ({ number: i.number, hasOpenPr: i.hasOpenPr }))).toEqual([
-      { number: 1, hasOpenPr: false },
-      { number: 2, hasOpenPr: true },
+    expect(issues.map((i) => ({ number: i.number, hasOpenPr: i.hasOpenPr, createdAt: i.createdAt }))).toEqual([
+      { number: 1, hasOpenPr: false, createdAt: "2026-12-01T08:00:00Z" },
+      { number: 2, hasOpenPr: true, createdAt: undefined },
     ]);
     const feedback = await adapter.readPrFeedback("org/anima", 10);
     expect(feedback.changeRequests).toBe(1);
