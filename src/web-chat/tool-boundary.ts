@@ -100,13 +100,12 @@ export function denyNativeCarrier() {
     );
 }
 
-export function sandboxToolEnvironment(): NodeJS.ProcessEnv | undefined {
-  if (!active) return undefined;
-  return {
-    PATH: process.env.PATH,
-    HOME: process.env.HOME,
-    TMPDIR: process.env.TMPDIR,
-    LANG: process.env.LANG,
-    TZ: process.env.TZ,
-  };
+const SANDBOX_ENV_KEYS = ["PATH", "HOME", "TMPDIR", "LANG", "TZ"] as const;
+
+export function sandboxToolEnvironment(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of SANDBOX_ENV_KEYS) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  return env;
 }
