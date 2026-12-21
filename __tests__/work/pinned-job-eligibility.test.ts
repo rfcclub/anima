@@ -10,6 +10,7 @@ import { createWorkHandler } from "../../src/work/consumer";
 import type { Executor, ExecutionResult } from "../../src/work/executor";
 import { Reconciler, type MeshEnqueuer, type WorkGitHub } from "../../src/work/reconciler";
 import { loadWorkConfig } from "../../src/work/config";
+import { DEFAULT_PROVIDED_CAPS } from "../../src/work/lane";
 import { WorkStore } from "../../src/work/store";
 import type { IssueState } from "../../src/mesh-jobs/consumer";
 import { intentRevision, ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
@@ -154,6 +155,7 @@ describe("work-pinned-job-eligibility (#716)", () => {
       extraAuthors: [{ agent: "europa", meshId: "europa@anima" }],
       reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo[bot]" }],
       releaseBackoffMs: 30_000, reconcileIntervalMs: 60_000, perToolCallMs: 120_000, cloneUrl: "/tmp/{repo}",
+      providedClaimers: [], providedCaps: DEFAULT_PROVIDED_CAPS,
     };
 
     const count = await dispatchApprovedIssues({
@@ -430,6 +432,7 @@ describe("work-pinned-job-eligibility (#716)", () => {
       extraAuthors: [{ agent: "maria", meshId: "maria@anima" }],
       reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo[bot]" }],
       releaseBackoffMs: 30_000, reconcileIntervalMs: 60_000, perToolCallMs: 120_000, cloneUrl: "/tmp/{repo}",
+      providedClaimers: [], providedCaps: DEFAULT_PROVIDED_CAPS,
     };
 
     let nextJobId = 0;
@@ -711,6 +714,7 @@ describe("work-pinned-job-eligibility (#716)", () => {
       extraAuthors: [{ agent: "maria", meshId: "maria@anima" }],
       reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo[bot]" }],
       releaseBackoffMs: 30_000, reconcileIntervalMs: 60_000, perToolCallMs: 120_000, cloneUrl: "/tmp/{repo}",
+      providedClaimers: [], providedCaps: DEFAULT_PROVIDED_CAPS,
     };
 
     const idempotentMesh = {

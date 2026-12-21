@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { dispatchApprovedIssues, intentRevision, issueDigest, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
 import { ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
+import { DEFAULT_PROVIDED_CAPS } from "../../src/work/lane";
 import type { WorkRecord } from "../../src/work/store";
 
 const body = "approved work";
@@ -18,11 +19,12 @@ const work: MeshJobsWorkConfig = {
   reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }],
   releaseBackoffMs: 30_000, reconcileIntervalMs: 60_000,
   perToolCallMs: 120_000, cloneUrl: "/tmp/{repo}",
+  providedClaimers: [], providedCaps: DEFAULT_PROVIDED_CAPS,
 };
 
 function queued(author: string): WorkRecord {
   return {
-    workId: "w1111111111", repo: "rfcclub/anima", issue: 7, approvedDigest: digest,
+    workId: "w1111111111", repo: "rfcclub/anima", issue: 7, lane: "anima", approvedDigest: digest,
     author, provider: "agnes", model: "agnes-3.0-flash", state: "queued",
     generation: 1, branch: "work/7-w1111111111", root: "/tmp/work", caps: {} as WorkRecord["caps"],
     sessionsUsed: 0, iterationsUsed: 0, execMsUsed: 0, blockedReason: null,

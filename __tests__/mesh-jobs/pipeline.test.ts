@@ -23,6 +23,7 @@ import { issueDigest12 } from "../../src/work/approval";
 import { ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
 import type { IssueClaimPort } from "../../src/work/issue-claims";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
+import { DEFAULT_PROVIDED_CAPS } from "../../src/work/lane";
 import { HIGH_PRIORITY, HIGH_PRIORITY_LABEL, hasHighPriority } from "../../src/work/priority";
 import { WorkStore, type WorkRecord } from "../../src/work/store";
 import { loadWorkConfig } from "../../src/work/config";
@@ -50,6 +51,8 @@ const WORK: MeshJobsWorkConfig = {
   releaseBackoffMs: 30_000,
   reconcileIntervalMs: 60_000,
   perToolCallMs: 120_000,
+  providedClaimers: [],
+  providedCaps: DEFAULT_PROVIDED_CAPS,
   cloneUrl: "/Users/user/work/{repo}",
 };
 
@@ -107,7 +110,7 @@ function intentGh(issues: unknown[]): (args: string[]) => Promise<string> {
 
 function workRecord(overrides: Partial<WorkRecord> = {}): WorkRecord {
   return {
-    workId: "w13873f3ae3", repo: "rfcclub/anima", issue: 7, approvedDigest: "abcdef123456",
+    workId: "w13873f3ae3", repo: "rfcclub/anima", issue: 7, lane: "anima", approvedDigest: "abcdef123456",
     author: "finn", provider: "agnes", model: "agnes-3.0-flash", state: "accepted",
     generation: 1, branch: "work/7-w13873f3ae3", root: "/tmp/work", caps: {} as WorkRecord["caps"],
     sessionsUsed: 0, iterationsUsed: 0, execMsUsed: 0, blockedReason: null,
