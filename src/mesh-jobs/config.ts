@@ -29,7 +29,7 @@ export interface WorkReviewer {
  * An agent that may also carry works, besides `author`. It works as its own mesh ID, and its pull requests and
  * reviews carry its own GitHub actor (`actor`), not the primary `authorActor`.
  */
-export interface WorkExtraAuthor { agent: string; meshId: string; actor?: string }
+export interface WorkExtraAuthor { agent: string; meshId: string; actor?: string; adapter?: "off" | "low" }
 
 /** The castle work loop (anima #135). Absent unless `work.enabled` is true. */
 export interface MeshJobsWorkConfig {
@@ -304,11 +304,12 @@ function parseExtraAuthors(
   const out: WorkExtraAuthor[] = [];
   for (const entry of value as unknown[]) {
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return fail();
-    const { agent, meshId, actor, ...rest } = entry as Record<string, unknown>;
+    const { agent, meshId, actor, adapter, ...rest } = entry as Record<string, unknown>;
     if (Object.keys(rest).length > 0) return fail();
     if (typeof agent !== "string" || !AGENT_NAME.test(agent)) return fail();
     if (typeof meshId !== "string" || !MESH_ID.test(meshId)) return fail();
     if (actor !== undefined && (typeof actor !== "string" || !LOGIN.test(actor))) return fail();
+    if (adapter !== undefined && adapter !== "off" && adapter !== "low") return fail();
     if (!workers.some((worker) => worker.agent === agent)) return fail();
     if (agents.has(agent) || meshIds.has(meshId.toLowerCase())) return fail();
     if (reviewerList.some((r) => r?.agent === agent || (typeof r?.meshId === "string" && r.meshId.toLowerCase() === meshId.toLowerCase()))) return fail();
@@ -318,7 +319,7 @@ function parseExtraAuthors(
     }
     agents.add(agent);
     meshIds.add(meshId.toLowerCase());
-    out.push({ agent, meshId, ...(typeof actor === "string" ? { actor } : {}) });
+    out.push({ agent, meshId, ...(typeof actor === "string" ? { actor } : {}), ...(adapter !== undefined ? { adapter } : {}) });
   }
   return out;
 }
