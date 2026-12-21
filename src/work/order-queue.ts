@@ -56,6 +56,8 @@ function laneKindsSql(lane: WorkOrderLane): { sql: string; params: string[] } {
 export const DEFAULT_MAX_HANDOFF_DEPTH = 5;
 /** Highest review-order round reached by transient-failure retries on one head (rounds 0..4 = five attempts). */
 export const REVIEW_RETRY_MAX_ROUND = 4;
+/** Structured `drop_reason` recorded when `handoff()` stops a chain at `maxDepth` (#1106). */
+export const DROP_REASON_HANDOFF_DEPTH_CAP = "handoff-depth-cap";
 
 export interface WorkOrder {
   orderId: string;
@@ -71,6 +73,7 @@ export interface WorkOrder {
   priority: number;
   state: WorkOrderState;
   handoffNote: string | null;
+  dropReason?: string | null;
   parentOrderId: string | null;
   claimedAt: string | null;
   doneAt: string | null;
@@ -369,6 +372,7 @@ function toWorkOrder(r: Row): WorkOrder {
     priority: r.priority as number,
     state: r.state as WorkOrderState,
     handoffNote: (r.handoff_note as string | null) ?? null,
+    dropReason: (r.drop_reason as string | null) ?? null,
     parentOrderId: (r.parent_order_id as string | null) ?? null,
     claimedAt: (r.claimed_at as string | null) ?? null,
     doneAt: (r.done_at as string | null) ?? null,
@@ -396,6 +400,7 @@ export function ensureWorkOrdersSchema(db: Database): void {
       priority INTEGER NOT NULL DEFAULT 0,
       state TEXT NOT NULL,
       handoff_note TEXT,
+      drop_reason TEXT,
       parent_order_id TEXT,
       claimed_at TEXT,
       done_at TEXT,
@@ -419,6 +424,13 @@ export function ensureWorkOrdersSchema(db: Database): void {
   if (!cols.has("claim_source")) db.run("ALTER TABLE work_orders ADD COLUMN claim_source TEXT");
   if (!cols.has("credits")) db.run("ALTER TABLE work_orders ADD COLUMN credits TEXT");
   if (!cols.has("excluded_agents")) db.run("ALTER TABLE work_orders ADD COLUMN excluded_agents TEXT");
+  if (!cols.has("drop_reason")) {
+    db.run("ALTER TABLE work_orders ADD COLUMN drop_reason TEXT");
+    db.run(
+      "UPDATE work_orders SET drop_reason = ? WHERE drop_reason IS NULL AND state = 'dropped' AND handoff_note LIKE 'dropped: handoff depth cap%'",
+      [DROP_REASON_HANDOFF_DEPTH_CAP],
+    );
+  }
   // Enforce uniqueness only on active ('open' | 'claimed') orders so dropped/done orders
   // do not permanently wedge re-creation when an issue or PR later still needs work.
   db.run(
@@ -520,17 +532,17 @@ export class WorkOrderQueue {
     const row = this.db.query(
       `SELECT COUNT(*) AS count, MAX(COALESCE(done_at, updated_at)) AS at FROM work_orders
        WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ?
-         AND (state = 'done' OR (state = 'dropped' AND handoff_note LIKE 'dropped: handoff depth cap%'))`,
-    ).get(target.repo, target.prNumber) as { count: number; at: string | null };
+         AND (state = 'done' OR (state = 'dropped' AND drop_reason = ?))`,
+    ).get(target.repo, target.prNumber, DROP_REASON_HANDOFF_DEPTH_CAP) as { count: number; at: string | null };
     const head = normalizeOptionalHead(target.prHead);
     const droppedRow = head === null
       ? null
       : this.db.query(
           `SELECT 1 FROM work_orders
            WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ? AND lower(pr_head) = ?
-             AND state = 'dropped' AND handoff_note LIKE 'dropped: handoff depth cap%'
+             AND state = 'dropped' AND drop_reason = ?
            LIMIT 1`,
-        ).get(target.repo, target.prNumber, head);
+        ).get(target.repo, target.prNumber, head, DROP_REASON_HANDOFF_DEPTH_CAP);
     return { count: row.count, latestAt: row.at, droppedOnHead: droppedRow !== null };
   }
 
@@ -543,9 +555,9 @@ export class WorkOrderQueue {
     const rows = this.db.query(
       `SELECT lower(assignee) AS agent, COUNT(*) AS count FROM work_orders
        WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ? AND assignee IS NOT NULL
-         AND (state = 'done' OR (state = 'dropped' AND handoff_note LIKE 'dropped: handoff depth cap%'))
+         AND (state = 'done' OR (state = 'dropped' AND drop_reason = ?))
        GROUP BY lower(assignee)`,
-    ).all(target.repo, target.prNumber) as Array<{ agent: string; count: number }>;
+    ).all(target.repo, target.prNumber, DROP_REASON_HANDOFF_DEPTH_CAP) as Array<{ agent: string; count: number }>;
     return Object.fromEntries(rows.map((r) => [r.agent, r.count]));
   }
 
@@ -863,10 +875,11 @@ export class WorkOrderQueue {
           `UPDATE work_orders
            SET state = 'dropped',
                handoff_note = ?,
+               drop_reason = ?,
                credits = COALESCE(?, credits),
                updated_at = ?
            WHERE order_id = ? AND state = 'claimed'`,
-          [cappedNote, credits, ts, orderId],
+          [cappedNote, DROP_REASON_HANDOFF_DEPTH_CAP, credits, ts, orderId],
         );
         return { ok: false, reason: "depth-cap-reached", order: this.get(orderId)! };
       }
