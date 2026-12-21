@@ -66,6 +66,11 @@ test("the arithmetic rule compacts only when the pre-turn and the predicted post
   // The pre-turn size alone is not enough: a huge reply estimate does not save a turn under T.
   const small = decideTalkCompaction({ turns: turnsOf(session.id).slice(0, 12), incomingMessage: "now", threshold: 15_000 });
   expect(small.compact).toBe(false);
+
+  // A session whose kept tail is empty must not compact: the reference form matches the production guard.
+  const emptyTail = decideTalkCompaction({ turns: turnsOf(session.id).slice(0, 10), incomingMessage: "now", threshold: 15_000 });
+  expect(keptTailStart(turnsOf(session.id).slice(0, 10))).toBe(0);
+  expect(emptyTail.compact).toBe(false);
 });
 
 test("the reply estimate averages the newest assistant turns and falls back to a small default", () => {

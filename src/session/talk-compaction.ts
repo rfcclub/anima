@@ -1,5 +1,6 @@
 import type { TurnRecord } from "../memory/session-store";
 import { estimateTokens } from "../utils/tokens";
+import { keptTailStart } from "./castle-compaction";
 
 /**
  * Talk-path compaction trigger. A talk turn compacts when the context before the turn and the context predicted
@@ -54,9 +55,10 @@ export interface TalkCompactionDecision {
 }
 
 /**
- * The arithmetic rule: both the pre-turn and the predicted post-turn size must exceed T.
- * Reference form for tests: the request path decides in `decideCompaction` (castle-compaction.ts), which is
- * authoritative in production and applies this same both-sides rule. Keep the two in step.
+ * The arithmetic rule: both the pre-turn and the predicted post-turn size must exceed T, and the kept tail must
+ * be non-empty. Reference form for tests: the request path decides in `decideCompaction` (castle-compaction.ts),
+ * which is authoritative in production and applies this same both-sides rule plus the non-empty-tail guard.
+ * Keep the two in step.
  */
 export function decideTalkCompaction(input: {
   turns: TurnRecord[];
@@ -72,7 +74,7 @@ export function decideTalkCompaction(input: {
     replyTokens: estimateReplyTokens(input.turns),
   });
   return {
-    compact: preTurnTokens > input.threshold && predictedPostTurnTokens > input.threshold,
+    compact: preTurnTokens > input.threshold && predictedPostTurnTokens > input.threshold && keptTailStart(input.turns) > 0,
     threshold: input.threshold,
     preTurnTokens,
     predictedPostTurnTokens,
