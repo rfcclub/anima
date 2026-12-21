@@ -94,9 +94,22 @@ export function git(ctx: Context, args: string[], allowFailure = false): string 
   return out;
 }
 
+/**
+ * A merge whose tree equals the automatic merge of its two parents added nothing of its own and is skipped.
+ * Any other merge (a hand resolution, a conflicted merge, an octopus) can carry content nobody reviewed,
+ * so it is audited like a normal commit.
+ */
+function isCleanMerge(ctx: Context, sha: string): boolean {
+  const parents = git(ctx, ["rev-list", "--parents", "-n", "1", sha]).trim().split(" ").slice(1);
+  if (parents.length !== 2) return false;
+  const merged = git(ctx, ["merge-tree", "--write-tree", parents[0]!, parents[1]!], true).split("\n")[0]!.trim();
+  const tree = git(ctx, ["rev-parse", `${sha}^{tree}`]).trim();
+  return merged !== "" && merged === tree;
+}
+
 /** Read the commits a branch adds on top of `base`, with their signature facts. */
 export function readCommits(ctx: Context, range: string): CommitFacts[] {
-  const shas = git(ctx, ["rev-list", "--reverse", "--no-merges", range]).split("\n").filter(Boolean);
+  const shas = git(ctx, ["rev-list", "--reverse", range]).split("\n").filter(Boolean).filter((sha) => !isCleanMerge(ctx, sha));
   return shas.map((sha) => {
     const status = git(ctx, ["log", "-1", "--format=%G?", sha]).trim();
     const signature = status === "G" ? "good" : status === "N" ? "none" : "bad";

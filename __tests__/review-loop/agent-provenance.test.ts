@@ -132,6 +132,10 @@ describe("AP-4 cross-agent review", () => {
     expect(value.ok).toBe(false);
     expect(value.problems).toEqual(["changes_requested"]);
   });
+  test("a block from an account outside the registry and maintainers does not count", () => {
+    const value = review({ approvals: [{ login: "eli[bot]", state: "APPROVED" }, { login: "stranger", state: "CHANGES_REQUESTED" }] });
+    expect(value.problems).toEqual([]);
+  });
   test("no approval fails", () => {
     expect(review({ approvals: [] }).problems).toContain("approval_missing");
   });

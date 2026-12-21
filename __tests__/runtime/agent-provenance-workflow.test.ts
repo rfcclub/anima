@@ -89,6 +89,11 @@ test("AP-6 approvals count only on the exact head, aggregated across every page"
   expect(collect).toContain("add");
   expect(collect).toContain("commit_id == env.HEAD_SHA");
   expect(collect).toContain("state == \"APPROVED\"");
+  expect(collect).toContain("state == \"CHANGES_REQUESTED\"");
+  // The state filter must precede the grouping, or a COMMENTED review would void a verdict.
+  expect(collect.indexOf('.state == "APPROVED" or .state == "CHANGES_REQUESTED"'))
+    .toBeLessThan(collect.indexOf("group_by(.user.login)"));
+  expect(collect).not.toContain('.state == "COMMENTED"');
   expect(env.HEAD_SHA).toBe("${{ github.event.pull_request.head.sha }}");
 });
 

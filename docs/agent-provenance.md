@@ -13,8 +13,8 @@ GitHub App deliberately does not have.
 | Job | Rule |
 |-----|------|
 | `signers` | The committed `allowed_signers` is exactly what the `data/agent-signers.json` committed beside it renders. A rotated, added, removed or malformed entry, or a registry edit that did not regenerate the file, fails. |
-| `provenance` | Every non-merge commit a `<agent>/*` branch adds has the `Agent: <agent>` trailer of the branch's agent and a good signature from that agent's registered key. Verification trusts the registry render, never the `allowed_signers` copy the pull request carries. |
-| `review` | A pull request from `<agent>/*` is approved by a different agent or by a human maintainer. A protected path (`.github/`, policy, secrets configuration) always needs a human maintainer, on any branch, including a `work/` lane. Only an `APPROVED` review of the exact head counts. |
+| `provenance` | Every commit a `<agent>/*` branch adds has the `Agent: <agent>` trailer of the branch's agent and a good signature from that agent's registered key. Verification trusts the registry render, never the `allowed_signers` copy the pull request carries. A merge whose tree equals the automatic merge of its parents is skipped; a hand-resolved merge is audited like any commit. |
+| `review` | A pull request from `<agent>/*` is approved by a different agent or by a human maintainer. A protected path (`.github/`, policy, secrets configuration) always needs a human maintainer, on any branch, including a `work/` lane. An approval must be on the exact head, and a standing `CHANGES_REQUESTED` on the exact head (from a registry App or a maintainer) blocks. |
 | `secret-scan` | The commits the pull request publishes pass the repository's own `scripts/publish-guard.ts`. |
 
 A branch is an agent branch when its first path segment is a lowercase name that

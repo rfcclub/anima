@@ -225,3 +225,26 @@ test("AP-5 a real ssh-keygen -C public key round-trips through render and audit"
   expect(auditAllowedSigners(rendered, f.ctx.registry)).toEqual({ ok: true, problems: [] });
   expect(readFileSync(f.ctx.signersPath, "utf8")).toBe(rendered);
 });
+
+test("AP-5 a clean merge is skipped and a hand-resolved merge is audited", () => {
+  const f = fixture(["jade"]);
+  f.commit("jade", "one", true);
+  f.run(["checkout", "-q", "-b", "side", "master"]);
+  writeFileSync(join(f.root, "side.txt"), "side\n");
+  f.run(["add", "-A"]);
+  f.run(["commit", "-q", "-m", "side"]);
+  f.run(["checkout", "-q", "jade/fixture"]);
+  f.run(["merge", "-q", "--no-ff", "-m", "Merge side", "side"]);
+  const reasons = (range: string) => readCommits(f.ctx, range).map(c => c.message.split("\n")[0]);
+  expect(reasons("master..jade/fixture")).not.toContain("Merge side");
+  f.run(["checkout", "-q", "-b", "evil", "master"]);
+  writeFileSync(join(f.root, "evil.txt"), "evil\n");
+  f.run(["add", "-A"]);
+  f.run(["commit", "-q", "-m", "evil"]);
+  f.run(["checkout", "-q", "jade/fixture"]);
+  f.run(["merge", "-q", "--no-ff", "--no-commit", "evil"]);
+  writeFileSync(join(f.root, "injected.txt"), "hand resolution\n");
+  f.run(["add", "-A"]);
+  f.run(["commit", "-q", "-m", "Merge evil"]);
+  expect(reasons("master..jade/fixture")).toContain("Merge evil");
+});

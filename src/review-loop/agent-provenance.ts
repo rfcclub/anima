@@ -173,7 +173,9 @@ export function auditAgentReview(facts: ReviewFacts): AgentReviewAudit {
   const approvers = facts.approvals
     .filter(approval => approval.state === "APPROVED")
     .map(approval => approval.login.toLowerCase());
-  if (facts.approvals.some(approval => approval.state === "CHANGES_REQUESTED")) problems.add("changes_requested");
+  // A block counts only from an account that may approve: a registry App or a maintainer.
+  const standing = (login: string) => Object.keys(facts.apps).some(app => app.toLowerCase() === login) || maintainers.has(login);
+  if (facts.approvals.some(approval => approval.state === "CHANGES_REQUESTED" && standing(approval.login.toLowerCase()))) problems.add("changes_requested");
   const human = approvers.some(login => maintainers.has(login));
   if (agent) {
     const owners = new Set(Object.entries(facts.apps)
