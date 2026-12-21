@@ -1,6 +1,7 @@
-import { statSync, existsSync, readFileSync } from "node:fs";
+import { statSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { animaPaths } from "./core/paths";
 
 import { handleProxyRequest } from "./proxy/index";
 import { loadRoomConfig } from "./config/types";
@@ -106,11 +107,7 @@ process.on("uncaughtException", (err) => {
   process.stderr.write(`[CRASH] uncaughtException: ${err.stack ?? String(err)}\n`);
 });
 let telegramGateway: TelegramGateway | null = null;
-let eliContinuityService: Promise<AnimaContinuityService> | undefined;
-let brunoContinuityService: Promise<AnimaContinuityService> | undefined;
-const sessionStore = new SessionStore(
-  join(process.env.ANIMA_STATE_DIR ?? join(process.cwd(), "state"), "sessions.db"),
-);
+const sessionStore = new SessionStore(animaPaths().sessionsDb());
 let sharedWriterLock: SharedWriterLock | null = null;
 if (Bun.env.ANIMA_SHARED_CONVERSATIONS === "1") {
   // This is the canonical shared store used by Castle UI and the reflection
@@ -169,71 +166,85 @@ async function readAgentStatus(name: string): Promise<StatusAgent | null> {
 }
 
 function roomsDir(): string {
-  return Bun.env.ANIMA_ROOMS_DIR ?? join(process.cwd(), "rooms");
+  return animaPaths().roomsDir;
 }
 
 function readContinuityRoom(callerId: string, placeId: string, conversationId: string) {
   return readExternalSharedRoom({
     roomsDir: roomsDir(),
-    knownAgentIds: [...new Set(["eli", "bruno", "abel", ...readRosterAgentIds(resolveColonyPath() ?? "")])],
+    knownAgentIds: knownContinuityAgentIds(),
   }, callerId, placeId, conversationId);
 }
 
 const commitContinuityRoom: NonNullable<AnimaContinuityServiceOptions["commitRoom"]> = (callerId, input, signal, authorizeGrant) => {
   return commitExternalSharedRoom({
     roomsDir: roomsDir(),
-    knownAgentIds: [...new Set(["eli", "bruno", "abel", ...readRosterAgentIds(resolveColonyPath() ?? "")])],
+    knownAgentIds: knownContinuityAgentIds(),
   }, callerId, input, signal, authorizeGrant);
 };
 
-function getEliContinuityService(): Promise<AnimaContinuityService> {
-  eliContinuityService ??= createEliContinuityService({
+/** Roster agents plus every room that has a config.yaml. */
+function knownContinuityAgentIds(): string[] {
+  const ids = new Set<string>(readRosterAgentIds(resolveColonyPath() ?? ""));
+  try {
+    for (const entry of readdirSync(roomsDir(), { withFileTypes: true })) {
+      if (entry.isDirectory() && existsSync(join(roomsDir(), entry.name, "config.yaml"))) ids.add(entry.name);
+    }
+  } catch {
+    // no rooms directory yet: the roster alone decides
+  }
+  return [...ids];
+}
+
+/** Continuity service factories keyed by tenant id, never by agent name. */
+const GENERIC_CONTINUITY_TENANT = "generic";
+const continuityTenantFactories: Record<string, (agentId: string) => Promise<AnimaContinuityService>> = {
+  eli: () => createEliContinuityService({
     roomsDir: roomsDir(),
     projectRoot: process.cwd(),
     readRoom: readContinuityRoom,
     commitRoom: commitContinuityRoom,
-  });
-  return eliContinuityService;
-}
-
-function getBrunoContinuityService(): Promise<AnimaContinuityService> {
-  brunoContinuityService ??= createBrunoContinuityService({
+  }),
+  bruno: () => createBrunoContinuityService({
     roomsDir: roomsDir(),
     readRoom: readContinuityRoom,
     commitRoom: commitContinuityRoom,
-  });
-  return brunoContinuityService;
-}
+  }),
+  [GENERIC_CONTINUITY_TENANT]: (agentId) => createAgentContinuityService({
+    agentId,
+    roomsDir: roomsDir(),
+    projectRoot: process.cwd(),
+    readRoom: readContinuityRoom,
+    commitRoom: commitContinuityRoom,
+  }),
+};
 
-/**
- * Identities served through the generic factory (identity compiled from the agent's own
- * substrate map): every roster agent except bruno and eli, which have bespoke services.
- * abel (Quin) is always included so a missing roster file cannot take her off.
- */
-let genericContinuityAgents: Set<string> | undefined;
-function isGenericContinuityAgent(agentId: string): boolean {
-  genericContinuityAgents ??= new Set([
-    "abel",
-    ...readRosterAgentIds(resolveColonyPath() ?? ""),
-  ].filter((id) => id !== "bruno" && id !== "eli"));
-  return genericContinuityAgents.has(agentId);
-}
-const genericContinuityServices = new Map<string, Promise<AnimaContinuityService>>();
-
-function getGenericContinuityService(agentId: string): Promise<AnimaContinuityService> {
-  let service = genericContinuityServices.get(agentId);
-  if (!service) {
-    service = createAgentContinuityService({ agentId, roomsDir: roomsDir(), projectRoot: process.cwd(), readRoom: readContinuityRoom, commitRoom: commitContinuityRoom });
-    genericContinuityServices.set(agentId, service);
+/** The room's `continuity.tenant`, or undefined when the room sets none. */
+function configuredContinuityTenant(agentId: string): string | undefined {
+  const configPath = join(animaPaths().roomDir(agentId), "config.yaml");
+  if (!existsSync(configPath)) return undefined;
+  try {
+    return loadRoomConfig(readFileSync(configPath, "utf-8")).continuity?.tenant;
+  } catch {
+    return undefined;
   }
-  return service;
 }
+
+const continuityServices = new Map<string, Promise<AnimaContinuityService>>();
 
 function getContinuityService(agentId: string): Promise<AnimaContinuityService> | undefined {
-  if (agentId === "eli") return getEliContinuityService();
-  if (agentId === "bruno") return getBrunoContinuityService();
-  if (isGenericContinuityAgent(agentId)) return getGenericContinuityService(agentId);
-  return undefined;
+  const tenant = configuredContinuityTenant(agentId)
+    ?? (knownContinuityAgentIds().includes(agentId) ? GENERIC_CONTINUITY_TENANT : undefined);
+  const factory = tenant ? continuityTenantFactories[tenant] : undefined;
+  if (!tenant || !factory) return undefined;
+  // Bespoke tenants share one service per tenant; the generic tenant has one per agent.
+  const key = tenant === GENERIC_CONTINUITY_TENANT ? `${tenant}:${agentId}` : tenant;
+  let service = continuityServices.get(key);
+  if (!service) {
+    service = factory(agentId);
+    continuityServices.set(key, service);
+  }
+  return service;
 }
 
 async function resolveAgentProvider(roomDir: string): Promise<Provider> {
@@ -749,7 +760,8 @@ async function dispatchRequest(req: Request): Promise<Response> {
   if (req.method === "POST" && url.pathname === "/reflection/tick") {
     try {
       const body = await req.json() as { agent?: string; intent?: string };
-      const agent = body.agent ?? "bruno";
+      const agent = body.agent;
+      if (!agent) return json({ error: "agent is required" }, 400);
       const intent = body.intent ?? "manual tick trigger";
       if (!reflectionScheduler) {
         return json({ error: "reflection scheduler not initialized" }, 500);
@@ -1270,7 +1282,7 @@ if (import.meta.main) {
       );
     });
 
-    const threadDbPath = join(process.env.ANIMA_STATE_DIR ?? join(process.cwd(), "state"), "threads.db");
+    const threadDbPath = animaPaths().threadsDb();
     const threadStore = new PersistentThreadStore(new Database(threadDbPath));
     const gateway = createGatewayFromEnv({ log, sessionStore, threadStore: threadStore as unknown as import("./memory/thread-store").ThreadStore, onEnd: voidSessionEndHandler });
     const mainServer = startServer(gateway ?? undefined);

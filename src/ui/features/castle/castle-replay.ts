@@ -7,6 +7,7 @@
  * (eventToVnPayload) so replay can never render differently from live.
  */
 
+import { animaPaths } from "../../../core/paths";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { JsonlGardenEventStore } from "../../../garden/event-store";
@@ -26,7 +27,7 @@ export interface CastleReplayOptions {
 export const FRAME_DELAY_CAP_MS = 2000;
 
 const DEFAULT_ROOMS_DIR = () =>
-  process.env.ANIMA_ROOMS_DIR ?? join(homedir(), ".anima", "rooms");
+  animaPaths().roomsDir;
 
 function eventsPath(roomsDir: string): string {
   return join(roomsDir, "_shared", "garden", "events.jsonl");

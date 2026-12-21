@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dispatchApprovedIssues, issueDigest, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
+import { intentRevision, ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
 import { loadWorkConfig } from "../../src/work/config";
 import { WorkStore } from "../../src/work/store";
 
@@ -174,6 +175,15 @@ describe("Slice 1 checkpointed work dispatch", () => {
       { number: 20, body, labels, createdAt: "2026-11-02T00:00:00Z" },
       { number: 7, body, labels, createdAt: "2026-11-01T00:00:00Z" },
     ]));
+    // The approval label names no text, so a fresh issue is dispatched only with evidence bound to its revision: the
+    // owner's own hand label, as the installed workflow records it (#780). The issue title is empty in this fixture.
+    if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+      const number = Number(/\/issues\/(\d+)\//.exec(args[1] ?? "")?.[1]);
+      return Promise.resolve(JSON.stringify({
+        id: 900 + number, user: { login: "github-actions[bot]" }, html_url: "u",
+        body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision("", body))}`,
+      }));
+    }
     if (args[0] === "api" && args[1] !== "graphql") return Promise.resolve(JSON.stringify(["orca:approved"]));
     return gh(args);
   }

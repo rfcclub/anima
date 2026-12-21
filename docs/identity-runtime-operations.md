@@ -64,3 +64,19 @@ Inspect only bounded event metadata: projection id, state hash, lease id, source
 Runtime state revisions and idempotency records are persisted in the continuity SQLite database. Mutations are serialized per identity; a client whose state hash is stale must join again. A crash while a mutation is pending fails new joins closed with a recovery-required diagnostic rather than accepting ambiguous state. Inspect and reconcile the pending mutation against the durable store before clearing it; never simply resume writes.
 
 To verify an installation, bind a test identity to a private-network address, join once from a remote client, verify the projection has no database path, submit a locked proposal and confirm it is held, then confirm a direct locked `remember` is rejected. Record only non-sensitive status, lease, and projection identifiers.
+
+## Core identity watcher: native delivery support
+
+`startCoreIdentityWatcher` (`src/identity-runtime/core-identity-watcher.ts`) uses `node:fs` `watch` on the five identity source files and debounces a compile. Callback delivery, debounce, compile completion and close are separate steps. The always-run contract tests in `__tests__/identity-runtime/` cover them with synthetic subscriptions. They do not prove that the OS delivers events.
+
+| Host / runtime | Status |
+| --- | --- |
+| macOS, Bun 1.3.14 and 1.4.4 | UNVERIFIED. Native tests are skipped unless `ANIMA_TEST_OS_WATCH=1`. |
+| Linux, Bun 1.3.14 and 1.4.4 | Native tests run by default. No result recorded in this repo for other hosts. |
+| Other hosts | Not assessed. |
+
+Observed on macOS with Bun 1.3.14 (issue #188): one host saw native callbacks stay at zero while stat polling saw the writes, and close did not return in time. Another run of the opt-in tests on the same Bun version passed 4 of 5 times and failed once. The cause is not identified, so automatic rebuild of core identity on macOS is unverified, not proven broken.
+
+Operator guidance on macOS: after editing `SOUL.md` or any `codex-one/` source file, check that the cache under `ELI_IDENTITY_CACHE_DIR` changed. If it did not, restart the service to rebuild.
+
+Open limitation: the opt-in quarantine stays until native evidence from an owned fixture root shows delivery, debounce, compile and close on a documented host. A polling backend or a Bun upgrade is a candidate to assess, not a decision.

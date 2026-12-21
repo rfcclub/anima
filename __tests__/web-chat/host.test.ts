@@ -31,6 +31,22 @@ test("WB-4: capacity diagnostic relay drops private stderr and bounded malformed
     warning.mockRestore();
   }
 });
+test("WB-10: eviction diagnostic is relayed only in its fixed content-free shape", () => {
+  const stderr = new PassThrough();
+  const warning = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    relayCapacityDiagnostics(stderr);
+    const valid =
+      '{"event":"web_chat_private_registry_eviction","evicted":12,"totalEvicted":340,"retained":20000,"quota":20000}';
+    stderr.write(valid + "\n");
+    stderr.write(valid.replace('"evicted":12', '"evicted":"PRIVATE"') + "\n");
+    stderr.write(valid.slice(0, -1) + ',"owner":"PRIVATE"}\n');
+    expect(warning.mock.calls).toEqual([[valid]]);
+  } finally {
+    stderr.destroy();
+    warning.mockRestore();
+  }
+});
 seatbeltTest("WB-4: host supervises real child with an inherited capability and cleans its socket", async () => {
   const root = mkdtempSync(join(tmpdir(), "webchat-host-"));
   writeFileSync(

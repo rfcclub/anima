@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { dispatchApprovedIssues, issueDigest, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
+import { dispatchApprovedIssues, intentRevision, issueDigest, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
+import { ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import { DEFAULT_PROVIDED_CAPS } from "../../src/work/lane";
 import type { WorkRecord } from "../../src/work/store";
@@ -56,12 +57,21 @@ async function run(record?: WorkRecord, old?: {
           : { id: "old-job", state: old?.state ?? "expired", createdAt: 0 }) as never;
       },
     },
-    gh: async (args) => /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")
-      ? JSON.stringify(["orca:approved"])
-      : JSON.stringify([{
+    gh: async (args) => {
+      if (/^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) return JSON.stringify(["orca:approved"]);
+      if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+        // The owner's hand label as the installed workflow records it: a per-revision grant, the only evidence a
+        // label alone carries (rfcclub/anima#780).
+        return JSON.stringify({
+          id: 900, user: { login: "github-actions[bot]" }, html_url: "u",
+          body: `By hand.\n\n${ownerGrantLabelMarker(intentRevision("issue 7", body))}`,
+        });
+      }
+      return JSON.stringify([{
         number: 7, title: "issue 7", body, createdAt: "2026-11-01T00:00:00Z",
         labels: [{ name: "orca:approved" }],
-      }]),
+      }]);
+    },
     log: () => {}, now: () => 1_000,
   });
   return { count, events, inputs };

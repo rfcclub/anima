@@ -1,3 +1,4 @@
+import { animaPaths } from "../../core/paths";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -17,7 +18,7 @@ export class SoulCache {
       return cached.content;
     }
 
-    const roomsDir = process.env.ANIMA_ROOMS_DIR ?? join(homedir(), ".anima", "rooms");
+    const roomsDir = animaPaths().roomsDir;
     const soulPath = join(roomsDir, agentId, "SOUL.md");
     if (!existsSync(soulPath)) {
       return cached?.content ?? "";
