@@ -224,10 +224,14 @@ export function runGuard(opts: GuardOptions): Finding[] {
     checkText("commit " + sha, [ae, ce].join("\n"), { alsoOk: WORK_INVALID, emailField: "identity" });
     checkText("commit " + sha, body ?? "", { emailField: "message" });
   }
-  const tags = records(git(repo, ["for-each-ref", "refs/tags", "--format=%(refname:short)%00%(taggeremail)%00%(contents)%00"]).out, 3);
-  for (const [name, email, body] of tags) {
-    checkText("tag " + name, email ?? "", { emailField: "tagger" });
-    checkText("tag " + name, body ?? "", { emailField: "tag-message" });
+  const tags = records(git(repo, ["for-each-ref", "refs/tags", "--format=%(refname:short)%00%(objecttype)%00%(taggeremail)%00%(contents)%00"]).out, 4);
+  for (const [name, objectType, email, body] of tags) {
+    if (objectType === "tag") {
+      checkText("tag " + name, email ?? "", { emailField: "tagger" });
+      checkText("tag " + name, body ?? "", { emailField: "tag-message" });
+    } else {
+      checkText("tag " + name, body ?? "", { emailField: "message" });
+    }
     // a tag on a blob or tree publishes content the commit scans never reach
     const type = git(repo, ["cat-file", "-t", "refs/tags/" + name + "^{}"], { okCodes: [0, 128] }).out.trim();
     if (type !== "commit") add("error", "tag-target", "tag " + name, "points to a " + (type || "missing") + ", not a commit: it cannot be checked, delete the tag");

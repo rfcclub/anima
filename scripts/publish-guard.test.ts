@@ -127,6 +127,21 @@ describe("publish guard", () => {
     expect(tagBodyEmails[0]!.detail).not.toContain("git commit --amend --reset-author");
   });
 
+  test("a lightweight tag pointing to a commit reports the commit message remedy (#1083)", () => {
+    const dir = repo({ "a.txt": "x\n" });
+    git(dir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "ask zorblax@anima.local");
+    git(dir, "tag", "v3");
+    const emails = runGuard({ repo: dir, publicMode: true, history: false, since: "HEAD", secretFiles: [] }).filter((f) => f.rule === "email");
+    expect(emails).toHaveLength(1);
+    expect(emails[0]!.where).toBe("tag v3");
+    expect(emails[0]!.detail).toContain("z***@anima.local");
+    expect(emails[0]!.detail).toContain("commit message");
+    expect(emails[0]!.detail).toContain("reword the commit message");
+    expect(emails[0]!.detail).not.toContain("tag message");
+    expect(emails[0]!.detail).not.toContain("re-create the tag");
+    expect(emails[0]!.detail).not.toContain("git commit --amend --reset-author");
+  });
+
   test("tracked evidence, handoff and credential files are errors", () => {
     const dir = repo({ "openspec/changes/x/.orca-verify.json": "{}", "docs/AGENT_HANDOFF_1.md": "x", "x/.harness/red/a.txt": "x", ".env": "A=b", "node_modules/p/index.js": "x" });
     const found = runGuard({ repo: dir, publicMode: false, history: false, secretFiles: [] }).filter((f) => f.rule === "internal-file").map((f) => f.where);
