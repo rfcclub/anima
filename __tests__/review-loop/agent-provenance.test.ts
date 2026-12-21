@@ -168,4 +168,65 @@ describe("AP-4 cross-agent review", () => {
   test("an unknown app login cannot approve", () => {
     expect(review({ approvals: [{ login: "stranger[bot]", state: "APPROVED" }] }).problems).toContain("approval_missing");
   });
+  test("a later APPROVED from the same reviewer clears an earlier CHANGES_REQUESTED", () => {
+    expect(review({ approvals: [
+      { login: "eli[bot]", state: "CHANGES_REQUESTED" },
+      { login: "eli[bot]", state: "APPROVED" },
+    ] })).toEqual({ ok: true, required: true, problems: [] });
+    expect(review({ approvals: [
+      { login: "Eli[bot]", state: "CHANGES_REQUESTED" },
+      { login: "eli[bot]", state: "APPROVED" },
+    ] })).toEqual({ ok: true, required: true, problems: [] });
+  });
+  test("a later COMMENTED preserves the prior verdict while DISMISSED or CHANGES_REQUESTED supersedes it", () => {
+    expect(review({ approvals: [
+      { login: "eli[bot]", state: "APPROVED" },
+      { login: "eli[bot]", state: "COMMENTED" },
+    ] })).toEqual({ ok: true, required: true, problems: [] });
+    expect(review({ approvals: [
+      { login: "eli[bot]", state: "APPROVED" },
+      { login: "eli[bot]", state: "DISMISSED" },
+    ] })).toEqual({ ok: false, required: true, problems: ["approval_missing"] });
+    expect(review({ approvals: [
+      { login: "eli[bot]", state: "APPROVED" },
+      { login: "eli[bot]", state: "CHANGES_REQUESTED" },
+    ] })).toEqual({ ok: false, required: true, problems: ["approval_missing", "changes_requested"] });
+    expect(review({ approvals: [
+      { login: "maintainer", state: "APPROVED" },
+      { login: "eli[bot]", state: "APPROVED" },
+      { login: "eli[bot]", state: "CHANGES_REQUESTED" },
+    ] })).toEqual({ ok: false, required: true, problems: ["changes_requested"] });
+  });
+  test("out-of-order entries with submitted_at or submittedAt honor the latest timestamp", () => {
+    expect(review({ approvals: [
+      { login: "eli[bot]", state: "APPROVED", submitted_at: "2026-12-01T12:00:00Z" },
+      { login: "eli[bot]", state: "CHANGES_REQUESTED", submitted_at: "2026-12-01T11:00:00Z" },
+    ] })).toEqual({ ok: true, required: true, problems: [] });
+    expect(review({ approvals: [
+      { login: "eli[bot]", state: "CHANGES_REQUESTED", submitted_at: "2026-12-01T12:00:00Z" },
+      { login: "eli[bot]", state: "APPROVED", submitted_at: "2026-12-01T11:00:00Z" },
+    ] })).toEqual({ ok: false, required: true, problems: ["approval_missing", "changes_requested"] });
+    expect(review({ approvals: [
+      { login: "eli[bot]", state: "APPROVED", submittedAt: "2026-12-01T12:00:00Z" },
+      { login: "eli[bot]", state: "CHANGES_REQUESTED", submittedAt: "2026-12-01T11:00:00Z" },
+    ] })).toEqual({ ok: true, required: true, problems: [] });
+    // Ties on identical timestamps break in favor of the later array element.
+    expect(review({ approvals: [
+      { login: "eli[bot]", state: "CHANGES_REQUESTED", submitted_at: "2026-12-01T12:00:00Z" },
+      { login: "eli[bot]", state: "APPROVED", submitted_at: "2026-12-01T12:00:00Z" },
+    ] })).toEqual({ ok: true, required: true, problems: [] });
+  });
+  test("the author's own App cannot block its own PR with CHANGES_REQUESTED", () => {
+    expect(review({ approvals: [
+      { login: "jade[bot]", state: "CHANGES_REQUESTED" },
+      { login: "eli[bot]", state: "APPROVED" },
+    ] })).toEqual({ ok: true, required: true, problems: [] });
+    expect(review({ approvals: [
+      { login: "Jade[bot]", state: "CHANGES_REQUESTED" },
+      { login: "eli[bot]", state: "APPROVED" },
+    ] })).toEqual({ ok: true, required: true, problems: [] });
+    expect(review({ approvals: [
+      { login: "jade[bot]", state: "CHANGES_REQUESTED" },
+    ] })).toEqual({ ok: false, required: true, problems: ["approval_missing"] });
+  });
 });
