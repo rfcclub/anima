@@ -36,6 +36,17 @@ export {
   type LowBackendConfig,
 } from "./low-backend";
 
+export {
+  WorkerSlotPool,
+  hasReadyMarker,
+  proveCessation,
+  provisionSessionHome,
+  type CessationProof,
+  type Lease,
+  type PoolSnapshot,
+  type SessionHome,
+} from "./worker-pool";
+
 export type {
   HostCheckResult,
   HostVerificationCheck,
