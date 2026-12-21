@@ -7,6 +7,7 @@
  */
 
 import type { SkillsConfig } from "../skills/types";
+import type { WorkExtraAuthor } from "../mesh-jobs/config";
 
 export interface WorkCaps {
   /** Consecutive revise rounds without a new pull request head before a work with an open pull request is blocked. */
@@ -312,6 +313,18 @@ export function profileFor(config: WorkConfig, name?: string | null): {
     alternateAfter: profile.alternateAfter ?? 2,
     ...(profile.maxConcurrentSessions !== undefined ? { maxConcurrentSessions: profile.maxConcurrentSessions } : {}),
   };
+}
+
+/**
+ * The adapter one author's sessions run on. With no per-author adapter configured the host default is used, so
+ * existing configurations behave as before. Returns `undefined` when the host config itself omitted the field,
+ * so the consumer can distinguish "no preference" from "explicitly off".
+ */
+export function resolveAuthorAdapter(config: WorkConfig, author: string, extraAuthors: WorkExtraAuthor[] = []): "off" | "low" | undefined {
+  for (const entry of extraAuthors) {
+    if (entry.agent === author && entry.adapter !== undefined) return entry.adapter;
+  }
+  return config.externalAdapter ?? undefined;
 }
 
 /**

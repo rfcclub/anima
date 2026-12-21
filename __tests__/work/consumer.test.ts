@@ -18,6 +18,7 @@ import { loadWorkConfig } from "../../src/work/config";
 import { captureLimitHandoff, shouldContinueAfterLimit } from "../../src/work/production";
 import { publishCommittedWork } from "../../src/work/publish-fallback";
 import { createSessionExecutor } from "../../src/work/executor";
+import { createLowAdapter } from "../../src/work/adapter-low";
 import { createStopRecorder, reconcileLimitCheckpoints } from "../../src/work/stops";
 import { runHostCheckpoint, type HostCheckpointCommit } from "../../src/work/publish-checkpoint";
 import { readTreeGit } from "../../src/work/workspace";
@@ -2079,6 +2080,55 @@ describe("host-observed deadline recovery", () => {
   test.each(["sigint", "unknown"] as const)("an independent or unknown %s interruption stays interrupted even if the timer fired", async (source) => {
     const { session } = await runDeadline({ source });
     expect(session.stopCause).toBe("interrupted");
+  });
+
+  test("a low session aborted at its deadline is recorded as deadline and reaches the limit-terminal fallback", async () => {
+    // The external adapter stops on the host's abort with `interrupted`, and the consumer rewrites that into the
+    // deadline it caused only when the adapter reports the abort provenance. Without it the session is recorded as
+    // `interrupted`, its stop is untrusted, and the limit-terminal host publish never runs.
+    agentGrant(1);
+    const config = loadWorkConfig({ author: "finn", externalAdapter: "low", caps: { sessionWallMs: 30 } });
+    const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config }).work;
+    const jobs = new FakeJobs();
+    const job = workJob();
+    const fallbacks: Array<{ stopCause: string; limitTerminal?: boolean }> = [];
+    const executor: SessionExecutor = {
+      adapterKind: "low",
+      ready: () => ({ ok: true }),
+      async runSession(input) {
+        const started = Date.now();
+        // The low adapter hangs in provider setup, so no session gateway is needed: the consumer's deadline abort is
+        // what ends it, exactly as a real `low` session that runs out of time.
+        const low = createLowAdapter({
+          store,
+          runner: { start: async () => { throw new Error("a VM must not start"); } },
+          createProvider: () => new Promise(() => {}),
+          buildTask: async () => "task",
+          treeGit: () => "a".repeat(40),
+          author: () => ({ name: "finn", email: "finn@example.invalid" }),
+        });
+        const result = await low.run({
+          work: input.work, session: input.session, claim: input.claim, kind: input.kind,
+          maxIterations: input.maxIterations, deadlineMs: input.deadlineMs, signal: input.signal,
+          workspace: { root: input.work.root, tree: join(input.work.root, "tree"), gitDir: join(input.work.root, "git"),
+            tmp: join(input.work.root, "tmp"), home: join(input.work.root, "home"), branch: input.work.branch, created: false },
+        });
+        return { ...result, execMs: Math.max(0, Date.now() - started) };
+      },
+    };
+    const handler = createWorkHandler({
+      store, config, executor, github, heartbeatMs: 5, heartbeatTimeoutMs: 100,
+      continuation: () => ({ ok: true }),
+      recordStop: createStopRecorder({ store, read: (_tree, args) => args[0] === "rev-parse" ? "a".repeat(40) : "" }),
+      collectEvidence: async () => ({ ok: false, reason: "unused" }),
+      publishFallback: async (input) => { fallbacks.push({ stopCause: input.stopCause, ...(input.limitTerminal !== undefined ? { limitTerminal: input.limitTerminal } : {}) }); return { published: false, reason: "working tree is not clean" }; },
+    });
+    await handler.run({ worker: "finn", claim: { id: "claim-1", jobId: job.id } as MeshClaim, job, jobs });
+
+    const session = store.listSessions(work.workId)[0]!;
+    expect(session.stopCause).toBe("deadline");
+    expect(store.getStop(session.sessionId)).toMatchObject({ stopCause: "deadline", cessation: "proven", trusted: true });
+    expect(fallbacks).toEqual([{ stopCause: "deadline", limitTerminal: true }]);
   });
 });
 

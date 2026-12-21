@@ -14,7 +14,7 @@ import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob } fr
 import type { GitHubReader, IssueState, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog } from "../mesh-jobs/consumer";
 import { ASSIGNED_LABEL, claimLabelFor, findClaimedLabels, hasForeignClaimLabel, issueDigest12, parseWorkRef } from "./approval";
 import { APPROVAL_LABEL, intentRevision, workApproved } from "../mesh-jobs/intent-quorum";
-import { loadWorkConfig, profileFor, profileNameFromLabels, type WorkCaps, type WorkConfig } from "./config";
+import { loadWorkConfig, profileFor, profileNameFromLabels, resolveAuthorAdapter, type WorkCaps, type WorkConfig } from "./config";
 import { DEFAULT_PROVIDED_CAPS, isProvidedStopCause, laneMismatch, type LaneKind, type ProvidedCaps, type ProvidedStopCause } from "./lane";
 import { NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX } from "./evidence";
 import type { IssueClaimPort } from "./issue-claims";
@@ -189,6 +189,8 @@ export interface WorkHandlerDeps {
   config?: WorkConfig;
   /** Agents that may carry works besides `config.author`; each work is pinned to the one that first claims it. */
   authors?: string[];
+  /** Per-author adapter overrides for extra authors (rfcclub/anima#...). */
+  extraAuthors?: import("../mesh-jobs/config").WorkExtraAuthor[];
   maxConcurrentWorks?: number;
   /**
    * Host-side safety net for a session that committed but did not publish. It returns
@@ -1133,9 +1135,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     blockWork: (workId: string, reason: string) => WorkOutcome,
     round: RoundState,
   ): Promise<WorkOutcome> {
+    const effectiveAdapter = resolveAuthorAdapter(config, work.author, deps.extraAuthors);
     const adapter = executor.adapterKind ?? "loop";
+    // An author set to "low" must never run in-process: the executor is host-wide, so a loop executor cannot honour it.
+    if (adapter === "loop" && effectiveAdapter === "low") return blockWork(work.workId, "author requires the external adapter but the host runs the in-process loop");
     if (adapter !== "loop") {
-      if (config.externalAdapter !== "low") return blockWork(work.workId, "external adapter is disabled");
+      if (effectiveAdapter !== "low") return blockWork(work.workId, "external adapter is disabled");
       const continuation = deps.continuation?.(work) ?? { ok: false as const, reason: "continuation check unavailable" };
       if (!continuation.ok) return blockWork(work.workId, continuation.reason);
     }
