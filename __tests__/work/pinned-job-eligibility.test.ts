@@ -21,7 +21,7 @@ import { intentRevision, ownerGrantLabelMarker } from "../../src/mesh-jobs/inten
 function approvedState(title: string, body: string): IssueState {
   return {
     title, body, labels: ["orca:approved"], authorLogin: "author",
-    comments: [{ id: 900, author: "github-actions[bot]", body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision(title, body))}` }],
+    comments: [{ id: 900, author: "github-actions[bot]", updatedAt: "", url: "https://example/900", body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision(title, body))}` }],
   };
 }
 

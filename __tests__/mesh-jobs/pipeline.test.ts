@@ -64,10 +64,10 @@ function issue(number: number, body: string, labels = ["orca:intent", "orca:appr
 }
 
 /** The owner's hand approval as the installed workflow records it: a per-revision grant (#780). */
-function ownerGrant(entry: { title?: string; body: string }): string {
+function ownerGrant(entry: { title?: string; body?: string }): string {
   return JSON.stringify({
     id: 900, user: { login: "github-actions[bot]" }, html_url: "u",
-    body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision(entry.title ?? "", entry.body))}`,
+    body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision(entry.title ?? "", entry.body ?? ""))}`,
   });
 }
 

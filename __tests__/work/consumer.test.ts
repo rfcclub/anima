@@ -7,7 +7,7 @@ import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MeshJobConsumer, type JobsPort, type GitHubReader } from "../../src/mesh-jobs/consumer";
+import { MeshJobConsumer, type JobsPort, type GitHubReader, type IssueState } from "../../src/mesh-jobs/consumer";
 import { LeaseLostError, type MeshClaim, type MeshJob, type MeshJobReport } from "../../src/mesh-jobs/client";
 import { WorkStore } from "../../src/work/store";
 import { createWorkHandler, type SessionExecutor, type SessionResult } from "../../src/work/consumer";
@@ -112,7 +112,7 @@ const github: GitHubReader = {
       // own refusals (an unlabelled or edited issue) are covered in intent-approval-claim.test.ts.
       title, body, labels: [...new Set([...currentLabels, APPROVAL_LABEL])], authorLogin: "author",
       comments: [{
-        id: 900, author: "github-actions[bot]",
+        id: 900, author: "github-actions[bot]", updatedAt: "", url: "https://example/900",
         body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision(title, body))}`,
       }],
     };
@@ -126,7 +126,7 @@ function approvedSnapshot(title: string, body: string, labels: string[]): IssueS
   return {
     title, body, labels, authorLogin: "author",
     comments: [{
-      id: 900, author: "github-actions[bot]",
+      id: 900, author: "github-actions[bot]", updatedAt: "", url: "https://example/900",
       body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision(title, body))}`,
     }],
   };

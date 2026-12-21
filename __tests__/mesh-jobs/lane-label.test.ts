@@ -50,8 +50,11 @@ function issue(number: number, labels: string[]) {
   return { number, title: `issue ${number}`, body: "body", createdAt: "2026-11-01T00:00:00Z", labels: labels.map((name) => ({ name })) };
 }
 
+/** One issue as the `gh issue list` poll returns it. */
+type ListedIssue = { number: number; title: string; body: string; labels: Array<{ name: string }> };
+
 /** Run one dispatch poll against the given gh listing; returns the issue numbers that were enqueued and the gh calls. */
-async function poll(config: PipelineConfig, listed: unknown[]) {
+async function poll(config: PipelineConfig, listed: ListedIssue[]) {
   const enqueued: Array<Record<string, unknown>> = [];
   const calls: string[][] = [];
   await pipeline.dispatchApprovedIssues({
@@ -69,7 +72,7 @@ async function poll(config: PipelineConfig, listed: unknown[]) {
       // installed workflow records the owner's own hand label as that grant (#780).
       if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
         const number = Number(/\/issues\/(\d+)\//.exec(args[1] ?? "")?.[1]);
-        const found = listed.find((entry) => entry.number === number) as { title: string; body: string } | undefined;
+        const found = listed.find((entry) => entry.number === number);
         return found ? JSON.stringify({
           id: 900 + number, user: { login: "github-actions[bot]" }, html_url: "u",
           body: `By hand.\n\n${ownerGrantLabelMarker(intentRevision(found.title, found.body))}`,

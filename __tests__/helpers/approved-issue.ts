@@ -26,7 +26,7 @@ export function approvedSnapshot(
     body,
     labels: [APPROVAL_LABEL],
     authorLogin: "author",
-    comments: [{ id: 900, author: "github-actions[bot]", body: ownerGrantComment(title, body) }],
+    comments: [{ id: 900, author: "github-actions[bot]", body: ownerGrantComment(title, body), updatedAt: "", url: "https://example/900" }],
     ...over,
   };
 }
