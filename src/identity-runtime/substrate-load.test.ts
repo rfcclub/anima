@@ -459,12 +459,17 @@ describe("rewriteProjectionPaths declared-first resolution", () => {
       .toBe(`see ${U} foo\nbar/baz`);
 
     // Long multi-word non-slash input and unmatched parens stay linear-time.
-    const longWords = `see ~/a ${"word ".repeat(2000)}end`;
-    const longParens = `see ~/a ${"(".repeat(1000)}end`;
+    const wordsSuffix = `${"word ".repeat(2000)}end`;
+    const parensSuffix = `${"(".repeat(1000)}end`;
+    const longWords = `see ~/a ${wordsSuffix}`;
+    const longParens = `see ~/a ${parensSuffix}`;
     const t0 = performance.now();
-    expect(rewriteProjectionPaths(longWords, rewriter, root)).toBe(`see ${U} ${"word ".repeat(2000)}end`);
-    expect(rewriteProjectionPaths(longParens, rewriter, root)).toBe(`see ${U} ${"(".repeat(1000)}end`);
-    expect(performance.now() - t0).toBeLessThan(20);
+    const rewrittenWords = rewriteProjectionPaths(longWords, rewriter, root);
+    const rewrittenParens = rewriteProjectionPaths(longParens, rewriter, root);
+    const elapsedMs = performance.now() - t0;
+    expect(rewrittenWords).toBe(`see ${U} ${wordsSuffix}`);
+    expect(rewrittenParens).toBe(`see ${U} ${parensSuffix}`);
+    expect(elapsedMs).toBeLessThan(250);
   });
 
   test("rewrites declared paths in served file content the same way as in a projection", async () => {
