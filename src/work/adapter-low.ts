@@ -62,12 +62,9 @@ export function createLowAdapter(deps: LowAdapterDeps): WorkerAdapter {
         else input.signal.addEventListener("abort", abortListener, { once: true });
         timer = setTimeout(() => resolve("deadline"), Math.max(0, input.deadlineMs));
       });
-      const interrupted = (iterations: number, cessation: "proven" | "unproven", cessationCheck?: string) => ({
-        stopCause: "interrupted" as const, interruptionSource: "abort" as const, iterations, cessation, ...(cessationCheck ? { cessationCheck } : {}),
-      });
       try {
         if (!fence()) {
-          return interrupted(0, "proven");
+          return { stopCause: "interrupted", iterations: 0, cessation: "proven" };
         }
         const provider = await Promise.race([
           deps.createProvider(work).then((value) => ({ value } as const)),

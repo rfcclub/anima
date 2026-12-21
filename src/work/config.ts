@@ -7,6 +7,7 @@
  */
 
 import type { SkillsConfig } from "../skills/types";
+import type { WorkExtraAuthor } from "../mesh-jobs/config";
 
 export interface WorkCaps {
   /** Consecutive revise rounds without a new pull request head before a work with an open pull request is blocked. */
@@ -318,10 +319,9 @@ export function profileFor(config: WorkConfig, name?: string | null): {
  * The adapter one author's sessions run on. With no per-author adapter configured the host default is used, so
  * existing configurations behave as before.
  */
-export function resolveAuthorAdapter(config: WorkConfig, author: string, extraAuthors: WorkExtraAuthor[] = []): "loop" | "low" {
-  if (config.author === author) return config.externalAdapter;
+export function resolveAuthorAdapter(config: WorkConfig, author: string, extraAuthors: WorkExtraAuthor[] = []): "off" | "low" {
   for (const entry of extraAuthors) {
-    if (entry.author === author && entry.adapter !== undefined) return entry.adapter;
+    if (entry.agent === author && entry.adapter !== undefined) return entry.adapter;
   }
   return config.externalAdapter;
 }
