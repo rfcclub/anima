@@ -4,7 +4,7 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as sandbox from "../../src/work/sandbox";
-import * as executor from "../../src/work/executor";
+import { checkWorkIsolation } from "../../src/work/executor";
 import { createWorkTools } from "../../src/work/tools";
 
 const sbx = existsSync(sandbox.SANDBOX_BINARY) ? describe : describe.skip;
@@ -229,10 +229,6 @@ describe("Unix socket probe timeout retry (#932)", () => {
   const TIMEOUT_REASON = "isolation unavailable: Unix socket probe timed out";
 
   test("retries transient probe timeouts and succeeds when a retry passes", async () => {
-    const checkWorkIsolation = (executor as any).checkWorkIsolation;
-    expect(typeof checkWorkIsolation).toBe("function");
-    if (typeof checkWorkIsolation !== "function") return;
-
     let calls = 0;
     const sleeps: number[] = [];
     const result = await checkWorkIsolation({
@@ -250,10 +246,6 @@ describe("Unix socket probe timeout retry (#932)", () => {
   });
 
   test("fails closed once timeout retries are exhausted", async () => {
-    const checkWorkIsolation = (executor as any).checkWorkIsolation;
-    expect(typeof checkWorkIsolation).toBe("function");
-    if (typeof checkWorkIsolation !== "function") return;
-
     let calls = 0;
     const sleeps: number[] = [];
     const result = await checkWorkIsolation({
@@ -270,10 +262,6 @@ describe("Unix socket probe timeout retry (#932)", () => {
   });
 
   test("does not retry non-timeout socket failures or boundary violations", async () => {
-    const checkWorkIsolation = (executor as any).checkWorkIsolation;
-    expect(typeof checkWorkIsolation).toBe("function");
-    if (typeof checkWorkIsolation !== "function") return;
-
     for (const reason of [
       "isolation unavailable: /usr/bin/sandbox-exec not found",
       "isolation unavailable: Unix socket boundary: local Unix connect failed",
@@ -308,10 +296,6 @@ describe("Unix socket probe timeout retry (#932)", () => {
   });
 
   test("blocks immediately on sandbox boundary failure without invoking the Unix socket probe", async () => {
-    const checkWorkIsolation = (executor as any).checkWorkIsolation;
-    expect(typeof checkWorkIsolation).toBe("function");
-    if (typeof checkWorkIsolation !== "function") return;
-
     let unixCalls = 0;
     const boundaryFailure = { ok: false as const, reason: "isolation unavailable: sandbox-exec does not enforce write denial" };
     const result = await checkWorkIsolation({
@@ -497,7 +481,7 @@ describe("Unix socket probe shared total timeout (#1086)", () => {
     let clock = 500;
     const seenTimeouts: number[] = [];
     const sleeps: number[] = [];
-    const result = await executor.checkWorkIsolation({
+    const result = await checkWorkIsolation({
       probeSandbox: () => ({ ok: true }),
       totalTimeoutMs: 400,
       pauseMs: 50,
