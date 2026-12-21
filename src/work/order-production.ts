@@ -43,13 +43,57 @@ export function splitOrderLaneConcurrency(
   reviewPoolSize?: number,
 ): { work: number; review: number } {
   const safeTotal = Math.max(1, Math.floor(total));
-  const poolCap = reviewPoolSize === undefined ? safeTotal : Math.max(1, Math.floor(reviewPoolSize));
+  const poolCap = reviewPoolSize === undefined ? safeTotal : Math.max(0, Math.floor(reviewPoolSize));
   if (!bothActive) {
     return { work: safeTotal, review: Math.min(safeTotal, poolCap) };
   }
-  const review = Math.min(poolCap, Math.max(1, Math.floor(safeTotal / 2)));
-  const work = Math.max(1, safeTotal - review);
+  // With a single session budget both lanes cannot run concurrently; the caller alternates them via a shared budget.
+  const review = safeTotal < 2 ? 0 : Math.min(poolCap, Math.floor(safeTotal / 2));
+  const work = safeTotal - review;
   return { work, review };
+}
+
+/**
+ * Shared concurrency cap across multiple `startWorkOrderWorkerTick` loops so lanes share a tight
+ * global session budget without exceeding it or starving one side (#1103).
+ */
+export interface SharedLaneBudget {
+  tryAcquire(onAvailable?: () => void): (() => void) | null;
+  unwait(onAvailable: () => void): void;
+}
+
+export function createSharedLaneBudget(limit: number): SharedLaneBudget {
+  const max = Math.max(1, Math.floor(Number.isFinite(limit) ? limit : 1));
+  let active = 0;
+  const waiters: Array<() => void> = [];
+
+  const enqueue = (onAvailable: () => void): void => {
+    if (!waiters.includes(onAvailable)) waiters.push(onAvailable);
+  };
+
+  return {
+    tryAcquire(onAvailable) {
+      if (active >= max) {
+        if (onAvailable) enqueue(onAvailable);
+        return null;
+      }
+      active += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        active -= 1;
+        // Keep waking FIFO waiters until the freed slot is claimed or no waiters remain.
+        while (active < max && waiters.length > 0) {
+          waiters.shift()!();
+        }
+      };
+    },
+    unwait(onAvailable) {
+      const idx = waiters.indexOf(onAvailable);
+      if (idx >= 0) waiters.splice(idx, 1);
+    },
+  };
 }
 
 export type OrderGitRunner = (
@@ -374,6 +418,8 @@ export interface StartWorkOrderWorkerTickOptions {
    * below 1 or not a number is treated as 1. An agent never runs two orders at once.
    */
   concurrency?: number;
+  /** Optional shared concurrency budget across multiple worker ticks so lanes take turns without exceeding total (#1103). */
+  sharedBudget?: SharedLaneBudget;
   /**
    * Provider slots (#969). When given, `concurrency` is ignored: the lane runs at most the sum of the slots, each
    * running order holds one and its session is told which, so no provider gets more orders than it has slots.
@@ -409,11 +455,15 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
   const concurrency = lanes
     ? lanes.reduce((sum, lane) => sum + (isSlotEligible(lane) ? lane.slots : 0), 0)
     : Number.isFinite(requested) && requested >= 1 ? requested : 1;
+  const sharedBudget = options.sharedBudget;
   const busy = lanes?.map(() => 0) ?? [];
   const running = new Map<string, Promise<void>>();
   const laneId = createWorkOpaqueId("lane_");
   let stopped = false;
   let cursor = 0;
+  const wakeFromBudget = (): void => {
+    if (!stopped) fill();
+  };
 
   const hasKiroCandidate = (agent: string, repos: readonly string[]): boolean => {
     if (repos.length === 0) return false;
@@ -441,69 +491,82 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
 
   // `tried` holds the agents that had nothing to pull in this pass, so the slot goes to the next one at once instead
   // of waiting a tick for each; the pass ends when every agent has been asked.
-  const startAgent = (agent: string, tried: Set<string>): void => {
+  const startAgent = (agent: string, tried: Set<string>): boolean => {
     const firstSlot = lanes ? findEligibleSlot(agent, new Set(), false) : -1;
-    if (lanes && firstSlot < 0) return;
+    if (lanes && firstSlot < 0) return true;
+    const releaseBudget = sharedBudget ? sharedBudget.tryAcquire(wakeFromBudget) : null;
+    if (sharedBudget && !releaseBudget) return false;
     if (firstSlot >= 0) busy[firstSlot]! += 1;
     const run = (async (): Promise<boolean> => {
       let currentSlot = firstSlot;
       let triedProvider = false;
       const triedSlots = new Set<number>();
-      while (true) {
-        const lane = currentSlot >= 0 ? lanes![currentSlot]! : undefined;
-        if (currentSlot >= 0) triedSlots.add(currentSlot);
-        let resStatus: string = "error";
-        try {
-          const res = await runNextWorkOrder({
-            agent,
-            lane: orderLane,
-            claimSource: laneId,
-            queue: options.queue,
-            workRootBase: options.workRootBase,
-            resolveRepoSource: options.resolveRepoSource,
-            ...(options.baseBranch !== undefined ? { baseBranch: options.baseBranch } : {}),
-            ...(options.maxHandoffDepth !== undefined ? { maxHandoffDepth: options.maxHandoffDepth } : {}),
-            ...(options.resolveContext ? { resolveContext: options.resolveContext } : {}),
-            ...(lane?.kind === "kiro" ? { allowedRepos: lane.repos ?? [] } : {}),
-            ...(options.signal ? { signal: options.signal } : {}),
-            runSession: (input) => options.runSession({ ...input, ...(lane ? { lane } : {}) }),
-            ...(options.verifyDone ? { verifyDone: options.verifyDone } : {}),
-            ...(options.checkpointCommit ? { checkpointCommit: options.checkpointCommit } : {}),
-            ...(options.log ? { log: options.log } : {}),
-          });
-          resStatus = res.status;
-        } catch (error) {
-          if (!stopped) {
-            options.log?.("error", "work order worker tick failed", {
+      try {
+        while (true) {
+          const lane = currentSlot >= 0 ? lanes![currentSlot]! : undefined;
+          if (currentSlot >= 0) triedSlots.add(currentSlot);
+          let resStatus: string = "error";
+          try {
+            const res = await runNextWorkOrder({
               agent,
-              error: error instanceof Error ? error.message : String(error),
+              lane: orderLane,
+              claimSource: laneId,
+              queue: options.queue,
+              workRootBase: options.workRootBase,
+              resolveRepoSource: options.resolveRepoSource,
+              ...(options.baseBranch !== undefined ? { baseBranch: options.baseBranch } : {}),
+              ...(options.maxHandoffDepth !== undefined ? { maxHandoffDepth: options.maxHandoffDepth } : {}),
+              ...(options.resolveContext ? { resolveContext: options.resolveContext } : {}),
+              ...(lane?.kind === "kiro" ? { allowedRepos: lane.repos ?? [] } : {}),
+              ...(options.signal ? { signal: options.signal } : {}),
+              runSession: (input) => options.runSession({ ...input, ...(lane ? { lane } : {}) }),
+              ...(options.verifyDone ? { verifyDone: options.verifyDone } : {}),
+              ...(options.checkpointCommit ? { checkpointCommit: options.checkpointCommit } : {}),
+              ...(options.log ? { log: options.log } : {}),
             });
+            resStatus = res.status;
+          } catch (error) {
+            if (!stopped) {
+              options.log?.("error", "work order worker tick failed", {
+                agent,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            }
+            return true;
+          } finally {
+            if (currentSlot >= 0) busy[currentSlot]! -= 1;
           }
-          return true;
-        } finally {
-          if (currentSlot >= 0) busy[currentSlot]! -= 1;
-        }
 
-        if (resStatus !== "empty") return true;
-        if (!lanes || !lane) return false;
-        if (lane.kind !== "kiro") {
-          triedProvider = true;
-          return false;
-        }
+          if (resStatus !== "empty") return true;
+          if (!lanes || !lane) return false;
+          if (lane.kind !== "kiro") {
+            triedProvider = true;
+            return false;
+          }
 
-        const nextSlot = findEligibleSlot(agent, triedSlots, triedProvider);
-        if (nextSlot < 0) return false;
-        busy[nextSlot]! += 1;
-        currentSlot = nextSlot;
+          const nextSlot = findEligibleSlot(agent, triedSlots, triedProvider);
+          if (nextSlot < 0) return false;
+          busy[nextSlot]! += 1;
+          currentSlot = nextSlot;
+        }
+      } finally {
+        releaseBudget?.();
       }
     })().then((didWork) => {
       running.delete(agent);
       if (stopped) return;
       // An agent that found nothing is not asked again in this pass, so the queue is never polled in a tight loop.
-      if (didWork) fill();
-      else fill(tried.add(agent));
+      const refill = (): void => {
+        if (stopped) return;
+        if (didWork) fill();
+        else fill(tried.add(agent));
+      };
+      // Yield one microtask when sharing a budget so a woken peer waiter acquires before this lane re-acquires.
+      if (sharedBudget) queueMicrotask(refill);
+      else refill();
     });
     running.set(agent, run);
+    return true;
   };
 
   const fill = (tried: Set<string> = new Set()): void => {
@@ -512,7 +575,7 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
     cursor = (cursor + 1) % agents.length;
     for (let i = 0; i < agents.length && running.size < concurrency; i++) {
       const agent = agents[(first + i) % agents.length]!;
-      if (!running.has(agent) && !tried.has(agent)) startAgent(agent, tried);
+      if (!running.has(agent) && !tried.has(agent) && !startAgent(agent, tried)) break;
     }
   };
 
@@ -535,6 +598,7 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
   return async () => {
     stopped = true;
     clearInterval(timer);
+    sharedBudget?.unwait(wakeFromBudget);
     while (running.size > 0) await Promise.all([...running.values()]);
   };
 }
