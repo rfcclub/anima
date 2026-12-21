@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { contextWindowFor } from "../../src/agents/context-breakdown";
+import { contextWindowFor } from "../../src/providers/context-windows";
 import { TokenLedger } from "../../src/cost/ledger";
 import { setDefaultLedger } from "../../src/cost/logger";
 import { SessionManager } from "../../src/session/manager";

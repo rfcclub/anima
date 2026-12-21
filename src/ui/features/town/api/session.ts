@@ -2,7 +2,7 @@ import { SessionManager } from "../../../../session/manager";
 import { getSessionStore } from "../../../services/session-store";
 import { getDefaultLedger } from "../../../../cost/logger";
 import type { TokenLedger } from "../../../../cost/ledger";
-import { contextWindowFor } from "../../../../agents/context-breakdown";
+import { contextWindowFor } from "../../../../providers/context-windows";
 import { json } from "../../../utils/http";
 import type { UIServerDeps, SessionResponse } from "../../../types";
 
