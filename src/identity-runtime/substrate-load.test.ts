@@ -386,6 +386,77 @@ describe("rewriteProjectionPaths declared-first resolution", () => {
     ].join("\n"));
   });
 
+  test("handles apostrophes, balanced parens, and multi-space segments without crossing boundaries", async () => {
+    const { root, loader } = makeNotesSubstrate();
+    const rewriter = await buildPathRewriter(loader, "bruno", root, ["identity_core"]);
+    const home = homedir();
+    const U = "[undeclared substrate path]";
+
+    // Intra-word apostrophes and balanced parenthesized groups inside paths.
+    expect(rewriteProjectionPaths("see ~/Documents/Bob's notes/confidential here", rewriter, root))
+      .toBe(`see ${U} here`);
+    expect(rewriteProjectionPaths("see ~/Documents/team (old)/budget here", rewriter, root))
+      .toBe(`see ${U} here`);
+    expect(rewriteProjectionPaths("see ~/Documents/team(old)/budget here", rewriter, root))
+      .toBe(`see ${U} here`);
+    expect(rewriteProjectionPaths("see ~/Documents/team (old) here", rewriter, root))
+      .toBe(`see ${U} (old) here`);
+
+    // Outer quotes and outer parentheses remain intact.
+    expect(rewriteProjectionPaths(`see '${home}/secret.md' here`, rewriter, root))
+      .toBe(`see '${U}' here`);
+    expect(rewriteProjectionPaths(`see '${home}/Bob's notes/confidential' here`, rewriter, root))
+      .toBe(`see '${U}' here`);
+    expect(rewriteProjectionPaths(`see (${home}/secret.md)`, rewriter, root))
+      .toBe(`see (${U})`);
+    expect(rewriteProjectionPaths(`see (${home}/team (old)/budget)`, rewriter, root))
+      .toBe(`see (${U})`);
+    expect(rewriteProjectionPaths(`see (${home}/secret.md) next foo/bar`, rewriter, root))
+      .toBe(`see (${U}) next foo/bar`);
+
+    // Multi-space directory segments before a slash.
+    expect(rewriteProjectionPaths("see ~/Documents/2026 Q1 reports/acme/summary.docx here", rewriter, root))
+      .toBe(`see ${U} here`);
+    expect(rewriteProjectionPaths(`see ${root}/client files/2026 tax final/budget.xlsx here`, rewriter, root))
+      .toBe(`see ${U} here`);
+    expect(rewriteProjectionPaths(`see ~/a w1 w2 https://example.com/a/b`, rewriter, root))
+      .toBe(`see ${U} w1 w2 https://example.com/a/b`);
+    expect(rewriteProjectionPaths(`see ~/a w1 w2 x-${home}/y`, rewriter, root))
+      .toBe(`see ${U} w1 w2 x-${U}`);
+    expect(rewriteProjectionPaths(`see ~/a (see also http://example.com/x)`, rewriter, root))
+      .toBe(`see ${U} (see also http://example.com/x)`);
+
+    // Sentence/clause punctuation before space, double spaces, and newlines end the span.
+    expect(rewriteProjectionPaths(`see ${root}/secret.md. Next check foo/bar`, rewriter, root))
+      .toBe(`see ${U}. Next check foo/bar`);
+    expect(rewriteProjectionPaths("see ~/a.md, and see foo/bar", rewriter, root))
+      .toBe(`see ${U}, and see foo/bar`);
+    expect(rewriteProjectionPaths("see ~/a; check foo/bar", rewriter, root))
+      .toBe(`see ${U}; check foo/bar`);
+    expect(rewriteProjectionPaths("see ~/a: check foo/bar", rewriter, root))
+      .toBe(`see ${U}: check foo/bar`);
+    expect(rewriteProjectionPaths("see ~/a? check foo/bar", rewriter, root))
+      .toBe(`see ${U}? check foo/bar`);
+    expect(rewriteProjectionPaths("see ~/a! check foo/bar", rewriter, root))
+      .toBe(`see ${U}! check foo/bar`);
+    expect(rewriteProjectionPaths("see ~/a foo. bar/baz", rewriter, root))
+      .toBe(`see ${U} foo. bar/baz`);
+    expect(rewriteProjectionPaths("see ~/a  foo/bar", rewriter, root))
+      .toBe(`see ${U}  foo/bar`);
+    expect(rewriteProjectionPaths("see ~/a foo  bar/baz", rewriter, root))
+      .toBe(`see ${U} foo  bar/baz`);
+    expect(rewriteProjectionPaths("see ~/a foo\nbar/baz", rewriter, root))
+      .toBe(`see ${U} foo\nbar/baz`);
+
+    // Long multi-word non-slash input and unmatched parens stay linear-time.
+    const longWords = `see ~/a ${"word ".repeat(2000)}end`;
+    const longParens = `see ~/a ${"(".repeat(1000)}end`;
+    const t0 = performance.now();
+    expect(rewriteProjectionPaths(longWords, rewriter, root)).toBe(`see ${U} ${"word ".repeat(2000)}end`);
+    expect(rewriteProjectionPaths(longParens, rewriter, root)).toBe(`see ${U} ${"(".repeat(1000)}end`);
+    expect(performance.now() - t0).toBeLessThan(20);
+  });
+
   test("rewrites declared paths in served file content the same way as in a projection", async () => {
     const { root, loader } = makeNotesSubstrate();
 
@@ -408,6 +479,9 @@ describe("rewriteProjectionPaths declared-first resolution", () => {
         "App: ~/projects/my app/src/main.ts stays hidden.",
         `Secret: ${root}/elsewhere/secret dir/private.md stays hidden.`,
         "Docs: ~/notes documents/2026 stays hidden.",
+        "Desktop: Open ~/Desktop/New Folder 2/budget.xlsx",
+        "Bob: ~/Documents/Bob's notes/confidential stays hidden.",
+        "Team: ~/Documents/team (old)/budget stays hidden.",
         `Ref: file://${home}/.ssh/id_rsa x-${home}/y https://example.com/~/foo`,
       ].join("\n") + "\n",
     );
@@ -430,6 +504,9 @@ describe("rewriteProjectionPaths declared-first resolution", () => {
       `App: ${U} stays hidden.`,
       `Secret: ${U} stays hidden.`,
       `Docs: ${U} stays hidden.`,
+      `Desktop: Open ${U}`,
+      `Bob: ${U} stays hidden.`,
+      `Team: ${U} stays hidden.`,
       `Ref: file://${U} x-${U} https://example.com/~/foo`,
     ].join("\n") + "\n");
     expect(file.content).not.toContain(home);
@@ -438,6 +515,9 @@ describe("rewriteProjectionPaths declared-first resolution", () => {
     expect(file.content).not.toContain("my app");
     expect(file.content).not.toContain("secret dir");
     expect(file.content).not.toContain("documents/2026");
+    expect(file.content).not.toContain("Folder 2");
+    expect(file.content).not.toContain("Bob's");
+    expect(file.content).not.toContain("(old)");
   });
 });
 

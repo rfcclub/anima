@@ -289,21 +289,29 @@ function escapeRegExp(value: string): string {
 /**
  * Build the path-span tail shared by the substrate-root and home-directory
  * patterns. For undeclared paths no mapping evidence exists, so the rule
- * over-captures conservatively: a space continues the span whenever the next
- * token reaches a path separator before whitespace, quotes, or closing
- * brackets, regardless of letter case (so lowercase tails like
- * `application support/anima` or `secret dir/private.md` are hidden too).
- * Over-capture stops at another path boundary so adjacent paths and URLs are
- * not merged: a leading `/` or `\` immediately after a space, or any stop
- * token (substrate roots, home directory, or `://`) appearing either before
- * the slash or at the slash itself (for example `x-<home>/y`).
+ * over-captures conservatively: it allows intra-word apostrophes, balanced
+ * parenthesized segments, and multi-word single-space continuations on the same
+ * line that reach a path separator before whitespace, quotes, closing brackets,
+ * or newlines, regardless of letter case (so lowercase and multi-space names
+ * like `Bob's notes/confidential`, `team (old)/budget`, or
+ * `2026 Q1 reports/acme/summary.docx` are hidden too).
+ * Over-capture stops at outer quotes/unmatched `)`, double spaces, newlines,
+ * sentence/clause punctuation before a space (`[.,;:?!] `), a leading `/` or
+ * `\` immediately after a space, or any stop token (substrate roots, home
+ * directory, or `://`) appearing before the slash or at the slash itself (for
+ * example `x-<home>/y`). Requires the `u` flag on the enclosing RegExp.
  */
 function buildPathSpanTail(stopTokens: readonly string[]): string {
   const stop = stopTokens.map(escapeRegExp).join("|");
-  const seg = `[^\\s"'\`<>)\\]/\\\\]`;
   const stopGuard = stop ? `(?!${stop})` : "";
-  const spaceContinuation = ` (?![\\\\/])(?:${stopGuard}${seg})*${stopGuard}[\\\\/]`;
-  return `(?:[\\\\/](?:[^\\s"'\`<>)\\]]|${spaceContinuation})*)?`;
+  const segChar = `[^\\s"'\`<>()\\]/\\\\]`;
+  const apostrophe = `'(?=[\\p{L}\\p{N}_-])`;
+  const parenGroup = `\\((?:${stopGuard}[^"'\`<>()\\r\\n])*\\)`;
+  const nonSpaceUnit = `[^\\s"'\`<>()\\]]|${apostrophe}|${parenGroup}`;
+  const space = `(?<![.,;:?!]) (?![\\s/\\\\])`;
+  const spaceWord = `(?:${stopGuard}${segChar}|${apostrophe}|${parenGroup})+`;
+  const spaceContinuation = `${space}${spaceWord}(?:${space}${spaceWord})*${stopGuard}[/\\\\]`;
+  return `(?:[/\\\\](?:${nonSpaceUnit}|${spaceContinuation})*)?`;
 }
 
 /**
@@ -338,7 +346,7 @@ export function rewriteProjectionPaths(
       ? text
       : text.replace(new RegExp(`${escapeRegExp(marker)}(\\d+)\\]`, "g"), (_, i) => virtualIds[Number(i)]!);
   for (const root of roots) {
-    const pattern = new RegExp(`${escapeRegExp(root)}(?![\\w~-])${pathTail}`, "g");
+    const pattern = new RegExp(`${escapeRegExp(root)}(?![\\w~-])${pathTail}`, "gu");
     let out = "";
     let last = 0;
     let match: RegExpExecArray | null;
@@ -354,7 +362,7 @@ export function rewriteProjectionPaths(
         pattern.lastIndex = declared.end;
         continue;
       }
-      const trimmed = match[0].replace(/[.,:;]+$/, "");
+      const trimmed = match[0].replace(/[.,:;?!]+$/, "");
       const tail = match[0].slice(trimmed.length);
       const virtualId = rewriter.virtualIdFor(trimmed);
       out += result.slice(last, start) + (virtualId ? holdVirtualId(virtualId) : UNDECLARED_PATH) + tail;
@@ -365,10 +373,10 @@ export function rewriteProjectionPaths(
   if (!hasHome) return restoreVirtualIds(result);
   const homePattern = new RegExp(
     `(?<![\\w~])${escapeRegExp(home)}(?![\\w~-]|\\.\\w)${pathTail}`,
-    "g",
+    "gu",
   );
   return restoreVirtualIds(result.replace(homePattern, (match) => {
-    const trimmed = match.replace(/[.,:;]+$/, "");
+    const trimmed = match.replace(/[.,:;?!]+$/, "");
     return `${UNDECLARED_PATH}${match.slice(trimmed.length)}`;
   }));
 }
