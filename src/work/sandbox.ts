@@ -220,6 +220,8 @@ try {
 `;
 
 export const UNIX_SOCKET_PROBE_TIMEOUT_REASON = "isolation unavailable: Unix socket probe timed out";
+/** Shared wall-clock deadline covering all attempts and retry pauses of `probeWorkUnixSocketsWithRetry`. */
+export const UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS = 10_000;
 export const UNIX_SOCKET_PROBE_EXTRA_RETRIES = 2;
 export const UNIX_SOCKET_PROBE_RETRY_PAUSE_MS = 250;
 
@@ -253,9 +255,9 @@ export function classifyUnixSocketProbeResult(outcome: {
 export async function probeWorkUnixSockets(options: { binary?: string; timeoutMs?: number } = {}): Promise<ProbeResult> {
   const binary = options.binary ?? SANDBOX_BINARY;
   if (!existsSync(binary)) return { ok: false, reason: `isolation unavailable: ${binary} not found` };
-  const timeoutMs = options.timeoutMs ?? 10_000;
-  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 10_000) {
-    return { ok: false, reason: "isolation unavailable: Unix socket probe timeout must be between 1 and 10000 ms" };
+  const timeoutMs = options.timeoutMs ?? UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS;
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS) {
+    return { ok: false, reason: `isolation unavailable: Unix socket probe timeout must be between 1 and ${UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS} ms` };
   }
   let base: string | undefined;
   try {
@@ -304,24 +306,49 @@ export async function probeWorkUnixSockets(options: { binary?: string; timeoutMs
 
 /**
  * Run `probeWorkUnixSockets` and retry only when it returns `UNIX_SOCKET_PROBE_TIMEOUT_REASON`
- * (transient scheduling delay under host load, rfcclub/anima#932). Any other failure reason or
- * exhausting the capped extra retries fails closed immediately.
+ * (transient scheduling delay under host load, rfcclub/anima#932). All attempts and retry pauses
+ * share a single wall-clock deadline (`totalTimeoutMs`, default `UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS`,
+ * rfcclub/anima#1086): each attempt receives the remaining budget capped at
+ * `UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS`, and if the remaining time cannot cover `pauseMs` plus
+ * another attempt (at least 1 ms), it fails closed immediately without sleeping or retrying.
+ * Any other failure reason or exhausting the capped extra retries fails closed immediately.
  */
 export async function probeWorkUnixSocketsWithRetry(options: {
-  probe?: () => Promise<ProbeResult> | ProbeResult;
+  probe?: (timeoutMs: number) => Promise<ProbeResult> | ProbeResult;
   maxRetries?: number;
   pauseMs?: number;
+  totalTimeoutMs?: number;
+  now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 } = {}): Promise<ProbeResult> {
-  const probe = options.probe ?? (() => probeWorkUnixSockets());
+  const probe = options.probe ?? ((timeoutMs: number) => probeWorkUnixSockets({ timeoutMs }));
   const maxRetries = Math.max(0, options.maxRetries ?? UNIX_SOCKET_PROBE_EXTRA_RETRIES);
   const pauseMs = Math.max(0, options.pauseMs ?? UNIX_SOCKET_PROBE_RETRY_PAUSE_MS);
+  const totalTimeoutMs = options.totalTimeoutMs ?? UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS;
+  const now = options.now ?? Date.now;
   const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
 
+  if (!Number.isFinite(totalTimeoutMs) || totalTimeoutMs <= 0) {
+    return { ok: false, reason: UNIX_SOCKET_PROBE_TIMEOUT_REASON };
+  }
+  const deadline = now() + totalTimeoutMs;
+
   for (let attempt = 0; ; attempt++) {
-    const result = await probe();
+    const remainingMs = deadline - now();
+    if (remainingMs <= 0) {
+      return { ok: false, reason: UNIX_SOCKET_PROBE_TIMEOUT_REASON };
+    }
+    const attemptTimeoutMs = Math.min(UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS, Math.floor(remainingMs));
+    if (attemptTimeoutMs < 1) {
+      return { ok: false, reason: UNIX_SOCKET_PROBE_TIMEOUT_REASON };
+    }
+    const result = await probe(attemptTimeoutMs);
     if (result.ok) return result;
     if (result.reason !== UNIX_SOCKET_PROBE_TIMEOUT_REASON || attempt >= maxRetries) {
+      return result;
+    }
+    const remainingBeforePause = deadline - now();
+    if (remainingBeforePause <= pauseMs || remainingBeforePause - pauseMs < 1) {
       return result;
     }
     if (pauseMs > 0) {
