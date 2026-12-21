@@ -83,7 +83,26 @@ function identifierShape(value: string): boolean {
  *    of a Git or SHA-256 id, and is found next to `=` or any other punctuation.
  * It is a gate against accidental leaks and prefers refusing.
  */
-function addGenericTokens(text: string, matches: SecretMatch[]): void {
+export interface RedactSecretsOptions {
+  /** Skip standalone 32+ hex matches (e.g. git commit SHAs); sensitive assignments still redact hex values. */
+  allowHexIds?: boolean;
+  /** Scan generic high-entropy tokens per path segment (excluding `/`) so ordinary filesystem paths stay intact. */
+  allowFilePaths?: boolean;
+}
+
+function isTempDirSegment(text: string, start: number, end: number): boolean {
+  if (text[end] !== "/") return false;
+  const segment = text.slice(start, end);
+  const suffix = /^([a-z0-9]+(?:[-_][a-z0-9]+)+)-([A-Za-z0-9]{6})$/.exec(segment);
+  if (!suffix || !suffix[1]!.split(/[-_]/).every(wordPart)) return false;
+  const before = text.slice(Math.max(0, start - 160), start);
+  return /(?:^|[\s'"=(])(?:(?:\/[^\s'"=()/]+)*\/tmp|(?:\/private)?\/var\/folders\/[a-z0-9]{2}\/[a-z0-9_]{28,32}\/T)\/$/.test(before);
+}
+
+function addGenericTokens(text: string, matches: SecretMatch[], options?: RedactSecretsOptions): void {
+  const allowHexIds = options?.allowHexIds ?? false;
+  const allowFilePaths = options?.allowFilePaths ?? false;
+  const tokenPattern = allowFilePaths ? /[A-Za-z0-9+_=-]{32,}/g : /[A-Za-z0-9+/_=-]{32,}/g;
   // The intent specifies 4.0 bits a character for every generic token, capital letter or not. The cost is measured in design.md: random lowercase-only runs miss it 37% of the time at 32 characters and 9% at 40.
   const qualifies = (value: string) => value.length >= 32 && entropy(value) >= 4 && !identifierShape(value);
   // A path piece looks like a word or a number (see `wordPart`); a piece that itself qualifies is a credential, not a word.
@@ -94,7 +113,7 @@ function addGenericTokens(text: string, matches: SecretMatch[]): void {
     /^[0-9]{1,8}$/.test(piece) ||
     piece.split(/[-_]/).some((part) => PATH_WORDS.has(part)) ||
     (identifierShape(piece) && /[-_A-Z]/.test(piece));
-  for (const match of text.matchAll(/[A-Za-z0-9+/_=-]{32,}/g)) {
+  for (const match of text.matchAll(tokenPattern)) {
     const pieces = match[0].split("/");
     // Path pieces (numbers, known path words, multi-word names) are set aside; whatever is left must not itself be a
     // token. A credential wrapped in real path words (`api/src/lib/v1/<token>`) keeps its own length and entropy.
@@ -110,10 +129,15 @@ function addGenericTokens(text: string, matches: SecretMatch[]): void {
     if (!restIsToken && !qualifies(core) && !qualifies(match[0].replace(/=+$/, ""))) continue;
     const lead = match[0].length - match[0].replace(/^[/=]+/, "").length;
     const trail = match[0].length - match[0].replace(/[/=]+$/, "").length;
-    matches.push({ start: match.index! + lead, end: match.index! + match[0].length - trail, kind: "high-entropy-token" });
+    const start = match.index! + lead;
+    const end = match.index! + match[0].length - trail;
+    if (allowFilePaths && isTempDirSegment(text, start, end)) continue;
+    matches.push({ start, end, kind: "high-entropy-token" });
   }
-  for (const match of text.matchAll(/(?<![A-Za-z0-9])[0-9a-fA-F]{32,}(?![A-Za-z0-9])/g)) {
-    if (entropy(match[0]) >= 3) matches.push({ start: match.index!, end: match.index! + match[0].length, kind: "high-entropy-hex" });
+  if (!allowHexIds) {
+    for (const match of text.matchAll(/(?<![A-Za-z0-9])[0-9a-fA-F]{32,}(?![A-Za-z0-9])/g)) {
+      if (entropy(match[0]) >= 3) matches.push({ start: match.index!, end: match.index! + match[0].length, kind: "high-entropy-hex" });
+    }
   }
 }
 
@@ -133,7 +157,7 @@ function isWholeCode(line: string): boolean {
   return false;
 }
 
-function findMatches(text: string): SecretMatch[] {
+function findMatches(text: string, options?: RedactSecretsOptions): SecretMatch[] {
   const matches: SecretMatch[] = [];
 
   // Whole PEM blocks redact their body; the second pattern retains detection of incomplete headers.
@@ -165,7 +189,7 @@ function findMatches(text: string): SecretMatch[] {
     matches.push({ start, end: start + value.length, kind: "sensitive-assignment" });
   }
 
-  addGenericTokens(text, matches);
+  addGenericTokens(text, matches, options);
   return matches;
 }
 
@@ -176,8 +200,8 @@ export function scanSecrets(text: string): string | null {
 }
 
 /** Replace every detected secret range with a fixed marker. */
-export function redactSecrets(text: string): string {
-  const matches = findMatches(text).sort((a, b) => a.start - b.start || b.end - a.end);
+export function redactSecrets(text: string, options?: RedactSecretsOptions): string {
+  const matches = findMatches(text, options).sort((a, b) => a.start - b.start || b.end - a.end);
   if (matches.length === 0) return text;
 
   const merged: Array<{ start: number; end: number }> = [];
