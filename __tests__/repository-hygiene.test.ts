@@ -161,36 +161,82 @@ test("RH-8: the foreign-manager matcher catches chained and bare commands", () =
   };
   expect(foreignScripts(bunOnly)).toEqual([]);
 });
+const listArchiveEntries = (archivePath: string): string[] => {
+  const listed = Bun.spawnSync(["tar", "-tzf", archivePath]);
+  expect(listed.exitCode).toBe(0);
+  return listed.stdout
+    .toString()
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean);
+};
+
 test("RH-9: both staging payloads pack through their Bun lifecycle without a registry upload", () => {
   const stagingRoot = resolve(root, "packages/openclaw-anima-adapter/dist-publish/@anima");
   const pack = (pkg: string, withDist: boolean) => {
     const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "hygiene-pack-"));
-    // The staging folders are tracked as manifests only; a copied dist/ is a
-    // local release artefact that may be sitting in the working tree after a
-    // release. Copy just the manifest, so the unbuilt case is unbuilt by
-    // construction instead of depending on the checkout's current state.
-    cpSync(join(stagingRoot, pkg, "package.json"), join(dir, "package.json"));
-    if (withDist) {
-      mkdirSync(join(dir, "dist"), { recursive: true });
-      writeFileSync(join(dir, "dist/index.js"), "export {};\n");
+    try {
+      // The staging folders are tracked as manifests only; a copied dist/ is a
+      // local release artefact that may be sitting in the working tree after a
+      // release. Copy just the manifest, so the unbuilt case is unbuilt by
+      // construction instead of depending on the checkout's current state.
+      cpSync(join(stagingRoot, pkg, "package.json"), join(dir, "package.json"));
+      if (withDist) {
+        mkdirSync(join(dir, "dist"), { recursive: true });
+        writeFileSync(join(dir, "dist/index.js"), "export {};\n");
+      }
+      const packed = Bun.spawnSync(["bun", "pm", "pack"], { cwd: dir, env: { ...process.env, BUN_INSTALL_CACHE_DIR: join(dir, ".cache") } });
+      const output = packed.stdout.toString() + packed.stderr.toString();
+      const archiveName = readdirSync(dir).find(entry => entry.endsWith(".tgz"));
+      const entries = archiveName ? listArchiveEntries(join(dir, archiveName)) : [];
+      return { exitCode: packed.exitCode, output, archive: archiveName !== undefined, entries };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
-    const packed = Bun.spawnSync(["bun", "pm", "pack"], { cwd: dir, env: { ...process.env, BUN_INSTALL_CACHE_DIR: join(dir, ".cache") } });
-    const output = packed.stdout.toString() + packed.stderr.toString();
-    const archive = readdirSync(dir).some(entry => entry.endsWith(".tgz"));
-    rmSync(dir, { recursive: true, force: true });
-    return { exitCode: packed.exitCode, output, archive };
   };
   for (const pkg of ["context-engine", "openclaw-adapter"]) {
     // blame: a pre-built dist/ copied into a staging folder is what makes the payload publishable.
     const built = pack(pkg, true);
     expect(built.exitCode).toBe(0);
     expect(built.archive).toBe(true);
-    expect(built.output).toContain("dist/index.js");
+    expect(built.entries).toContain("package/dist/index.js");
     // blame: the same lifecycle refuses to pack a staging folder without the built dist/.
     const unbuilt = pack(pkg, false);
     expect(unbuilt.exitCode).not.toBe(0);
     expect(unbuilt.archive).toBe(false);
     expect(unbuilt.output).toContain('script "prepack" exited with code 1');
+  }
+});
+
+test("RH-9 regression (#1108): tarball check catches a manifest that omits dist from files", () => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "hygiene-pack-omit-dist-"));
+  try {
+    writeFileSync(
+      join(dir, "package.json"),
+      JSON.stringify({
+        name: "@anima/omit-dist-fixture",
+        version: "0.0.1",
+        files: ["src"],
+        scripts: { prepack: "bun -e \"if (!require('node:fs').existsSync('dist/index.js')) process.exit(1)\"" },
+      }),
+    );
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/a.js"), "export {};\n");
+    mkdirSync(join(dir, "dist"), { recursive: true });
+    writeFileSync(join(dir, "dist/index.js"), "export {};\n");
+    const packed = Bun.spawnSync(["bun", "pm", "pack"], { cwd: dir, env: { ...process.env, BUN_INSTALL_CACHE_DIR: join(dir, ".cache") } });
+    const output = packed.stdout.toString() + packed.stderr.toString();
+    expect(packed.exitCode).toBe(0);
+    // bun pm pack echoes the prepack command line verbatim, so checking output
+    // for "dist/index.js" passes even when files omits dist.
+    expect(output).toContain("dist/index.js");
+    const archiveName = readdirSync(dir).find(entry => entry.endsWith(".tgz"));
+    expect(archiveName).toBeDefined();
+    const entries = listArchiveEntries(join(dir, archiveName!));
+    expect(entries).toContain("package/src/a.js");
+    expect(entries).not.toContain("package/dist/index.js");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 test("RH-11: the documented staging copy is repeatable and leaves no stale or nested dist", () => {
