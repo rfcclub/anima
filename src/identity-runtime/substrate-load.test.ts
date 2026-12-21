@@ -295,6 +295,40 @@ describe("rewriteProjectionPaths declared-first resolution", () => {
       .toBe("see [undeclared substrate path] now");
   });
 
+  test("treats a non-ASCII letter after a declared file as a longer undeclared name", async () => {
+    const base = mkdtempSync(join(tmpdir(), "substrate-unicode-"));
+    roots.push(base);
+    const root = join(base, "substrate");
+    mkdirSync(join(root, "notes", "a.mdを参照"), { recursive: true });
+    writeFileSync(join(root, "notes", "a.md"), "a\n");
+    writeFileSync(join(root, "notes", "a.mdé"), "undeclared\n");
+    writeFileSync(join(root, "notes", "a.md.gốc"), "undeclared\n");
+    writeFileSync(join(root, "notes", "a.mdを参照", "x.md"), "undeclared\n");
+    const map = {
+      agent_id: "bruno",
+      root,
+      scopes: { identity_core: { sources: [{ type: "paths", paths: ["notes/a.md"], trust: "high" }] } },
+    };
+    const loader = mappedSubstrateLoader({ mapContent: JSON.stringify(map), rootOverride: root });
+    const mapping = await loader.mapping(["identity_core"]);
+    expect(mapping.map((entry) => entry.id)).toEqual(["bruno/notes/a.md"]);
+    const rewriter = await buildPathRewriter(loader, "bruno", root, ["identity_core"]);
+
+    // A non-ASCII letter is a word character too: the longer name is a
+    // different file, not the declared one with prose after it.
+    expect(rewriteProjectionPaths(`see ${root}/notes/a.mdé now`, rewriter, root))
+      .toBe("see [undeclared substrate path] now");
+    expect(rewriteProjectionPaths(`see ${root}/notes/a.md.gốc now`, rewriter, root))
+      .toBe("see [undeclared substrate path] now");
+    expect(rewriteProjectionPaths(`see ${root}/notes/a.mdを参照/x.md now`, rewriter, root))
+      .toBe("see [undeclared substrate path] now");
+    // Punctuation and whitespace still end the declared path.
+    expect(rewriteProjectionPaths(`see ${root}/notes/a.md, then`, rewriter, root))
+      .toBe("see bruno/notes/a.md, then");
+    expect(rewriteProjectionPaths(`see ${root}/notes/a.md—dash`, rewriter, root))
+      .toBe("see bruno/notes/a.md—dash");
+  });
+
   test("pins over-capture for undeclared paths, where no mapping evidence exists", async () => {
     const { root, loader } = makeNotesSubstrate();
     const rewriter = await buildPathRewriter(loader, "bruno", root, ["identity_core"]);
