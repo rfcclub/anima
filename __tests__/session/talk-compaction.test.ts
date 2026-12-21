@@ -3,14 +3,23 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionStore } from "../../src/memory/session-store";
-import { COMPACTING_TURN_BUDGET, keptTailStart, startCastleCompaction, waitForCastleCompactions } from "../../src/session/castle-compaction";
+import {
+  COMPACTING_TURN_BUDGET,
+  COMPACT_IDLE_MS,
+  decideCompaction,
+  keptTailStart,
+  startCastleCompaction,
+  waitForCastleCompactions,
+} from "../../src/session/castle-compaction";
 import {
   decideTalkCompaction,
+  estimatePreTurnTokens,
   estimateReplyTokens,
   talkCompactThreshold,
   talkCompactionPlan,
 } from "../../src/session/talk-compaction";
 import type { Provider, ProviderResponse } from "../../src/providers/interface";
+import { estimateTokens } from "../../src/utils/tokens";
 
 // the talk path's automatic compaction: T = 50% of min(window, 256,000), the arithmetic rule, and one castle
 // compaction per crossing with a bounded prompt.
@@ -164,4 +173,166 @@ test("a growing talk session compacts once per crossing and every turn's prompt 
   });
   expect(after).toEqual({ summary: `SUMMARY#${compactions.length}`, budget: T });
   expect(summaries).toBe(compactions.length);
+});
+
+function compareDecisions(input: {
+  turns: ReturnType<typeof turnsOf>;
+  summary?: string;
+  incomingMessage: string;
+  threshold: number;
+  systemTokens?: number;
+  now: number;
+}) {
+  const ref = decideTalkCompaction({
+    turns: input.turns,
+    summary: input.summary,
+    incomingMessage: input.incomingMessage,
+    threshold: input.threshold,
+    systemTokens: input.systemTokens,
+  });
+  const preTurnTokens = estimatePreTurnTokens({
+    turns: input.turns,
+    summary: input.summary,
+    systemTokens: input.systemTokens,
+  });
+  const replyEstimateTokens = estimateReplyTokens(input.turns);
+  expect(ref.preTurnTokens).toBe(preTurnTokens);
+  expect(ref.predictedPostTurnTokens).toBe(
+    preTurnTokens + estimateTokens(input.incomingMessage) + replyEstimateTokens,
+  );
+  const prod = decideCompaction({
+    turns: input.turns,
+    summary: input.summary,
+    incomingMessage: input.incomingMessage,
+    now: input.now,
+    thresholdTokens: input.threshold,
+    preTurnTokens: ref.preTurnTokens,
+    replyEstimateTokens,
+  });
+  return { ref, prod };
+}
+
+test("decideTalkCompaction and decideCompaction agree on the size rule across boundaries", () => {
+  const session = store.createSession("jade", "ui");
+  append(session.id, 20);
+  const turns = turnsOf(session.id);
+  const freshNow = Date.parse(turns.at(-1)!.ts);
+  expect(keptTailStart(turns)).toBe(10);
+
+  // pre < T && predicted < T: neither fires.
+  // decideCompaction omits `sizeCrossed` when neither trigger fires, so normalize with Boolean/?? false.
+  const bothUnder = compareDecisions({ turns, incomingMessage: "", threshold: 25_000, now: freshNow });
+  expect(bothUnder.ref.preTurnTokens).toBe(20_000);
+  expect(bothUnder.ref.predictedPostTurnTokens).toBe(21_000);
+  expect(bothUnder.ref.compact).toBe(false);
+  expect(bothUnder.prod.sizeCrossed).toBeUndefined();
+  expect(bothUnder.prod.sizeCrossed ?? false).toBe(false);
+  expect(bothUnder.prod.reason).toBeUndefined();
+
+  // pre < T && predicted > T: still false because pre-turn size has not crossed T.
+  const onlyPredictedOver = compareDecisions({ turns, incomingMessage: "", threshold: 20_500, now: freshNow });
+  expect(onlyPredictedOver.ref.preTurnTokens).toBe(20_000);
+  expect(onlyPredictedOver.ref.predictedPostTurnTokens).toBe(21_000);
+  expect(onlyPredictedOver.ref.compact).toBe(false);
+  expect(onlyPredictedOver.prod.sizeCrossed).toBeUndefined();
+  expect(onlyPredictedOver.prod.sizeCrossed ?? false).toBe(false);
+  expect(onlyPredictedOver.prod.reason).toBeUndefined();
+
+  // Exact pre === T boundary: strict > means neither side compacts even though predicted > T and tail is foldable.
+  const atThreshold = compareDecisions({ turns, incomingMessage: "", threshold: 20_000, now: freshNow });
+  expect(atThreshold.ref.preTurnTokens).toBe(20_000);
+  expect(atThreshold.ref.predictedPostTurnTokens).toBe(21_000);
+  expect(atThreshold.ref.compact).toBe(false);
+  expect(atThreshold.prod.sizeCrossed).toBeUndefined();
+  expect(atThreshold.prod.sizeCrossed ?? false).toBe(false);
+  expect(atThreshold.prod.reason).toBeUndefined();
+
+  // pre > T via threshold just below pre-turn tokens.
+  const overByThreshold = compareDecisions({ turns, incomingMessage: "", threshold: 19_999, now: freshNow });
+  expect(overByThreshold.ref.preTurnTokens).toBe(20_000);
+  expect(overByThreshold.ref.predictedPostTurnTokens).toBe(21_000);
+  expect(overByThreshold.ref.compact).toBe(true);
+  expect(overByThreshold.prod.sizeCrossed).toBe(true);
+  expect(overByThreshold.prod.reason).toBe("size");
+
+  // pre > T via systemTokens pushing pre from T (20,000) to T + 1 (20,001).
+  const overBySystem = compareDecisions({
+    turns,
+    incomingMessage: "",
+    threshold: 20_000,
+    systemTokens: 1,
+    now: freshNow,
+  });
+  expect(overBySystem.ref.preTurnTokens).toBe(20_001);
+  expect(overBySystem.ref.predictedPostTurnTokens).toBe(21_001);
+  expect(overBySystem.ref.compact).toBe(true);
+  expect(overBySystem.prod.sizeCrossed).toBe(true);
+  expect(overBySystem.prod.reason).toBe("size");
+
+  // keptTailStart === 0 far above T: both suppress compaction.
+  const emptyTailSession = store.createSession("jade", "ui");
+  append(emptyTailSession.id, 11, 5_000);
+  const emptyTailTurns = turnsOf(emptyTailSession.id);
+  expect(keptTailStart(emptyTailTurns)).toBe(0);
+  const emptyTail = compareDecisions({
+    turns: emptyTailTurns,
+    incomingMessage: "now",
+    threshold: 7_000,
+    now: Date.parse(emptyTailTurns.at(-1)!.ts),
+  });
+  expect(emptyTail.ref.preTurnTokens).toBe(55_000);
+  expect(emptyTail.ref.predictedPostTurnTokens).toBeGreaterThan(7_000);
+  expect(emptyTail.ref.compact).toBe(false);
+  expect(emptyTail.prod.sizeCrossed).toBeUndefined();
+  expect(emptyTail.prod.sizeCrossed ?? false).toBe(false);
+  expect(emptyTail.prod.reason).toBeUndefined();
+
+  // Multi-case sweep on a fresh clock: ref.compact always matches Boolean(prod.sizeCrossed).
+  const foldableTailSession = store.createSession("jade", "ui");
+  append(foldableTailSession.id, 12, 5_000);
+  const foldableTailTurns = turnsOf(foldableTailSession.id);
+  const cases = [
+    { turns: [], incomingMessage: "", threshold: 100 },
+    { turns, incomingMessage: "", threshold: 25_000 },
+    { turns, incomingMessage: "x".repeat(4 * 10_000), threshold: 25_000 },
+    { turns, incomingMessage: "", threshold: 20_500 },
+    { turns, incomingMessage: "", threshold: 20_001 },
+    { turns, incomingMessage: "", threshold: 20_000 },
+    { turns, incomingMessage: "", threshold: 19_999 },
+    { turns, summary: "s".repeat(4), incomingMessage: "", threshold: 20_000 },
+    { turns, incomingMessage: "", threshold: 20_000, systemTokens: 1 },
+    { turns: emptyTailTurns, incomingMessage: "now", threshold: 7_000 },
+    { turns: foldableTailTurns, incomingMessage: "now", threshold: 7_000 },
+  ];
+  for (const c of cases) {
+    const now = c.turns.length > 0 ? Date.parse(c.turns.at(-1)!.ts) : freshNow;
+    const { ref, prod } = compareDecisions({ ...c, now });
+    expect(Boolean(prod.sizeCrossed)).toBe(ref.compact);
+    if (ref.compact) {
+      expect(prod.sizeCrossed).toBe(true);
+      expect(prod.reason).toBe("size");
+    } else {
+      expect(prod.sizeCrossed).toBeUndefined();
+      expect(prod.reason).toBeUndefined();
+    }
+  }
+});
+
+test("decideCompaction triggers on idle outside decideTalkCompaction while sizeCrossed remains false", () => {
+  const session = store.createSession("jade", "ui");
+  append(session.id, 20);
+  const turns = turnsOf(session.id);
+  const now = Date.parse(turns.at(-1)!.ts) + COMPACT_IDLE_MS + 1;
+  expect(keptTailStart(turns)).toBe(10);
+
+  const { ref, prod } = compareDecisions({
+    turns,
+    incomingMessage: "hello",
+    threshold: 64_000,
+    now,
+  });
+  expect(ref.preTurnTokens).toBe(20_000);
+  expect(ref.compact).toBe(false);
+  expect(prod.sizeCrossed).toBe(false);
+  expect(prod.reason).toBe("idle");
 });
