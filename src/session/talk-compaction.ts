@@ -55,10 +55,11 @@ export interface TalkCompactionDecision {
 }
 
 /**
- * The arithmetic rule: both the pre-turn and the predicted post-turn size must exceed T, and the kept tail must
- * be non-empty. Reference form for tests: the request path decides in `decideCompaction` (castle-compaction.ts),
- * which is authoritative in production and applies this same both-sides rule plus the non-empty-tail guard.
- * Keep the two in step.
+ * Reference form for tests of the size rule only: both the pre-turn and the predicted post-turn size must exceed
+ * T (`>`), and the kept tail must be non-empty. This function takes no clock and does not model idle compaction.
+ * Production decides in `decideCompaction` (castle-compaction.ts), which applies this same size rule
+ * (`sizeCrossed`) when fed `preTurnTokens` and `replyEstimateTokens`, and also evaluates a clock-based `idle`
+ * trigger (`COMPACT_IDLE_MS`) outside `decideTalkCompaction`. Keep the size rule in both functions in step.
  */
 export function decideTalkCompaction(input: {
   turns: TurnRecord[];
