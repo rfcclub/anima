@@ -296,7 +296,7 @@ function escapeRegExp(value: string): string {
  * like `Bob's notes/confidential`, `team (old)/budget`, or
  * `2026 Q1 reports/acme/summary.docx` are hidden too).
  * Over-capture stops at outer quotes/unmatched `)`, double spaces, newlines,
- * sentence/clause punctuation before a space (`[.,;:?!] `), a leading `/` or
+ * sentence/clause punctuation before a space (`[.,;:?!] `) unless the next token reaches a slash before whitespace, a leading `/` or
  * `\` immediately after a space, or any stop token (substrate roots, home
  * directory, or `://`) appearing before the slash or at the slash itself (for
  * example `x-<home>/y`). Requires the `u` flag on the enclosing RegExp.
@@ -308,7 +308,7 @@ function buildPathSpanTail(stopTokens: readonly string[]): string {
   const apostrophe = `'(?=[\\p{L}\\p{N}_-])`;
   const parenGroup = `\\((?:${stopGuard}[^"'\`<>()\\r\\n])*\\)`;
   const nonSpaceUnit = `[^\\s"'\`<>()\\]]|${apostrophe}|${parenGroup}`;
-  const space = `(?<![.,;:?!]) (?![\\s/\\\\])`;
+  const space = `(?:(?<![.,;:?!])|(?<=[.,;:?!])(?=[ ][^\\s/\\\\]*[/\\\\])) (?![\\s/\\\\])`;
   const spaceWord = `(?:${stopGuard}${segChar}|${apostrophe}|${parenGroup})+`;
   const spaceContinuation = `${space}${spaceWord}(?:${space}${spaceWord})*${stopGuard}[/\\\\]`;
   return `(?:[/\\\\](?:${nonSpaceUnit}|${spaceContinuation})*)?`;

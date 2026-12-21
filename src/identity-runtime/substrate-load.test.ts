@@ -361,6 +361,15 @@ describe("rewriteProjectionPaths declared-first resolution", () => {
       .toBe(`open ${U}. Next sentence.`);
     expect(rewriteProjectionPaths(`check ~/notes documents/2026 afterwards`, rewriter, root))
       .toBe(`check ${U} afterwards`);
+    // Punctuation inside a segment continues the span when a slash follows.
+    for (const seg of ["Smith, John", "Acme, Inc.", "St. Louis", "a; b", "a: b", "a! b", "a? b"]) {
+      expect(rewriteProjectionPaths(`see ~/Documents/${seg}/taxes.pdf here`, rewriter, root))
+        .toBe(`see ${U} here`);
+      expect(rewriteProjectionPaths(`see ${root}/x/${seg}/taxes.pdf here`, rewriter, root))
+        .toBe(`see ${U} here`);
+    }
+    expect(rewriteProjectionPaths(`see ~/Documents/a, then more text`, rewriter, root))
+      .toBe(`see ${U}, then more text`);
 
     // Adjacent paths and URLs are not merged across space boundaries.
     expect(rewriteProjectionPaths(`see ${root}/secret.md /opt/other/file`, rewriter, root))
@@ -439,8 +448,9 @@ describe("rewriteProjectionPaths declared-first resolution", () => {
       .toBe(`see ${U}? check foo/bar`);
     expect(rewriteProjectionPaths("see ~/a! check foo/bar", rewriter, root))
       .toBe(`see ${U}! check foo/bar`);
+    // Ambiguous with a punctuated segment name, so it is over-captured.
     expect(rewriteProjectionPaths("see ~/a foo. bar/baz", rewriter, root))
-      .toBe(`see ${U} foo. bar/baz`);
+      .toBe(`see ${U}`);
     expect(rewriteProjectionPaths("see ~/a  foo/bar", rewriter, root))
       .toBe(`see ${U}  foo/bar`);
     expect(rewriteProjectionPaths("see ~/a foo  bar/baz", rewriter, root))
