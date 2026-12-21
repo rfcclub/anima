@@ -433,7 +433,8 @@ describe("review follow-ups (issue #740)", () => {
     // First claim switches and runs.
     const first = s.reserveSession(w.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, "start-work", { switchTo: alt });
     expect(first.ok).toBe(true);
-    s.closeSession(first.session!.sessionId, { iterations: 1, execMs: 1, stopCause: "done" });
+    if (!first.ok) return;
+    s.closeSession(first.session.sessionId, { iterations: 1, execMs: 1, stopCause: "done" });
     // A stale second claim computed the same switch from a read taken before the first one: it must not add a
     // second profile-switch event, and it must not move the work back.
     const second = s.reserveSession(w.workId, { jobId: "j2", claimId: "c2" }, undefined, 0, "start-work", { switchTo: alt });
