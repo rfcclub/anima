@@ -179,7 +179,7 @@ function commits(branch: string, base: string, head = branch): number {
   return report(result.problems);
 }
 
-function review(branch: string, pathsFile: string, approvalsFile: string): number {
+export function review(branch: string, pathsFile: string, approvalsFile: string): number {
   const apps: Record<string, string> = {};
   for (const [agent, signer] of Object.entries(context.registry.agents)) {
     if (signer.githubApp) apps[`${signer.githubApp}[bot]`.toLowerCase()] = agent;
@@ -190,7 +190,7 @@ function review(branch: string, pathsFile: string, approvalsFile: string): numbe
   }
   const approvals = JSON.parse(readFileSync(approvalsFile, "utf8")) as Array<{ login: string; state: string }>;
   const result = auditAgentReview({ branch: branchName(branch), maintainers: context.registry.maintainers, apps, paths, approvals });
-  if (!result.required) { console.log(`agent-review: ${branch} changes no protected path; nothing to check`); return 0; }
+  if (!result.required && result.ok) { console.log(`agent-review: ${branch} changes no protected path; nothing to check`); return 0; }
   return report(result.problems);
 }
 
