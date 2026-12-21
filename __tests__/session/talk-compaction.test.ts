@@ -68,6 +68,26 @@ test("the arithmetic rule compacts only when the pre-turn and the predicted post
   expect(small.compact).toBe(false);
 });
 
+test("the rule does not compact when the kept tail is empty, however far over T", () => {
+  const session = store.createSession("jade", "ui");
+  // 11 messages of 5,000 tokens: 55,000 pre-turn against T = 7,000, so both size terms hold. The kept tail is
+  // still empty — `keptTailStart` walks back from `length - 10` to a user message and clamps to the newest one,
+  // and turns[1] is an assistant message — so there is nothing to fold and the rule must not fire.
+  append(session.id, 11, 5_000);
+  const empty = turnsOf(session.id);
+  expect(keptTailStart(empty)).toBe(0);
+  const held = decideTalkCompaction({ turns: empty, incomingMessage: "now", threshold: 7_000 });
+  expect(held.preTurnTokens).toBe(55_000);
+  expect(held.predictedPostTurnTokens).toBeGreaterThan(7_000);
+  expect(held.compact).toBe(false);
+
+  // The 12th message gives a foldable tail of 2, and the same call now fires.
+  append(session.id, 1, 5_000, 11);
+  const foldable = turnsOf(session.id);
+  expect(keptTailStart(foldable)).toBe(2);
+  expect(decideTalkCompaction({ turns: foldable, incomingMessage: "now", threshold: 7_000 }).compact).toBe(true);
+});
+
 test("the reply estimate averages the newest assistant turns and falls back to a small default", () => {
   expect(estimateReplyTokens([])).toBe(500);
   const session = store.createSession("jade", "ui");
