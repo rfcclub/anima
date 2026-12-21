@@ -337,16 +337,53 @@ describe("rewriteProjectionPaths declared-first resolution", () => {
     const { root, loader } = makeNotesSubstrate();
     const rewriter = await buildPathRewriter(loader, "bruno", root, ["identity_core"]);
     const home = homedir();
+    const U = "[undeclared substrate path]";
 
     // Declared-path resolution does not apply to a file the map does not
-    // declare, so the span rule still decides: the date and the uppercase
-    // token are treated as part of the path and hidden with it.
+    // declare, so the span rule decides regardless of letter case: dates and
+    // space-separated segments before a slash are hidden with the path, while
+    // trailing prose without a slash survives.
     expect(rewriteProjectionPaths(`reads ${root}/secret.md 2026/12/20`, rewriter, root))
-      .toBe("reads [undeclared substrate path]");
+      .toBe(`reads ${U}`);
     expect(rewriteProjectionPaths(`reads ${home}/notes 2026/12/20`, rewriter, root))
-      .toBe("reads [undeclared substrate path]");
+      .toBe(`reads ${U}`);
     expect(rewriteProjectionPaths(`reads ${home}/notes now`, rewriter, root))
-      .toBe("reads [undeclared substrate path] now");
+      .toBe(`reads ${U} now`);
+
+    // Uppercase and lowercase space continuations plus trailing prose.
+    expect(rewriteProjectionPaths(`see ~/Library/Application Support/anima/key.pem then continue`, rewriter, root))
+      .toBe(`see ${U} then continue`);
+    expect(rewriteProjectionPaths(`see ~/Library/application support/anima/key.pem then continue`, rewriter, root))
+      .toBe(`see ${U} then continue`);
+    expect(rewriteProjectionPaths(`edit ~/projects/my app/src/main.ts and keep going`, rewriter, root))
+      .toBe(`edit ${U} and keep going`);
+    expect(rewriteProjectionPaths(`open ${root}/elsewhere/secret dir/private.md. Next sentence.`, rewriter, root))
+      .toBe(`open ${U}. Next sentence.`);
+    expect(rewriteProjectionPaths(`check ~/notes documents/2026 afterwards`, rewriter, root))
+      .toBe(`check ${U} afterwards`);
+
+    // Adjacent paths and URLs are not merged across space boundaries.
+    expect(rewriteProjectionPaths(`see ${root}/secret.md /opt/other/file`, rewriter, root))
+      .toBe(`see ${U} /opt/other/file`);
+    expect(rewriteProjectionPaths(`see ${home}/notes \\share\\dir\\file`, rewriter, root))
+      .toBe(`see ${U} \\share\\dir\\file`);
+    expect(rewriteProjectionPaths(`see ${home}/notes https://example.com/a/b`, rewriter, root))
+      .toBe(`see ${U} https://example.com/a/b`);
+    expect(rewriteProjectionPaths(`see ${root}/elsewhere/secret dir/private.md x-${home}/y`, rewriter, root))
+      .toBe(`see ${U} x-${U}`);
+
+    // Mixed-case multi-path prompts combining URLs, file://, x-home, separate
+    // home/root paths, and declared paths (in both orders).
+    const multi = [
+      `https://example.com/~/foo file://${home}/.ssh/id_rsa x-${home}/y ${home}/Library/application support/anima/key.pem ${root}/notes/plain.md ${root}/elsewhere/secret dir/private.md`,
+      `${root}/notes/plain.md ~/projects/my app/src/main.ts ${root}/elsewhere/Secret Dir/private.md ~/notes documents/2026 https://example.com/docs/x file://${home}/a/b`,
+      `${root}/elsewhere/secret dir/private.md ${root}/notes/plain.md ~/Library/Application Support/anima/key.pem x-${root}/notes/a.md`,
+    ].join("\n");
+    expect(rewriteProjectionPaths(multi, rewriter, root)).toBe([
+      `https://example.com/~/foo file://${U} x-${U} ${U} bruno/notes/plain.md ${U}`,
+      `bruno/notes/plain.md ${U} ${U} ${U} https://example.com/docs/x file://${U}`,
+      `${U} bruno/notes/plain.md ${U} x-bruno/notes/a.md`,
+    ].join("\n"));
   });
 
   test("rewrites declared paths in served file content the same way as in a projection", async () => {
@@ -356,6 +393,51 @@ describe("rewriteProjectionPaths declared-first resolution", () => {
 
     expect(file.content).toBe("See bruno/notes/plain.md I/O handling notes.\n");
     expect(file.content).not.toContain(root);
+  });
+
+  test("rewrites undeclared paths with lowercase space continuations in served file content", async () => {
+    const base = mkdtempSync(join(tmpdir(), "substrate-undeclared-load-"));
+    roots.push(base);
+    const root = join(base, "substrate");
+    const home = homedir();
+    mkdirSync(join(root, "notes"), { recursive: true });
+    writeFileSync(
+      join(root, "notes", "leaks.md"),
+      [
+        "Key: ~/Library/application support/anima/key.pem stays hidden.",
+        "App: ~/projects/my app/src/main.ts stays hidden.",
+        `Secret: ${root}/elsewhere/secret dir/private.md stays hidden.`,
+        "Docs: ~/notes documents/2026 stays hidden.",
+        `Ref: file://${home}/.ssh/id_rsa x-${home}/y https://example.com/~/foo`,
+      ].join("\n") + "\n",
+    );
+    const map = {
+      agent_id: "bruno",
+      root,
+      scopes: {
+        identity_core: {
+          sources: [{ type: "paths", paths: ["notes/leaks.md"], trust: "high" }],
+        },
+      },
+    };
+    const loader = mappedSubstrateLoader({ mapContent: JSON.stringify(map), rootOverride: root });
+    const U = "[undeclared substrate path]";
+
+    const file = await loader.load("bruno/notes/leaks.md", ["identity_core"]);
+
+    expect(file.content).toBe([
+      `Key: ${U} stays hidden.`,
+      `App: ${U} stays hidden.`,
+      `Secret: ${U} stays hidden.`,
+      `Docs: ${U} stays hidden.`,
+      `Ref: file://${U} x-${U} https://example.com/~/foo`,
+    ].join("\n") + "\n");
+    expect(file.content).not.toContain(home);
+    expect(file.content).not.toContain(root);
+    expect(file.content).not.toContain("application support");
+    expect(file.content).not.toContain("my app");
+    expect(file.content).not.toContain("secret dir");
+    expect(file.content).not.toContain("documents/2026");
   });
 });
 
