@@ -563,6 +563,7 @@ async function talk(args: ParsedArgs): Promise<void> {
           model: modelOverride ?? agent.config.provider.model,
           branching: agent.config.contextManagement?.mode === "branching",
         });
+        priorSummary = sessionStore.getSummary(sessionId)?.summary;
       }
     }
   } finally {
