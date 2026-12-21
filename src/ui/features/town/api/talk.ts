@@ -14,7 +14,9 @@ import { buildSessionEndHandler } from "../../../../session/cross-session-memory
 import { SessionManager } from "../../../../session/manager";
 import { ForegroundTurn } from "../../../../session/foreground-turn";
 import type { SessionStore, TurnRecord } from "../../../../memory/session-store";
-import { startCastleCompaction } from "../../../../session/castle-compaction";
+import { compactBeforeTurn } from "../../../../session/castle-compaction";
+import { talkCompactionPlan } from "../../../../session/talk-compaction";
+import { estimateTokens } from "../../../../utils/tokens";
 import { JsonlStore } from "../../../../memory/jsonl-store";
 import { CartridgeLoader } from "../../../../cartridge/loader";
 import { CartridgeRegistry } from "../../../../cartridge/registry";
@@ -26,9 +28,43 @@ import { createProviderForType, resolveAgentProvider } from "../../../services/p
 import { json } from "../../../utils/http";
 import { compactCastleNow, compactReply, handleRetry, handleSummary, handleReview } from "./lifecycle";
 import type { UIServerDeps } from "../../../types";
-import type { PermissionMode } from "../../../../config/types";
+import type { PermissionMode, SessionConfig } from "../../../../config/types";
 import type { ContextEngine } from "@anima/context-engine";
 import type { Provider, ProviderChunk, ProviderRequest, ProviderMessage, ProviderResponse } from "../../../../providers/interface";
+
+/**
+ * The talk path's compaction trigger for one session: T = 50% of min(window, 256,000), where the window is the
+ * room's `session.contextWindow` when it names one (`session.maxTokens` is the response cap, not the window). A
+ * `session.compactThreshold` the room actually wrote replaces T; the loader's 60,000 default does not. The turn
+ * sends prior history within T, so a prompt is bounded even when its compaction is skipped or fails. The pre-turn
+ * size counts the pinned summary, the live history and the system prompt's own estimate (rfcclub/anima#689).
+ */
+function talkCompaction(sessionStore: SessionStore, input: {
+  sessionId: string; incomingMessage: string; session: SessionConfig; systemTokens?: number;
+}) {
+  const config = input.session;
+  return talkCompactionPlan({
+    turns: sessionStore.getTurns(input.sessionId),
+    summary: sessionStore.getSummary(input.sessionId)?.summary,
+    incomingMessage: input.incomingMessage,
+    contextWindow: config.contextWindow,
+    override: config.compactThresholdExplicit === true ? config.compactThreshold : undefined,
+    systemTokens: input.systemTokens,
+  });
+}
+
+/**
+ * Estimated tokens of the system prompt this turn will carry (identity, instructions, session context and the
+ * boots' own sections), so the trigger's pre-turn size counts system content as rfcclub/anima#689 defines it.
+ * AgentSession adds its own per-turn sections on top; this is the stable part every talk turn sends.
+ */
+function systemPromptTokens(agent: Awaited<ReturnType<AgentLoader["load"]>> | undefined): number {
+  if (!agent) return 0;
+  return estimateTokens(buildSystemPrompt(agent, { mode: agent.config.session.defaultMode }).full);
+}
+
+/** The session config used before an agent is loaded: no window and no override, so T falls back to 128,000. */
+const DEFAULT_TALK_SESSION: SessionConfig = { defaultMode: "plan", autoModeOptIn: false, compactThreshold: 60_000 };
 
 // ── "All" — bounded abeleat sequential turn-taking ──────────────────
 // The room owner's pipeline runs to
@@ -123,9 +159,14 @@ async function runAllBeats(p: AllBeatsParams): Promise<LockedRun> {
       const ownerForeground = new ForegroundTurn(p.sessionStore, ownerAdmission.token);
       foregroundTurns.push(ownerForeground);
       const ownerBranching = p.ownerAgent.config.contextManagement?.mode === "branching";
-      const ownerHistory = startCastleCompaction({
+      const ownerPlan = talkCompaction(p.sessionStore, {
+        sessionId: ownerSessionId, incomingMessage: p.userMessage,
+        session: p.ownerAgent.config.session, systemTokens: systemPromptTokens(p.ownerAgent),
+      });
+      const ownerHistory = await compactBeforeTurn({
         store: p.sessionStore, sessionId: ownerSessionId, agent: p.ownerId, branching: ownerBranching,
         provider: p.ownerProvider, model: p.ownerAgent.config.provider.model, incomingMessage: p.userMessage,
+        thresholdTokens: ownerPlan.threshold, preTurnTokens: ownerPlan.preTurnTokens, replyEstimateTokens: ownerPlan.replyEstimateTokens, priorHistoryBudget: ownerPlan.budget,
       });
       const ownerTurns = ownerBranching
         ? p.sessionManager.getActiveBranchTurns(ownerSessionId)
@@ -181,9 +222,14 @@ async function runAllBeats(p: AllBeatsParams): Promise<LockedRun> {
       const guestForeground = new ForegroundTurn(p.sessionStore, guestAdmission.token);
       foregroundTurns.push(guestForeground);
       const guestUseBranching = guestAgent.config.contextManagement?.mode === "branching";
-      const guestHistory = startCastleCompaction({
+      const guestPlan = talkCompaction(p.sessionStore, {
+        sessionId: guestSessionMeta.id, incomingMessage: p.userMessage,
+        session: guestAgent.config.session, systemTokens: systemPromptTokens(guestAgent),
+      });
+      const guestHistory = await compactBeforeTurn({
         store: p.sessionStore, sessionId: guestSessionMeta.id, agent: p.guestId, branching: guestUseBranching,
         provider: guestProvider, model: guestAgent.config.provider.model, incomingMessage: p.userMessage,
+        thresholdTokens: guestPlan.threshold, preTurnTokens: guestPlan.preTurnTokens, replyEstimateTokens: guestPlan.replyEstimateTokens, priorHistoryBudget: guestPlan.budget,
       });
       const guestTurns = guestUseBranching
         ? p.sessionManager.getActiveBranchTurns(guestSessionMeta.id)
@@ -337,9 +383,14 @@ async function runOrderedBeats(p: OrderedBeatsParams): Promise<LockedRun> {
         const foreground = new ForegroundTurn(p.sessionStore, admission.token);
         foregroundTurns.push(foreground);
         const useBranching = loaded.agent.config.contextManagement?.mode === "branching";
-        const history = startCastleCompaction({
+        const speakerPlan = talkCompaction(p.sessionStore, {
+          sessionId: sessionMeta.id, incomingMessage: p.userMessage,
+          session: loaded.agent.config.session, systemTokens: systemPromptTokens(loaded.agent),
+        });
+        const history = await compactBeforeTurn({
           store: p.sessionStore, sessionId: sessionMeta.id, agent: speakerId, branching: useBranching,
           provider: loaded.provider, model: loaded.agent.config.provider.model, incomingMessage: p.userMessage,
+          thresholdTokens: speakerPlan.threshold, preTurnTokens: speakerPlan.preTurnTokens, replyEstimateTokens: speakerPlan.replyEstimateTokens, priorHistoryBudget: speakerPlan.budget,
         });
         const priorTurns = useBranching
           ? p.sessionManager.getActiveBranchTurns(sessionMeta.id)
@@ -621,7 +672,6 @@ export async function handleTalk(
     return withRoomLock(agentName, () => json({ error: `agent_load_failed: ${agentName}`, detail: String(err) }, 500));
   }
 
-  const compactThreshold = agent.config.session.compactThreshold;
   let agentMemoryStore = agent.memoryStore;
   let agentModel = agent.config.provider.model;
   let agentContextEngine = agent.contextEngine;
@@ -631,7 +681,9 @@ export async function handleTalk(
   const onEnd = agentMemoryStore
     ? buildSessionEndHandler(agentMemoryStore, provider, sessionStore, agentModel, agent.roomDir)
     : undefined;
-  const sessionManager = new SessionManager({ store: sessionStore, onEnd });
+  // The room's own context window, when it names one: the manager's ratio is never acted on here (the talk
+  // trigger decides), but it should not judge a larger model against the 200,000 default.
+  const sessionManager = new SessionManager({ store: sessionStore, onEnd, maxTokens: agent.config.session.contextWindow });
   const session = sessionManager.openSession(agentName, "ui");
   let sessionId = session.id;
 
@@ -900,15 +952,23 @@ export async function handleTalk(
   // Built inside the room lock (see the factory below), so a send that queued behind another reads the turns after
   // that one has finished, and the compaction runs under the lock too. Speaker resolution above is done first,
   // so an absent owner or an empty room never triggers a compaction.
-  const makeRunStream = (signal: AbortSignal) => {
-    const history = startCastleCompaction({
+  const makeRunStream = async function* (signal: AbortSignal): AsyncGenerator<ProviderChunk> {
+    const plan = talkCompaction(sessionStore, {
+      sessionId, incomingMessage: body.message ?? "",
+      session: agent?.config.session ?? DEFAULT_TALK_SESSION,
+      systemTokens: systemPromptTokens(agent),
+    });
+    // Waits for the compaction this turn triggers, so the provider call below runs on the published summary
+    // (rfcclub/anima#689); the turns are re-read after it settles.
+    const history = await compactBeforeTurn({
       store: sessionStore, sessionId, agent: talkAgent, branching: useBranching,
       provider: provider!, model: agentModel, incomingMessage: body.message ?? "",
+      thresholdTokens: plan.threshold, preTurnTokens: plan.preTurnTokens, replyEstimateTokens: plan.replyEstimateTokens, priorHistoryBudget: plan.budget,
     });
     turns = useBranching
       ? sessionManager.getActiveBranchTurns(sessionId)
       : sessionManager.getTurns(sessionId);
-    return agentSession.runStream({
+    yield* agentSession.runStream({
       signal,
       agent,
       message: effectiveMessage,
@@ -1070,16 +1130,25 @@ export async function agentStream(
   const onEnd = agent.memoryStore
     ? buildSessionEndHandler(agent.memoryStore, provider, sessionStore, agent.config.provider.model, agent.roomDir)
     : undefined;
-  const sessionManager = new SessionManager({ store: sessionStore, onEnd });
+  // The room's own context window, when it names one: the manager's ratio is never acted on here (the talk
+  // trigger decides), but it should not judge a larger model against the 200,000 default.
+  const sessionManager = new SessionManager({ store: sessionStore, onEnd, maxTokens: agent.config.session.contextWindow });
   const admission = sessionManager.beginForegroundTurn(agentName, "ui");
   const foreground = new ForegroundTurn(sessionStore, admission.token);
   try {
   const session = admission.session;
   let sessionId = session.id;
   const useBranching = agent.config.contextManagement?.mode === "branching";
-  const history = startCastleCompaction({
+  const streamPlan = talkCompaction(sessionStore, {
+    sessionId, incomingMessage: userMessage,
+    session: agent.config.session, systemTokens: systemPromptTokens(agent),
+  });
+  // Waits for the compaction this turn triggers, so the provider call below runs on the published summary
+  // (rfcclub/anima#689); the turns are re-read after it settles.
+  const history = await compactBeforeTurn({
     store: sessionStore, sessionId, agent: agentName, branching: useBranching,
     provider, model: agent.config.provider.model, incomingMessage: userMessage,
+    thresholdTokens: streamPlan.threshold, preTurnTokens: streamPlan.preTurnTokens, replyEstimateTokens: streamPlan.replyEstimateTokens, priorHistoryBudget: streamPlan.budget,
   });
   let turns = useBranching
     ? sessionManager.getActiveBranchTurns(sessionId)
