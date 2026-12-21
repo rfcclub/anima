@@ -126,7 +126,13 @@ export interface ExtraAction {
 
 export type RecallMode = "normal" | "semantic" | "neural";
 
+/** Which memory store serves an agent. Registries key on this, never on the agent name. */
+export const MEMORY_BACKENDS = ["abel-mem", "bruno-entity", "entity-store", "module", "custom"] as const;
+export type MemoryBackend = (typeof MEMORY_BACKENDS)[number];
+
 export interface MemoryConfig {
+  /** Memory backend. Default: derived from `type` and `crossSessionBootstrap` (unchanged behaviour). */
+  backend?: MemoryBackend;
   type?: "module" | "custom" | "shared";
   adapterModule?: string;
   substrateDir?: string;
@@ -232,6 +238,8 @@ export interface ContinuityConfig {
   incarnationPort?: boolean;
   /** Phase 1: use an injected IdentityRuntime only after exact prompt parity passes. */
   identityRuntime?: boolean;
+  /** Selects the continuity service config (a tenant id) instead of a class per agent. */
+  tenant?: string;
 }
 
 export interface ReflectionConfig {
@@ -329,6 +337,7 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
     gate: isRecord(gate) ? readGateConfig(gate, "gate") : undefined,
     memory: isRecord(memory)
       ? {
+          backend: readMemoryBackend(memory, "memory.backend"),
           type: readString(memory, "memory.type") as any,
           adapterModule: readString(memory, "memory.adapterModule"),
           substrateDir: readString(memory, "memory.substrateDir"),
@@ -363,6 +372,7 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
       ? {
           incarnationPort: readOptionalBoolean(parsed.continuity as Record<string, unknown>, "continuity.incarnationPort"),
           identityRuntime: readOptionalBoolean(parsed.continuity as Record<string, unknown>, "continuity.identityRuntime"),
+          tenant: readString(parsed.continuity as Record<string, unknown>, "continuity.tenant"),
         }
       : undefined,
     cartridges: readCartridgesConfig(parsed.cartridges, "cartridges"),
@@ -705,6 +715,17 @@ function readDedicatedStore(parent: Record<string, unknown>, path: string): Dedi
     throw new ConfigValidationError(`missing required field: ${path}.dbPath`);
   }
   return { agent, dbPath };
+}
+
+function readMemoryBackend(parent: Record<string, unknown>, path: string): MemoryBackend | undefined {
+  const value = readString(parent, path);
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!(MEMORY_BACKENDS as readonly string[]).includes(value)) {
+    throw new ConfigValidationError(`invalid field: ${path}`);
+  }
+  return value as MemoryBackend;
 }
 
 function readRecallScope(parent: Record<string, unknown>, path: string): "full" | "pin" | "none" | undefined {

@@ -58,6 +58,7 @@ src/
   channels/             # chat channels
   session/              # session management
   config/               # config + themes
+  core/                 # AnimaPaths: the only resolver of rooms, state, substrate and per-agent paths
 packages/
   context-engine/       # context ingestion
   cache-layer/          # caching
@@ -129,3 +130,8 @@ This repository is public. Everything committed, and every issue, pull request a
 Every pull request is judged by [docs/merge-standard.md](docs/merge-standard.md): normal operation and the main flows decide a merge, only a severe finding blocks it, non-severe findings become bugs, and review stops after two rounds. The same document has the review-thread rule: resolve every comment locally before a push; after the push reply on every thread (even an already resolved one) and resolve it. It also has the GitHub review-posting rule: blocking findings go through the review tool as a `REQUEST_CHANGES` review with inline comments (review threads), never as a plain pull-request comment or a `COMMENT` review body, which GitHub does not enforce.
 
 Before working an `orca:approved` issue outside the work lane, follow the `claimed:<agent>` claim workflow in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#claiming-an-approved-issue) (check no `claimed:*` / `orca:assigned` label or open PR exists, apply `claimed:<agent>` + a short claim comment, and remove only your own claim when done or giving up).
+
+## Paths and per-agent config
+
+- Resolve anima paths only through `AnimaPaths` (`src/core/paths.ts`). Do not read `ANIMA_ROOMS_DIR`, `ANIMA_STATE_DIR` or `homedir()` for anima paths elsewhere. Defaults: rooms `~/.anima/rooms`, state `./state`, substrate `~/substrate`, per-agent data `~/.anima/agents/<agent>/`.
+- Do not branch on an agent name in `src/memory`, `src/agents`, `src/server.ts` or `src/tools`. Use `memory.backend` (`abel-mem | bruno-entity | entity-store | module | custom`), `memory.substrateDir` and `continuity.tenant` from the room's `config.yaml`. A new agent is config only.
