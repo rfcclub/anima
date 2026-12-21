@@ -219,6 +219,34 @@ describe("order-production & cutover config (#917)", () => {
     expect(queue.get(ord.orderId)?.state).toBe("done");
   });
 
+  test("an idle agent does not hold a provider slot ahead of an agent that has an order", async () => {
+    queue.enqueue({ kind: "implement", repo: "org/anima", issue: 77, assignee: "worker" });
+    const used: string[] = [];
+    let sessions = 0;
+    const stop = startWorkOrderWorkerTick({
+      queue,
+      agents: ["idle1", "idle2", "idle3", "idle4", "worker"],
+      lanes: [
+        { provider: "kourier", model: "deepseek-v4.1-flash", slots: 4 },
+        { kind: "kiro", provider: "kiro", model: "auto", slots: 4, trust: true, repos: ["org/anima"] },
+      ],
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      runOnStart: true,
+      intervalMs: 60_000,
+      runSession: async ({ lane }) => {
+        sessions += 1;
+        used.push(`${lane!.provider}/${lane!.model}`);
+        return { status: "done", prNumber: 92, prHead: "f".repeat(40) };
+      },
+    });
+    for (let i = 0; i < 300 && sessions === 0; i++) await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, 100));
+    await stop();
+
+    expect(used).toEqual(["kourier/deepseek-v4.1-flash"]);
+  });
+
   test("each running order holds one provider's slot and a provider never gets more orders than it has slots", async () => {
     const agents = ["a1", "a2", "a3", "a4", "a5"];
     agents.forEach((agent, i) => queue.enqueue({ kind: "implement", repo: "org/anima", issue: 30 + i, assignee: agent }));
