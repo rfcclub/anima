@@ -62,6 +62,7 @@ export interface ReviewOrderWorkerDeps {
   intervalMs?: number;
   concurrency?: number;
   runOnStart?: boolean;
+  signal?: AbortSignal;
   log: ConsumerLog;
   runTurn: TurnRunner;
   github: Pick<GitHubReader, "pullRequest" | "diff" | "issue" | "reviews" | "repositoryVisibility">;
@@ -164,6 +165,7 @@ export async function createReviewOrderWorkerTick(
     baseBranch: config.base,
     ...(input.intervalMs !== undefined ? { intervalMs: input.intervalMs } : {}),
     ...(input.runOnStart !== undefined ? { runOnStart: input.runOnStart } : {}),
+    ...(input.signal ? { signal: input.signal } : {}),
     concurrency: input.concurrency ?? Math.max(1, Math.min(Math.max(1, reviewAgents.length), orderConcurrencyFromEnv())),
     verifyDone: createOrderDoneVerifier({
       listOpenPrs,
@@ -298,10 +300,6 @@ export async function createReviewOrderWorkerTick(
         }
       }
 
-      if (signal.aborted && !timedOut) {
-        return { status: "error", reason: "order cancelled", cancelled: true };
-      }
-
       const landed = async (): Promise<PullRequestReview | null> => {
         const reviews = await github.reviews(order.repo, prNumber);
         const bySignature = findReview(reviews, agentName, targetHead, startedAt);
@@ -323,13 +321,28 @@ export async function createReviewOrderWorkerTick(
           : null;
       };
 
-      const evidence = await landed();
-      if (evidence) {
+      const completeLanded = async (evidence: PullRequestReview): Promise<OrderSessionOutcome> => {
         await retainLandedReview(agentName, order.repo, prNumber, evidence.body);
         try { await markReviewed?.({ repo: order.repo, pr: prNumber, agent: agentName }); } catch (error) {
           log("error", "could not mark the pull request as reviewed", { agent: agentName, repo: order.repo, pr: prNumber, error: redactSecrets(errorText(error)) });
         }
         return { status: "done", prNumber, prHead: targetHead };
+      };
+
+      const cancelled = signal.aborted && !timedOut;
+      let evidence: PullRequestReview | null = null;
+      if (cancelled) {
+        try {
+          evidence = await landed();
+        } catch {
+          return { status: "error", reason: "order cancelled", cancelled: true };
+        }
+      } else {
+        evidence = await landed();
+      }
+      if (evidence) return completeLanded(evidence);
+      if (cancelled) {
+        return { status: "error", reason: "order cancelled", cancelled: true };
       }
 
       if (timedOut) return { status: "limit", reason: "turn-timeout" };
@@ -361,11 +374,7 @@ export async function createReviewOrderWorkerTick(
       if (!posted) {
         return { status: "error", reason: "review-not-posted after host fallback" };
       }
-      await retainLandedReview(agentName, order.repo, prNumber, posted.body);
-      try { await markReviewed?.({ repo: order.repo, pr: prNumber, agent: agentName }); } catch (error) {
-        log("error", "could not mark the pull request as reviewed", { agent: agentName, repo: order.repo, pr: prNumber, error: redactSecrets(errorText(error)) });
-      }
-      return { status: "done", prNumber, prHead: targetHead };
+      return completeLanded(posted);
     },
   });
 

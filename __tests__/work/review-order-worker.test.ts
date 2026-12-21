@@ -330,6 +330,179 @@ describe("createReviewOrderWorkerTick (#935 slice 4)", () => {
     expect(turnRan).toBe(false);
     expect(queue.get(rev.orderId)?.state).toBe("dropped");
   });
+
+  test("completes aborted review order when a review already landed on target head (#1104)", async () => {
+    const rev = queue.enqueue({
+      kind: "review",
+      repo: "org/repo",
+      prNumber: 48,
+      prHead: HEAD1,
+      assignee: "carin",
+    }).order;
+
+    const ac = new AbortController();
+    let reviewsOnPr: PullRequestReview[] = [];
+    let scannerReviews: ReviewInfo[] = [];
+    const retained: Array<Record<string, unknown>> = [];
+    const marked: Array<{ repo: string; pr: number; agent: string }> = [];
+    let postCalls = 0;
+
+    const stop = await createReviewOrderWorkerTick({
+      config: makeConfig(repoDir),
+      queue,
+      workRootBase: join(dir, "work-root"),
+      intervalMs: 60_000,
+      runOnStart: true,
+      signal: ac.signal,
+      log: () => {},
+      github: {
+        pullRequest: async () => ({ headSha: HEAD1, baseRef: "master", state: "open", merged: false, title: "Landed before abort", body: "", author: "finn-bot" }),
+        diff: async () => "diff --git a/c.ts b/c.ts\n",
+        issue: async () => ({ title: "", body: "", labels: [] }),
+        reviews: async () => reviewsOnPr,
+        repositoryVisibility: async () => "public",
+      },
+      listOpenPrs: async () => [{ repo: "org/repo", number: 48, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false }],
+      readPrFeedback: async () => ({ headSha: HEAD1, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 }),
+      readPrReviews: async () => scannerReviews,
+      prepareReviewTree: async () => null,
+      postReview: async () => { postCalls += 1; },
+      retainReviewVerdict: async (entry) => { retained.push(entry as unknown as Record<string, unknown>); },
+      markReviewed: async (entry) => { marked.push(entry); },
+      runTurn: async () => {
+        const now = new Date(Date.now() + 1000).toISOString();
+        const body = "Reviewer: carin\nAPPROVE\n\nPosted before shutdown.";
+        reviewsOnPr = [{ commitId: HEAD1, body, submittedAt: now, url: "https://github.com/org/repo/pull/48#review-3", authorType: "Bot" }];
+        scannerReviews = [{ id: 3, state: "APPROVED", commitId: HEAD1, authorLogin: "carin-bot", authorType: "Bot", url: "", submittedAt: now, body }];
+        ac.abort();
+        return { finalText: "" };
+      },
+    });
+
+    for (let i = 0; i < 80 && queue.get(rev.orderId)?.state !== "done" && queue.get(rev.orderId)?.state !== "dropped"; i++) {
+      await Bun.sleep(15);
+    }
+    await stop();
+
+    expect(queue.get(rev.orderId)?.state).toBe("done");
+    expect(postCalls).toBe(0);
+    expect(marked).toEqual([{ repo: "org/repo", pr: 48, agent: "carin" }]);
+    expect(retained).toHaveLength(1);
+    expect(retained[0]).toMatchObject({ agent: "carin", repo: "org/repo", number: 48, verdict: "APPROVE" });
+  });
+
+  test("cancels aborted review order cleanly when no review has landed (#1104)", async () => {
+    const rev = queue.enqueue({
+      kind: "review",
+      repo: "org/repo",
+      prNumber: 49,
+      prHead: HEAD1,
+      assignee: "carin",
+    }).order;
+
+    const ac = new AbortController();
+    const marked: Array<{ repo: string; pr: number; agent: string }> = [];
+    let postCalls = 0;
+
+    const stop = await createReviewOrderWorkerTick({
+      config: makeConfig(repoDir),
+      queue,
+      workRootBase: join(dir, "work-root"),
+      intervalMs: 60_000,
+      runOnStart: true,
+      signal: ac.signal,
+      log: () => {},
+      github: {
+        pullRequest: async () => ({ headSha: HEAD1, baseRef: "master", state: "open", merged: false, title: "Not landed", body: "", author: "finn-bot" }),
+        diff: async () => "diff --git a/d.ts b/d.ts\n",
+        issue: async () => ({ title: "", body: "", labels: [] }),
+        reviews: async () => [],
+      },
+      listOpenPrs: async () => [{ repo: "org/repo", number: 49, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false }],
+      readPrFeedback: async () => ({ headSha: HEAD1, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 }),
+      readPrReviews: async () => [],
+      prepareReviewTree: async () => null,
+      postReview: async () => { postCalls += 1; },
+      markReviewed: async (entry) => { marked.push(entry); },
+      runTurn: async () => {
+        ac.abort();
+        return { finalText: "Reviewer: carin\nAPPROVE\n\nNever landed." };
+      },
+    });
+
+    for (let i = 0; i < 80 && queue.get(rev.orderId)?.state !== "dropped"; i++) {
+      await Bun.sleep(15);
+    }
+    await stop();
+
+    const settled = queue.get(rev.orderId);
+    expect(settled?.state).toBe("dropped");
+    expect(settled?.handoffNote).toContain("order cancelled");
+    expect(postCalls).toBe(0);
+    expect(marked).toHaveLength(0);
+  });
+
+  test("falls back to cancelled cleanly when landed check throws after abort (#1104)", async () => {
+    const rev = queue.enqueue({
+      kind: "review",
+      repo: "org/repo",
+      prNumber: 50,
+      prHead: HEAD1,
+      assignee: "carin",
+    }).order;
+
+    const ac = new AbortController();
+    const marked: Array<{ repo: string; pr: number; agent: string }> = [];
+    let postCalls = 0;
+    let reviewsFailed = false;
+
+    const stop = await createReviewOrderWorkerTick({
+      config: makeConfig(repoDir),
+      queue,
+      workRootBase: join(dir, "work-root"),
+      intervalMs: 60_000,
+      runOnStart: true,
+      signal: ac.signal,
+      log: () => {},
+      github: {
+        pullRequest: async () => ({ headSha: HEAD1, baseRef: "master", state: "open", merged: false, title: "Read fails on abort", body: "", author: "finn-bot" }),
+        diff: async () => "diff --git a/e.ts b/e.ts\n",
+        issue: async () => ({ title: "", body: "", labels: [] }),
+        reviews: async () => {
+          if (ac.signal.aborted) {
+            reviewsFailed = true;
+            throw new Error("github read aborted");
+          }
+          return [];
+        },
+      },
+      listOpenPrs: async () => [{ repo: "org/repo", number: 50, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false }],
+      readPrFeedback: async () => ({ headSha: HEAD1, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 }),
+      readPrReviews: async () => {
+        if (ac.signal.aborted) throw new Error("scanner read aborted");
+        return [];
+      },
+      prepareReviewTree: async () => null,
+      postReview: async () => { postCalls += 1; },
+      markReviewed: async (entry) => { marked.push(entry); },
+      runTurn: async () => {
+        ac.abort();
+        return { finalText: "Reviewer: carin\nAPPROVE\n\nShould not post." };
+      },
+    });
+
+    for (let i = 0; i < 80 && queue.get(rev.orderId)?.state !== "dropped"; i++) {
+      await Bun.sleep(15);
+    }
+    await stop();
+
+    const settled = queue.get(rev.orderId);
+    expect(reviewsFailed).toBe(true);
+    expect(settled?.state).toBe("dropped");
+    expect(settled?.handoffNote).toContain("order cancelled");
+    expect(postCalls).toBe(0);
+    expect(marked).toHaveLength(0);
+  });
 });
 
 describe("review order provider chain and transient failures", () => {
