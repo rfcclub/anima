@@ -287,6 +287,34 @@ function escapeRegExp(value: string): string {
 }
 
 /**
+ * Build the path-span tail shared by the substrate-root and home-directory
+ * patterns. For undeclared paths no mapping evidence exists, so the rule
+ * over-captures conservatively: it allows intra-word apostrophes, balanced
+ * parenthesized segments, and multi-word single-space continuations on the same
+ * line that reach a path separator before whitespace, quotes, closing brackets,
+ * or newlines, regardless of letter case (so lowercase and multi-space names
+ * like `Bob's notes/confidential`, `team (old)/budget`, or
+ * `2026 Q1 reports/acme/summary.docx` are hidden too).
+ * Over-capture stops at outer quotes/unmatched `)`, double spaces, newlines,
+ * sentence/clause punctuation before a space (`[.,;:?!] `) unless the next token reaches a slash before whitespace, a leading `/` or
+ * `\` immediately after a space, or any stop token (substrate roots, home
+ * directory, or `://`) appearing before the slash or at the slash itself (for
+ * example `x-<home>/y`). Requires the `u` flag on the enclosing RegExp.
+ */
+function buildPathSpanTail(stopTokens: readonly string[]): string {
+  const stop = stopTokens.map(escapeRegExp).join("|");
+  const stopGuard = stop ? `(?!${stop})` : "";
+  const segChar = `[^\\s"'\`<>()\\]/\\\\]`;
+  const apostrophe = `'(?=[\\p{L}\\p{N}_-])`;
+  const parenGroup = `\\((?:${stopGuard}[^"'\`<>()\\r\\n])*\\)`;
+  const nonSpaceUnit = `[/\\\\]|${segChar}|${apostrophe}|${parenGroup}`;
+  const space = `(?:(?<![.,;:?!])|(?<=[.,;:?!])(?=[ ][^\\s/\\\\]*[/\\\\])) (?![\\s/\\\\])`;
+  const spaceWord = `(?:${stopGuard}${segChar}|${apostrophe}|${parenGroup})+`;
+  const spaceContinuation = `${space}${spaceWord}(?:${space}${spaceWord})*${stopGuard}[/\\\\]`;
+  return `(?:[/\\\\](?:${nonSpaceUnit}|${spaceContinuation})*)?`;
+}
+
+/**
  * Replace host paths in a compiled prompt: `~/` forms are expanded to the home
  * directory first, a declared file under the substrate root becomes its virtual
  * id, and anything else under the substrate root or the home directory (the
@@ -302,40 +330,55 @@ export function rewriteProjectionPaths(
   const hasHome = home.length > 1;
   const roots = [...new Set([resolve(substrateRoot), safeRealpath(resolve(substrateRoot))])]
     .sort((a, b) => b.length - a.length);
+  const stopTokens = [...roots, ...(hasHome ? [home] : []), "://"]
+    .sort((a, b) => b.length - a.length);
+  const pathTail = buildPathSpanTail(stopTokens);
   let result = hasHome ? prompt.replace(/(?<![\w./~])~(?=[\\/])/g, () => home) : prompt;
+  // Hold substituted virtual ids behind a slash-free marker until all passes
+  // finish, so a later root/home span cannot swallow a preceding virtual id
+  // (virtual ids contain `/` and can start with lowercase).
+  let marker = "[#sid:";
+  while (result.includes(marker)) marker += "#";
+  const virtualIds: string[] = [];
+  const holdVirtualId = (id: string): string => `${marker}${virtualIds.push(id) - 1}]`;
+  const restoreVirtualIds = (text: string): string =>
+    virtualIds.length === 0
+      ? text
+      : text.replace(new RegExp(`${escapeRegExp(marker)}(\\d+)\\]`, "g"), (_, i) => virtualIds[Number(i)]!);
   for (const root of roots) {
-    const pattern = new RegExp(`${escapeRegExp(root)}(?![\\w~-])(?:[\\\\/](?:[^\\s"'\`<>)\\]]| (?=[A-Z0-9][^\\s"'\`<>)\\]]*[\\\\/]))*)?`, "g");
+    const pattern = new RegExp(`${escapeRegExp(root)}(?![\\w~-])${pathTail}`, "gu");
     let out = "";
     let last = 0;
     let match: RegExpExecArray | null;
     while ((match = pattern.exec(result)) !== null) {
       const start = match.index;
       // A path the map declares is resolved from the mapping, not from the
-      // letter-case guess: `reads <root>/notes/plain.md 2026/12/20` keeps the
-      // file as its virtual id and the date as prose.
+      // span rule: `reads <root>/notes/plain.md 2026/12/20` keeps the file as
+      // its virtual id and the date as prose.
       const declared = rewriter.declaredPathAt(result, start, root);
       if (declared) {
-        out += result.slice(last, start) + declared.id;
+        out += result.slice(last, start) + holdVirtualId(declared.id);
         last = declared.end;
         pattern.lastIndex = declared.end;
         continue;
       }
-      const trimmed = match[0].replace(/[.,:;]+$/, "");
+      const trimmed = match[0].replace(/[.,:;?!]+$/, "");
       const tail = match[0].slice(trimmed.length);
-      out += result.slice(last, start) + (rewriter.virtualIdFor(trimmed) ?? UNDECLARED_PATH) + tail;
+      const virtualId = rewriter.virtualIdFor(trimmed);
+      out += result.slice(last, start) + (virtualId ? holdVirtualId(virtualId) : UNDECLARED_PATH) + tail;
       last = start + match[0].length;
     }
     result = out + result.slice(last);
   }
-  if (!hasHome) return result;
+  if (!hasHome) return restoreVirtualIds(result);
   const homePattern = new RegExp(
-    `(?<![\\w~])${escapeRegExp(home)}(?![\\w~-]|\\.\\w)(?:[\\\\/](?:[^\\s"'\`<>)\\]]| (?=[A-Z0-9][^\\s"'\`<>)\\]]*[\\\\/]))*)?`,
-    "g",
+    `(?<![\\w~])${escapeRegExp(home)}(?![\\w~-]|\\.\\w)${pathTail}`,
+    "gu",
   );
-  return result.replace(homePattern, (match) => {
-    const trimmed = match.replace(/[.,:;]+$/, "");
+  return restoreVirtualIds(result.replace(homePattern, (match) => {
+    const trimmed = match.replace(/[.,:;?!]+$/, "");
     return `${UNDECLARED_PATH}${match.slice(trimmed.length)}`;
-  });
+  }));
 }
 
 /** The first declaring scope (map order) that the lease holds, if any. */
