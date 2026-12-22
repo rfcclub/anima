@@ -482,6 +482,30 @@ const TOOL_DEFS: Record<string, ProviderToolDefinition> = {
   },
 };
 
+/** Host-gated background job management tools, offered only when a surface enables background commands. */
+export const BACKGROUND_JOB_TOOL_DEFINITIONS: ProviderToolDefinition[] = [
+  {
+    name: "background_jobs_list",
+    description: "List active background shell jobs for this chat, including job ID, command, status, and elapsed time.",
+    parameters: {
+      type: "object",
+      properties: {},
+      required: [],
+    },
+  },
+  {
+    name: "background_jobs_cancel",
+    description: "Cancel a running background shell job in this chat by job ID.",
+    parameters: {
+      type: "object",
+      properties: {
+        job_id: { type: "string", description: "The background job ID to cancel (e.g. bg_1)" },
+      },
+      required: ["job_id"],
+    },
+  },
+];
+
 /** Build tool definitions for a given allowedTools list. Unknown names are skipped. */
 export function buildToolDefinitions(allowedTools: string[]): ProviderToolDefinition[] {
   return allowedTools.flatMap((name) => {

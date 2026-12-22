@@ -2,7 +2,7 @@ import type { McpServerConfig } from "../config/types";
 import type { ProviderTool, ProviderToolDefinition } from "../providers/interface";
 import type { SkillSessionManager } from "../skills";
 import { activationToolDefinition, type SkillCatalog } from "../skills/activation";
-import { buildToolDefinitions } from "../tools/definitions";
+import { BACKGROUND_JOB_TOOL_DEFINITIONS, buildToolDefinitions } from "../tools/definitions";
 import type { RunAgentSessionOptions } from "./session";
 import { ACTIVATE_SKILL_DEFINITION } from "./skill-tool";
 
@@ -55,5 +55,9 @@ export async function buildTurnToolset(
   const catalogTools = !options.disableTools && skillCatalog && skillTools.length === 0
     ? [activationToolDefinition(skillCatalog)]
     : [];
-  return { mcpManager, tools: [...tools, ...mcpTools, ...skillTools, ...catalogTools] };
+  const bashAllowed = !allowedTools || allowedTools.includes("bash");
+  const backgroundJobTools = !options.disableTools && bashAllowed && options.backgroundJobs
+    ? BACKGROUND_JOB_TOOL_DEFINITIONS
+    : [];
+  return { mcpManager, tools: [...tools, ...mcpTools, ...skillTools, ...catalogTools, ...backgroundJobTools] };
 }
