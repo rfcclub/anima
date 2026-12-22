@@ -978,6 +978,36 @@ export class AnimaEntityStore implements AgentMemoryStore {
     return { neurons, synapses };
   }
 
+  /**
+   * Restore a full snapshot, edges included, into a store that holds nothing.
+   * It writes every record as given, locked scopes too, so it is not reachable
+   * from a tool call: only `privilegedImport` (src/memory/privileged-snapshot.ts)
+   * calls it. Applied in one transaction, so a failure leaves the store empty.
+   */
+  restoreSnapshotIntoEmpty(neurons: unknown[], synapses: unknown[]): { imported: number; edges: number } {
+    const counts = this.stats();
+    if (counts.total_neurons !== 0 || counts.total_synapses !== 0) {
+      throw new Error("privileged import requires an empty store");
+    }
+    const now = new Date().toISOString();
+    const apply = this.db.transaction(() => {
+      for (const n of neurons as Array<Record<string, unknown>>) {
+        this.db.run(
+          "INSERT INTO neurons (id, type, content, metadata, access_count, created_at, updated_at, scope, tags, source, confidence, parent_ids, constraints) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          [n.id, n.type ?? "fact", n.content, n.metadata ?? "{}", n.access_count ?? 0, n.created_at ?? now, n.updated_at ?? now, n.scope ?? null, n.tags ?? "[]", n.source ?? null, n.confidence ?? 0.5, n.parent_ids ?? "[]", n.constraints ?? "[]"] as SQLQueryBindings[],
+        );
+      }
+      for (const e of synapses as Array<Record<string, unknown>>) {
+        this.db.run(
+          "INSERT INTO synapses (id, source_id, target_id, type, weight, metadata) VALUES (?, ?, ?, ?, ?, ?)",
+          [e.id, e.source_id, e.target_id, e.type, e.weight ?? 1.0, e.metadata ?? "{}"] as SQLQueryBindings[],
+        );
+      }
+    });
+    apply();
+    return { imported: neurons.length, edges: synapses.length };
+  }
+
   listAll(scope?: string, limit = 20, offset = 0): unknown[] {
     const columns =
       "id, type, content, metadata, access_count, created_at, updated_at, scope, tags, source, confidence, parent_ids, constraints";

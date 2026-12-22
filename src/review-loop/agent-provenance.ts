@@ -151,6 +151,8 @@ export function auditCommits(agent: string, publicKey: string | null, commits: C
   for (const commit of commits) {
     const reason = ((): CommitProblem["reason"] | null => {
       if (!expected) return "key_unregistered";
+      // Keep this check below `!expected` so unprovisioned agents still report `key_unregistered`.
+      // Unsigned, badly signed, or missing-trailer merged commits collapse intentionally into `foreign_commit`.
       if (commit.viaMerge) {
         const { named, count } = trailer(commit.message);
         return commit.signature === "good" && commit.fingerprint === expected && count === 1 && named === agent
