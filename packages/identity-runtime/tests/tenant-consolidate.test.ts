@@ -2,6 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { AgentMemoryEntry } from "../../../src/memory/contract.ts";
+import { ProposalInbox } from "../../../src/memory/proposal-inbox.ts";
+import { remoteConsolidate } from "../../../src/identity-runtime/remote-consolidation.ts";
 import {
   ConsolidateRejectedError,
   REMOTE_CONSOLIDATE_LIMITS,
@@ -167,5 +170,62 @@ describe("remote session-end consolidate", () => {
       .rejects.toBeInstanceOf(ConsolidateRejectedError);
     expect(runtime.pendingMutations("eli")).toEqual([]);
     runtime.close();
+  });
+
+  test("per-day cap enforced through TenantIdentityRuntime refuses excess batches cleanly without outbox blockage", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tenant-consolidate-daily-"));
+    const nowMs = Date.UTC(2026, 11, 20, 15, 0, 0);
+    const entries: AgentMemoryEntry[] = [];
+    const store = {
+      async remember(entry: Omit<AgentMemoryEntry, "id" | "createdAt">): Promise<AgentMemoryEntry> {
+        const written = { ...entry, id: `ep-${entries.length + 1}`, createdAt: "2026-12-20T15:00:00Z" };
+        entries.push(written);
+        return written;
+      },
+      async findByTag(tag: string): Promise<AgentMemoryEntry | undefined> {
+        return entries.find((e) => e.tags.includes(tag));
+      },
+    };
+    const inbox = new ProposalInbox(join(dir, "inbox.db"), () => nowMs);
+    const delegate = remoteConsolidate({
+      agentId: "eli",
+      store,
+      inbox,
+      now: () => nowMs,
+      limits: { maxBatchesPerDay: 1, maxProposalsPerDay: 5 },
+    });
+    const { port } = createContinuity({
+      consolidate: (request) => delegate(request, { surfaceId: "codex" }),
+    });
+    const runtime = new TenantIdentityRuntime({
+      dbPath: join(dir, "runtime.db"),
+      tenants: new Map([["eli", { continuity: port }]]),
+      now: () => 1_000,
+    });
+    try {
+      const admission = await runtime.join("eli", { clientId: "eli-cli", surfaceId: "codex", message: "Work." });
+      const auth = { leaseId: admission.leaseId, clientId: "eli-cli", sessionToken: admission.sessionToken };
+      const stateHash = admission.stateHash;
+
+      await expect(runtime.consolidate({
+        ...auth,
+        stateHash,
+        idempotencyKey: "day1-a:0",
+        batch: batch({ sessionId: "day1-a", sequence: 0 }),
+      })).resolves.toMatchObject({ episodeId: "ep-1", proposals: 1 });
+
+      await expect(runtime.consolidate({
+        ...auth,
+        stateHash,
+        idempotencyKey: "day1-b:0",
+        batch: batch({ sessionId: "day1-b", sequence: 0 }),
+      })).rejects.toBeInstanceOf(ConsolidateRejectedError);
+      expect(runtime.pendingMutations("eli")).toEqual([]);
+      expect(entries).toHaveLength(1);
+    } finally {
+      inbox.close();
+      runtime.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

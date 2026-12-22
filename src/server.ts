@@ -25,6 +25,7 @@ import { fireDailyIfDue, fireWeeklyIfDue } from "./continuity/wall-clock-schedul
 import { CrossingManager } from "./continuity/crossing";
 import { AnimaEntityStore } from "./memory/anima-entity-store";
 import { createAgentMemoryStore } from "./memory";
+import { runNightlyHindsightCuration } from "./memory/hindsight-curation";
 import { retainBankFor } from "./memory/hindsight-retain";
 import type { AgentMemoryStore } from "./memory/contract";
 import { TrustSystem } from "./evaluation/trust-system";
@@ -952,6 +953,17 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
       const deepDream = new DeepDream();
       await deepDream.run(roomsDir());
       log("info", "deep dream completed", {});
+      const curation = await runNightlyHindsightCuration({
+        roomsDir: roomsDir(),
+        resolveMemoryStore: resolveAgentMemoryStore,
+        log: (level, msg, fields) => log(level === "warn" ? "error" : level, msg, fields),
+      });
+      log("info", "nightly hindsight curation completed", {
+        agents: curation.agentsProcessed,
+        proposed: curation.totalProposed,
+        skipped: curation.totalSkipped,
+        conflicts: curation.totalConflicts,
+      });
       // After the dream, agents start a fresh session (rfcclub/anima#669): each agent's idle
       // private conversational sessions (talk, ui) end through the same path as newSession —
       // a handoff turn first, then onEnd, so the summary reaches memory before the context is dropped.

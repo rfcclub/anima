@@ -8,6 +8,8 @@ import { readBrunoCoreIdentityProjection, type BrunoCoreIdentityPaths } from "./
 import { AnimaContinuityService, type AnimaContinuityServiceOptions } from "./continuity-service";
 import type { RuntimeProjection } from "./contract/runtime-projection.ts";
 import { idempotentRemember } from "./idempotent-remember";
+import { proposalInboxForContinuity, remoteConsolidate } from "./remote-consolidation";
+import type { ProposalInbox } from "../memory/proposal-inbox";
 import { sharedKnowledgeCatalogForContinuityRecipient } from "../shared-knowledge/composition";
 import { ProjectionGrantStore } from "./projection-grant-store";
 
@@ -21,6 +23,8 @@ function brunoCoreIdentityPaths(): BrunoCoreIdentityPaths {
 export interface CreateBrunoContinuityServiceOptions {
   roomsDir: string;
   continuityDbPath?: string;
+  proposalInboxDbPath?: string;
+  proposalInbox?: ProposalInbox;
   readRoom?: AnimaContinuityServiceOptions["readRoom"];
   commitRoom?: AnimaContinuityServiceOptions["commitRoom"];
   /** Test seam; defaults to the real ~/substrate paths. */
@@ -56,6 +60,7 @@ export async function createBrunoContinuityService(
   const dbPath = options.continuityDbPath ?? defaultContinuityDbPath(agent.name);
   const grantStore = new ProjectionGrantStore(dbPath);
   const events = new RuntimeEventStore(dbPath);
+  const proposalInbox = proposalInboxForContinuity(agent.name, options);
 
   const stateHash = () => hash(`${agent.name}:${events.revision(agent.name)}`);
   return new AnimaContinuityService({
@@ -76,6 +81,7 @@ export async function createBrunoContinuityService(
     },
     remember: idempotentRemember(rawStore),
     recall: async ({ query }, scopes) => rawStore.recall(query, { scopes: [...scopes] }),
+    consolidate: remoteConsolidate({ agentId: agent.name, store: rawStore, inbox: proposalInbox }),
   });
 }
 

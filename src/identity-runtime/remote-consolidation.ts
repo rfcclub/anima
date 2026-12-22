@@ -1,8 +1,11 @@
+import { dirname, join } from "node:path";
 import type { AgentMemoryStore } from "../memory/contract";
-import type { ProposalInbox } from "../memory/proposal-inbox.ts";
-import type {
-  RemoteConsolidateRequest,
-  RemoteConsolidateResult,
+import { ProposalInbox, defaultProposalInboxDbPath } from "../memory/proposal-inbox.ts";
+import {
+  ConsolidateRejectedError,
+  REMOTE_CONSOLIDATE_LIMITS,
+  type RemoteConsolidateRequest,
+  type RemoteConsolidateResult,
 } from "./contract/remote-continuity.ts";
 
 /** Tag carrying the durable identity of one remote batch (session id plus sequence). */
@@ -10,12 +13,42 @@ export function remoteBatchTag(sessionId: string, sequence: number): string {
   return `remote-session:${sessionId}:${sequence}`;
 }
 
+export interface RemoteConsolidationLimits {
+  maxBatchesPerDay?: number;
+  maxProposalsPerDay?: number;
+}
+
 export interface RemoteConsolidationOptions {
   agentId: string;
   /** The agent's own canonical store. Only the summary is ever written through it. */
   store: Pick<AgentMemoryStore, "remember" | "findByTag">;
   /** The agent's inbox of proposals (#666). Candidate learnings go here and nowhere else. */
-  inbox: Pick<ProposalInbox, "append">;
+  inbox: Pick<ProposalInbox, "append"> & Partial<Pick<
+    ProposalInbox,
+    "getRemoteBatch" | "countRemoteBatchesSince" | "countRemoteProposalsSince" | "recordRemoteBatch"
+  >>;
+  now?: () => number;
+  limits?: RemoteConsolidationLimits;
+}
+
+/** Resolve the agent's ProposalInbox for a continuity service composition root. */
+export function proposalInboxForContinuity(
+  agentName: string,
+  options?: { proposalInbox?: ProposalInbox; proposalInboxDbPath?: string; continuityDbPath?: string },
+): ProposalInbox {
+  if (options?.proposalInbox) return options.proposalInbox;
+  if (options?.proposalInboxDbPath) return new ProposalInbox(options.proposalInboxDbPath);
+  if (options?.continuityDbPath) {
+    return new ProposalInbox(
+      options.continuityDbPath === ":memory:" ? ":memory:" : join(dirname(options.continuityDbPath), "proposal-inbox.db"),
+    );
+  }
+  return new ProposalInbox(defaultProposalInboxDbPath(agentName));
+}
+
+function utcDayStartMs(timestampMs: number): number {
+  const date = new Date(timestampMs);
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
 }
 
 /**
@@ -26,13 +59,42 @@ export interface RemoteConsolidationOptions {
  *
  * A batch is identified by its session id plus sequence, so a retry (even
  * after an unknown-outcome failure) never writes a second episode.
+ * Enforces per-UTC-day caps before any store or inbox write so a valid lease
+ * cannot flood episodes or proposals indefinitely.
  */
 export function remoteConsolidate(
   options: RemoteConsolidationOptions,
 ): (request: RemoteConsolidateRequest, context: { surfaceId: string }) => Promise<RemoteConsolidateResult> {
+  const now = options.now ?? Date.now;
+  const maxBatchesPerDay = options.limits?.maxBatchesPerDay ?? REMOTE_CONSOLIDATE_LIMITS.maxBatchesPerDay;
+  const maxProposalsPerDay = options.limits?.maxProposalsPerDay ?? REMOTE_CONSOLIDATE_LIMITS.maxProposalsPerDay;
+  // Fallback daily ledger when a test injects a minimal `{ append }` mock without SQLite counters.
+  const fallbackLedger: Array<{ key: string; episodeId: string; proposalCount: number; at: number }> = [];
+
   return async ({ batch }, { surfaceId }) => {
     const tag = remoteBatchTag(batch.sessionId, batch.sequence);
+    const candidates = batch.candidates ?? [];
+    const priorBatch = options.inbox.getRemoteBatch?.(options.agentId, batch.sessionId, batch.sequence)
+      ?? fallbackLedger.find((entry) => entry.key === tag);
+    if (priorBatch) {
+      return { episodeId: priorBatch.episodeId, proposals: 0, duplicates: candidates.length };
+    }
+
     const existing = await options.store.findByTag?.(tag);
+    const dayStart = utcDayStartMs(now());
+    const batchesToday = options.inbox.countRemoteBatchesSince
+      ? options.inbox.countRemoteBatchesSince(options.agentId, dayStart)
+      : fallbackLedger.filter((entry) => entry.at >= dayStart).length;
+    if (!existing && batchesToday >= maxBatchesPerDay) {
+      throw new ConsolidateRejectedError("remote consolidate daily batch limit exceeded");
+    }
+    const proposalsToday = options.inbox.countRemoteProposalsSince
+      ? options.inbox.countRemoteProposalsSince(options.agentId, dayStart)
+      : fallbackLedger.filter((entry) => entry.at >= dayStart).reduce((sum, entry) => sum + entry.proposalCount, 0);
+    if (proposalsToday + candidates.length > maxProposalsPerDay) {
+      throw new ConsolidateRejectedError("remote consolidate daily proposal limit exceeded");
+    }
+
     const episode = existing ?? await options.store.remember({
       scope: "episode",
       content: batch.summary,
@@ -49,7 +111,7 @@ export function remoteConsolidate(
 
     let proposals = 0;
     let duplicates = 0;
-    for (const candidate of batch.candidates ?? []) {
+    for (const candidate of candidates) {
       const outcome = options.inbox.append(options.agentId, candidate.claim, {
         kind: "remote-session",
         source: surfaceId,
@@ -60,6 +122,11 @@ export function remoteConsolidate(
       });
       if (outcome.status === "appended") proposals++;
       else duplicates++;
+    }
+    if (options.inbox.recordRemoteBatch) {
+      options.inbox.recordRemoteBatch(options.agentId, batch.sessionId, batch.sequence, episode.id, candidates.length);
+    } else {
+      fallbackLedger.push({ key: tag, episodeId: episode.id, proposalCount: candidates.length, at: now() });
     }
     return { episodeId: episode.id, proposals, duplicates };
   };

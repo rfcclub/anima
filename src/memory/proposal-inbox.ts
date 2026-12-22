@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { mkdirSync } from "node:fs";
+import { animaPaths, type AnimaPaths } from "../core/paths";
 
 /**
  * The agent's inbox of memory proposals (#666). Everything a remote session
@@ -19,6 +20,7 @@ export interface ProposalProvenance {
   pageId?: string;
   evidence?: string;
   confidence?: number;
+  conflictsWith?: string;
 }
 
 export interface Proposal {
@@ -29,8 +31,12 @@ export interface Proposal {
   provenance: ProposalProvenance;
   /** Everything from a remote host stays untrusted until reflection accepts it. */
   trust: "untrusted";
-  status: "pending";
+  status: "pending" | "reviewed";
   createdAt: number;
+}
+
+export function defaultProposalInboxDbPath(agentName: string, paths: AnimaPaths = animaPaths()): string {
+  return join(paths.agentDir(agentName), "proposal-inbox.db");
 }
 
 export type AppendOutcome = { status: "appended"; proposalId: string } | { status: "duplicate"; proposalId: string };
@@ -58,6 +64,17 @@ export class ProposalInbox {
         status TEXT NOT NULL DEFAULT 'pending',
         created_at INTEGER NOT NULL,
         UNIQUE (agent_id, content_hash)
+      )
+    `);
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS remote_consolidate_batches (
+        agent_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL,
+        episode_id TEXT NOT NULL,
+        proposal_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (agent_id, session_id, sequence)
       )
     `);
   }
@@ -94,6 +111,53 @@ export class ProposalInbox {
     ).get(agentId, contentHash));
   }
 
+  getRemoteBatch(agentId: string, sessionId: string, sequence: number): { episodeId: string } | undefined {
+    const row = this.db.query(
+      "SELECT episode_id FROM remote_consolidate_batches WHERE agent_id = ? AND session_id = ? AND sequence = ?",
+    ).get(agentId, sessionId, sequence) as { episode_id: string } | null;
+    return row ? { episodeId: row.episode_id } : undefined;
+  }
+
+  countRemoteBatchesSince(agentId: string, sinceMs: number): number {
+    const row = this.db.query(
+      "SELECT COUNT(*) AS count FROM remote_consolidate_batches WHERE agent_id = ? AND created_at >= ?",
+    ).get(agentId, sinceMs) as { count: number };
+    return row.count;
+  }
+
+  countRemoteProposalsSince(agentId: string, sinceMs: number): number {
+    const row = this.db.query(
+      "SELECT COALESCE(SUM(proposal_count), 0) AS count FROM remote_consolidate_batches WHERE agent_id = ? AND created_at >= ?",
+    ).get(agentId, sinceMs) as { count: number };
+    return row.count;
+  }
+
+  recordRemoteBatch(
+    agentId: string,
+    sessionId: string,
+    sequence: number,
+    episodeId: string,
+    proposalCount: number,
+  ): void {
+    this.db.run(
+      "INSERT OR IGNORE INTO remote_consolidate_batches (agent_id, session_id, sequence, episode_id, proposal_count, created_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?)",
+      [agentId, sessionId, sequence, episodeId, proposalCount, this.now()],
+    );
+  }
+
+  markReviewed(agentId: string, proposalIds: readonly string[]): number {
+    let updated = 0;
+    for (const id of proposalIds) {
+      const res = this.db.run(
+        "UPDATE proposal_inbox SET status = 'reviewed' WHERE agent_id = ? AND proposal_id = ? AND status = 'pending'",
+        [agentId, id],
+      );
+      updated += res.changes;
+    }
+    return updated;
+  }
+
   close(): void { this.db.close(); }
 }
 
@@ -116,7 +180,7 @@ function rowToProposal(row: ProposalRow): Proposal {
     contentHash: row.content_hash,
     provenance: JSON.parse(row.provenance_json) as ProposalProvenance,
     trust: "untrusted",
-    status: "pending",
+    status: row.status === "reviewed" ? "reviewed" : "pending",
     createdAt: row.created_at,
   };
 }

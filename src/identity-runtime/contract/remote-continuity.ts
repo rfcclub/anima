@@ -213,12 +213,14 @@ export interface RemoteConsolidateResult {
   duplicates: number;
 }
 
-/** Upper bounds on one remote batch. Summaries only: no transcript is accepted. */
+/** Upper bounds on one remote batch and per-UTC-day intake. Summaries only: no transcript is accepted. */
 export const REMOTE_CONSOLIDATE_LIMITS = {
   summaryChars: 2000,
   maxCandidates: 12,
   claimChars: 280,
   evidenceChars: 500,
+  maxBatchesPerDay: 24,
+  maxProposalsPerDay: 48,
 } as const;
 
 /**
