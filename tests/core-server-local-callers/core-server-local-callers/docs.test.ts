@@ -6,7 +6,7 @@ const root = join(import.meta.dir, "..", "..", "..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
 
 test("CORE-DOC: operator docs list the core bind opt-in and its loopback default", () => {
-  const rows = read("README.md").split("\n").filter(line => line.startsWith("| `ANIMA_"));
+  const rows = read("docs/REFERENCE.md").split("\n").filter(line => line.startsWith("| `ANIMA_"));
   expect(rows.some(row => row.includes("`ANIMA_CORE_HOST`"))).toBe(true);
   expect(rows.some(row => row.includes("`ANIMA_CORE_ALLOWED_ORIGINS`"))).toBe(true);
 
