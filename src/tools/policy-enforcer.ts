@@ -575,12 +575,17 @@ function commandProgram(words: string[]): { name: string; args: string[]; viaXar
     if (name === "xargs") viaXargs = true;
     const valueLetters = COMMAND_WRAPPERS[name]!;
     i++;
+    let lookupOnly = false;
     while (i < words.length && words[i]!.startsWith("-")) {
       const flag = words[i++]!;
       if (flag === "--") break;
+      // command -v and -V only report how a name resolves; nothing is run
+      if (name === "command" && /^-[pVv]+$/.test(flag) && /[vV]/.test(flag)) lookupOnly = true;
       // a short option whose value is the next word (-u someone, -n 1); an attached value (-n1) takes none
       if (/^-[A-Za-z]+$/.test(flag) && valueLetters.includes(flag.at(-1)!)) i++;
     }
+    // the words after a lookup are names to report on, not a program to run
+    if (lookupOnly) return undefined;
     if (name === "timeout") i++; // the duration
   }
 }
