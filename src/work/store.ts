@@ -164,8 +164,9 @@ export interface SessionTelemetry {
   commits: number | null;
   /** Number of paths in that range; names are never stored. */
   filesChanged: number | null;
-  /** The session's own test runs; null when the host has no record of them. */
+  /** Not measured (#817): always null; null means "not measured", never zero. */
   testsRun: number | null;
+  /** Not measured (#817): always null; null means "not measured", never zero. */
   testsPassed: number | null;
   openedPr: boolean;
   updatedPr: boolean;
