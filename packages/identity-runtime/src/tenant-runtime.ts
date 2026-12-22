@@ -609,6 +609,7 @@ export class TenantIdentityRuntime {
 
   private async consolidateInternal(input: TenantConsolidateInput): Promise<RemoteConsolidateResult> {
     let authorized: ReturnType<TenantIdentityRuntime["authorize"]>;
+    let consolidateFn: NonNullable<RemoteContinuityPort["consolidate"]>;
     try {
       assertRemoteConsolidateRequest({
         grantId: "runtime-session",
@@ -625,21 +626,23 @@ export class TenantIdentityRuntime {
       if (!authorized.lease.writeScopes.includes("episode")) {
         throw new Error("consolidate summary scope is not granted by lease");
       }
-      if (!authorized.tenant.continuity.consolidate) {
+      const fn = authorized.tenant.continuity.consolidate;
+      if (!fn) {
         throw new Error("remote consolidate is unavailable");
       }
+      consolidateFn = fn.bind(authorized.tenant.continuity);
     } catch (error) {
       // Every refusal above happened before the outbox row was claimed, so
       // nothing was written anywhere.
       throw new ConsolidateRejectedError(error instanceof Error ? error.message : "remote consolidate rejected");
     }
-    const { lease, session, tenant } = authorized;
+    const { lease, session } = authorized;
     const claim = this.outbox.claim(session.agentId, lease.leaseId, "consolidate", input.idempotencyKey, this.now());
     if (claim === "pending") throw new Error("identity runtime mutation recovery required");
     if (claim !== "claimed") return claim.result as unknown as RemoteConsolidateResult;
     let result: RemoteConsolidateResult;
     try {
-      result = await tenant.continuity.consolidate({
+      result = await consolidateFn({
         grantId: session.grantId,
         stateHash: input.stateHash,
         // The session id plus the batch sequence is the durable identity of a

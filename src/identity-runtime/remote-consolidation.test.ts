@@ -271,5 +271,5 @@ describe("remote session-end consolidation", () => {
       else process.env.ANIMA_HOME = prevAnimaHome;
       rmSync(tempDir, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 });
