@@ -25,6 +25,7 @@ import { currentToolBoundary, sandboxToolCommand, sandboxToolEnvironment } from 
 import { handleGithubTool } from "./github-app";
 import { redactSecrets } from "../work/publish-secrets";
 import { codeModeCall } from "./code-mode";
+import { prepareBashSandbox } from "./bash-sandbox";
 
 const MAX_OUTPUT_CHARS = 110_000;
 /** Default limit for a bash or grep tool call; `ANIMA_TOOL_COMMAND_TIMEOUT_MS` overrides it. */
@@ -227,7 +228,7 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
         // Code Mode (rfcclub/anima#70): one bounded program, every step through this same executor.
         return await codeModeCall(call, opts);
       case "bash":
-        return await runBash(String(args.command ?? ""), timeoutMs, cwd);
+        return await runBash(String(args.command ?? ""), timeoutMs, cwd, policy);
       case "read":
         return await runRead(String(args.path ?? ""), args.offset as number | undefined, args.limit as number | undefined, cwd);
       case "grep":
@@ -301,8 +302,16 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
  * Runs a command in its own process group. At the limit the whole group gets SIGTERM, then SIGKILL,
  * and the output so far is returned with a note, so one slow command cannot hold the agent's turn.
  */
-async function runCommand(argv: string[], timeoutMs: number, cwd?: string): Promise<{ stdout: string; stderr: string; note: string }> {
-  const proc = Bun.spawn(sandboxToolCommand(argv, cwd), { cwd: cwd ?? process.cwd(), env: sandboxToolEnvironment(), stdout: "pipe", stderr: "pipe", detached: true });
+async function runCommand(
+  argv: string[],
+  timeoutMs: number,
+  cwd?: string,
+  wrap?: (argv: string[]) => string[],
+  tmpDir?: string,
+): Promise<{ stdout: string; stderr: string; note: string }> {
+  const env = sandboxToolEnvironment();
+  if (tmpDir) env.TMPDIR = tmpDir;
+  const proc = Bun.spawn(wrap ? wrap(argv) : sandboxToolCommand(argv, cwd), { cwd: cwd ?? process.cwd(), env, stdout: "pipe", stderr: "pipe", detached: true });
   const signalGroup = (signal: NodeJS.Signals) => { try { process.kill(-proc.pid, signal); } catch { /* already gone */ } };
   let timedOut = false;
   const limitTimer = setTimeout(() => {
@@ -324,7 +333,19 @@ function withNote(text: string, note: string): string {
   return [text, note].filter(Boolean).join("\n");
 }
 
-async function runBash(command: string, timeoutMs: number, cwd?: string): Promise<string> {
+async function runBash(command: string, timeoutMs: number, cwd?: string, policy?: ToolPolicy | null): Promise<string> {
+  // At enforce: block bash runs in a real sandbox, or not at all (#755). A web-chat boundary already is one.
+  if (policy && (policy.enforce ?? DEFAULT_POLICY_ENFORCE) === "block" && !currentToolBoundary()) {
+    const prepared = prepareBashSandbox(policy);
+    if (!prepared.ok) return `Error: bash refused: ${prepared.reason}`;
+    try {
+      const { stdout, stderr, note } = await runCommand(["bash", "-c", command], timeoutMs, cwd, prepared.sandbox.wrap, prepared.sandbox.tmpDir);
+      const combined = [stdout, stderr].filter(Boolean).join("\n");
+      return withNote(truncate(combined || (note ? "" : "(no output)")), note);
+    } finally {
+      prepared.sandbox.dispose();
+    }
+  }
   const { stdout, stderr, note } = await runCommand(["bash", "-c", command], timeoutMs, cwd);
   const combined = [stdout, stderr].filter(Boolean).join("\n");
   // The note goes after the length cut, so a long output cannot push it out.
