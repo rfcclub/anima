@@ -894,7 +894,8 @@ export class AnimaEntityStore implements AgentMemoryStore {
         const exists = this.stmt("SELECT id FROM neurons WHERE id = ?").get(n.id as string);
         if (exists && merge) { skipped++; continue; }
         this.db.run(
-          "INSERT OR REPLACE INTO neurons (id, type, content, metadata, access_count, created_at, updated_at, scope, tags, source, confidence, parent_ids, constraints) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "INSERT INTO neurons (id, type, content, metadata, access_count, created_at, updated_at, scope, tags, source, confidence, parent_ids, constraints) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET " +
+            "type=excluded.type, content=excluded.content, metadata=excluded.metadata, access_count=excluded.access_count, created_at=excluded.created_at, updated_at=excluded.updated_at, scope=excluded.scope, tags=excluded.tags, source=excluded.source, confidence=excluded.confidence, parent_ids=excluded.parent_ids, constraints=excluded.constraints",
           [n.id, n.type ?? "fact", n.content, n.metadata ?? "{}", n.access_count ?? 0, n.created_at ?? new Date().toISOString(), n.updated_at ?? new Date().toISOString(), n.scope ?? null, n.tags ?? "[]", n.source ?? null, n.confidence ?? 0.5, n.parent_ids ?? "[]", n.constraints ?? "[]"] as SQLQueryBindings[],
         );
         imported++;

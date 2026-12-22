@@ -462,3 +462,15 @@ function reserveId(target: DedicatedEpisodicStore, content: string): string {
   const exported = target.exportAll().neurons as Array<{ id?: string; content?: string }>;
   return String(exported.find((n) => n.content === content)!.id);
 }
+
+test("replacing a neuron preserves existing edges omitted from the dump", async () => {
+  const a = (await store.remember({ content: "alpha", scope: "fact", source: "t", tags: [], confidence: 0.8 })).id;
+  const b = (await store.remember({ content: "beta", scope: "fact", source: "t", tags: [], confidence: 0.8 })).id;
+  store.addSynapse(a, b, "causes", 0.9, { note: "local" });
+  const before = store.exportAll();
+  expect(before.synapses).toHaveLength(1);
+  const result = store.importAll([{ id: a, content: "updated" }], [], false);
+  expect(result.errors).toEqual([]);
+  expect(store.exportAll().neurons).toContainEqual(expect.objectContaining({ id: a, content: "updated" }));
+  expect(store.exportAll().synapses).toEqual(before.synapses);
+});
