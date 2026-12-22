@@ -95,7 +95,8 @@ wrong guesses for a minute, `429` with `Retry-After`) while a valid token or
 successful login is never locked out. In-repo clients send the header
 themselves: the desktop apps store a per-origin token, and the
 identity/eli/bruno runtimes pass `ANIMA_API_TOKEN` to their continuity client.
-See the README's *Remote access* section.
+See the *Remote access* section of
+[docs/REFERENCE.md](../../docs/REFERENCE.md#remote-access).
 
 ### Logs
 
@@ -124,8 +125,8 @@ With `ANIMA_API_TOKEN` configured, every route in the tables above except
 `GET /health`, `GET /api/health` and `POST /webhook/telegram` requires
 `Authorization: Bearer <token>` (or the Web UI session cookie from
 `POST /api/login`); a server bound to a non-loopback address refuses to start
-without a token. See [Authentication](#authentication) and the README's Remote
-access section.
+without a token. See [Authentication](#authentication) and the *Remote access*
+section of [docs/REFERENCE.md](../../docs/REFERENCE.md#remote-access).
 
 Anything else returns `404 { "error": "not_found" }`. An unhandled error returns `500 { "error": "internal_server_error" }`.
 

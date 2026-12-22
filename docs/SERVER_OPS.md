@@ -112,7 +112,7 @@ is plain HTTP on loopback, where a `Secure` cookie would not be stored.
 The Host/Origin guard is not client authentication and not bearer
 authentication; the token is. Keep both. Telegram polling needs no inbound
 path. Remote access shapes (local, Tailscale, reverse proxy) are described in
-[the README's Remote access section](REFERENCE.md#remote-access).
+[the Remote access section of docs/REFERENCE.md](REFERENCE.md#remote-access).
 
 Telegram webhook mode stays supported, but a public tunnel must not expose the
 whole core API. Only `POST /webhook/telegram` may be forwarded from the public
