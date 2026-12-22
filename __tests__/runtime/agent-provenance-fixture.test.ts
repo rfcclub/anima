@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -72,7 +72,7 @@ function fixture(agents: string[]) {
     return run(["rev-parse", "HEAD"]).trim();
   };
   run(["checkout", "-q", "jade/fixture"]);
-  return { root, ctx, signers, run, commit };
+  return { root, ctx, signers, keys, run, commit };
 }
 
 const audit = (ctx: Context, agent: string, range: string) =>
@@ -329,4 +329,110 @@ test("AP-5 review CLI reports standing changes_requested even on non-protected w
   expect(emptyFn.code).toBe(0);
   expect(emptyFn.stdout).toContain("nothing to check");
   expect(emptyFn.stderr).toBe("");
+});
+
+test("AP-5 unsigned sibling commit merged into agent branch reports foreign_commit (#1174)", () => {
+  const f = fixture(["jade"]);
+  const jadeSha = f.commit("jade", "jade work\n\nAgent: jade", true);
+  f.run(["checkout", "-q", "-b", "sibling", "master"]);
+  writeFileSync(join(f.root, "sibling.txt"), "sibling work\n");
+  f.run(["add", "-A"]);
+  f.run(["commit", "-q", "-m", "unsigned sibling work"]);
+  const siblingSha = f.run(["rev-parse", "HEAD"]).trim();
+  f.run(["checkout", "-q", "jade/fixture"]);
+  f.run(["merge", "-q", "--no-ff", "-m", "Merge sibling", "sibling"]);
+
+  const facts = readCommits(f.ctx, "master..jade/fixture");
+  const jadeFact = facts.find(c => c.sha === jadeSha);
+  const siblingFact = facts.find(c => c.sha === siblingSha);
+  expect(jadeFact?.viaMerge).toBeUndefined();
+  expect(siblingFact?.viaMerge).toBe(true);
+  expect(audit(f.ctx, "jade", "master..jade/fixture")).toEqual({
+    ok: false,
+    problems: [{ sha: siblingSha, reason: "foreign_commit" }],
+  });
+});
+
+test("AP-5 signed sibling commit from another agent merged into agent branch reports foreign_commit (#1174)", () => {
+  const f = fixture(["jade", "eli"]);
+  const jadeSha = f.commit("jade", "jade work\n\nAgent: jade", true);
+  f.run(["checkout", "-q", "-b", "eli/side", "master"]);
+  writeFileSync(join(f.root, "eli.txt"), "eli work\n");
+  f.run(["add", "-A"]);
+  f.run(["commit", "-q", "-S", "-m", "eli work\n\nAgent: eli"], {
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: "gpg.format", GIT_CONFIG_VALUE_0: "ssh",
+    GIT_CONFIG_KEY_1: "user.signingkey", GIT_CONFIG_VALUE_1: f.keys.get("eli")!,
+  });
+  const eliSha = f.run(["rev-parse", "HEAD"]).trim();
+  f.run(["checkout", "-q", "jade/fixture"]);
+  f.run(["merge", "-q", "--no-ff", "-m", "Merge eli/side", "eli/side"]);
+
+  const facts = readCommits(f.ctx, "master..jade/fixture");
+  expect(facts.find(c => c.sha === jadeSha)?.viaMerge).toBeUndefined();
+  expect(facts.find(c => c.sha === eliSha)?.viaMerge).toBe(true);
+  expect(audit(f.ctx, "jade", "master..jade/fixture")).toEqual({
+    ok: false,
+    problems: [{ sha: eliSha, reason: "foreign_commit" }],
+  });
+});
+
+test("AP-5 clean merge of the branch owner's own signed sibling branch passes (#1174)", () => {
+  const f = fixture(["jade"]);
+  f.commit("jade", "jade main\n\nAgent: jade", true);
+  f.run(["checkout", "-q", "-b", "jade/side", "master"]);
+  writeFileSync(join(f.root, "jade-side.txt"), "jade side work\n");
+  f.run(["add", "-A"]);
+  f.run(["commit", "-q", "-S", "-m", "jade side\n\nAgent: jade"], {
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: "gpg.format", GIT_CONFIG_VALUE_0: "ssh",
+    GIT_CONFIG_KEY_1: "user.signingkey", GIT_CONFIG_VALUE_1: f.keys.get("jade")!,
+  });
+  const sideSha = f.run(["rev-parse", "HEAD"]).trim();
+  f.run(["checkout", "-q", "jade/fixture"]);
+  f.run(["merge", "-q", "--no-ff", "-m", "Merge jade/side", "jade/side"]);
+
+  const facts = readCommits(f.ctx, "master..jade/fixture");
+  expect(facts.find(c => c.sha === sideSha)?.viaMerge).toBe(true);
+  expect(audit(f.ctx, "jade", "master..jade/fixture")).toEqual({ ok: true, problems: [] });
+});
+
+test("AP-5 commits CLI exits 1 and prints foreign_commit for a merged foreign commit (#1174)", () => {
+  const f = fixture(["jade", "eli"]);
+  f.commit("jade", "jade work\n\nAgent: jade", true);
+  f.run(["checkout", "-q", "-b", "eli/side", "master"]);
+  writeFileSync(join(f.root, "eli.txt"), "eli work\n");
+  f.run(["add", "-A"]);
+  f.run(["commit", "-q", "-S", "-m", "eli work\n\nAgent: eli"], {
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: "gpg.format", GIT_CONFIG_VALUE_0: "ssh",
+    GIT_CONFIG_KEY_1: "user.signingkey", GIT_CONFIG_VALUE_1: f.keys.get("eli")!,
+  });
+  const eliSha = f.run(["rev-parse", "HEAD"]).trim();
+  f.run(["checkout", "-q", "jade/fixture"]);
+  f.run(["merge", "-q", "--no-ff", "-m", "Merge eli/side", "eli/side"]);
+
+  const repo = resolve(import.meta.dir, "../..");
+  const trust = mkdtempSync(join(tmpdir(), "agent-provenance-cli-"));
+  roots.push(trust);
+  for (const rel of [
+    "scripts/agent-provenance.ts",
+    "src/review-loop/agent-provenance.ts",
+    "src/review-loop/eligibility.ts",
+    "data/pr-review-policy.json",
+  ]) {
+    const dest = join(trust, rel);
+    mkdirSync(resolve(dest, ".."), { recursive: true });
+    writeFileSync(dest, readFileSync(join(repo, rel)));
+  }
+  writeFileSync(join(trust, "data/agent-signers.json"), JSON.stringify(f.ctx.registry));
+  writeFileSync(join(trust, "allowed_signers"), renderAllowedSigners(f.ctx.registry));
+
+  const cli = Bun.spawnSync(
+    ["bun", "scripts/agent-provenance.ts", "commits", "jade/fixture", "master", "jade/fixture"],
+    { cwd: trust, env: { ...process.env, AGENT_PROVENANCE_REPO: f.root } },
+  );
+  expect(cli.exitCode).toBe(1);
+  expect(cli.stderr.toString()).toContain(eliSha);
+  expect(cli.stderr.toString()).toContain("foreign_commit");
 });

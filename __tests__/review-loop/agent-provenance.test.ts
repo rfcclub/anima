@@ -76,7 +76,7 @@ describe("AP-2 allowed_signers is exactly the registry", () => {
 
 describe("AP-3 commit provenance", () => {
   const jadeKey = fingerprint(key("jade"));
-  const commit = (over: Partial<{ sha: string; message: string; signature: "good" | "none" | "bad"; fingerprint: string | null }> = {}) => ({
+  const commit = (over: Partial<{ sha: string; message: string; signature: "good" | "none" | "bad"; fingerprint: string | null; viaMerge?: boolean }> = {}) => ({
     sha: "a".repeat(40), message: "fix the thing\n\nAgent: jade", signature: "good" as const, fingerprint: jadeKey, ...over,
   });
   test("a signed commit with the matching trailer passes", () => {
@@ -107,6 +107,20 @@ describe("AP-3 commit provenance", () => {
   });
   test("an unprovisioned agent cannot pass", () => {
     expect(auditCommits("jade", null, [commit()]).problems).toEqual([{ sha: "a".repeat(40), reason: "key_unregistered" }]);
+  });
+  test("a merged commit owned by another agent or unsigned reports foreign_commit", () => {
+    expect(auditCommits("jade", key("jade"), [
+      commit({ viaMerge: true, fingerprint: fingerprint(key("eli")), message: "sibling\n\nAgent: eli" }),
+    ]).problems).toEqual([{ sha: "a".repeat(40), reason: "foreign_commit" }]);
+    expect(auditCommits("jade", key("jade"), [
+      commit({ viaMerge: true, signature: "none", fingerprint: null, message: "unsigned sibling" }),
+    ]).problems).toEqual([{ sha: "a".repeat(40), reason: "foreign_commit" }]);
+    expect(auditCommits("jade", key("jade"), [
+      commit({ viaMerge: true, message: "sibling\n\nAgent: eli" }),
+    ]).problems).toEqual([{ sha: "a".repeat(40), reason: "foreign_commit" }]);
+  });
+  test("a merged commit signed by the branch owner with matching trailer passes", () => {
+    expect(auditCommits("jade", key("jade"), [commit({ viaMerge: true })])).toEqual({ ok: true, problems: [] });
   });
   test("the fingerprint is the ssh-keygen SHA256 form", () => {
     const blob = Buffer.from(key("jade").split(" ")[1]!, "base64");
