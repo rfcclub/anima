@@ -122,6 +122,21 @@ describe("AP-3 commit provenance", () => {
   test("a merged commit signed by the branch owner with matching trailer passes", () => {
     expect(auditCommits("jade", key("jade"), [commit({ viaMerge: true })])).toEqual({ ok: true, problems: [] });
   });
+  test("a validly signed foreign-agent commit with a foreign Agent trailer reports foreign_commit even without viaMerge (#1253)", () => {
+    expect(auditCommits("jade", key("jade"), [
+      commit({ fingerprint: fingerprint(key("eli")), message: "sibling work\n\nAgent: eli" }),
+    ]).problems).toEqual([{ sha: "a".repeat(40), reason: "foreign_commit" }]);
+    // Spoofing with the branch owner's trailer, missing trailer, or duplicate trailer stays foreign_key.
+    expect(auditCommits("jade", key("jade"), [
+      commit({ fingerprint: fingerprint(key("eli")), message: "spoof\n\nAgent: jade" }),
+    ]).problems).toEqual([{ sha: "a".repeat(40), reason: "foreign_key" }]);
+    expect(auditCommits("jade", key("jade"), [
+      commit({ fingerprint: fingerprint(key("eli")), message: "no trailer" }),
+    ]).problems).toEqual([{ sha: "a".repeat(40), reason: "foreign_key" }]);
+    expect(auditCommits("jade", key("jade"), [
+      commit({ fingerprint: fingerprint(key("eli")), message: "dup\n\nAgent: eli\nAgent: eli" }),
+    ]).problems).toEqual([{ sha: "a".repeat(40), reason: "foreign_key" }]);
+  });
   test("the fingerprint is the ssh-keygen SHA256 form", () => {
     const blob = Buffer.from(key("jade").split(" ")[1]!, "base64");
     expect(jadeKey).toBe("SHA256:" + createHash("sha256").update(blob).digest("base64").replace(/=+$/, ""));

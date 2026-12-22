@@ -111,9 +111,46 @@ function isCleanMerge(ctx: Context, sha: string): boolean {
   return merged !== "" && merged === tree;
 }
 
+const HEX_OID = /^[a-f0-9]{40,64}$/i;
+
+/**
+ * Commits reachable from another agent's local or remote branch ref (excluding `base`).
+ * A fast-forward merge creates no 2-parent merge commit, so sibling commits stay on the
+ * first-parent chain; checking sibling `<other-agent>/*` refs catches them.
+ */
+function siblingBranchCommits(ctx: Context, range: string, expectedAgent?: string): Set<string> {
+  if (range.startsWith("-") || range.includes("...")) return new Set();
+  const parts = range.split("..");
+  if (parts.length !== 2) return new Set();
+  const [base, head] = parts;
+  if (!base || !head || base.startsWith("-") || head.startsWith("-")) return new Set();
+  const headAgent = expectedAgent ?? agentOfBranch(branchName(head));
+  if (!headAgent) return new Set();
+  const baseOid = git(ctx, ["rev-parse", "--verify", "--quiet", `${base}^{commit}`], true).trim();
+  if (!HEX_OID.test(baseOid)) return new Set();
+  const refLines = git(ctx, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/remotes"], true)
+    .split("\n")
+    .filter(Boolean);
+  const siblingOids = new Set<string>();
+  for (const line of refLines) {
+    const space = line.lastIndexOf(" ");
+    if (space <= 0) continue;
+    const ref = line.slice(0, space);
+    const oid = line.slice(space + 1).trim();
+    if (!HEX_OID.test(oid)) continue;
+    const stripped = ref.replace(/^refs\/heads\//, "").replace(/^refs\/remotes\/[^/]+\//, "");
+    const owner = agentOfBranch(stripped);
+    if (owner && owner !== headAgent) siblingOids.add(oid);
+  }
+  if (siblingOids.size === 0) return new Set();
+  const out = git(ctx, ["rev-list", ...siblingOids, `^${baseOid}`], true);
+  return new Set(out.split("\n").filter(Boolean));
+}
+
 /** Read the commits a branch adds on top of `base`, with their signature facts. */
-export function readCommits(ctx: Context, range: string): CommitFacts[] {
+export function readCommits(ctx: Context, range: string, expectedAgent?: string): CommitFacts[] {
   const firstParent = new Set(git(ctx, ["rev-list", "--first-parent", range]).split("\n").filter(Boolean));
+  const siblingCommits = siblingBranchCommits(ctx, range, expectedAgent);
   const shas = git(ctx, ["rev-list", "--reverse", range]).split("\n").filter(Boolean).filter((sha) => !isCleanMerge(ctx, sha));
   return shas.map((sha) => {
     const status = git(ctx, ["log", "-1", "--format=%G?", sha]).trim();
@@ -121,7 +158,7 @@ export function readCommits(ctx: Context, range: string): CommitFacts[] {
     const message = git(ctx, ["log", "-1", "--format=%B", sha]);
     const key = git(ctx, ["log", "-1", "--format=%GK", sha]).trim();
     const facts: CommitFacts = { sha, message, signature, fingerprint: signature === "good" && key ? key : null };
-    if (!firstParent.has(sha)) facts.viaMerge = true;
+    if (!firstParent.has(sha) || siblingCommits.has(sha)) facts.viaMerge = true;
     return facts;
   });
 }
@@ -176,7 +213,7 @@ function commits(branch: string, base: string, head = branch): number {
   const signer = context.registry.agents[agent];
   // The commits come from the inspected checkout; the key that must have signed them comes from the
   // trusted registry, so a pull request cannot register a key of its own.
-  const facts = readCommits(inspectedContext(), `${base}..${head}`);
+  const facts = readCommits(inspectedContext(), `${base}..${head}`, agent);
   const result = auditCommits(agent, signer?.publicKey ?? null, facts);
   console.log(`agent-provenance: ${facts.length} commit(s) on ${branch} for ${agent}`);
   return report(result.problems);
