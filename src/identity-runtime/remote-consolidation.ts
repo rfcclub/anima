@@ -1,6 +1,6 @@
 import { dirname, join } from "node:path";
 import type { AgentMemoryStore } from "../memory/contract";
-import { ProposalInbox, defaultProposalInboxDbPath } from "../memory/proposal-inbox.ts";
+import { ProposalInbox, defaultProposalInboxDbPath, proposalContentHash } from "../memory/proposal-inbox.ts";
 import {
   ConsolidateRejectedError,
   REMOTE_CONSOLIDATE_LIMITS,
@@ -25,7 +25,7 @@ export interface RemoteConsolidationOptions {
   /** The agent's inbox of proposals (#666). Candidate learnings go here and nowhere else. */
   inbox: Pick<ProposalInbox, "append"> & Partial<Pick<
     ProposalInbox,
-    "getRemoteBatch" | "countRemoteBatchesSince" | "countRemoteProposalsSince" | "recordRemoteBatch"
+    "hasContentHash" | "getRemoteBatch" | "countRemoteBatchesSince" | "countRemoteProposalsSince" | "recordRemoteBatch"
   >>;
   now?: () => number;
   limits?: RemoteConsolidationLimits;
@@ -70,8 +70,10 @@ export function remoteConsolidate(
   const maxProposalsPerDay = options.limits?.maxProposalsPerDay ?? REMOTE_CONSOLIDATE_LIMITS.maxProposalsPerDay;
   // Fallback daily ledger when a test injects a minimal `{ append }` mock without SQLite counters.
   const fallbackLedger: Array<{ key: string; episodeId: string; proposalCount: number; at: number }> = [];
+  // Serialize concurrent requests (per agent or per batch) so check-then-write caps and dedupe never race.
+  let queue: Promise<void> = Promise.resolve();
 
-  return async ({ batch }, { surfaceId }) => {
+  const applyOne = async ({ batch }: RemoteConsolidateRequest, { surfaceId }: { surfaceId: string }): Promise<RemoteConsolidateResult> => {
     const tag = remoteBatchTag(batch.sessionId, batch.sequence);
     const candidates = batch.candidates ?? [];
     const priorBatch = options.inbox.getRemoteBatch?.(options.agentId, batch.sessionId, batch.sequence)
@@ -88,10 +90,22 @@ export function remoteConsolidate(
     if (!existing && batchesToday >= maxBatchesPerDay) {
       throw new ConsolidateRejectedError("remote consolidate daily batch limit exceeded");
     }
+
+    // Only net-new distinct claims count toward maxProposalsPerDay: duplicates/replays never drain quota.
+    const seenHashes = new Set<string>();
+    let netNewCount = 0;
+    for (const candidate of candidates) {
+      const h = proposalContentHash(candidate.claim);
+      if (seenHashes.has(h)) continue;
+      seenHashes.add(h);
+      if (!options.inbox.hasContentHash?.(options.agentId, h)) {
+        netNewCount++;
+      }
+    }
     const proposalsToday = options.inbox.countRemoteProposalsSince
       ? options.inbox.countRemoteProposalsSince(options.agentId, dayStart)
       : fallbackLedger.filter((entry) => entry.at >= dayStart).reduce((sum, entry) => sum + entry.proposalCount, 0);
-    if (proposalsToday + candidates.length > maxProposalsPerDay) {
+    if (netNewCount > 0 && proposalsToday + netNewCount > maxProposalsPerDay) {
       throw new ConsolidateRejectedError("remote consolidate daily proposal limit exceeded");
     }
 
@@ -124,10 +138,16 @@ export function remoteConsolidate(
       else duplicates++;
     }
     if (options.inbox.recordRemoteBatch) {
-      options.inbox.recordRemoteBatch(options.agentId, batch.sessionId, batch.sequence, episode.id, candidates.length);
+      options.inbox.recordRemoteBatch(options.agentId, batch.sessionId, batch.sequence, episode.id, proposals);
     } else {
-      fallbackLedger.push({ key: tag, episodeId: episode.id, proposalCount: candidates.length, at: now() });
+      fallbackLedger.push({ key: tag, episodeId: episode.id, proposalCount: proposals, at: now() });
     }
     return { episodeId: episode.id, proposals, duplicates };
+  };
+
+  return (request, context) => {
+    const run = queue.then(() => applyOne(request, context));
+    queue = run.then(() => undefined, () => undefined);
+    return run;
   };
 }

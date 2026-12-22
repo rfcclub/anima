@@ -384,6 +384,7 @@ export function statusFor(error: unknown): number {
   // state) wrote nothing, so it is the client's to fix; a dead session or
   // expired lease is an admission failure.
   if (error instanceof ConsolidateRejectedError) {
+    if (error.message === "remote consolidate is unavailable") return 404;
     return error.message.includes("unavailable") ? 401 : 400;
   }
   if (!(error instanceof Error)) return 409;

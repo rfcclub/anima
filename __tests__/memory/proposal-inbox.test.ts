@@ -19,7 +19,7 @@ describe("ProposalInbox", () => {
   test("a claim becomes at most one proposal per agent, however often it is proposed", () => {
     const box = inbox();
     const first = box.append("eli", "the ingestion path is streaming", { kind: "remote-session", source: "codex" });
-    const second = box.append("eli", "  The   ingestion path is  streaming ", { kind: "hindsight-curation", source: "eli-bank" });
+    const second = box.append("eli", "  The   ingestion path is  streaming. ", { kind: "hindsight-curation", source: "eli-bank" });
 
     expect(first.status).toBe("appended");
     expect(second).toEqual({ status: "duplicate", proposalId: first.proposalId });

@@ -182,6 +182,42 @@ describe("remote session-end consolidation", () => {
     ).rejects.toThrow("daily proposal limit");
     // Episode was NOT written when proposal cap rejected the batch.
     expect(store.entries).toHaveLength(3);
+
+    // Duplicate claims do not drain the remaining daily proposal quota (only 2 used so far on day 2, cap is 3).
+    const dupBatch = await consolidate(
+      {
+        grantId: "g",
+        stateHash: "s",
+        idempotencyKey: "k-dup",
+        batch: batch({
+          sessionId: "s-dup",
+          sequence: 0,
+          candidates: [
+            { claim: "day2-1", evidence: "e1", confidence: 0.7 },
+            { claim: "day2-2", evidence: "e2", confidence: 0.7 },
+          ],
+        }),
+      },
+      { surfaceId: "codex" },
+    );
+    expect(dupBatch).toMatchObject({ proposals: 0, duplicates: 2 });
+    inbox.close();
+  });
+
+  test("concurrent invocations for the same batch serialize and write only one episode", async () => {
+    const store = memoryStore();
+    const inbox = new ProposalInbox(":memory:", () => 1_000);
+    const consolidate = remoteConsolidate({ agentId: "eli", store, inbox });
+    const req = { grantId: "g", stateHash: "s", idempotencyKey: "conc:0", batch: batch({ sessionId: "conc", sequence: 0 }) };
+
+    const [first, second] = await Promise.all([
+      consolidate(req, { surfaceId: "codex" }),
+      consolidate(req, { surfaceId: "codex" }),
+    ]);
+
+    expect(store.entries).toHaveLength(1);
+    expect(first.episodeId).toBe(second.episodeId);
+    expect(first.proposals + second.proposals).toBe(1);
     inbox.close();
   });
 

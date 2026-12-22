@@ -41,9 +41,15 @@ export function defaultProposalInboxDbPath(agentName: string, paths: AnimaPaths 
 
 export type AppendOutcome = { status: "appended"; proposalId: string } | { status: "duplicate"; proposalId: string };
 
-/** Content hash used for dedupe: claim text only, whitespace- and case-normalized. */
+/** Content hash used for dedupe: whitespace-, case-, and edge-punctuation-normalized claim text. */
 export function proposalContentHash(claim: string): string {
-  return createHash("sha256").update(claim.trim().replace(/\s+/g, " ").toLowerCase()).digest("hex");
+  const normalized = claim
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .replace(/^[^\p{L}\p{N}]+/u, "")
+    .replace(/[^\p{L}\p{N}]+$/u, "")
+    .trim();
+  return createHash("sha256").update(normalized).digest("hex");
 }
 
 export class ProposalInbox {
