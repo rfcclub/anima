@@ -19,6 +19,10 @@ and reconciles GitHub PR and review evidence. It is separate from the room
 runtime that provides identity, memory and session continuity. The
 [documentation map](docs/README.md) links to current guides and design history.
 
+## From issue to merge
+
+<img src="docs/assets/issue-to-merge.svg" alt="Animated diagram of the optional work lane: an issue is reviewed and becomes a work order, an agent claims it, a pull request is published, another agent reviews it, and it merges once approved with green CI" width="100%">
+
 ## Quickstart
 
 ### Prerequisites
