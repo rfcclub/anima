@@ -55,6 +55,24 @@ export interface ToolCommandRecord {
 
 const MAX_LOGGED_COMMAND_CHARS = 500;
 
+export interface BashProcessHandle {
+  promise: Promise<{ output: string; timedOut: boolean; failed: boolean }>;
+  kill: () => Promise<void>;
+}
+
+export interface BackgroundJobHooks {
+  /** Run a bash command under chat background supervision; invokes onBackgroundStarted once if promoted. */
+  runBash(input: {
+    command: string;
+    start: () => BashProcessHandle | { error: string };
+    onBackgroundStarted?: () => void;
+  }): Promise<string>;
+  /** List active background jobs for this chat. */
+  list(): string;
+  /** Cancel a running background job by ID for this chat. */
+  cancel(jobId: string): Promise<string>;
+}
+
 export interface ExecuteToolOptions {
   cwd?: string;
   sessionId?: string;
@@ -75,6 +93,10 @@ export interface ExecuteToolOptions {
   commandTimeoutMs?: number;
   /** The skills this turn served as catalog lines; only these can be activated. */
   skillCatalog?: SkillCatalog;
+  /** Host-gated background job hooks; omitted when the surface keeps bash strictly foreground. */
+  backgroundJobs?: BackgroundJobHooks;
+  /** Invoked once when a bash call outlives the background threshold and yields the turn. */
+  onBackgroundStarted?: () => void;
 }
 
 /** Option, then `ANIMA_TOOL_COMMAND_TIMEOUT_MS`, then the default; only a finite positive value counts. */
@@ -227,8 +249,23 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
       case "anima_exec":
         // Code Mode (rfcclub/anima#70): one bounded program, every step through this same executor.
         return await codeModeCall(call, opts);
-      case "bash":
-        return await runBash(String(args.command ?? ""), timeoutMs, cwd, policy);
+      case "bash": {
+        const command = String(args.command ?? "");
+        if (opts.backgroundJobs?.runBash) {
+          return await opts.backgroundJobs.runBash({
+            command,
+            start: () => spawnBashProcess(command, timeoutMs, cwd, policy),
+            onBackgroundStarted: opts.onBackgroundStarted,
+          });
+        }
+        return await runBash(command, timeoutMs, cwd, policy);
+      }
+      case "background_jobs_list":
+        if (!opts.backgroundJobs) return `Error: unknown tool: ${call.name}`;
+        return opts.backgroundJobs.list();
+      case "background_jobs_cancel":
+        if (!opts.backgroundJobs) return `Error: unknown tool: ${call.name}`;
+        return await opts.backgroundJobs.cancel(String(args.job_id ?? ""));
       case "read":
         return await runRead(String(args.path ?? ""), args.offset as number | undefined, args.limit as number | undefined, cwd);
       case "grep":
@@ -298,10 +335,72 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
   }
 }
 
+interface RawCommandResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  timedOut: boolean;
+  note: string;
+}
+
 /**
- * Runs a command in its own process group. At the limit the whole group gets SIGTERM, then SIGKILL,
+ * Spawns a command in its own process group. At the limit the whole group gets SIGTERM, then SIGKILL,
  * and the output so far is returned with a note, so one slow command cannot hold the agent's turn.
  */
+function spawnCommandProcess(
+  argv: string[],
+  timeoutMs: number,
+  cwd?: string,
+  wrap?: (argv: string[]) => string[],
+  tmpDir?: string,
+  dispose?: () => void,
+): { promise: Promise<RawCommandResult>; kill: () => Promise<void> } {
+  const env = sandboxToolEnvironment();
+  if (tmpDir) env.TMPDIR = tmpDir;
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn(wrap ? wrap(argv) : sandboxToolCommand(argv, cwd), { cwd: cwd ?? process.cwd(), env, stdout: "pipe", stderr: "pipe", detached: true });
+  } catch (err) {
+    dispose?.();
+    throw err;
+  }
+  const signalGroup = (signal: NodeJS.Signals) => { try { process.kill(-proc.pid, signal); } catch { /* already gone */ } };
+  let timedOut = false;
+  let done = false;
+  let killGraceTimer: ReturnType<typeof setTimeout> | undefined;
+  let killPromise: Promise<void> | undefined;
+  const limitTimer = setTimeout(() => {
+    timedOut = true;
+    signalGroup("SIGTERM");
+    setTimeout(() => signalGroup("SIGKILL"), KILL_GRACE_MS);
+  }, timeoutMs);
+  const promise = (async (): Promise<RawCommandResult> => {
+    try {
+      const [stdout, stderr] = await Promise.all([new Response(proc.stdout as ReadableStream<Uint8Array>).text(), new Response(proc.stderr as ReadableStream<Uint8Array>).text()]);
+      const exitCode = await proc.exited;
+      return { stdout, stderr, exitCode, timedOut, note: timedOut ? `[stopped: timed out after ${timeoutMs / 1000} s]` : "" };
+    } finally {
+      done = true;
+      // Once stopped, the limit-triggered SIGKILL still fires: a child that ignores SIGTERM can outlive the leader and the pipes.
+      clearTimeout(limitTimer);
+      if (killGraceTimer !== undefined) clearTimeout(killGraceTimer);
+      dispose?.();
+    }
+  })();
+  const kill = (): Promise<void> => {
+    if (done) return promise.then(() => undefined, () => undefined);
+    if (killPromise) return killPromise;
+    killPromise = (async () => {
+      clearTimeout(limitTimer);
+      signalGroup("SIGTERM");
+      killGraceTimer = setTimeout(() => signalGroup("SIGKILL"), KILL_GRACE_MS);
+      await promise.catch(() => undefined);
+    })();
+    return killPromise;
+  };
+  return { promise, kill };
+}
+
 async function runCommand(
   argv: string[],
   timeoutMs: number,
@@ -309,47 +408,54 @@ async function runCommand(
   wrap?: (argv: string[]) => string[],
   tmpDir?: string,
 ): Promise<{ stdout: string; stderr: string; note: string }> {
-  const env = sandboxToolEnvironment();
-  if (tmpDir) env.TMPDIR = tmpDir;
-  const proc = Bun.spawn(wrap ? wrap(argv) : sandboxToolCommand(argv, cwd), { cwd: cwd ?? process.cwd(), env, stdout: "pipe", stderr: "pipe", detached: true });
-  const signalGroup = (signal: NodeJS.Signals) => { try { process.kill(-proc.pid, signal); } catch { /* already gone */ } };
-  let timedOut = false;
-  const limitTimer = setTimeout(() => {
-    timedOut = true;
-    signalGroup("SIGTERM");
-    setTimeout(() => signalGroup("SIGKILL"), KILL_GRACE_MS);
-  }, timeoutMs);
-  try {
-    const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-    await proc.exited;
-    return { stdout, stderr, note: timedOut ? `[stopped: timed out after ${timeoutMs / 1000} s]` : "" };
-  } finally {
-    // Once stopped, the SIGKILL still fires: a child that ignores SIGTERM can outlive the leader and the pipes.
-    clearTimeout(limitTimer);
-  }
+  const { stdout, stderr, note } = await spawnCommandProcess(argv, timeoutMs, cwd, wrap, tmpDir).promise;
+  return { stdout, stderr, note };
 }
 
 function withNote(text: string, note: string): string {
   return [text, note].filter(Boolean).join("\n");
 }
 
-async function runBash(command: string, timeoutMs: number, cwd?: string, policy?: ToolPolicy | null): Promise<string> {
+/**
+ * Spawns bash under the exact same sandbox and timeout supervision as foreground bash.
+ * Returns `{ error }` when `prepareBashSandbox` refuses to establish a sandbox.
+ */
+export function spawnBashProcess(
+  command: string,
+  timeoutMs: number,
+  cwd?: string,
+  policy?: ToolPolicy | null,
+): BashProcessHandle | { error: string } {
+  let spawned: { promise: Promise<RawCommandResult>; kill: () => Promise<void> };
   // At enforce: block bash runs in a real sandbox, or not at all (#755). A web-chat boundary already is one.
   if (policy && (policy.enforce ?? DEFAULT_POLICY_ENFORCE) === "block" && !currentToolBoundary()) {
     const prepared = prepareBashSandbox(policy);
-    if (!prepared.ok) return `Error: bash refused: ${prepared.reason}`;
-    try {
-      const { stdout, stderr, note } = await runCommand(["bash", "-c", command], timeoutMs, cwd, prepared.sandbox.wrap, prepared.sandbox.tmpDir);
-      const combined = [stdout, stderr].filter(Boolean).join("\n");
-      return withNote(truncate(combined || (note ? "" : "(no output)")), note);
-    } finally {
-      prepared.sandbox.dispose();
-    }
+    if (!prepared.ok) return { error: `Error: bash refused: ${prepared.reason}` };
+    spawned = spawnCommandProcess(
+      ["bash", "-c", command],
+      timeoutMs,
+      cwd,
+      prepared.sandbox.wrap,
+      prepared.sandbox.tmpDir,
+      () => prepared.sandbox.dispose(),
+    );
+  } else {
+    spawned = spawnCommandProcess(["bash", "-c", command], timeoutMs, cwd);
   }
-  const { stdout, stderr, note } = await runCommand(["bash", "-c", command], timeoutMs, cwd);
-  const combined = [stdout, stderr].filter(Boolean).join("\n");
-  // The note goes after the length cut, so a long output cannot push it out.
-  return withNote(truncate(combined || (note ? "" : "(no output)")), note);
+  const promise = spawned.promise.then(({ stdout, stderr, exitCode, timedOut, note }) => {
+    const combined = [stdout, stderr].filter(Boolean).join("\n");
+    // The note goes after the length cut, so a long output cannot push it out.
+    const output = withNote(truncate(combined || (note ? "" : "(no output)")), note);
+    return { output, timedOut, failed: !timedOut && exitCode !== 0 };
+  });
+  return { promise, kill: spawned.kill };
+}
+
+async function runBash(command: string, timeoutMs: number, cwd?: string, policy?: ToolPolicy | null): Promise<string> {
+  const spawned = spawnBashProcess(command, timeoutMs, cwd, policy);
+  if ("error" in spawned) return spawned.error;
+  const { output } = await spawned.promise;
+  return output;
 }
 
 async function runRead(path: string, offset?: number, limit?: number, cwd?: string): Promise<string> {

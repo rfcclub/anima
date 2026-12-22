@@ -3,6 +3,8 @@ import type { MemoryAdapter } from "../memory/adapter";
 import type { SessionStore } from "../memory/session-store";
 import type { ThreadStore } from "../memory/thread-store";
 import { TelegramSessionStore, type TelegramSessionChannel, type TelegramSessionOptions } from "./telegram-session";
+import { ChatBackgroundJobRegistry, formatBackgroundJobOutput, type BackgroundJobBatch } from "./background-jobs";
+import type { Provider } from "../providers/interface";
 import {
   channelActionReceipt,
   classifyIngress,
@@ -16,6 +18,13 @@ import type { IngressEnvelope } from "./telegram-session";
 const TELEGRAM_API = "https://api.telegram.org";
 
 type LogFn = (level: "info" | "error", msg: string, fields?: Record<string, unknown>) => void;
+
+export interface TelegramBackgroundCommandsConfig {
+  enabled: boolean;
+  thresholdMs?: number;
+  maxJobsPerChat?: number;
+  batchWindowMs?: number;
+}
 
 export interface TelegramGatewayOptions {
   botToken: string;
@@ -47,6 +56,10 @@ export interface TelegramGatewayOptions {
   sessionChannel?: TelegramSessionChannel;
   /** Test seam: extra session options (lifecycle, channel). Production leaves this unset. */
   sessionOptions?: Partial<TelegramSessionOptions>;
+  /** Opt-in background execution for slow bash commands in Telegram chats (#941). Off by default. */
+  backgroundCommands?: TelegramBackgroundCommandsConfig;
+  /** Optional provider forwarded into default TelegramChannel instances. */
+  provider?: Provider;
 }
 
 export type InlineKeyboard = Array<Array<{ text: string; callback_data: string }>>;
@@ -93,6 +106,17 @@ interface TelegramUpdate {
   };
 }
 
+type ChatQueueItem =
+  | ({ kind?: "message"; text: string; userId: string; replyTo?: number } & IngressEnvelope)
+  | { kind: "background-job-result"; targetAgent: string; backgroundJobOutput: string };
+
+function formatCancelledNotice(count: number, shutdown = false): string {
+  const noun = count === 1 ? "1 background command was" : `${count} background commands were`;
+  return shutdown
+    ? `${noun} stopped because the server is shutting down.`
+    : `${noun} stopped because the session ended.`;
+}
+
 export class TelegramGateway {
   private readonly botToken: string;
   private readonly webhookSecret: string;
@@ -100,14 +124,16 @@ export class TelegramGateway {
   private readonly polling: boolean;
   private readonly sessionStore: TelegramSessionStore;
   private readonly sessionOptions: TelegramSessionOptions;
+  private readonly backgroundJobs?: ChatBackgroundJobRegistry;
   private readonly log: LogFn;
   private readonly allowedChatIds: Set<string>;
   private readonly processedUpdateIds = new Set<number>();
   /** Per-chat message queue + active processor so users can send continuous messages while an agent thinks. */
-  private readonly chatQueues = new Map<string, Array<{ text: string; userId: string; replyTo?: number } & IngressEnvelope>>();
+  private readonly chatQueues = new Map<string, ChatQueueItem[]>();
   private readonly chatProcessors = new Map<string, Promise<void>>();
   private pollingAbort?: AbortController;
   private lastUpdateId = 0;
+  private stopped = false;
 
   constructor(options: TelegramGatewayOptions) {
     this.botToken = options.botToken;
@@ -116,8 +142,17 @@ export class TelegramGateway {
     this.polling = options.polling ?? false;
     this.allowedChatIds = new Set(options.allowedChatIds ?? []);
     this.log = options.log ?? (() => {});
+    if (options.backgroundCommands?.enabled) {
+      this.backgroundJobs = new ChatBackgroundJobRegistry({
+        thresholdMs: options.backgroundCommands.thresholdMs,
+        maxJobsPerChat: options.backgroundCommands.maxJobsPerChat,
+        batchWindowMs: options.backgroundCommands.batchWindowMs,
+        onBatchComplete: (batch) => this.enqueueBackgroundJobResult(batch),
+      });
+    }
     this.sessionOptions = {
       roomsDir: options.roomsDir,
+      provider: options.provider,
       memoryAdapter: options.memoryAdapter,
       sessionStore: options.sessionStore,
       threadStore: options.threadStore,
@@ -125,10 +160,21 @@ export class TelegramGateway {
       onEnd: options.onEnd,
       defaultAgent: options.defaultAgent ?? Bun.env.ANIMA_DEFAULT_AGENT ?? "bruno",
       ownerSenderIds: options.ownerSenderIds ?? parseOwnerSenderIds(Bun.env.ANIMA_TELEGRAM_OWNER_SENDER_IDS),
+      ...(this.backgroundJobs ? {
+        backgroundJobs: this.backgroundJobs,
+        onBackgroundJobsCancelled: async (chatId, count) => {
+          await this.sendMessage(chatId, formatCancelledNotice(count, false));
+        },
+      } : {}),
       ...(options.sessionChannel ? { channel: options.sessionChannel } : {}),
       ...options.sessionOptions,
     };
     this.sessionStore = new TelegramSessionStore(this.log);
+  }
+
+  /** Number of active background jobs managed by this gateway (optionally scoped to one chat). */
+  backgroundJobCount(chatId?: string): number {
+    return this.backgroundJobs?.activeCount(chatId) ?? 0;
   }
 
   /** Start the gateway: webhook registration or polling. Called once on startup. */
@@ -246,10 +292,25 @@ export class TelegramGateway {
     replyTo?: number,
     envelope: IngressEnvelope = {},
   ): void {
+    if (this.stopped) return;
+    this.pushQueueItem(chatId, { kind: "message", text, userId, replyTo, ...envelope });
+  }
+
+  /** Enqueue a coalesced background job batch so it runs only when no turn is active for this chat. */
+  private enqueueBackgroundJobResult(batch: BackgroundJobBatch): void {
+    if (this.stopped) return;
+    this.pushQueueItem(batch.chatId, {
+      kind: "background-job-result",
+      targetAgent: batch.agent,
+      backgroundJobOutput: formatBackgroundJobOutput(batch.jobs),
+    });
+  }
+
+  private pushQueueItem(chatId: string, item: ChatQueueItem): void {
     if (!this.chatQueues.has(chatId)) {
       this.chatQueues.set(chatId, []);
     }
-    this.chatQueues.get(chatId)!.push({ text, userId, replyTo, ...envelope });
+    this.chatQueues.get(chatId)!.push(item);
 
     if (this.chatProcessors.has(chatId)) {
       return; // drainer already running, it will pick up the new item
@@ -266,16 +327,23 @@ export class TelegramGateway {
     const queue = this.chatQueues.get(chatId);
     if (!queue) return;
 
-    while (queue.length > 0) {
+    while (queue.length > 0 && !this.stopped) {
       const item = queue.shift()!;
       try {
         const session = this.sessionStore.getOrCreate(chatId, this.sessionOptions);
+        if (item.kind === "background-job-result") {
+          const result = await session.processBackgroundJobResult(item.targetAgent, item.backgroundJobOutput);
+          if (!this.stopped && result.reply) {
+            await this.sendMessage(chatId, result.reply);
+          }
+          continue;
+        }
         const result = await session.process(item.text, item.userId, {
           messageId: item.messageId,
           updateId: item.updateId,
           origin: item.origin,
         });
-        if (result.reply) {
+        if (!this.stopped && result.reply) {
           await this.sendMessage(chatId, result.reply, { replyTo: item.replyTo, inlineKeyboard: result.inlineKeyboard });
         }
       } catch (err) {
@@ -358,6 +426,22 @@ export class TelegramGateway {
   stopPolling(): void {
     this.pollingAbort?.abort();
     this.pollingAbort = undefined;
+  }
+
+  /** Stop polling, cancel all active background jobs, wait for exit and queued processors, and notify each affected chat once. */
+  async stop(): Promise<void> {
+    this.stopped = true;
+    this.stopPolling();
+    const affectedChats = this.backgroundJobs
+      ? (await this.backgroundJobs.shutdownAll()).affectedChats
+      : undefined;
+    await Promise.allSettled([...this.chatProcessors.values()]);
+    if (!affectedChats || affectedChats.size === 0) return;
+    await Promise.all(
+      [...affectedChats.entries()].map(([chatId, jobs]) =>
+        this.sendMessage(chatId, formatCancelledNotice(jobs.length, true)),
+      ),
+    );
   }
 
   private chunkText(text: string, maxLen = 4000): string[] {
@@ -566,6 +650,21 @@ export class TelegramGateway {
   }
 }
 
+/** Parse opt-in background command config from env vars. Off unless ANIMA_TELEGRAM_BACKGROUND_COMMANDS is truthy. */
+export function parseBackgroundCommandsFromEnv(
+  env: Record<string, string | undefined> = Bun.env,
+): TelegramBackgroundCommandsConfig | undefined {
+  const raw = env.ANIMA_TELEGRAM_BACKGROUND_COMMANDS?.trim().toLowerCase();
+  if (raw !== "true" && raw !== "1" && raw !== "on") return undefined;
+  const thresholdRaw = Number(env.ANIMA_TELEGRAM_BACKGROUND_THRESHOLD_MS);
+  const maxJobsRaw = Number(env.ANIMA_TELEGRAM_BACKGROUND_MAX_JOBS);
+  return {
+    enabled: true,
+    ...(Number.isFinite(thresholdRaw) && thresholdRaw > 0 ? { thresholdMs: Math.floor(thresholdRaw) } : {}),
+    ...(Number.isFinite(maxJobsRaw) && maxJobsRaw > 0 ? { maxJobsPerChat: Math.floor(maxJobsRaw) } : {}),
+  };
+}
+
 /** Create a TelegramGateway from env vars. Returns null if not configured. */
 export function createGatewayFromEnv(opts: {
   roomsDir?: string;
@@ -585,6 +684,7 @@ export function createGatewayFromEnv(opts: {
 
   const polling = Bun.env.ANIMA_TELEGRAM_POLLING === "true" || Bun.env.ANIMA_TELEGRAM_POLLING === "1";
   const allowedChatIds = Bun.env.ANIMA_TELEGRAM_ALLOWED_CHAT_IDS?.split(",").map(s => s.trim()).filter(Boolean);
+  const backgroundCommands = parseBackgroundCommandsFromEnv();
 
   return new TelegramGateway({
     botToken,
@@ -593,6 +693,7 @@ export function createGatewayFromEnv(opts: {
     polling,
     allowedChatIds,
     ownerSenderIds: parseOwnerSenderIds(Bun.env.ANIMA_TELEGRAM_OWNER_SENDER_IDS),
+    ...(backgroundCommands ? { backgroundCommands } : {}),
     ...opts,
   });
 }
@@ -612,6 +713,7 @@ export function createMultiAgentGatewaysFromEnv(opts: {
   const webhookUrl = Bun.env.ANIMA_TELEGRAM_WEBHOOK_URL;
   const mainToken = Bun.env.ANIMA_TELEGRAM_BOT_TOKEN;
   const allowedChatIds = Bun.env.ANIMA_TELEGRAM_ALLOWED_CHAT_IDS?.split(",").map(s => s.trim()).filter(Boolean);
+  const backgroundCommands = parseBackgroundCommandsFromEnv();
 
   const gateways: TelegramGateway[] = [];
   const seenTokens = new Set<string>(mainToken ? [mainToken] : []);
@@ -632,6 +734,7 @@ export function createMultiAgentGatewaysFromEnv(opts: {
         defaultAgent: agentName,
         allowedChatIds,
         ownerSenderIds: parseOwnerSenderIds(Bun.env.ANIMA_TELEGRAM_OWNER_SENDER_IDS),
+        ...(backgroundCommands ? { backgroundCommands } : {}),
         ...opts,
       }),
     );
