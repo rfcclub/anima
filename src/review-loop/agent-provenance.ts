@@ -161,7 +161,10 @@ export function auditCommits(agent: string, publicKey: string | null, commits: C
       }
       if (commit.signature === "none") return "unsigned";
       if (commit.signature === "bad" || !commit.fingerprint) return "bad_signature";
-      if (commit.fingerprint !== expected) return "foreign_key";
+      if (commit.fingerprint !== expected) {
+        const { named, count } = trailer(commit.message);
+        return count === 1 && named !== null && named !== agent ? "foreign_commit" : "foreign_key";
+      }
       const { named, count } = trailer(commit.message);
       if (count === 0) return "agent_trailer_missing";
       if (named !== agent) return "agent_trailer_mismatch";

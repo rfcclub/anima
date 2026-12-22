@@ -436,3 +436,112 @@ test("AP-5 commits CLI exits 1 and prints foreign_commit for a merged foreign co
   expect(cli.stderr.toString()).toContain(eliSha);
   expect(cli.stderr.toString()).toContain("foreign_commit");
 });
+
+test("AP-5 fast-forward merge of unsigned sibling branch with sibling ref present reports foreign_commit (#1253)", () => {
+  const f = fixture(["jade", "eli"]);
+  f.run(["checkout", "-q", "-b", "eli/side", "master"]);
+  const eliSha = f.commit("eli", "unsigned sibling work", false);
+  f.run(["checkout", "-q", "jade/fixture"]);
+  f.run(["merge", "-q", "--ff-only", "eli/side"]);
+
+  const facts = readCommits(f.ctx, "master..jade/fixture");
+  expect(facts.find(c => c.sha === eliSha)?.viaMerge).toBe(true);
+  expect(audit(f.ctx, "jade", "master..jade/fixture")).toEqual({
+    ok: false,
+    problems: [{ sha: eliSha, reason: "foreign_commit" }],
+  });
+});
+
+test("AP-5 fast-forward merge of signed sibling branch followed by owner commit reports foreign_commit (#1253)", () => {
+  const f = fixture(["jade", "eli"]);
+  f.run(["checkout", "-q", "-b", "eli/side", "master"]);
+  const eliSha = f.commit("eli", "eli work\n\nAgent: eli", true);
+  f.run(["checkout", "-q", "jade/fixture"]);
+  f.run(["merge", "-q", "--ff-only", "eli/side"]);
+  const jadeSha = f.commit("jade", "jade followup\n\nAgent: jade", true);
+
+  const facts = readCommits(f.ctx, "master..jade/fixture");
+  expect(facts.find(c => c.sha === eliSha)?.viaMerge).toBe(true);
+  expect(facts.find(c => c.sha === jadeSha)?.viaMerge).toBeUndefined();
+  expect(audit(f.ctx, "jade", "master..jade/fixture")).toEqual({
+    ok: false,
+    problems: [{ sha: eliSha, reason: "foreign_commit" }],
+  });
+});
+
+test("AP-5 owner commit followed by fast-forward merge of sibling branch branched from owner passes owner and flags sibling (#1253)", () => {
+  const f = fixture(["jade", "eli"]);
+  const jadeSha = f.commit("jade", "jade work\n\nAgent: jade", true);
+  f.run(["checkout", "-q", "-b", "eli/side", "jade/fixture"]);
+  const eliSha = f.commit("eli", "unsigned sibling on top of jade", false);
+  f.run(["checkout", "-q", "jade/fixture"]);
+  f.run(["merge", "-q", "--ff-only", "eli/side"]);
+
+  const facts = readCommits(f.ctx, "master..jade/fixture");
+  expect(facts.map(c => c.sha)).toEqual([jadeSha, eliSha]);
+  expect(audit(f.ctx, "jade", "master..jade/fixture")).toEqual({
+    ok: false,
+    problems: [{ sha: eliSha, reason: "foreign_commit" }],
+  });
+});
+
+test("AP-5 signed foreign-agent commit with Agent: eli reports foreign_commit even after sibling ref is deleted (#1253)", () => {
+  const f = fixture(["jade", "eli"]);
+  f.run(["checkout", "-q", "-b", "eli/side", "master"]);
+  const eliSha = f.commit("eli", "eli work\n\nAgent: eli", true);
+  f.run(["checkout", "-q", "jade/fixture"]);
+  f.run(["merge", "-q", "--ff-only", "eli/side"]);
+  f.run(["branch", "-D", "eli/side"]);
+
+  const facts = readCommits(f.ctx, "master..jade/fixture");
+  expect(facts.find(c => c.sha === eliSha)?.viaMerge).toBeUndefined();
+  expect(audit(f.ctx, "jade", "master..jade/fixture")).toEqual({
+    ok: false,
+    problems: [{ sha: eliSha, reason: "foreign_commit" }],
+  });
+});
+
+test("AP-5 commits CLI with detached SHA head passes branch agent and reports foreign_commit (#1253)", () => {
+  const f = fixture(["jade", "eli"]);
+  f.run(["checkout", "-q", "-b", "eli/side", "master"]);
+  const eliSha = f.commit("eli", "unsigned sibling work", false);
+  f.run(["checkout", "-q", "jade/fixture"]);
+  f.run(["merge", "-q", "--ff-only", "eli/side"]);
+  const headSha = f.commit("jade", "jade followup\n\nAgent: jade", true);
+
+  const repo = resolve(import.meta.dir, "../..");
+  const trust = mkdtempSync(join(tmpdir(), "agent-provenance-cli-"));
+  roots.push(trust);
+  for (const rel of [
+    "scripts/agent-provenance.ts",
+    "src/review-loop/agent-provenance.ts",
+    "src/review-loop/eligibility.ts",
+    "data/pr-review-policy.json",
+  ]) {
+    const dest = join(trust, rel);
+    mkdirSync(resolve(dest, ".."), { recursive: true });
+    writeFileSync(dest, readFileSync(join(repo, rel)));
+  }
+  writeFileSync(join(trust, "data/agent-signers.json"), JSON.stringify(f.ctx.registry));
+  writeFileSync(join(trust, "allowed_signers"), renderAllowedSigners(f.ctx.registry));
+
+  const cli = Bun.spawnSync(
+    ["bun", "scripts/agent-provenance.ts", "commits", "jade/fixture", "master", headSha],
+    { cwd: trust, env: { ...process.env, AGENT_PROVENANCE_REPO: f.root } },
+  );
+  expect(cli.exitCode).toBe(1);
+  expect(cli.stderr.toString()).toContain(eliSha);
+  expect(cli.stderr.toString()).toContain("foreign_commit");
+  expect(cli.stderr.toString()).not.toContain("unsigned");
+});
+
+test("AP-5 unsigned commit on agent branch with no sibling ref still reports unsigned (#1253)", () => {
+  const f = fixture(["jade"]);
+  const jadeSha = f.commit("jade", "unsigned wip\n\nAgent: jade", false);
+  const facts = readCommits(f.ctx, "master..jade/fixture");
+  expect(facts.find(c => c.sha === jadeSha)?.viaMerge).toBeUndefined();
+  expect(audit(f.ctx, "jade", "master..jade/fixture")).toEqual({
+    ok: false,
+    problems: [{ sha: jadeSha, reason: "unsigned" }],
+  });
+});
