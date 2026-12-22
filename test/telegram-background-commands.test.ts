@@ -417,28 +417,36 @@ describe("ChatBackgroundJobRegistry behavior", () => {
 
   test("simultaneous completions coalesce into one batch per chat/agent", async () => {
     const batches: BackgroundJobBatch[] = [];
-    const gateFile = join(tempDir, "release");
     const registry = new ChatBackgroundJobRegistry({
       thresholdMs: 40,
       maxJobsPerChat: 2,
       batchWindowMs: 120,
       onBatchComplete: (batch) => batches.push(batch),
     });
-    const makeCmd = (label: string) => `while [ ! -f "${gateFile}" ]; do sleep 0.02; done; echo ${label}`;
+    // Stay pending past the threshold, then resolve both handles in the same tick so the
+    // completions always land inside one batch window regardless of shell scheduling.
+    const release: Array<() => void> = [];
+    const makeHandle = (label: string) => ({
+      promise: new Promise<{ output: string; timedOut: boolean; failed: boolean }>((resolve) => {
+        release.push(() => resolve({ output: label, timedOut: false, failed: false }));
+      }),
+      kill: async () => {},
+    });
+    const makeCmd = (label: string) => `echo ${label}`;
     await registry.runBash({
       chatId: "chat-batch",
       agent: "bruno",
       command: makeCmd("ONE"),
-      start: () => spawnBashProcess(makeCmd("ONE"), 5_000, tempDir, null),
+      start: () => makeHandle("ONE"),
     });
     await registry.runBash({
       chatId: "chat-batch",
       agent: "bruno",
       command: makeCmd("TWO"),
-      start: () => spawnBashProcess(makeCmd("TWO"), 5_000, tempDir, null),
+      start: () => makeHandle("TWO"),
     });
 
-    writeFileSync(gateFile, "go");
+    for (const resolve of release) resolve();
     await waitFor(() => batches.length === 1, "coalesced batch");
     await Bun.sleep(160);
     expect(batches).toHaveLength(1);
