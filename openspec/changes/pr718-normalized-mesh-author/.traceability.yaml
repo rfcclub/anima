@@ -1,0 +1,13 @@
+scenarios:
+  - scenario: normalized-revision-author-identity-equivalent-eligible-identity-casing
+    test: __tests__/work/open-pr-rearm.test.ts
+    assertion: 'a blocked work with a recorded pull request > releases an unrunnable revision when eligible identity differs only in case'
+    status: passing
+  - scenario: normalized-revision-author-identity-equivalent-claim-identity-casing
+    test: __tests__/work/open-pr-rearm.test.ts
+    assertion: 'a blocked work with a recorded pull request > releases an unrunnable revision when claim identity differs only in case'
+    status: passing
+  - scenario: normalized-revision-author-identity-active-claim
+    test: __tests__/work/open-pr-rearm.test.ts
+    assertion: 'a blocked work with a recorded pull request > an active claim still prevents revision settlement with equivalent author casing'
+    status: passing

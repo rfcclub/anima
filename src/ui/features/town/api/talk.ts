@@ -12,8 +12,11 @@ import { SentinelGate } from "../../../../evaluation/sentinel-gate";
 import { attachToKernel } from "../../../../session/attach-client";
 import { buildSessionEndHandler } from "../../../../session/cross-session-memory";
 import { SessionManager } from "../../../../session/manager";
+import { ForegroundTurn } from "../../../../session/foreground-turn";
 import type { SessionStore, TurnRecord } from "../../../../memory/session-store";
-import { startCastleCompaction } from "../../../../session/castle-compaction";
+import { compactBeforeTurn } from "../../../../session/castle-compaction";
+import { talkCompactionPlan } from "../../../../session/talk-compaction";
+import { estimateTokens } from "../../../../utils/tokens";
 import { JsonlStore } from "../../../../memory/jsonl-store";
 import { CartridgeLoader } from "../../../../cartridge/loader";
 import { CartridgeRegistry } from "../../../../cartridge/registry";
@@ -25,9 +28,43 @@ import { createProviderForType, resolveAgentProvider } from "../../../services/p
 import { json } from "../../../utils/http";
 import { compactCastleNow, compactReply, handleRetry, handleSummary, handleReview } from "./lifecycle";
 import type { UIServerDeps } from "../../../types";
-import type { PermissionMode } from "../../../../config/types";
+import type { PermissionMode, SessionConfig } from "../../../../config/types";
 import type { ContextEngine } from "@anima/context-engine";
 import type { Provider, ProviderChunk, ProviderRequest, ProviderMessage, ProviderResponse } from "../../../../providers/interface";
+
+/**
+ * The talk path's compaction trigger for one session: T = 50% of min(window, 256,000), where the window is the
+ * room's `session.contextWindow` when it names one (`session.maxTokens` is the response cap, not the window). A
+ * `session.compactThreshold` the room actually wrote replaces T; the loader's 60,000 default does not. The turn
+ * sends prior history within T, so a prompt is bounded even when its compaction is skipped or fails. The pre-turn
+ * size counts the pinned summary, the live history and the system prompt's own estimate (rfcclub/anima#689).
+ */
+function talkCompaction(sessionStore: SessionStore, input: {
+  sessionId: string; incomingMessage: string; session: SessionConfig; systemTokens?: number;
+}) {
+  const config = input.session;
+  return talkCompactionPlan({
+    turns: sessionStore.getTurns(input.sessionId),
+    summary: sessionStore.getSummary(input.sessionId)?.summary,
+    incomingMessage: input.incomingMessage,
+    contextWindow: config.contextWindow,
+    override: config.compactThresholdExplicit === true ? config.compactThreshold : undefined,
+    systemTokens: input.systemTokens,
+  });
+}
+
+/**
+ * Estimated tokens of the system prompt this turn will carry (identity, instructions, session context and the
+ * boots' own sections), so the trigger's pre-turn size counts system content as rfcclub/anima#689 defines it.
+ * AgentSession adds its own per-turn sections on top; this is the stable part every talk turn sends.
+ */
+function systemPromptTokens(agent: Awaited<ReturnType<AgentLoader["load"]>> | undefined): number {
+  if (!agent) return 0;
+  return estimateTokens(buildSystemPrompt(agent, { mode: agent.config.session.defaultMode }).full);
+}
+
+/** The session config used before an agent is loaded: no window and no override, so T falls back to 128,000. */
+const DEFAULT_TALK_SESSION: SessionConfig = { defaultMode: "plan", autoModeOptIn: false, compactThreshold: 60_000 };
 
 // ── "All" — bounded abeleat sequential turn-taking ──────────────────
 // The room owner's pipeline runs to
@@ -54,7 +91,6 @@ interface AllBeatsParams {
   sessionStore: SessionStore;
   ownerAgent: Awaited<ReturnType<AgentLoader["load"]>>;
   ownerProvider: Provider;
-  ownerSessionId: string;
   ownerMemoryStore: Awaited<ReturnType<AgentLoader["load"]>>["memoryStore"];
   ownerContextEngine: Awaited<ReturnType<AgentLoader["load"]>>["contextEngine"];
   /** hideThink captured once at request start (SC-407/408) — beats use this,
@@ -107,6 +143,7 @@ async function runAllBeats(p: AllBeatsParams): Promise<LockedRun> {
       // mid-sequence never loses what the user asked.
       appendRoomTurn(p.ownerId, { speaker: "user", role: "user", content: p.userMessage }, join(p.roomsDir, "_shared", "transcripts"));
 
+      const foregroundTurns: ForegroundTurn[] = [];
       try {
         // ── Beat 1: owner. Told a guest is present and will be asked next
         // (SC-011) so it doesn't try to speak on the guest's behalf. ──
@@ -117,24 +154,33 @@ async function runAllBeats(p: AllBeatsParams): Promise<LockedRun> {
       if (ownerPresenceLine) ownerLifecycleParts.push(ownerPresenceLine);
 
       // The owner speaks this beat: compact its session if a trigger fires, then read its turns.
+      const ownerAdmission = p.sessionManager.beginForegroundTurn(p.ownerId, "ui");
+      const ownerSessionId = ownerAdmission.session.id;
+      const ownerForeground = new ForegroundTurn(p.sessionStore, ownerAdmission.token);
+      foregroundTurns.push(ownerForeground);
       const ownerBranching = p.ownerAgent.config.contextManagement?.mode === "branching";
-      const ownerHistory = startCastleCompaction({
-        store: p.sessionStore, sessionId: p.ownerSessionId, agent: p.ownerId, branching: ownerBranching,
+      const ownerPlan = talkCompaction(p.sessionStore, {
+        sessionId: ownerSessionId, incomingMessage: p.userMessage,
+        session: p.ownerAgent.config.session, systemTokens: systemPromptTokens(p.ownerAgent),
+      });
+      const ownerHistory = await compactBeforeTurn({
+        store: p.sessionStore, sessionId: ownerSessionId, agent: p.ownerId, branching: ownerBranching,
         provider: p.ownerProvider, model: p.ownerAgent.config.provider.model, incomingMessage: p.userMessage,
+        thresholdTokens: ownerPlan.threshold, preTurnTokens: ownerPlan.preTurnTokens, replyEstimateTokens: ownerPlan.replyEstimateTokens, priorHistoryBudget: ownerPlan.budget,
       });
       const ownerTurns = ownerBranching
-        ? p.sessionManager.getActiveBranchTurns(p.ownerSessionId)
-        : p.sessionManager.getTurns(p.ownerSessionId);
+        ? p.sessionManager.getActiveBranchTurns(ownerSessionId)
+        : p.sessionManager.getTurns(ownerSessionId);
       const ownerSession = new AgentSession({ store: jsonlStore, provider: p.ownerProvider, cartridgeRegistry, cartridgeLoader });
       const ownerRun = (signal: AbortSignal) => ownerSession.runStream({
         signal,
         agent: p.ownerAgent,
         message: p.userMessage,
         mode: p.mode,
-        sessionId: p.ownerSessionId,
+        sessionId: ownerSessionId,
         memoryStore: p.ownerMemoryStore,
         contextEngine: p.ownerContextEngine as unknown as ContextEngine | undefined,
-        contextConversationId: `ui:${p.ownerId}:${p.ownerSessionId}`,
+        contextConversationId: `ui:${p.ownerId}:${ownerSessionId}`,
         cartridgeOverride: "visual-novel",
         lifecycleContext: ownerLifecycleParts.length > 0 ? ownerLifecycleParts.join("\n\n") : undefined,
         priorMessages: ownerTurns.map((t) => ({ role: t.role, content: t.content })),
@@ -144,12 +190,13 @@ async function runAllBeats(p: AllBeatsParams): Promise<LockedRun> {
       const ownerParts = await collectBeat({
         signal: p.signal,
         meta: { room: p.ownerId, speaker: p.ownerId, provider: p.ownerProvider.name, model: p.ownerAgent.config.provider.model ?? "", lockWaitMs: p.lockWaitMs },
-        stream: ownerRun,
+        stream: (signal) => ownerForeground.watch(ownerRun(signal)),
       });
       const ownerText = (p.hideThink ? stripThinkTags(ownerParts.join("")) : ownerParts.join("")) || "...";
       sendWordTokens(p.ownerId, ownerText);
-      p.sessionManager.appendTurn(p.ownerSessionId, "user", p.userMessage);
-      p.sessionManager.appendTurn(p.ownerSessionId, "assistant", ownerText);
+      p.sessionManager.appendTurn(ownerSessionId, "user", p.userMessage);
+      p.sessionManager.appendTurn(ownerSessionId, "assistant", ownerText);
+      ownerForeground.finish();
       // Room-scoped transcript (not per-agent session) — the chat log reads
       // from here, so it reflects who ACTUALLY spoke in this room regardless
       // of which agent's session the reply also landed in. The user turn was
@@ -170,11 +217,19 @@ async function runAllBeats(p: AllBeatsParams): Promise<LockedRun> {
       const guestProvider = p.testProviders?.get(p.guestId) ?? await resolveAgentProvider(guestDir);
       const guestLoader = new AgentLoader({ roomsDir: p.roomsDir });
       const guestAgent = await guestLoader.load(p.guestId);
-      const guestSessionMeta = p.sessionManager.openSession(p.guestId, "ui");
+      const guestAdmission = p.sessionManager.beginForegroundTurn(p.guestId, "ui");
+      const guestSessionMeta = guestAdmission.session;
+      const guestForeground = new ForegroundTurn(p.sessionStore, guestAdmission.token);
+      foregroundTurns.push(guestForeground);
       const guestUseBranching = guestAgent.config.contextManagement?.mode === "branching";
-      const guestHistory = startCastleCompaction({
+      const guestPlan = talkCompaction(p.sessionStore, {
+        sessionId: guestSessionMeta.id, incomingMessage: p.userMessage,
+        session: guestAgent.config.session, systemTokens: systemPromptTokens(guestAgent),
+      });
+      const guestHistory = await compactBeforeTurn({
         store: p.sessionStore, sessionId: guestSessionMeta.id, agent: p.guestId, branching: guestUseBranching,
         provider: guestProvider, model: guestAgent.config.provider.model, incomingMessage: p.userMessage,
+        thresholdTokens: guestPlan.threshold, preTurnTokens: guestPlan.preTurnTokens, replyEstimateTokens: guestPlan.replyEstimateTokens, priorHistoryBudget: guestPlan.budget,
       });
       const guestTurns = guestUseBranching
         ? p.sessionManager.getActiveBranchTurns(guestSessionMeta.id)
@@ -204,7 +259,7 @@ async function runAllBeats(p: AllBeatsParams): Promise<LockedRun> {
       const guestParts = await collectBeat({
         signal: p.signal,
         meta: { room: p.ownerId, speaker: p.guestId, provider: guestProvider.name, model: guestAgent.config.provider.model ?? "", lockWaitMs: p.lockWaitMs },
-        stream: guestRun,
+        stream: (signal) => guestForeground.watch(guestRun(signal)),
       });
       const guestTextRaw = p.hideThink ? stripThinkTags(guestParts.join("")) : guestParts.join("");
       const guestDeclined = detectDecline(guestTextRaw);
@@ -219,9 +274,11 @@ async function runAllBeats(p: AllBeatsParams): Promise<LockedRun> {
         // in beat 1.
         appendRoomTurn(p.ownerId, { speaker: p.guestId, role: "assistant", content: guestText }, join(p.roomsDir, "_shared", "transcripts"));
       }
+      guestForeground.finish();
       } catch (e) {
         sendError(e);
       } finally {
+        for (const foreground of foregroundTurns) foreground.finish();
         controller.enqueue(enc.encode("data: [DONE]\n\n"));
         controller.close();
         finish();
@@ -312,6 +369,7 @@ async function runOrderedBeats(p: OrderedBeatsParams): Promise<LockedRun> {
       appendRoomTurn(p.ownerId, { speaker: "user", role: "user", content: p.userMessage }, join(p.roomsDir, "_shared", "transcripts"));
 
       const priorReplies: { speakerId: string; spokenText: string }[] = [];
+      const foregroundTurns: ForegroundTurn[] = [];
 
       try {
         for (let i = 0; i < p.order.length; i++) {
@@ -320,11 +378,19 @@ async function runOrderedBeats(p: OrderedBeatsParams): Promise<LockedRun> {
         const loaded = await loadSpeaker(p.roomsDir, speakerId, p.testProviders);
         if (!loaded) continue; // missing agent config — skip, don't break the chain
 
-        const sessionMeta = p.sessionManager.openSession(speakerId, "ui");
+        const admission = p.sessionManager.beginForegroundTurn(speakerId, "ui");
+        const sessionMeta = admission.session;
+        const foreground = new ForegroundTurn(p.sessionStore, admission.token);
+        foregroundTurns.push(foreground);
         const useBranching = loaded.agent.config.contextManagement?.mode === "branching";
-        const history = startCastleCompaction({
+        const speakerPlan = talkCompaction(p.sessionStore, {
+          sessionId: sessionMeta.id, incomingMessage: p.userMessage,
+          session: loaded.agent.config.session, systemTokens: systemPromptTokens(loaded.agent),
+        });
+        const history = await compactBeforeTurn({
           store: p.sessionStore, sessionId: sessionMeta.id, agent: speakerId, branching: useBranching,
           provider: loaded.provider, model: loaded.agent.config.provider.model, incomingMessage: p.userMessage,
+          thresholdTokens: speakerPlan.threshold, preTurnTokens: speakerPlan.preTurnTokens, replyEstimateTokens: speakerPlan.replyEstimateTokens, priorHistoryBudget: speakerPlan.budget,
         });
         const priorTurns = useBranching
           ? p.sessionManager.getActiveBranchTurns(sessionMeta.id)
@@ -362,22 +428,24 @@ async function runOrderedBeats(p: OrderedBeatsParams): Promise<LockedRun> {
         const parts = await collectBeat({
           signal: p.signal,
           meta: { room: p.ownerId, speaker: speakerId, provider: loaded.provider.name, model: loaded.agent.config.provider.model ?? "", lockWaitMs: p.lockWaitMs },
-          stream: speakerRun,
+          stream: (signal) => foreground.watch(speakerRun(signal)),
         });
         const rawText = p.hideThink ? stripThinkTags(parts.join("")) : parts.join("");
         const declined = !isLeader && detectDecline(rawText);
-        if (declined) continue; // no frame, no persistence, no context for later beats
+        if (declined) { foreground.finish(); continue; } // no frame, no persistence, no context for later beats
 
         const text = rawText || "...";
         sendWordTokens(speakerId, text);
         p.sessionManager.appendTurn(sessionMeta.id, "user", message);
         p.sessionManager.appendTurn(sessionMeta.id, "assistant", text);
+        foreground.finish();
         appendRoomTurn(p.ownerId, { speaker: speakerId, role: "assistant", content: text }, join(p.roomsDir, "_shared", "transcripts"));
         priorReplies.push({ speakerId, spokenText: extractSpokenText(text) });
       }
       } catch (e) {
         sendError(e);
       } finally {
+        for (const foreground of foregroundTurns) foreground.finish();
         controller.enqueue(enc.encode("data: [DONE]\n\n"));
         controller.close();
         finish();
@@ -394,7 +462,7 @@ export async function handleTalk(
   deps?: UIServerDeps,
 ): Promise<Response> {
   if (agentName === "@shared") return json({ error: "shared_conversation_requires_authorized_api" }, 403);
-  let body: { message?: string; imageData?: string; mode?: string; model?: string; addressee?: string; thinking?: { budget: 'low' | 'medium' | 'high' }; effort?: 'fast' | 'normal' | 'deep' };
+  let body: { message?: string; imageData?: string; mode?: string; model?: string; addressee?: string; thinking?: { budget: 'low' | 'medium' | 'high' }; effort?: 'fast' | 'normal' | 'deep'; reasoningEffort?: unknown };
   try {
     body = await req.json();
   } catch {
@@ -604,7 +672,6 @@ export async function handleTalk(
     return withRoomLock(agentName, () => json({ error: `agent_load_failed: ${agentName}`, detail: String(err) }, 500));
   }
 
-  const compactThreshold = agent.config.session.compactThreshold;
   let agentMemoryStore = agent.memoryStore;
   let agentModel = agent.config.provider.model;
   let agentContextEngine = agent.contextEngine;
@@ -614,7 +681,9 @@ export async function handleTalk(
   const onEnd = agentMemoryStore
     ? buildSessionEndHandler(agentMemoryStore, provider, sessionStore, agentModel, agent.roomDir)
     : undefined;
-  const sessionManager = new SessionManager({ store: sessionStore, onEnd });
+  // The room's own context window, when it names one: the manager's ratio is never acted on here (the talk
+  // trigger decides), but it should not judge a larger model against the 200,000 default.
+  const sessionManager = new SessionManager({ store: sessionStore, onEnd, maxTokens: agent.config.session.contextWindow });
   const session = sessionManager.openSession(agentName, "ui");
   let sessionId = session.id;
 
@@ -747,7 +816,6 @@ export async function handleTalk(
           sessionStore,
           ownerAgent: agent!,
           ownerProvider: provider!,
-          ownerSessionId: sessionId,
           ownerMemoryStore: agentMemoryStore,
           ownerContextEngine: agentContextEngine,
           hideThink,
@@ -876,25 +944,38 @@ export async function handleTalk(
   const modelOverride = body.model
     ? (body.model.includes("/") ? body.model.split("/").slice(1).join("/") : body.model)
     : undefined;
+  // Optional per-turn reasoning effort; anything that is not a short token is ignored rather than rejected.
+  const reasoningEffort = typeof body.reasoningEffort === "string" && /^[a-z0-9_-]{1,32}$/i.test(body.reasoningEffort)
+    ? body.reasoningEffort
+    : undefined;
 
   // Built inside the room lock (see the factory below), so a send that queued behind another reads the turns after
   // that one has finished, and the compaction runs under the lock too. Speaker resolution above is done first,
   // so an absent owner or an empty room never triggers a compaction.
-  const makeRunStream = (signal: AbortSignal) => {
-    const history = startCastleCompaction({
+  const makeRunStream = async function* (signal: AbortSignal): AsyncGenerator<ProviderChunk> {
+    const plan = talkCompaction(sessionStore, {
+      sessionId, incomingMessage: body.message ?? "",
+      session: agent?.config.session ?? DEFAULT_TALK_SESSION,
+      systemTokens: systemPromptTokens(agent),
+    });
+    // Waits for the compaction this turn triggers, so the provider call below runs on the published summary
+    // (rfcclub/anima#689); the turns are re-read after it settles.
+    const history = await compactBeforeTurn({
       store: sessionStore, sessionId, agent: talkAgent, branching: useBranching,
       provider: provider!, model: agentModel, incomingMessage: body.message ?? "",
+      thresholdTokens: plan.threshold, preTurnTokens: plan.preTurnTokens, replyEstimateTokens: plan.replyEstimateTokens, priorHistoryBudget: plan.budget,
     });
     turns = useBranching
       ? sessionManager.getActiveBranchTurns(sessionId)
       : sessionManager.getTurns(sessionId);
-    return agentSession.runStream({
+    yield* agentSession.runStream({
       signal,
       agent,
       message: effectiveMessage,
       mode: mode as PermissionMode,
       sessionId,
       modelOverride,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       memoryStore: agentMemoryStore,
       contextEngine: agentContextEngine as unknown as ContextEngine | undefined,
       contextConversationId: `ui:${talkAgent}:${sessionId}`,
@@ -990,18 +1071,28 @@ export async function handleTalk(
   // before the lock is held would let the provider query run before
   // serialization. The factory runs only once the lock is held.
   return withRoomLock(agentName, (lock) => {
+    // Choose the session only after acquiring the room lock: a reset may have
+    // ended the one looked up while this request was waiting.
+    const admitted = sessionManager.beginForegroundTurn(talkAgent, "ui");
+    sessionId = admitted.session.id;
+    const foreground = new ForegroundTurn(sessionStore, admitted.token);
+    try {
     let finish!: () => void;
     const finished = new Promise<void>((resolve) => { finish = resolve; });
     const beat = streamBeat({
       signal: lock.signal,
       meta: { room: agentName, speaker: talkAgent, provider: provider!.name, model: agentModel ?? "", lockWaitMs: lock.waitedMs },
-      stream: makeRunStream,
+      stream: (signal) => foreground.watch(makeRunStream(signal)),
     });
-    const stream = sseFromGenerator(tracked(wordChunks(withPersistence(beat)), finish), isVNSurface ? talkAgent : undefined);
+    const stream = sseFromGenerator(tracked(wordChunks(withPersistence(beat)), () => { foreground.finish(); finish(); }), isVNSurface ? talkAgent : undefined);
     return {
       response: new Response(stream, { headers: { "content-type": "text/event-stream" } }),
       finished,
     };
+    } catch (error) {
+      foreground.finish();
+      throw error;
+    }
   }, { queued: true });
 }
 
@@ -1039,13 +1130,25 @@ export async function agentStream(
   const onEnd = agent.memoryStore
     ? buildSessionEndHandler(agent.memoryStore, provider, sessionStore, agent.config.provider.model, agent.roomDir)
     : undefined;
-  const sessionManager = new SessionManager({ store: sessionStore, onEnd });
-  const session = sessionManager.openSession(agentName, "ui");
+  // The room's own context window, when it names one: the manager's ratio is never acted on here (the talk
+  // trigger decides), but it should not judge a larger model against the 200,000 default.
+  const sessionManager = new SessionManager({ store: sessionStore, onEnd, maxTokens: agent.config.session.contextWindow });
+  const admission = sessionManager.beginForegroundTurn(agentName, "ui");
+  const foreground = new ForegroundTurn(sessionStore, admission.token);
+  try {
+  const session = admission.session;
   let sessionId = session.id;
   const useBranching = agent.config.contextManagement?.mode === "branching";
-  const history = startCastleCompaction({
+  const streamPlan = talkCompaction(sessionStore, {
+    sessionId, incomingMessage: userMessage,
+    session: agent.config.session, systemTokens: systemPromptTokens(agent),
+  });
+  // Waits for the compaction this turn triggers, so the provider call below runs on the published summary
+  // (rfcclub/anima#689); the turns are re-read after it settles.
+  const history = await compactBeforeTurn({
     store: sessionStore, sessionId, agent: agentName, branching: useBranching,
     provider, model: agent.config.provider.model, incomingMessage: userMessage,
+    thresholdTokens: streamPlan.threshold, preTurnTokens: streamPlan.preTurnTokens, replyEstimateTokens: streamPlan.replyEstimateTokens, priorHistoryBudget: streamPlan.budget,
   });
   let turns = useBranching
     ? sessionManager.getActiveBranchTurns(sessionId)
@@ -1057,7 +1160,7 @@ export async function agentStream(
   const cartridgeLoader = new CartridgeLoader();
   const agentSession = new AgentSession({ store: jsonlStore, provider, cartridgeRegistry, cartridgeLoader });
 
-  const runStream = agentSession.runStream({
+  const runStream = foreground.watch(agentSession.runStream({
     agent,
     message: userMessage,
     mode: "plan",
@@ -1068,7 +1171,7 @@ export async function agentStream(
     priorMessages: turns.map((t) => ({ role: t.role, content: t.content })),
     priorSummary: history.summary,
     priorHistoryTokenBudget: history.budget,
-  });
+  }));
 
   async function* withPersistence(source: AsyncGenerator<ProviderChunk>): AsyncGenerator<ProviderChunk> {
     const parts: string[] = [];
@@ -1084,5 +1187,9 @@ export async function agentStream(
     }
   }
 
-  return new Response(sseFromGenerator(withPersistence(runStream)), { headers: { "content-type": "text/event-stream" } });
+  return new Response(sseFromGenerator(tracked(withPersistence(runStream), () => foreground.finish())), { headers: { "content-type": "text/event-stream" } });
+  } catch (error) {
+    foreground.finish();
+    throw error;
+  }
 }

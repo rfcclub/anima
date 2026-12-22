@@ -110,9 +110,38 @@ const TOOL_DEFS: Record<string, ProviderToolDefinition> = {
         thread: { type: "string", description: "review_resolve: thread id from review_threads" },
         event: { type: "string", enum: ["APPROVE", "REQUEST_CHANGES", "COMMENT"], description: "review: verdict" },
         issue: { type: "number", description: "issue_comment / approve_intent: issue number" },
+        verdict: { type: "string", enum: ["not-ready"], description: "issue_comment during an intent review: set to \"not-ready\" only when the comment IS your readiness verdict; omit it for an ordinary comment (a question or clarification), which then neither ends the review nor counts as your decision" },
         url: { type: "string", description: "Instead of repo + pr/issue: a GitHub link, https://github.com/rfcclub/<repo>/pull/<n> (review verbs) or /issues/<n> (approve_intent, issue_comment)" },
       },
       required: ["action"],
+    },
+  },
+  anima_exec: {
+    name: "anima_exec",
+    description:
+      "Code Mode (opt-in): run a short, bounded program of read-only tool steps in one call, so a multi-step read/filter task costs one round trip instead of one per call. The program is data, not code: steps call read, grep and glob (only those also in your allowedTools), `{{name}}` in a string argument is replaced from a saved value, `pick` keeps saved lines containing `where` (a literal string; a leading `^` or trailing `$` anchors it, no regex engine runs), and `join` joins saved values with `sep`. The returned JSON has `result` (the saved value named by `result`, else the last step's value, cut at 8,000 characters), `ok` (false when any step was refused), `refused` (the 1-based indices of refused steps; a refused step saves nothing, so its error text never becomes `result`) and `trace` (one entry per step: tool or op, allowed, chars, and the error of a refused step). Every step goes through the same policy checks as a direct call.",
+    parameters: {
+      type: "object",
+      properties: {
+        result: { type: "string", description: "Name of the saved value to return (default: the last step's value)" },
+        steps: {
+          type: "array",
+          description: "Program steps, at most 32",
+          items: {
+            type: "object",
+            properties: {
+              tool: { type: "string", enum: ["read", "grep", "glob"], description: "Read-only tool to call" },
+              args: { type: "object", description: "Tool arguments; `{{name}}` is replaced from a saved value" },
+              pick: { type: "array", items: { type: "string" }, description: "Saved values whose lines are filtered by where" },
+              where: { type: "string", description: "pick: literal text a line must contain (leading ^ / trailing $ anchor it)" },
+              join: { type: "array", items: { type: "string" }, description: "Saved values to join" },
+              sep: { type: "string", description: "join: separator (default newline)" },
+              save: { type: "string", description: "Name to save this step's value under" },
+            },
+          },
+        },
+      },
+      required: ["steps"],
     },
   },
   mesh_send: {
@@ -233,7 +262,7 @@ const TOOL_DEFS: Record<string, ProviderToolDefinition> = {
       type: "object",
       properties: {
         format: { type: "string", description: "Export format (currently: json)" },
-        scopes: { type: "array", items: { type: "string" }, description: "Filter by scopes (empty = all)" },
+        scopes: { type: "array", items: { type: "string" }, description: "Filter by scopes (empty = every writable scope; locked scopes are left out so the dump can be restored)" },
       },
       required: [],
     },

@@ -13,6 +13,7 @@ import * as castle from "../features/castle/routes";
 import * as cost from "../features/cost/routes";
 import * as status from "../features/status/routes";
 import * as work from "../features/work/routes";
+import * as agents from "../features/agents/routes";
 import { checkRequest, guardConfig } from "./origin-guard";
 import type { UIServerDeps } from "../types";
 
@@ -37,6 +38,10 @@ export async function handleUIRequest(req: Request, deps?: UIServerDeps): Promis
   const { pathname } = url;
 
   try {
+    if (pathname === "/api/health" && req.method === "GET") {
+      // Minimal, data-free probe. It also tells the SPA whether it must show the token login.
+      return json({ status: "ok", authRequired: deps?.apiAuthRequired ?? Boolean(Bun.env.ANIMA_API_TOKEN?.trim()) });
+    }
     if (pathname === "/api/version" && req.method === "GET") {
       const v = readBuildVersion();
       return json(v);
@@ -51,7 +56,7 @@ export async function handleUIRequest(req: Request, deps?: UIServerDeps): Promis
       return createLogStream(req, DEFAULT_LOG_PATH);
     }
 
-    for (const feature of [town, vnAssets, castle, cost, status, work]) {
+    for (const feature of [town, vnAssets, castle, cost, status, work, agents]) {
       const result = await feature.routes(req, pathname, deps);
       if (result) return result;
     }

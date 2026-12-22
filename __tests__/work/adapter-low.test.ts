@@ -8,6 +8,7 @@ import { createSessionExecutor } from "../../src/work/executor";
 import { createWorkHandler } from "../../src/work/consumer";
 import { issueDigest12 } from "../../src/work/approval";
 import { WorkStore } from "../../src/work/store";
+import { approvedSnapshot } from "../helpers/approved-issue";
 
 const workerInput = (root: string, signal: AbortSignal, deadlineMs = 1000) => {
   const work = {
@@ -156,6 +157,9 @@ describe("low adapter (cartridge-worker-dispatch S7)", () => {
         if (!result) return;
         expect(revokedBeforeKill).toBe(true);
         expect(result.stopCause).toBe(mode === "deadline" ? "deadline" : "interrupted");
+        // A host abort carries its provenance so the consumer can record the deadline it caused; its own timer
+        // stop needs none.
+        expect(result.interruptionSource).toBe(mode === "deadline" ? undefined : "abort");
         expect(result.cessation).toBe(mode === "not-gone" ? "unproven" : "proven");
         if (mode === "not-gone") expect(result.cessationCheck).toBe("vm-not-gone");
       }
@@ -179,9 +183,44 @@ describe("low adapter (cartridge-worker-dispatch S7)", () => {
         release();
         if (!stopped) await pending;
         expect(stopped?.stopCause).toBe("deadline");
+        expect(stopped?.interruptionSource).toBeUndefined();
         expect(stopped?.cessation).toBe("proven");
         expect(starts).toBe(0);
       }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  test("a host abort before the VM starts carries abort provenance; a fence loss does not", async () => {
+    const { createLowAdapter } = await import("../../src/work/adapter-low");
+    const root = mkdtempSync(join(tmpdir(), "low-pre-vm-abort-"));
+    try {
+      // The host aborts the session (its deadline timer) while the provider is still being built: the consumer
+      // rewrites this interrupted result into a trusted deadline only when the abort provenance is present.
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const controller = new AbortController();
+      const input = workerInput(root, controller.signal, 1000);
+      const deps = {
+        ...adapterDeps(input, { start: async () => { throw new Error("must not start a VM"); } }) as object,
+        createProvider: async () => { await held; return provider; },
+      };
+      const pending = createLowAdapter(deps as never).run(input as never);
+      controller.abort();
+      const aborted = await pending;
+      release();
+      expect(aborted.stopCause).toBe("interrupted");
+      expect(aborted.interruptionSource).toBe("abort");
+      expect(aborted.cessation).toBe("proven");
+
+      // A stale generation with no abort is a fence loss: it must stay an unexplained interruption.
+      const stale = workerInput(root, new AbortController().signal, 1000);
+      const staleDeps = { ...adapterDeps(stale, { start: async () => { throw new Error("must not start a VM"); } }) as object,
+        store: { getWork: () => ({ ...stale.work, generation: stale.work.generation + 1 }) } };
+      const fenced = await createLowAdapter(staleDeps as never).run(stale as never);
+      expect(fenced.stopCause).toBe("interrupted");
+      expect(fenced.interruptionSource).toBeUndefined();
+      expect(fenced.cessation).toBe("proven");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -383,7 +422,9 @@ describe("low adapter (cartridge-worker-dispatch S7)", () => {
         publish: async (_work: unknown, request: { action: string }) => { writes.push(request.action); return JSON.stringify({ status: "ok" }); },
       };
       const request = { work: input.work, kind: "start-work", stopCause: "done" } as never;
-      expect(await publishCommittedWork(deps as never, request)).toEqual({ published: true });
+      // The fallback reports the commit it pushed, the work branch head, so evidence is collected against it (#726).
+      expect(await publishCommittedWork(deps as never, request))
+        .toEqual({ published: true, pushedSha: git(tree, ["rev-parse", "HEAD"]) });
       expect(writes).toEqual(["push", "open_pr"]);
       writes.length = 0;
       expect(await publishCommittedWork({ ...deps, excludeGenerated: false } as never, request))
@@ -492,7 +533,9 @@ describe("low adapter (cartridge-worker-dispatch S7)", () => {
       const handler = createWorkHandler({
         store, executor: executor(adapterKind), heartbeatMs: 1000,
         config: loadWorkConfig({ externalAdapter: adapterKind === "low" ? "low" : "off" }),
-        github: { issue: async () => ({ title: "issue", body }) } as never,
+        // The claim-time approval gate reads the issue snapshot for evidence bound to the revision (#780); without it
+        // the start is refused before the continuation gate this test is about is ever reached.
+        github: { issue: async () => ({ title: "issue", body }), issueState: async () => approvedSnapshot("issue", body) } as never,
         collectEvidence: async () => ({ ok: false, reason: "not used" }),
         continuation: () => ({ ok: false, reason: "recovery required" }),
       } as never);

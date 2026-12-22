@@ -14,6 +14,7 @@
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { animaPaths, type AnimaPaths } from "../core/paths";
 import { configureMemoryWal } from "./sqlite-wal";
 import {
   ConversationStore,
@@ -315,10 +316,8 @@ export class BunContextEngineImpl implements BunContextEngine {
 // ---------------------------------------------------------------------------
 
 /** Path to per-agent context database. */
-export function perAgentContextDb(agentName: string): string {
-  const { homedir } = require("node:os");
-  const { join } = require("node:path");
-  return join(homedir(), ".anima", "rooms", agentName, "context.db");
+export function perAgentContextDb(agentName: string, paths: AnimaPaths = animaPaths()): string {
+  return paths.contextDb(agentName);
 }
 
 /**

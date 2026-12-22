@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { GuardError, runGuard, secretValues } from "./publish-guard";
+import { workAuthorIdentity } from "../src/work/author-identity";
+import { WORK_COMMIT_IDENTITY } from "../src/work/sandbox";
 
 const roots: string[] = [];
 // Owner and agent names are read from a local file, never from the source: the tests use invented names.
@@ -47,6 +49,155 @@ describe("publish guard", () => {
     for (const email of ["noreply@github.com", "rfcclub@users.noreply.github.com", "99+rfcclub@users.noreply.github.com"]) expect(rules(repo({ "a.txt": "x\n" }, email))).not.toContain("email");
   });
 
+  test("the work lane's identities are accepted in commit metadata: bot form and the reserved .invalid address", () => {
+    for (const email of ["338367015+erza-gotako[bot]@users.noreply.github.com", "anima-work@anima.invalid", "maria@anima.invalid"]) {
+      expect(rules(repo({ "a.txt": "x\n" }, email), { history: true })).not.toContain("email");
+    }
+  });
+
+  test("the real identities the lane generates pass the public guard on a fresh commit: default, roster fallback, registered bot", () => {
+    const roster = { erza: { appId: 1, slug: "erza-gotako", botId: 338367015 } };
+    const emails = [WORK_COMMIT_IDENTITY.email, workAuthorIdentity("maria", roster).email, workAuthorIdentity("erza", roster).email];
+    for (const email of emails) expect(rules(repo({ "a.txt": "x\n" }, email), { publicMode: true, history: true })).not.toContain("email");
+  });
+
+  test("unrelated addresses are still rejected, and .invalid is accepted only for the work lane's form in author fields", () => {
+    for (const email of ["x@other.invalid", "someone@example.org", ["x@anima.invalid", "example.org"].join("."), "a.b@anima.invalid"]) {
+      expect(rules(repo({ "a.txt": "x\n" }, email), { history: true })).toContain("email");
+    }
+    const dir = repo({ "a.txt": "x\n" });
+    git(dir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "see maria@anima.invalid for details");
+    expect(rules(dir, { history: true })).toContain("email");
+  });
+
+  test("a colony-local commit identity still fails masked under the email rule, with noreply remedy steps (#998)", () => {
+    const dir = repo({ "a.txt": "x\n" }, "zorblax@anima.local");
+    const found = runGuard({ repo: dir, publicMode: false, history: false, secretFiles: [] });
+    const emailFindings = found.filter((f) => f.rule === "email");
+    expect(emailFindings).toHaveLength(1);
+    expect(emailFindings[0]!.level).toBe("error");
+    expect(emailFindings[0]!.detail).toContain("z***@anima.local");
+    expect(emailFindings[0]!.detail).toContain("git config user.email");
+    expect(emailFindings[0]!.detail).toContain("users.noreply.github.com");
+    expect(emailFindings[0]!.detail).toContain("git rebase --root --exec 'git commit --amend --reset-author --no-edit'");
+    expect(JSON.stringify(found)).not.toContain("zorblax@anima.local");
+
+    const cli = spawnSync(process.execPath, ["scripts/publish-guard.ts", dir, "--public", "--history"], {
+      cwd: import.meta.dir + "/..",
+      env,
+      encoding: "utf8",
+    });
+    expect(cli.status).toBe(1);
+    expect(cli.stdout).toContain("z***@anima.local");
+    expect(cli.stdout).toContain("git config user.email");
+    expect(cli.stdout).not.toContain("zorblax@anima.local");
+
+    // Control: a commit with a GitHub noreply identity passes with exit 0.
+    const cleanDir = repo({ "a.txt": "x\n" }, "12345+zorblax@users.noreply.github.com");
+    expect(runGuard({ repo: cleanDir, publicMode: true, history: true, secretFiles: [] }).filter((f) => f.level === "error")).toEqual([]);
+  });
+
+  test("a colony-local address in a commit message body or tag points to rewording or re-creating instead of re-authoring (#1077)", () => {
+    const msgDir = repo({ "a.txt": "x\n" });
+    git(msgDir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "ask zorblax@anima.local");
+    const msgEmails = runGuard({ repo: msgDir, publicMode: true, history: true, secretFiles: [] }).filter((f) => f.rule === "email");
+    expect(msgEmails).toHaveLength(1);
+    expect(msgEmails[0]!.detail).toContain("z***@anima.local");
+    expect(msgEmails[0]!.detail).toContain("commit message");
+    expect(msgEmails[0]!.detail).toContain("reword");
+    expect(msgEmails[0]!.detail).not.toContain("git commit --amend --reset-author");
+    expect(msgEmails[0]!.detail).not.toContain("git config user.email");
+
+    const taggerDir = repo({ "a.txt": "x\n" });
+    git(taggerDir, "-c", "user.name=t", "-c", "user.email=zorblax@anima.local", "tag", "-a", "v1", "-m", "release");
+    const taggerEmails = runGuard({ repo: taggerDir, publicMode: true, history: false, secretFiles: [] }).filter((f) => f.rule === "email");
+    expect(taggerEmails).toHaveLength(1);
+    expect(taggerEmails[0]!.detail).toContain("z***@anima.local");
+    expect(taggerEmails[0]!.detail).toContain("tagger");
+    expect(taggerEmails[0]!.detail).toContain("re-create the tag");
+    expect(taggerEmails[0]!.detail).not.toContain("git commit --amend --reset-author");
+
+    const tagBodyDir = repo({ "a.txt": "x\n" });
+    git(tagBodyDir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "tag", "-a", "v2", "-m", "ask zorblax@anima.local");
+    const tagBodyEmails = runGuard({ repo: tagBodyDir, publicMode: true, history: false, secretFiles: [] }).filter((f) => f.rule === "email");
+    expect(tagBodyEmails).toHaveLength(1);
+    expect(tagBodyEmails[0]!.detail).toContain("z***@anima.local");
+    expect(tagBodyEmails[0]!.detail).toContain("tag message");
+    expect(tagBodyEmails[0]!.detail).toContain("re-create the tag");
+    expect(tagBodyEmails[0]!.detail).not.toContain("git commit --amend --reset-author");
+  });
+
+  test("a folded trailer continuation line is reported like any other address, and ordinary prose is not exempt (#812)", () => {
+    const commitWith = (message: string): string => {
+      const dir = repo({ "a.txt": "x\n" });
+      git(dir, "-c", "user.name=t", "-c", "user.email=noreply@github.com", "commit", "--allow-empty", "-q", "-m", message);
+      return dir;
+    };
+    const emailFindings = (message: string) =>
+      runGuard({ repo: commitWith(message), publicMode: true, history: true, secretFiles: [] }).filter((f) => f.rule === "email");
+    // The guard fails closed: it has no local-example exception, so a folded trailer value is reported like any other address.
+    // The masked address in the detail shows the finding comes from the continuation line, not from some other address.
+    for (const [message, masked] of [
+      ["Change\n\nSigned-off-by: Example\n  user@host.local", "u***@host.local"],
+      ["Change\n\nSigned-off-by: Example\n  other@host.local", "o***@host.local"],
+      ["Change\n\nsee user@host.local in the prose", "u***@host.local"],
+    ] as const) {
+      const found = emailFindings(message);
+      expect(found).toHaveLength(1);
+      expect(found[0]!.detail).toContain(masked);
+    }
+    // A folded trailer value with no address is not an email finding: the rule is about addresses, not about folding.
+    expect(emailFindings("Change\n\nSigned-off-by: Example\n  Person")).toEqual([]);
+  });
+
+  test("a lightweight tag pointing to a commit reports the commit message remedy (#1083)", () => {
+    const dir = repo({ "a.txt": "x\n" });
+    git(dir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "ask zorblax@anima.local");
+    git(dir, "tag", "v3");
+    const emails = runGuard({ repo: dir, publicMode: true, history: false, since: "HEAD", secretFiles: [] }).filter((f) => f.rule === "email");
+    expect(emails).toHaveLength(1);
+    expect(emails[0]!.where).toBe("tag v3");
+    expect(emails[0]!.detail).toContain("z***@anima.local");
+    expect(emails[0]!.detail).toContain("commit message");
+    expect(emails[0]!.detail).toContain("reword the commit message");
+    expect(emails[0]!.detail).not.toContain("tag message");
+    expect(emails[0]!.detail).not.toContain("re-create the tag");
+    expect(emails[0]!.detail).not.toContain("git commit --amend --reset-author");
+  });
+
+  test("the same colony-local address across distinct fields reports each remedy once while deduping same-field repeats (#1082)", () => {
+    const dir = repo({ "a.txt": "x\n" });
+    git(dir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "ask zorblax@anima.local");
+    const msgSha = git(dir, "log", "-1", "--format=%h").trim();
+    git(dir, "-c", "user.name=t", "-c", "user.email=zorblax@anima.local", "commit", "-q", "--allow-empty", "-m", "clean tip");
+    const idSha = git(dir, "log", "-1", "--format=%h").trim();
+    const emails = runGuard({ repo: dir, publicMode: true, history: true, secretFiles: [] }).filter((f) => f.rule === "email");
+    expect(emails).toHaveLength(2);
+    expect(emails.some((f) => f.where === `commit ${msgSha}` && f.detail.includes("commit message") && f.detail.includes("reword the commit message"))).toBe(true);
+    expect(emails.some((f) => f.where === `commit ${idSha}` && f.detail.includes("set a noreply identity") && f.detail.includes("re-author"))).toBe(true);
+    expect(JSON.stringify(emails)).not.toContain("zorblax@anima.local");
+
+    // Reversed traversal order (newer message visited before older author) plus a same-field duplicate still yields 2 findings.
+    const revDir = repo({ "a.txt": "x\n" });
+    git(revDir, "-c", "user.name=t", "-c", "user.email=zorblax@anima.local", "commit", "-q", "--allow-empty", "-m", "clean older");
+    const revIdSha = git(revDir, "log", "-1", "--format=%h").trim();
+    git(revDir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "first ask zorblax@anima.local");
+    git(revDir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "second ask zorblax@anima.local");
+    const revMsgSha = git(revDir, "log", "-1", "--format=%h").trim();
+    const revEmails = runGuard({ repo: revDir, publicMode: true, history: true, secretFiles: [] }).filter((f) => f.rule === "email");
+    expect(revEmails).toHaveLength(2);
+    expect(revEmails.some((f) => f.where === `commit ${revMsgSha}` && f.detail.includes("commit message") && f.detail.includes("reword the commit message"))).toBe(true);
+    expect(revEmails.some((f) => f.where === `commit ${revIdSha}` && f.detail.includes("set a noreply identity") && f.detail.includes("re-author"))).toBe(true);
+
+    // An annotated tag with the same address in tagger and tag message reports both tag remedies once each.
+    const tagDir = repo({ "a.txt": "x\n" });
+    git(tagDir, "-c", "user.name=t", "-c", "user.email=zorblax@anima.local", "tag", "-a", "v4", "-m", "ask zorblax@anima.local");
+    const tagEmails = runGuard({ repo: tagDir, publicMode: true, history: false, secretFiles: [] }).filter((f) => f.rule === "email");
+    expect(tagEmails).toHaveLength(2);
+    expect(tagEmails.some((f) => f.where === "tag v4" && f.detail.includes("in tagger identity"))).toBe(true);
+    expect(tagEmails.some((f) => f.where === "tag v4" && f.detail.includes("in tag message"))).toBe(true);
+  });
+
   test("tracked evidence, handoff and credential files are errors", () => {
     const dir = repo({ "openspec/changes/x/.orca-verify.json": "{}", "docs/AGENT_HANDOFF_1.md": "x", "x/.harness/red/a.txt": "x", ".env": "A=b", "node_modules/p/index.js": "x" });
     const found = runGuard({ repo: dir, publicMode: false, history: false, secretFiles: [] }).filter((f) => f.rule === "internal-file").map((f) => f.where);
@@ -81,6 +232,69 @@ describe("publish guard", () => {
     git(dir, "-c", "user.name=t", "-c", "user.email=noreply@github.com", "commit", "-q", "-m", "clean");
     expect(rules(dir)).not.toContain("home-path");
     expect(rules(dir, { history: true })).toContain("home-path");
+  });
+
+  test("since scans only the commits that are not on the given ref", () => {
+    const dir = repo({ "a.md": "see /Us" + "ers/jane/x\n" }, "jane@example.com");
+    const old = git(dir, "rev-parse", "HEAD").trim();
+    writeFileSync(join(dir, "a.md"), "clean\n");
+    git(dir, "add", "-A");
+    git(dir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "-m", "clean");
+    const full = runGuard({ repo: dir, publicMode: true, history: true, secretFiles: [] }).map((f) => f.rule);
+    expect(full).toContain("home-path");
+    expect(full).toContain("email");
+    const since = runGuard({ repo: dir, publicMode: true, history: true, since: old, secretFiles: [] }).map((f) => f.rule);
+    expect(since).not.toContain("home-path");
+    expect(since).not.toContain("email");
+  });
+
+  test("since still fails on a leak in a commit that is not on the given ref", () => {
+    const dir = repo({ "a.md": "clean\n" });
+    const base = git(dir, "rev-parse", "HEAD").trim();
+    writeFileSync(join(dir, "b.md"), "see /Us" + "ers/jane/x\n");
+    git(dir, "add", "-A");
+    git(dir, "-c", "user.name=t", "-c", "user.email=jane@example.com", "commit", "-q", "-m", "leak");
+    const found = runGuard({ repo: dir, publicMode: true, history: true, since: base, secretFiles: [] }).map((f) => f.rule);
+    expect(found).toContain("home-path");
+    expect(found).toContain("email");
+  });
+
+  test("since with nothing new finds nothing, and an unknown ref is an error", () => {
+    const dir = repo({ "a.md": "see /Us" + "ers/jane/x\n" });
+    expect(runGuard({ repo: dir, publicMode: true, history: true, since: "HEAD", secretFiles: [] })).toEqual([]);
+    expect(() => runGuard({ repo: dir, publicMode: true, history: true, since: "no-such-ref", secretFiles: [] })).toThrow(GuardError);
+  });
+
+  test("since with nothing new still checks the tags", () => {
+    const dir = repo({ "a.md": "clean\n" });
+    git(dir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "tag", "-a", "v1", "-m", "release by jane@example.com");
+    const found = runGuard({ repo: dir, publicMode: true, history: true, since: "HEAD", secretFiles: [] }).map((f) => f.rule);
+    expect(found).toContain("email");
+  });
+
+  describe("command line", () => {
+    const script = new URL("./publish-guard.ts", import.meta.url).pathname;
+    const cli = (...args: string[]) => spawnSync(process.execPath, [script, ...args], { env, encoding: "utf8" });
+
+    test("the repository path is still read when --since is absent", () => {
+      const dir = repo({ "a.md": "clean\n" });
+      const run = cli(dir, "--public", "--history");
+      expect(run.status).toBe(0);
+      expect(run.stderr).toContain("no errors");
+    });
+
+    test("the repository path is read before or after --since, and its value is not taken as the path", () => {
+      const dir = repo({ "a.md": "clean\n" });
+      for (const args of [[dir, "--since", "HEAD"], ["--since", "HEAD", dir]]) {
+        const run = cli(...args, "--public");
+        expect(run.status).toBe(0);
+        expect(run.stderr).toContain("no errors");
+      }
+    });
+
+    test("a repository path is required", () => {
+      expect(cli("--public").status).toBe(2);
+    });
   });
 
   test("public mode rejects non-English text and warns on colony information", () => {
@@ -353,5 +567,34 @@ describe("publish guard: third review of #400", () => {
     expect(at("home-path")).toEqual(["app.bin"]);
     expect(at("binary-file")).toEqual(["app.bin", "clean.bin"]);
     expect(JSON.stringify(found)).not.toContain("jane.doe");
+  });
+
+  test("a binary leak in an older commit is not hidden when a later commit stores the same path as text (review of 2e91d229)", () => {
+    const dir = repo({ "a.txt": "x\n" });
+    const addr = "jane.doe" + "@gmail.com";
+    const home = "/Us" + "ers/jane/secret";
+    writeFileSync(join(dir, "app.bin"), Buffer.concat([Buffer.from("BIN\0"), Buffer.from("mail " + addr + " path " + home + "\0\x01\x02")]));
+    git(dir, "add", "-A");
+    git(dir, "-c", "user.name=t", "-c", "user.email=noreply@github.com", "commit", "-q", "-m", "binary");
+    // A later commit stores the same path as text with benign matches only: a clone URL and a placeholder home directory.
+    writeFileSync(join(dir, "app.bin"), "clone git@github.com:org/repo.git under /Us" + "ers/runner/work\n");
+    git(dir, "add", "-A");
+    git(dir, "-c", "user.name=t", "-c", "user.email=noreply@github.com", "commit", "-q", "-m", "text");
+    const found = runGuard({ repo: dir, publicMode: true, history: true, secretFiles: [] });
+    expect(found.filter((f) => f.rule === "home-path").map((f) => f.where)).toContain("app.bin");
+    expect(found.filter((f) => f.rule === "email").map((f) => f.where)).toContain("app.bin");
+    expect(JSON.stringify(found)).not.toContain("jane.doe");
+  });
+
+  test("a single-revision scan keys a binary finding by bare path, so an allowlist entry still matches (review of c3342857)", () => {
+    const dir = repo({ "a.txt": "x\n" });
+    writeFileSync(join(dir, "sample.bin"), Buffer.concat([Buffer.from("BIN\0"), Buffer.from("path /Us" + "ers/jane/secret\0\x01\x02")]));
+    git(dir, "add", "-A");
+    git(dir, "-c", "user.name=t", "-c", "user.email=noreply@github.com", "commit", "-q", "-m", "binary");
+    // git grep prints "<rev>:<path>" when the call scans exactly one revision; the path must come back bare, not "HEAD:sample.bin".
+    const found = runGuard({ repo: dir, publicMode: false, history: false, secretFiles: [] });
+    expect(found.filter((f) => f.rule === "home-path").map((f) => f.where)).toEqual(["sample.bin"]);
+    writeFileSync(join(dir, ".publish-guard-allow"), "home-path sample.bin # intentional fixture\n");
+    expect(runGuard({ repo: dir, publicMode: false, history: false, secretFiles: [] }).map((f) => f.rule)).not.toContain("home-path");
   });
 });

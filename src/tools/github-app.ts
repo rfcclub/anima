@@ -5,7 +5,11 @@ import { join } from "node:path";
 import type { ToolPolicy } from "../config/types";
 import registry from "../../data/github-apps.json";
 import { canonicalize, isPathInside } from "./policy-enforcer";
+import { deniedGithubAction } from "./github-actions";
 import { reviewBudgets, type RefusalReason, type ReviewBudgets } from "./review-budget";
+import { parseReviewHead, REVIEW_HEAD_ENV } from "./review-head";
+import { APPROVAL_BOX_MARKER, approvalMarker, APPROVAL_LABEL, intentRevision, legacyApprovalLogins, noteMarker, objectionMarker, revisionMarker, WORKFLOW_LOGIN } from "../mesh-jobs/intent-quorum";
+import { reviewEventForBody, type ReviewEvent } from "../mesh-jobs/review-text";
 
 export interface GithubDeps {
   fetch: typeof fetch;
@@ -33,12 +37,17 @@ const API = "https://api.github.com";
 const PROTECTED_BRANCHES = new Set(["master", "dev"]);
 const MAX_INLINE_COMMENTS = 50;
 const MAX_CITED_PATHS = 20;
-const THREAD_QUERY = "query($owner:String!,$name:String!,$pr:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id isResolved path line comments(first:20){nodes{databaseId author{login} body}}}}}}}";
+const THREAD_QUERY = "query($owner:String!,$name:String!,$pr:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line comments(first:20){nodes{databaseId author{login} body}}}}}}}";
 const MAX_THREAD_PAGES = 10;
 const DEFAULT_DUPLICATE_WINDOW_MS = 3_600_000;
 const MAX_DUPLICATE_PAGES = 5;
 const APPS = registry as Record<string, { appId: number; slug: string }>;
 const tokenCache = new Map<string, { token: string; expiresAt: number }>();
+
+/** True when the agent name has a registered GitHub App. */
+export function hasGithubApp(agent: string): boolean {
+  return Object.prototype.hasOwnProperty.call(APPS, agent);
+}
 
 export function _resetGithubTokenCache(): void {
   tokenCache.clear();
@@ -122,7 +131,7 @@ function signAppJwt(appId: number, pem: string, nowMs: number): string {
   return `${payload}.${b64url(signature)}`;
 }
 
-type AuditReason = RefusalReason | "duplicate" | "unverifiable";
+type AuditReason = RefusalReason | "duplicate" | "unverifiable" | "action-not-allowed";
 
 /** A refusal or API error. `message` is safe to show to the agent; `reason` is written to the audit line. */
 class ToolError extends Error {
@@ -145,14 +154,27 @@ function duplicateMatch(override: DuplicateMatch | undefined): DuplicateMatch {
   return process.env[DUPLICATE_MATCH_ENV] === "exact" ? "exact" : "normalized";
 }
 
-/** Hidden marker the tool appends to an intent-review comment: which revision of the issue it was written for. */
+/**
+ * The hidden markers an intent-review comment carries are shared with the repository workflow and the dispatcher
+ * (rfcclub/anima#780): the same text means the same decision everywhere, and only this tool ever writes one.
+ */
 const REVISION_MARKER_ANY = /<!--\s*anima-review-(?:rev|approval):[0-9a-f]+(?:\s+by:\S+)?\s*-->/g;
-const revisionMarker = (revision: string): string => `<!-- anima-review-rev:${revision} -->`;
-/** Written on the box we tick: which revision, and which reviewer ticked it. One verdict per reviewer, not per issue. */
-const approvalMarker = (revision: string, login: string): string => `<!-- anima-review-approval:${revision} by:${login} -->`;
 
-/** The author of the approval box (the Orca workflow); a comment by anyone else is not the box. */
-const WORKFLOW_LOGIN = "github-actions[bot]";
+/**
+ * Hidden decision markers in text that is not a marker this tool wrote: a model-supplied comment body may quote issue
+ * text, and issue text may contain any marker verbatim. The markers are how a decision is read, so quoted ones are
+ * escaped before the body is posted (see `escapeDecisionMarkers`) and the only markers on the comment are the ones
+ * this tool appends for the revision it actually read (#783 review).
+ */
+const DECISION_MARKER_ANY = /<!--\s*anima-(?:review-rev|review-approval|approval|objection|review-note):[0-9a-f]+(?:\s+by:\S+)?\s*-->/g;
+
+/**
+ * Neutralise marker syntax in a model-supplied body: `<!--` becomes `&lt;!--`, so a quoted marker is displayed as the
+ * text it is and no reader of the comment can take it for a decision. The tool appends the real markers afterwards.
+ */
+export function escapeDecisionMarkers(body: string): string {
+  return body.replace(DECISION_MARKER_ANY, (marker) => `&lt;!--${marker.slice("<!--".length)}`);
+}
 
 const DUPLICATE_WINDOW_ENV = "ANIMA_REVIEW_DUPLICATE_WINDOW_MS";
 /** The duplicate window: the dependency override, else the environment (1 minute to 24 hours), else one hour. */
@@ -205,6 +227,15 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
     const app = ctx.agentName ? APPS[ctx.agentName] : undefined;
     if (!app) throw new ToolError("Error: unknown agent identity");
     if (!ctx.policy?.allowedTools?.includes(TOOL)) throw new ToolError(`Error: ${TOOL} not in allowedTools for this agent`);
+    // The session profile's action allowlist (#280): a denied action fails closed here, in the tool, so a hostile
+    // diff or description cannot steer a review turn into a write the prompt merely discourages.
+    if (deniedGithubAction(ctx.policy, action)) {
+      const allowed = ctx.policy?.allowedGithubActions ?? [];
+      throw new ToolError(
+        `Error: action "${action}" is not allowed in this session (allowed: ${allowed.length > 0 ? allowed.join(", ") : "none"}).`,
+        "action-not-allowed",
+      );
+    }
     if (!repo) throw new ToolError("Error: repo not allowed (rfcclub/<name> only)");
     if (args.force || args.force_with_lease) throw new ToolError("Error: force not allowed");
     if (args.url !== undefined) {
@@ -218,17 +249,29 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
     }
     const ownLogin = `${app.slug}[bot]`;
 
+    // Whether this call records a decision comes from the call, never from the comment text: a comment that happens
+    // to mention "not ready" is still an ordinary comment, and issue text cannot forge a verdict (#780 review). An
+    // unknown value is refused before any request, so a typo cannot pass as an ordinary comment either.
+    if (action === "issue_comment" && args.verdict !== undefined && args.verdict !== "not-ready") {
+      throw new ToolError('Error: verdict must be "not-ready" when given; omit it for an ordinary comment');
+    }
+
     // Intent-review budget: only active while the consumer runs a review-intent turn for this agent.
     budgets.adoptFromEnv(agentName);
     const budget = budgets.active(agentName);
+    // Only approve_intent and a comment that explicitly says it is a "not-ready" verdict are decisions. An ordinary
+    // comment spends an attempt but no verdict, so the reviewer can still record its decision afterwards.
+    const recordsDecision = action === "approve_intent"
+      || (action === "issue_comment" && args.verdict === "not-ready");
     if (budget) {
       const issueArg = Number(args.issue);
-      const verdict = budgets.admit(agentName, { action, repo, issue: issueArg });
+      const verdict = budgets.admit(agentName, { action, repo, issue: issueArg, verdict: recordsDecision });
       if (!verdict.ok) {
         if (Number.isInteger(issueArg) && issueArg > 0) target = `issue#${issueArg}`;
         throw new ToolError(BUDGET_MESSAGES[verdict.reason](budget.issue), verdict.reason);
       }
-      holdsVerdict = true;
+      // Only a reserved verdict is settled on failure; an ordinary comment reserved none.
+      holdsVerdict = recordsDecision;
     }
 
     const gh = async (method: string, path: string, token: string, body?: unknown): Promise<{ status: number; json: any }> => {
@@ -297,18 +340,30 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
      * is found on GitHub, where it was written, not in memory. Unreadable comments are refused (fail closed).
      */
     const priorVerdictForRevision = async (token: string, n: number, revision: string): Promise<boolean> => {
-      let approved = false;
       for (let page = 1; ; page++) {
         const read = await gh("GET", `/repos/${repo}/issues/${n}/comments?per_page=100&page=${page}`, token);
         if (read.status !== 200 || !Array.isArray(read.json)) throw new ToolError(`Error: could not verify earlier comments (GitHub answered ${read.status}); nothing written`, "unverifiable");
         const earlier = read.json as Array<{ user?: { login?: string }; body?: string }>;
-        if (earlier.some((c) => c.user?.login === ownLogin && String(c.body ?? "").includes(revisionMarker(revision)))) return true;
-        // Our own approval is the ticked box that carries this revision's approval marker with our login (written in
-        // the same edit that ticks it), so another reviewer's approval is not our verdict. A box ticked for an older revision, or by a person, carries none, so it is not our verdict here.
-        // Only the workflow's own box counts: anyone can post a lookalike comment with a public marker.
-        if (earlier.some((c) => c.user?.login === WORKFLOW_LOGIN && String(c.body ?? "").includes("<!-- orca-approve -->")
-          && /- \[x\] Approve/i.test(String(c.body ?? "")) && String(c.body ?? "").includes(approvalMarker(revision, ownLogin)))) approved = true;
-        if (earlier.length < 100) return approved;
+        // Our own verdict is a comment GitHub attributes to this App that names this revision: its approval record or
+        // its "not ready" note. Nobody else's comment can stand in for it (rfcclub/anima#780). An ordinary comment
+        // (a question, a clarification) is not a verdict, so it does not stop this reviewer from recording one.
+        // A comment marked as an ordinary note (`noteMarker`) is no decision; every other comment of ours that names
+        // this revision is one, which keeps verdicts written before the note marker existed counted.
+        const isOwnVerdict = (c: { user?: { login?: string }; body?: string }): boolean => {
+          if (c.user?.login !== ownLogin) return false;
+          const body = String(c.body ?? "");
+          if ([approvalMarker(revision), objectionMarker(revision)].some((marker) => body.includes(marker))) return true;
+          return body.includes(revisionMarker(revision)) && !body.includes(noteMarker(revision));
+        };
+        // Before per-reviewer records, an approval was a legacy `by:` marker with our login, written into the
+        // workflow's shared box, so it is on a comment GitHub attributes to the workflow, not to us. It is still our
+        // approval of this revision: it must be refused exactly like one of our own comments, or a retried turn would
+        // review twice. Only the workflow's box counts, since anyone can post a lookalike with a public marker.
+        const isLegacyOwnApproval = (c: { user?: { login?: string }; body?: string }): boolean =>
+          c.user?.login === WORKFLOW_LOGIN
+          && legacyApprovalLogins(String(c.body ?? ""), revision).some((login) => login.toLowerCase() === ownLogin.toLowerCase());
+        if (earlier.some((c) => isOwnVerdict(c) || isLegacyOwnApproval(c))) return true;
+        if (earlier.length < 100) return false;
         if (page >= MAX_DUPLICATE_PAGES) throw new ToolError("Error: could not verify earlier comments (too many comments); nothing written", "unverifiable");
       }
     };
@@ -317,6 +372,11 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
     switch (action) {
       case "issue_create": {
         target = String(args.title ?? "");
+        // The approval label is the workflow's alone (rfcclub/anima#780): an agent asking for it is refused, so no
+        // issue can be born approved and no issue body can forge an approval.
+        if (Array.isArray(args.labels) && args.labels.some((label) => String(label).trim().toLowerCase() === APPROVAL_LABEL)) {
+          throw new ToolError("Error: only the Orca workflow applies " + APPROVAL_LABEL + "; an agent cannot approve an intent");
+        }
         const token = await getToken();
         const body: Record<string, unknown> = { title: args.title, body: args.body };
         if (Array.isArray(args.labels)) body.labels = args.labels;
@@ -333,10 +393,19 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         const windowMs = duplicateWindow(deps.duplicateWindowMs);
         // Inside a review of a known revision, only a comment written for that same revision is a duplicate.
         const revision = budget?.revision;
-        if (revision && await priorVerdictForRevision(token, n, revision)) throw new ToolError(REVISION_RECORDED(n), "verdict-recorded");
+        // Whether this comment is the reviewer's verdict comes from the call, never from the comment text (validated
+        // above, before any request). Prose that happens to mention "not ready" is still an ordinary comment.
+        const isVerdict = revision !== undefined && args.verdict === "not-ready";
+        // Only a verdict is checked against (and reserves) the one decision this reviewer owns; an ordinary comment
+        // may be posted before it and does not use it up.
+        if (isVerdict && revision && await priorVerdictForRevision(token, n, revision)) throw new ToolError(REVISION_RECORDED(n), "verdict-recorded");
         const cutoff = deps.now() - windowMs;
         const match = duplicateMatch(deps.duplicateMatch);
-        const wanted = normalizeBody(args.body, match);
+        // The body is model-supplied and may quote issue text, so marker syntax in it is neutralised: the only
+        // decision markers on the posted comment are the ones appended below for the revision this turn read
+        // (#783 review). The duplicate check compares what is actually posted.
+        const text = escapeDecisionMarkers(args.body);
+        const wanted = normalizeBody(text, match);
         const since = encodeURIComponent(new Date(cutoff).toISOString());
         for (let page = 1; ; page++) {
           const read = await gh("GET", `/repos/${repo}/issues/${n}/comments?since=${since}&per_page=100&page=${page}`, token);
@@ -350,7 +419,15 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
           if (earlier.length < 100) break;
           if (page >= MAX_DUPLICATE_PAGES) throw new ToolError("Error: could not verify earlier comments (too many recent comments); comment not posted", "unverifiable");
         }
-        const out = must(await gh("POST", `/repos/${repo}/issues/${n}/comments`, token, { body: revision ? `${args.body}\n\n${revisionMarker(revision)}` : args.body }), "issue_comment");
+        // A verdict during an intent review is this reviewer's own "not ready": its own comment, carrying the
+        // objection marker GitHub attributes to this App (rfcclub/anima#780). An ordinary comment carries the note
+        // marker instead: it names the revision it read but is no decision, so it neither ends the revision nor
+        // spends the reviewer's one verdict (#780 review).
+        const markers = revision
+          ? `${revisionMarker(revision)}\n${isVerdict ? objectionMarker(revision) : noteMarker(revision)}`
+          : "";
+        const out = must(await gh("POST", `/repos/${repo}/issues/${n}/comments`, token, { body: revision ? `${text}\n\n${markers}` : text }), "issue_comment");
+        // An ordinary comment never reserved the verdict (see `admit`), so it neither settles nor releases one.
         if (holdsVerdict) { budgets.commit(agentName); holdsVerdict = false; }
         return finish(true, JSON.stringify({ status: "ok", url: out.html_url }));
       }
@@ -371,18 +448,63 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         const dir = canonicalize(String(args.dir ?? ctx.cwd ?? ""));
         const roots = (ctx.policy?.allowedRoots ?? []).map((r) => canonicalize(r));
         if (!dir || !roots.some((r) => isPathInside(r, dir))) throw new ToolError("Error: dir not allowed (outside allowedRoots)");
+        const ref = `refs/heads/${branch.branch}`;
+        let source = "HEAD";
+        let lease: string[] = [];
+        const verifiedEnv: Record<string, string> = {};
+        const hasExpectedHead = Object.hasOwn(args, "expectedHead");
+        const hasExpectedCommit = Object.hasOwn(args, "expectedCommit");
+        const expected = args.expectedHead;
+        const expectedCommit = args.expectedCommit;
+        if (hasExpectedHead && (typeof expected !== "string" || !/^[0-9a-f]{40}$/.test(expected))) {
+          throw new ToolError("Error: invalid expected branch head");
+        }
+        if (hasExpectedCommit && (typeof expectedCommit !== "string" || !/^[0-9a-f]{40}$/.test(expectedCommit))) {
+          throw new ToolError("Error: invalid expected commit");
+        }
+        if (hasExpectedHead || hasExpectedCommit) {
+          // Inspect raw objects with replacement and graft views disabled. Use the resolved object ID for push,
+          // so a staging-ref change after inspection cannot substitute a different commit.
+          Object.assign(verifiedEnv, { GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null",
+            GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" });
+          const inspect = (argv: string[]) => deps.runGit(["--no-replace-objects", "-c", "advice.graftFileDeprecated=false", ...argv], { cwd: dir, env: verifiedEnv });
+          const resolved = await inspect(["rev-parse", "--verify", "HEAD^{commit}"]);
+          const sha = resolved.out.trim();
+          if (resolved.code !== 0 || !/^[0-9a-f]{40}$/.test(sha)) throw new ToolError("Error: guarded commit cannot be verified");
+          if (hasExpectedCommit && sha !== expectedCommit) throw new ToolError("Error: staged commit changed");
+          if (hasExpectedHead) {
+            // A raw one-parent commit makes the leased update a fast-forward even though Git spells it as force.
+            const size = await inspect(["cat-file", "-s", sha]);
+            const bytes = Number(size.out.trim());
+            if (size.code !== 0 || !Number.isSafeInteger(bytes) || bytes < 1 || bytes > 1_048_576) {
+              throw new ToolError("Error: guarded commit cannot be inspected");
+            }
+            const raw = await inspect(["cat-file", "commit", sha]);
+            const end = raw.out.indexOf("\n\n");
+            if (raw.code !== 0 || end < 0) throw new ToolError("Error: guarded commit cannot be inspected");
+            const parents = raw.out.slice(0, end).split("\n").filter((line) => line.startsWith("parent "));
+            if (parents.length !== 1 || parents[0] !== `parent ${expected}`) {
+              throw new ToolError("Error: guarded commit does not have the expected single parent");
+            }
+            lease = [`--force-with-lease=${ref}:${expected}`];
+          }
+          source = sha;
+        }
         const token = await getToken();
-        const run = await deps.runGit(["push", `https://github.com/${repo}.git`, `HEAD:refs/heads/${branch.branch}`], {
+        const run = await deps.runGit(["push", ...lease, `https://github.com/${repo}.git`, `${source}:${ref}`], {
           cwd: dir,
-          env: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.extraheader", GIT_CONFIG_VALUE_0: `Authorization: Basic ${basicAuth(token)}`, GIT_TERMINAL_PROMPT: "0" },
+          env: { ...verifiedEnv, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.extraheader", GIT_CONFIG_VALUE_0: `Authorization: Basic ${basicAuth(token)}`, GIT_TERMINAL_PROMPT: "0" },
         });
         secrets.push(basicAuth(token));
         if (run.code !== 0) throw new ToolError(`Error: push failed (${run.code}): ${run.out.slice(0, 400)}`);
         return finish(true, JSON.stringify({ status: "ok", branch: branch.branch }));
       }
       case "review": {
-        const event = String(args.event ?? "");
-        if (!["APPROVE", "REQUEST_CHANGES", "COMMENT"].includes(event)) throw new ToolError("Error: event must be APPROVE, REQUEST_CHANGES or COMMENT");
+        const requestedEvent = String(args.event ?? "");
+        if (!["APPROVE", "REQUEST_CHANGES", "COMMENT"].includes(requestedEvent)) throw new ToolError("Error: event must be APPROVE, REQUEST_CHANGES or COMMENT");
+        // GitHub counts only a real CHANGES_REQUESTED review as a blocking review; a COMMENT review whose body
+        // verdict is REQUEST_CHANGES would be invisible to the merge gate and to auto-merge (#1105).
+        const event = reviewEventForBody(requestedEvent as ReviewEvent, String(args.body ?? ""));
         const reviewPr = prNumber(args.pr);
         target = `pr#${reviewPr}`;
         let inline: Array<{ path: string; line: number; body: string; side: string }> | undefined;
@@ -396,9 +518,32 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
             return { path: c.path, line: c.line, body: c.body, side: "RIGHT" };
           });
         }
+        // A review may be bound to one revision (#725): the host posts a verdict reached on its own checkout, and
+        // GitHub would otherwise attach it to whatever the PR head is now.
+        // The host told this child which revision its claim is for. The pull request must be the one named, or the
+        // variable does not apply (#725).
+        const bound = parseReviewHead(process.env[REVIEW_HEAD_ENV]);
+        const boundHead = bound && bound.repo === repo && bound.pr === reviewPr ? bound.headSha : undefined;
+        let commitId: string | undefined;
+        if (args.commit_id !== undefined) {
+          if (typeof args.commit_id !== "string" || !/^[0-9a-f]{40}$/i.test(args.commit_id)) {
+            throw new ToolError("Error: commit_id must be a full 40-character commit SHA");
+          }
+          commitId = args.commit_id.toLowerCase();
+          // The model cannot widen or move the pinned revision: a differing SHA is refused, not posted.
+          if (boundHead && commitId !== boundHead) {
+            throw new ToolError(`Error: commit_id ${commitId.slice(0, 7)} is not the head under review (${boundHead.slice(0, 7)}): refusing to post a review for another revision`);
+          }
+        } else {
+          // The model cannot know the SHA: bind the POST to the claim's head even when `commit_id` is left out.
+          commitId = boundHead;
+        }
         const token = await getToken();
         const pr = must(await gh("GET", `/repos/${repo}/pulls/${reviewPr}`, token), "pr lookup");
         if (pr.user?.login === ownLogin) throw new ToolError("Error: four-eyes: cannot review a PR authored by the same App");
+        if (commitId && String(pr.head?.sha ?? "").toLowerCase() !== commitId) {
+          throw new ToolError(`Error: PR head moved (now ${String(pr.head?.sha ?? "unknown").slice(0, 7)}): refusing to post a review written for ${commitId.slice(0, 7)}`);
+        }
         const cited = [...new Set([...extractCitedPaths(String(args.body ?? "")), ...(inline ?? []).map((c) => c.path)])];
         if (cited.length > MAX_CITED_PATHS) throw new ToolError(`Error: the review cites ${cited.length} files, at most ${MAX_CITED_PATHS} can be checked`);
         if (cited.length > 0) {
@@ -432,8 +577,12 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
           }
           if (missing.length > 0) throw new ToolError(`Error: not found at the PR head: ${missing.join(", ")}. Cite only files that exist in the PR or the repository, then submit the review again.`);
         }
-        must(await gh("POST", `/repos/${repo}/pulls/${reviewPr}/reviews`, token, { event, body: args.body, ...(inline ? { comments: inline } : {}) }), "review");
-        return finish(true, JSON.stringify({ status: "ok", event }));
+        must(await gh("POST", `/repos/${repo}/pulls/${reviewPr}/reviews`, token, {
+          event, body: args.body,
+          ...(commitId ? { commit_id: commitId } : {}),
+          ...(inline ? { comments: inline } : {}),
+        }), "review");
+        return finish(true, JSON.stringify({ status: "ok", event, ...(event !== requestedEvent ? { requested_event: requestedEvent } : {}) }));
       }
       case "review_threads": {
         const n = prNumber(args.pr);
@@ -442,6 +591,7 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         const { nodes, truncated } = await fetchThreads(token, n);
         const open = nodes.filter((th) => !th.isResolved).map((th) => ({
           thread: th.id,
+          outdated: th.isOutdated === true,
           path: th.path,
           line: th.line,
           comments: (th.comments?.nodes ?? []).map((c: any) => ({ id: c.databaseId, author: c.author?.login, body: String(c.body ?? "").slice(0, 500) })),
@@ -482,10 +632,20 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         const issue = must(await gh("GET", `/repos/${repo}/issues/${n}`, token), "issue lookup");
         if (issue.user?.login === ownLogin) throw new ToolError("Error: four-eyes: cannot approve an intent authored by the same App");
         if (budget?.revision && await priorVerdictForRevision(token, n, budget.revision)) throw new ToolError(REVISION_RECORDED(n), "verdict-recorded");
-        const comments = must(await gh("GET", `/repos/${repo}/issues/${n}/comments?per_page=100`, token), "comments lookup") as Array<{ id: number; body: string }>;
-        const box = comments.find((c) => c.body.includes("<!-- orca-approve -->") && c.body.includes("- [ ] Approve"));
-        if (!box) throw new ToolError("Error: no unticked Approve box found on this issue");
-        must(await gh("PATCH", `/repos/${repo}/issues/comments/${box.id}`, token, { body: `${box.body.replace("- [ ] Approve", "- [x] Approve")}${budget?.revision ? `\n\n${approvalMarker(budget.revision, ownLogin)}` : ""}` }), "approve");
+        const comments = must(await gh("GET", `/repos/${repo}/issues/${n}/comments?per_page=100`, token), "comments lookup") as Array<{
+          id: number; body: string; user?: { login?: string };
+        }>;
+        const workflowBox = comments.find((c) => c.body.includes(APPROVAL_BOX_MARKER) && c.user?.login === WORKFLOW_LOGIN);
+        if (!workflowBox) throw new ToolError("Error: no Approve box found on this issue");
+        // The vote is bound to the revision this call actually read, not to a name passed in from outside.
+        const revision = budget?.revision ?? intentRevision(String(issue.title ?? ""), String(issue.body ?? ""));
+        // Each reviewer records its own decision in its own comment, so GitHub itself attributes the vote to this App
+        // and a later writer can never drop another reviewer's decision (rfcclub/anima#780). The shared box is display
+        // only: an App may not be allowed to edit a comment the workflow owns, and the quorum never reads it.
+        const record = revision
+          ? `Approved: this revision is the intent of record and is ready for work.\n\n${approvalMarker(revision)}`
+          : "Approved: this intent is the intent of record.";
+        must(await gh("POST", `/repos/${repo}/issues/${n}/comments`, token, { body: record }), "approve");
         if (holdsVerdict) { budgets.commit(agentName); holdsVerdict = false; }
         return finish(true, JSON.stringify({ status: "ok", issue: n }));
       }

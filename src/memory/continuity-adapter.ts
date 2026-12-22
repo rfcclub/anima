@@ -7,7 +7,7 @@
  * injected once, never re-exported). See design.md §4, Components.
  */
 
-import { homedir } from "node:os";
+import { animaPaths, type AnimaPaths } from "../core/paths";
 import { join } from "node:path";
 import type { AgentMemoryStore, MemoryScope } from "./contract";
 import { guardMemoryStore } from "./scoped-store";
@@ -24,8 +24,8 @@ import {
   type PromotionReceipt,
 } from "@anima/continuity-core";
 
-export function defaultContinuityDbPath(agentName: string): string {
-  return join(homedir(), ".anima", "agents", agentName, "continuity.db");
+export function defaultContinuityDbPath(agentName: string, paths: AnimaPaths = animaPaths()): string {
+  return join(paths.agentDir(agentName), "continuity.db");
 }
 
 export class ContinuityAdapter implements ContinuityPort {

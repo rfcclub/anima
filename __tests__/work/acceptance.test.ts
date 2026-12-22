@@ -4,10 +4,14 @@
  */
 
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { WorkStore } from "../../src/work/store";
 import { loadWorkConfig } from "../../src/work/config";
 import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
-import { decideAcceptance, type PullRequestInfo, type ReviewInfo, type WorkGitHub } from "../../src/work/evidence";
+import { anyCurrentChangeRequest, decideAcceptance, readReviews, type PullRequestInfo, type ReviewInfo, type WorkGitHub } from "../../src/work/evidence";
 
 const HEAD = "a".repeat(40);
 const OLD = "9".repeat(40);
@@ -53,7 +57,7 @@ describe("reconciler acceptance", () => {
   let workId: string;
   let clock: number;
   const config: ReconcilerConfig = {
-    base: "master", authorActor: "finn-gotako[bot]", authorMeshIds: ["finn@anima"],
+    base: "master", authorActorByAgent: { finn: "finn-gotako[bot]" }, authorMeshIds: ["finn@anima"],
     reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }, { agent: "pia", meshId: "pia@anima", login: "pia-gotako[bot]" }],
     retryBackoffMs: 60_000,
   };
@@ -106,6 +110,73 @@ describe("reconciler acceptance", () => {
     expect(mesh.confirmed.sort()).toEqual(["job-revise", "job-start"]);
   });
 
+  test("the accepted outcome is stamped at the acceptance event, and measures approval to merge", async () => {
+    // Every stamp advances by a second, so the row can only carry the acceptance event's instant if it reads that
+    // event rather than whichever event (the `state` event) happens to be last.
+    const ticking = WorkStore.open(":memory:", { rootBase: "/w", now: () => (clock += 1_000) });
+    try {
+      const id = ticking.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({}) }).work.workId;
+      clock += 3_600_000;
+      ticking.recordPullRequest(id, { number: 12, head: HEAD, url: "https://github.com/rfcclub/anima/pull/12" });
+      ticking.setState(id, "in-review");
+      ticking.appendEvent(id, "job-reported", { jobId: "job-start", type: "start-work" });
+
+      const github = new GH();
+      github.current = pr({ state: "closed", merged: true });
+      github.list = [rev()];
+      await new Reconciler({ store: ticking, github, mesh: new Mesh(), config, now: () => clock }).tick();
+
+      const events = ticking.listEvents(id);
+      const accepted = events.filter((event) => event.kind === "accepted").at(-1)!;
+      // The store measures the wait from the `created` event, so the test does too.
+      const created = Date.parse(events.find((event) => event.kind === "created")!.at);
+      const outcome = ticking.getOutcomeTelemetry(id)!;
+      expect(outcome.state).toBe("accepted");
+      // The row records the acceptance itself, not the instant of some later event or transition.
+      expect(outcome.at).toBe(accepted.at);
+      expect(outcome.approvalToMergeMs).toBe(Date.parse(accepted.at) - created);
+      // The rejecting fact for this assertion: the last event is the state transition, at a later instant.
+      expect(events.at(-1)!.at).not.toBe(accepted.at);
+    } finally {
+      ticking.close();
+    }
+  });
+
+  test("a telemetry write that fails during acceptance is logged and the work is still accepted", async () => {
+    // A file database so another connection can refuse every outcome write, as a broken table would.
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "accept-telemetry-")));
+    const path = join(dir, "work.db");
+    const logs: string[] = [];
+    const open = () => WorkStore.open(path, {
+      rootBase: dir, now: () => clock, log: (level, message) => logs.push(`${level} ${message}`),
+    });
+    let fileStore = open();
+    const id = fileStore.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({}) }).work.workId;
+    fileStore.recordPullRequest(id, { number: 12, head: HEAD, url: "https://github.com/rfcclub/anima/pull/12" });
+    fileStore.setState(id, "in-review");
+    fileStore.close();
+
+    const raw = new Database(path);
+    raw.run("CREATE TRIGGER refuse_outcomes BEFORE INSERT ON work_outcomes BEGIN SELECT RAISE(ABORT, 'outcome write refused'); END");
+    raw.run("CREATE TRIGGER refuse_outcome_updates BEFORE UPDATE ON work_outcomes BEGIN SELECT RAISE(ABORT, 'outcome write refused'); END");
+    raw.close();
+
+    fileStore = open();
+    try {
+      const github = new GH();
+      github.current = pr({ state: "closed", merged: true });
+      github.list = [rev()];
+      await new Reconciler({ store: fileStore, github, mesh: new Mesh(), config, now: () => clock }).tick();
+      // The lifecycle is unchanged: the work is accepted and its state event is written.
+      expect(fileStore.getWork(id)!.state).toBe("accepted");
+      expect(fileStore.listEvents(id).some((event) => event.kind === "state")).toBe(true);
+      expect(fileStore.getOutcomeTelemetry(id)).toBeNull();
+      expect(logs).toContain("error work outcome telemetry could not be written");
+    } finally {
+      fileStore.close();
+    }
+  });
+
   test("a merge with only the author's approval is flagged for reconciliation, not accepted, and nothing is confirmed", async () => {
     const { github, mesh, reconciler } = rig();
     github.current = pr({ state: "closed", merged: true });
@@ -114,6 +185,8 @@ describe("reconciler acceptance", () => {
     const w = store.getWork(workId)!;
     expect(w.state).toBe("blocked");
     expect(w.blockedReason).toContain("reconcil");
+    // A merge without an approval is a recoverable block, not a closed work.
+    expect(store.getOutcomeTelemetry(workId)!.state).toBe("blocked");
     expect(mesh.confirmed).toEqual([]);
   });
 
@@ -123,6 +196,11 @@ describe("reconciler acceptance", () => {
     await reconciler.tick();
     expect(store.getWork(workId)!.state).toBe("blocked");
     expect(store.getWork(workId)!.blockedReason).toContain("closed without merge");
+    // The work is over: one outcome record, marked closed rather than a recoverable blocked snapshot. The reason
+    // is the bounded code, not the blocked reason with its pull request number (see `boundedReason`).
+    expect(store.getOutcomeTelemetry(workId)).toMatchObject({
+      state: "closed", reason: "pull request closed without merge",
+    });
   });
 
   test("an open pull request stays in review whatever else happens; the model saying done does not accept it", async () => {
@@ -182,5 +260,57 @@ describe("reconciler acceptance", () => {
     await reconciler.tick();
     await reconciler.tick();
     expect(mesh.confirmed.length).toBe(2);
+  });
+});
+
+describe("anyCurrentChangeRequest", () => {
+  test.each([
+    ["newest first", (list: ReviewInfo[]) => list],
+    ["oldest first", (list: ReviewInfo[]) => [...list].reverse()],
+  ])("the newest review per reviewer decides whatever the order GitHub returned (%s)", async (_name, order) => {
+    const reviews = order([
+      rev({ id: 1, state: "APPROVED" }),
+      rev({ id: 2, state: "CHANGES_REQUESTED" }),
+    ]);
+    expect(anyCurrentChangeRequest(reviews, CTX)?.id).toBe(2);
+    expect(anyCurrentChangeRequest(order([rev({ id: 1 }), rev({ id: 2, state: "APPROVED" })]), CTX)).toBeNull();
+  });
+
+  test("a change request on an older head is not a current one", () => {
+    expect(anyCurrentChangeRequest([rev({ state: "CHANGES_REQUESTED", commitId: OLD })], CTX)).toBeNull();
+    // the older head never shadows the newer review either, whatever order it arrives in
+    expect(anyCurrentChangeRequest([
+      rev({ id: 3, state: "CHANGES_REQUESTED", commitId: OLD }),
+      rev({ id: 1, state: "APPROVED" }),
+    ], CTX)).toBeNull();
+  });
+
+  test("a review of a head that only shares a prefix belongs to history, never to this head", () => {
+    // Same length and the same leading characters as HEAD, but another commit: a prefix match would make it "current".
+    const near = `${"a".repeat(39)}b`;
+    const reading = readReviews([rev({ commitId: near })], CTX);
+    expect(reading.approvals).toEqual([]);
+    expect(reading.stale.map((r) => r.id)).toEqual([1]);
+    // Its change request is history as well, so it neither blocks this head nor can it be waived for it.
+    expect(anyCurrentChangeRequest([rev({ state: "CHANGES_REQUESTED", commitId: near })], CTX)).toBeNull();
+    // A shortened head is not this head either: only the full SHA identifies it.
+    expect(readReviews([rev({ commitId: HEAD.slice(0, 7) })], CTX).approvals).toEqual([]);
+  });
+
+  test("the author's own review and an ignored reviewer never block", () => {
+    expect(anyCurrentChangeRequest([rev({ authorLogin: "finn-gotako[bot]", state: "CHANGES_REQUESTED" })], CTX)).toBeNull();
+    expect(anyCurrentChangeRequest([rev({ state: "CHANGES_REQUESTED" })], { ...CTX, ignored: ["Cleo-Gotako[bot]"] })).toBeNull();
+  });
+
+  test("readReviews reads the same head and the same newest review per reviewer", () => {
+    const reading = readReviews([
+      rev({ id: 5, state: "APPROVED", authorLogin: "pia-gotako[bot]" }),
+      rev({ id: 7, state: "CHANGES_REQUESTED", commitId: OLD }),
+      rev({ id: 2, state: "CHANGES_REQUESTED" }),
+      rev({ id: 4, state: "APPROVED" }),
+    ], CTX);
+    expect(reading.standingChanges).toEqual([]);
+    expect(reading.approvals.map((r) => r.id).sort()).toEqual([4, 5]);
+    expect(reading.stale.map((r) => r.id)).toEqual([7]);
   });
 });

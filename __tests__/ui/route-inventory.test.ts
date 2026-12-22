@@ -59,6 +59,18 @@ describe("route inventory — page routes serve the SPA shell (re-baselined for 
     expect(res.status).toBe(200);
   });
 
+  test("GET /agents serves the SPA shell", async () => {
+    const res = await handleUIRequest(new Request("http://localhost:3000/agents", { headers: { host: "localhost:3000" } }));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+  });
+
+  test("GET /agents/aura serves the SPA shell", async () => {
+    const res = await handleUIRequest(new Request("http://localhost:3000/agents/aura", { headers: { host: "localhost:3000" } }));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+  });
+
   test("GET /hall serves the SPA shell", async () => {
     const res = await handleUIRequest(new Request("http://localhost:3000/hall", { headers: { host: "localhost:3000" } }));
     expect(res.status).toBe(200);
@@ -134,6 +146,22 @@ describe("route inventory — API routes respond with expected status", () => {
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body).toHaveProperty("summary");
+  });
+
+  test("GET /api/work/telemetry with no work DB returns the empty lane report", async () => {
+    const res = await handleUIRequest(new Request("http://localhost:3000/api/work/telemetry", { headers: { host: "localhost:3000" } }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toHaveProperty("perAdapter");
+    expect(body).toHaveProperty("perAuthor");
+    expect(body).toHaveProperty("perModel");
+    expect(body).toHaveProperty("outcomes");
+    expect(body.perAdapter).toEqual([]);
+  });
+
+  test("GET /api/work/telemetry with an unreadable window returns 400", async () => {
+    const res = await handleUIRequest(new Request("http://localhost:3000/api/work/telemetry?since=not-a-date", { headers: { host: "localhost:3000" } }));
+    expect(res.status).toBe(400);
   });
 
   test("GET /api/vn/assets returns an assets listing", async () => {

@@ -1,5 +1,8 @@
 import { SessionManager } from "../../../../session/manager";
 import { getSessionStore } from "../../../services/session-store";
+import { getDefaultLedger } from "../../../../cost/logger";
+import type { TokenLedger } from "../../../../cost/ledger";
+import { contextWindowFor } from "../../../../providers/context-windows";
 import { json } from "../../../utils/http";
 import type { UIServerDeps, SessionResponse } from "../../../types";
 
@@ -18,12 +21,30 @@ export async function handleSession(
   const session = mgr.openSession(agentName, "ui");
   const turns = mgr.getTurns(session.id);
 
+  const breakdown = sessionStore.getContextBreakdown(session.id);
+  let received: ReturnType<TokenLedger["latestReceivedTokens"]> = null;
+  try {
+    received = getDefaultLedger().latestReceivedTokens(session.id);
+  } catch {
+    // Ledger unreadable: the received figure is reported as unavailable.
+  }
+  const model = received?.model ?? breakdown?.model ?? null;
+  const maxTokens = contextWindowFor(model);
+  const sectionTotal = breakdown ? breakdown.sections.reduce((sum, s) => sum + s.tokens, 0) : null;
+
   const resp: SessionResponse = {
     sessionId: session.id,
     turnCount: turns.length,
-    estimatedTokens: turns.length * 150,
-    hasBaseline: false,
-    unreadMailCount: 0,
+    context: {
+      sections: breakdown ? breakdown.sections : null,
+      sectionTotalEstimated: sectionTotal,
+      recordedAt: breakdown?.recordedAt ?? null,
+      receivedTokens: received?.tokens ?? null,
+      receivedAt: received?.at ?? null,
+      model,
+      maxTokens,
+      percent: received && maxTokens ? Math.round((received.tokens / maxTokens) * 1000) / 10 : null,
+    },
   };
 
   return json(resp);

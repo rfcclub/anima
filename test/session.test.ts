@@ -204,6 +204,59 @@ function response(content: string): ProviderResponse {
   };
 }
 
+test("a required substrate scope keeps room when higher-trust blocks fill the prompt budget", async () => {
+  const requests: ProviderRequest[] = [];
+  const session = new AgentSession({
+    store,
+    provider: provider(async (req) => {
+      requests.push(req);
+      return response("ok");
+    }),
+    log: () => {},
+  });
+
+  const tmp = join(tempDir, "substrate-budget-room");
+  mkdirSync(tmp, { recursive: true });
+  const identityFiles = Array.from({ length: 40 }, (_, i) => `identity-${String(i).padStart(2, "0")}.md`);
+  for (const name of identityFiles) await Bun.write(join(tmp, name), `Identity filler ${name}. ${"x".repeat(300)}\n`);
+  // Larger than the 800-token identity summary budget, so the only way into the prompt is the substrate view.
+  await Bun.write(join(tmp, "state.md"), `Current state marker. ${"y".repeat(3600)}\n`);
+  const map = JSON.stringify({
+    version: 1,
+    agent_id: "cleo",
+    substrate_type: "test",
+    root: tmp,
+    required_scopes: ["identity_core", "current_state"],
+    scopes: {
+      identity_core: {
+        description: "Identity",
+        required: true,
+        sources: [{ type: "paths", paths: identityFiles, trust: "high", weight: 1.0 }],
+      },
+      current_state: {
+        description: "State",
+        required: true,
+        sources: [{ type: "paths", paths: ["state.md"], trust: "medium", weight: 0.5 }],
+      },
+    },
+  });
+
+  await session.run({
+    agent: {
+      ...agent({ autoModeOptIn: false }),
+      substrateAdapter: new MappedFilesystemAdapter(map),
+      substrateViewLayer: new DefaultSubstrateViewLayer(),
+    },
+    message: "hello",
+    mode: "plan",
+    sessionId: "s-substrate-budget",
+  });
+
+  expect(requests).toHaveLength(1);
+  expect(requests[0].system).toContain("Identity filler identity-00.md");
+  expect(requests[0].system).toContain("Current state marker.");
+});
+
 test("substrate view layer injects scoped SOUL context into system prompt", async () => {
   const requests: ProviderRequest[] = [];
   const session = new AgentSession({

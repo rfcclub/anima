@@ -2,8 +2,14 @@ import { Database, type Statement, type SQLQueryBindings } from "bun:sqlite";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { GoogleGenerativeAI, TaskType } from "@google/generative-ai";
-import type { AgentMemoryStore, AgentMemoryEntry, RecallOptions, BootstrapOptions, MemoryScope } from "./contract";
+import type { AgentMemoryStore, AgentMemoryEntry, RecallOptions, BootstrapOptions, MemoryScope, RecentFilterOptions } from "./contract";
 import { configureMemoryWal } from "./sqlite-wal";
+import { CONFIDENTIAL_METADATA_FLAGS, NO_EGRESS_SCOPES, type StoredScopeMarkers, effectiveScope, isHeldScope } from "./embedding-policy";
+import { addColumnIfMissing, applyMigrations } from "./schema-version";
+import { embeddingEgressDecision } from "./embedding-egress";
+
+/** Current on-disk schema version for the neuron graph (see `schema-version.ts`). */
+const SCHEMA_VERSION = 1;
 
 /* ------------------------------------------------------------------ */
 /*  Types                                                              */
@@ -11,6 +17,13 @@ import { configureMemoryWal } from "./sqlite-wal";
 
 export interface Neuron {
   id: string;
+  /**
+   * The scope the record was written under, resolved by the same rule as
+   * `AgentMemoryEntry.scope` (`scope || type || "fact"`), so a write guard
+   * cannot read `undefined` and silently never fire. Rows that predate the
+   * scope column report their legacy `type` here, exactly as they are read back.
+   */
+  scope: MemoryScope;
   type: string;
   content: string;
   metadata: Record<string, unknown>;
@@ -51,7 +64,7 @@ const RRF_K = 60;
  * Reciprocal Rank Fusion (RRF). Supports scope/tag/confidence filtering and
  * provides direct CRUD access to the underlying graph structure.
  */
-export class AnimaEntityStore {
+export class AnimaEntityStore implements AgentMemoryStore {
   private db!: Database;
   private stmtCache = new Map<string, Statement>();
   private embeddingClient: GoogleGenerativeAI | null = null;
@@ -59,6 +72,24 @@ export class AnimaEntityStore {
   private readonly pendingEmbeddings = new Set<Promise<void>>();
 
   constructor(private readonly dbPath: string) {}
+
+  /** The database this handle is attached to, used to report which store failed. */
+  get path(): string {
+    return this.dbPath;
+  }
+
+  /**
+   * Open an existing database without creating, migrating or writing anything — the
+   * dry-run side of the retention sweep. The schema is assumed present; a database
+   * that is not a memory store fails on the first query and is reported, not migrated.
+   */
+  static openReadOnly(dbPath: string): AnimaEntityStore {
+    const store = new AnimaEntityStore(dbPath);
+    store.db = new Database(dbPath, { readonly: true });
+    store.db.run("PRAGMA busy_timeout=5000");
+    store.db.run("PRAGMA foreign_keys=ON");
+    return store;
+  }
 
   /* ------------------------------------------------------------------ */
   /*  Lifecycle                                                          */
@@ -80,141 +111,20 @@ export class AnimaEntityStore {
     }
   }
 
+  /**
+   * Bring the on-disk schema to `SCHEMA_VERSION`. Every statement below is
+   * idempotent, so a database from before versioning (version 0) is upgraded
+   * in place; the whole migration, including the FTS rebuild, is one
+   * transaction and a database from a newer binary is refused.
+   */
   private initializeSchema(): void {
     this.db.exec("PRAGMA foreign_keys=ON");
 
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS neurons (
-        id           TEXT PRIMARY KEY,
-        type         TEXT NOT NULL,
-        content      TEXT NOT NULL,
-        metadata     TEXT NOT NULL DEFAULT '{}',
-        access_count INTEGER NOT NULL DEFAULT 0,
-        created_at   TEXT NOT NULL,
-        updated_at   TEXT NOT NULL
-      )
-    `);
-
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS synapses (
-        id         TEXT PRIMARY KEY,
-        source_id  TEXT NOT NULL REFERENCES neurons(id) ON DELETE CASCADE,
-        target_id  TEXT NOT NULL REFERENCES neurons(id) ON DELETE CASCADE,
-        type       TEXT NOT NULL,
-        weight     REAL NOT NULL DEFAULT 1.0,
-        metadata   TEXT NOT NULL DEFAULT '{}'
-      )
-    `);
-
-    this.db.exec(`
-      CREATE VIRTUAL TABLE IF NOT EXISTS neurons_fts USING fts5(
-        content,
-        content='neurons',
-        content_rowid='rowid',
-        tokenize='trigram'
-      )
-    `);
-
-    // Migration: rebuild FTS index with trigram tokenizer if existing DB uses the old default
-    {
-      const existing = this.db.prepare(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='neurons_fts'"
-      ).get() as { sql: string } | undefined;
-      if (!existing?.sql?.includes("trigram")) {
-        this.db.exec("DROP TRIGGER IF EXISTS neurons_ai");
-        this.db.exec("DROP TRIGGER IF EXISTS neurons_ad");
-        this.db.exec("DROP TRIGGER IF EXISTS neurons_au");
-        this.db.exec("DROP TABLE IF EXISTS neurons_fts");
-        this.db.exec(`
-          CREATE VIRTUAL TABLE neurons_fts USING fts5(
-            content,
-            content='neurons',
-            content_rowid='rowid',
-            tokenize='trigram'
-          )
-        `);
-        this.db.exec("INSERT INTO neurons_fts(neurons_fts) VALUES('rebuild')");
-      }
-    }
-
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS embeddings (
-        neuron_id TEXT NOT NULL REFERENCES neurons(id) ON DELETE CASCADE,
-        embedding BLOB NOT NULL,
-        model     TEXT NOT NULL,
-        PRIMARY KEY (neuron_id, model)
-      )
-    `);
-
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_synapses_source ON synapses(source_id)
-    `);
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_synapses_target ON synapses(target_id)
-    `);
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_neurons_type ON neurons(type)
-    `);
-
-    // FTS sync triggers
-    this.db.exec(`
-      CREATE TRIGGER IF NOT EXISTS neurons_ai AFTER INSERT ON neurons BEGIN
-        INSERT INTO neurons_fts(rowid, content) VALUES (new.rowid, new.content);
-      END
-    `);
-    this.db.exec(`
-      CREATE TRIGGER IF NOT EXISTS neurons_ad AFTER DELETE ON neurons BEGIN
-        INSERT INTO neurons_fts(neurons_fts, rowid, content) VALUES('delete', old.rowid, old.content);
-      END
-    `);
-    this.db.exec(`
-      CREATE TRIGGER IF NOT EXISTS neurons_au AFTER UPDATE ON neurons BEGIN
-        INSERT INTO neurons_fts(neurons_fts, rowid, content) VALUES('delete', old.rowid, old.content);
-        INSERT INTO neurons_fts(rowid, content) VALUES (new.rowid, new.content);
-      END
-    `);
-
-    // Migration: add scope/tags columns if they don't exist
-    try {
-      this.db.exec("ALTER TABLE neurons ADD COLUMN scope TEXT");
-    } catch {
-      // Column already exists
-    }
-    try {
-      this.db.exec("ALTER TABLE neurons ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'");
-    } catch {
-      // Column already exists
-    }
-    try {
-      this.db.exec("ALTER TABLE neurons ADD COLUMN source TEXT");
-    } catch {
-      // Column already exists
-    }
-    try {
-      this.db.exec("ALTER TABLE neurons ADD COLUMN confidence REAL NOT NULL DEFAULT 0.5");
-    } catch {
-      // Column already exists
-    }
-    // Migration: add parent_ids and constraints columns for provenance tracking
-    try {
-      this.db.exec("ALTER TABLE neurons ADD COLUMN parent_ids TEXT");
-    } catch {
-      // Column already exists
-    }
-    try {
-      this.db.exec("ALTER TABLE neurons ADD COLUMN constraints TEXT");
-    } catch {
-      // Column already exists
-    }
-
-    // Scratchpad table for session-scoped key-value notes
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS scratchpad (
-        key        TEXT PRIMARY KEY,
-        value      TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      )
-    `);
+    applyMigrations(this.db, {
+      dbPath: this.dbPath,
+      version: SCHEMA_VERSION,
+      migrate: (db) => this.migrateSchema(db),
+    });
 
     // Check embedding availability
     const apiKey = process.env.GEMINI_API_KEY;
@@ -228,11 +138,157 @@ export class AnimaEntityStore {
     }
   }
 
+  private migrateSchema(db: Database): void {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS neurons (
+        id           TEXT PRIMARY KEY,
+        type         TEXT NOT NULL,
+        content      TEXT NOT NULL,
+        metadata     TEXT NOT NULL DEFAULT '{}',
+        access_count INTEGER NOT NULL DEFAULT 0,
+        created_at   TEXT NOT NULL,
+        updated_at   TEXT NOT NULL
+      )
+    `);
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS synapses (
+        id         TEXT PRIMARY KEY,
+        source_id  TEXT NOT NULL REFERENCES neurons(id) ON DELETE CASCADE,
+        target_id  TEXT NOT NULL REFERENCES neurons(id) ON DELETE CASCADE,
+        type       TEXT NOT NULL,
+        weight     REAL NOT NULL DEFAULT 1.0,
+        metadata   TEXT NOT NULL DEFAULT '{}'
+      )
+    `);
+
+    // A legacy database may carry an FTS table built with the old default
+    // tokenizer. Read its definition before touching anything: the rebuild
+    // belongs inside this migration's transaction, not in an unbounded
+    // startup write.
+    const existingFts = db.prepare(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='neurons_fts'"
+    ).get() as { sql: string } | undefined;
+
+    const needsFtsRebuild = !existingFts?.sql?.includes("trigram");
+    if (needsFtsRebuild) {
+      // The triggers are recreated from scratch below, after the rebuild.
+      db.exec("DROP TRIGGER IF EXISTS neurons_ai");
+      db.exec("DROP TRIGGER IF EXISTS neurons_ad");
+      db.exec("DROP TRIGGER IF EXISTS neurons_au");
+      db.exec("DROP TABLE IF EXISTS neurons_fts");
+    }
+
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS neurons_fts USING fts5(
+        content,
+        content='neurons',
+        content_rowid='rowid',
+        tokenize='trigram'
+      )
+    `);
+
+    // A fresh FTS table starts empty, so an existing neuron table must be
+    // indexed here; on a new database the rebuild is a no-op.
+    if (needsFtsRebuild) {
+      db.exec("INSERT INTO neurons_fts(neurons_fts) VALUES('rebuild')");
+    }
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS embeddings (
+        neuron_id TEXT NOT NULL REFERENCES neurons(id) ON DELETE CASCADE,
+        embedding BLOB NOT NULL,
+        model     TEXT NOT NULL,
+        PRIMARY KEY (neuron_id, model)
+      )
+    `);
+
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_synapses_source ON synapses(source_id)
+    `);
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_synapses_target ON synapses(target_id)
+    `);
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_neurons_type ON neurons(type)
+    `);
+
+    // FTS sync triggers
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS neurons_ai AFTER INSERT ON neurons BEGIN
+        INSERT INTO neurons_fts(rowid, content) VALUES (new.rowid, new.content);
+      END
+    `);
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS neurons_ad AFTER DELETE ON neurons BEGIN
+        INSERT INTO neurons_fts(neurons_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+      END
+    `);
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS neurons_au AFTER UPDATE ON neurons BEGIN
+        INSERT INTO neurons_fts(neurons_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+        INSERT INTO neurons_fts(rowid, content) VALUES (new.rowid, new.content);
+      END
+    `);
+
+    // Legacy databases predate these columns. `addColumnIfMissing` absorbs only
+    // the already-present case: a locked or full database still throws.
+    addColumnIfMissing(db, "neurons", "scope", "TEXT");
+    addColumnIfMissing(db, "neurons", "tags", "TEXT NOT NULL DEFAULT '[]'");
+    addColumnIfMissing(db, "neurons", "source", "TEXT");
+    addColumnIfMissing(db, "neurons", "confidence", "REAL NOT NULL DEFAULT 0.5");
+    // Provenance tracking (parent_ids, constraints).
+    addColumnIfMissing(db, "neurons", "parent_ids", "TEXT");
+    addColumnIfMissing(db, "neurons", "constraints", "TEXT");
+
+    // Scratchpad table for session-scoped key-value notes
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS scratchpad (
+        key        TEXT PRIMARY KEY,
+        value      TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+  }
+
   /* ------------------------------------------------------------------ */
   /*  AgentMemoryStore Interface Implementation                          */
   /* ------------------------------------------------------------------ */
 
   async remember(entry: Omit<AgentMemoryEntry, "id" | "createdAt">): Promise<AgentMemoryEntry> {
+    const garbage = this.garbageEntry(entry);
+    if (garbage) return garbage;
+    return this.insertEntry(entry);
+  }
+
+  /**
+   * Atomic idempotent write (#631 review): the tag lookup and the insert run in one immediate
+   * transaction, so two writers that both saw the tag missing cannot both persist.
+   */
+  async rememberOnce(
+    tag: string,
+    entry: Omit<AgentMemoryEntry, "id" | "createdAt">,
+  ): Promise<{ entry: AgentMemoryEntry; wrote: boolean; refused?: boolean }> {
+    return this.db.transaction(() => {
+      const existing = this.findRowByTag(tag);
+      if (existing) return { entry: this.toAgentMemoryEntry(existing), wrote: false };
+      // The garbage filter exists to keep auto-captured transcript noise and tool-call blobs out of
+      // the neuron table. A cross-session summary is generated text with its own source, not a
+      // transcript line, so it is never refused: refusing it would drop a conversation's
+      // continuity summary for good (#631 review).
+      const garbage = entry.source === "cross-session-memory" ? undefined : this.garbageEntry(entry);
+      // A refusal is not "already present": the content was never persisted, so the caller must
+      // not mark its work done (#631 review).
+      if (garbage) return { entry: garbage, wrote: false, refused: true };
+      const tags = entry.tags?.includes(tag) ? entry.tags : [...(entry.tags ?? []), tag];
+      return { entry: this.insertEntry({ ...entry, tags }), wrote: true };
+    }).immediate();
+  }
+
+  /** The no-op entry for content the store refuses to persist, or undefined for real content. */
+  private garbageEntry(
+    entry: Omit<AgentMemoryEntry, "id" | "createdAt">,
+  ): AgentMemoryEntry | undefined {
     const content = entry.content ?? "";
     const stripped = content.trimStart();
     if (
@@ -243,7 +299,11 @@ export class AnimaEntityStore {
       const now = new Date().toISOString();
       return { id: "skipped-garbage", content, scope: entry.scope, tags: entry.tags ?? [], confidence: 0, source: entry.source, createdAt: now, metadata: {} };
     }
+    return undefined;
+  }
 
+  /** Insert one entry and start its embedding/provenance side effects. Synchronous by design. */
+  private insertEntry(entry: Omit<AgentMemoryEntry, "id" | "createdAt">): AgentMemoryEntry {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     const tagsJson = JSON.stringify(entry.tags ?? []);
@@ -255,12 +315,7 @@ export class AnimaEntityStore {
       "INSERT INTO neurons (id, type, content, scope, tags, source, confidence, metadata, parent_ids, constraints, access_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
     ).run(id, entry.scope, entry.content, entry.scope, tagsJson, entry.source, entry.confidence ?? 0.5, JSON.stringify(metadata), parentIdsJson, constraintsJson, now, now);
 
-    // Fire-and-forget embedding generation
-    if (this.embeddingsAvailable) {
-      this.storeEmbedding(id, entry.content).catch((err) => {
-        console.error(`[anima-entity-store] embedding failed for neuron ${id}:`, err);
-      });
-    }
+    this.scheduleEmbedding(id, entry.content);
 
     // Auto-create synapses to parent entries (provenance edges)
     if (entry.parentIds && entry.parentIds.length > 0) {
@@ -349,9 +404,61 @@ export class AnimaEntityStore {
     return results.slice(0, maxEntries);
   }
 
+  /**
+   * Most recent records matching a filter, newest first, limited after the
+   * filter. `bootstrap()` samples the whole store, so a caller that needs the
+   * newest records of one kind cannot filter its result without losing records.
+   */
+  async recent(options: RecentFilterOptions): Promise<AgentMemoryEntry[]> {
+    const where: string[] = [];
+    const params: SQLQueryBindings[] = [];
+    if (options.scopes && options.scopes.length > 0) {
+      // Match the scope a record reports, falling back to its type only for
+      // legacy rows that predate the scope column. Testing scope and type
+      // independently would return a record whose (e.g. locked) scope differs
+      // from the requested kind just because its type happens to match.
+      const placeholders = options.scopes.map(() => "?").join(", ");
+      where.push(`(CASE WHEN scope IS NULL OR scope = '' THEN type ELSE scope END) IN (${placeholders})`);
+      params.push(...options.scopes);
+    }
+    if (options.since !== undefined) {
+      where.push("created_at >= ?");
+      params.push(options.since);
+    }
+    const sql = `SELECT * FROM neurons${
+      where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""
+    } ORDER BY created_at DESC, id DESC LIMIT ?`;
+    params.push(options.limit);
+    const rows = this.stmt(sql).all(...params) as Row[];
+    return rows.map((row) => this.toAgentMemoryEntry(row));
+  }
+
   /** Remove an entry by id. No-op if id does not exist. */
   async forget(id: string): Promise<void> {
     this.deleteNeuron(id);
+  }
+
+  /**
+   * Exact tag match — backs idempotent remember() (#631 review).
+   *
+   * The tags are a JSON array on the neuron row, so the match runs through `json_each` rather than
+   * a `LIKE` over the serialized array: a substring match would make `idem:a` hit `idem:ab` and
+   * dedupe the wrong write. Without this method every caller of the contract's dedupe path — the
+   * cross-session summary write included — had to assume "cannot dedupe" and always wrote.
+   */
+  async findByTag(tag: string): Promise<AgentMemoryEntry | undefined> {
+    const row = this.findRowByTag(tag);
+    return row ? this.toAgentMemoryEntry(row) : undefined;
+  }
+
+  /** The raw neuron row carrying an exact tag, or undefined. Backs findByTag/rememberOnce. */
+  private findRowByTag(tag: string): Row | undefined {
+    const row = this.stmt(
+      `SELECT * FROM neurons
+       WHERE EXISTS (SELECT 1 FROM json_each(neurons.tags) WHERE json_each.value = ?)
+       ORDER BY created_at DESC LIMIT 1`,
+    ).get(tag) as Row | null;
+    return row ?? undefined;
   }
 
   close(): void {
@@ -375,12 +482,7 @@ export class AnimaEntityStore {
       "INSERT INTO neurons (id, type, content, metadata, access_count, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)",
     ).run(id, type, content, metaJson, now, now);
 
-    // Fire-and-forget embedding generation
-    if (this.embeddingsAvailable) {
-      this.storeEmbedding(id, content).catch((err) => {
-        console.error(`[anima-entity-store] embedding failed for neuron ${id}:`, err);
-      });
-    }
+    this.scheduleEmbedding(id, content);
 
     return id;
   }
@@ -401,20 +503,105 @@ export class AnimaEntityStore {
     this.stmt(
       "INSERT INTO neurons (id, type, content, scope, tags, source, confidence, metadata, access_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
     ).run(id, n.type, n.content, n.scope, JSON.stringify(n.tags), n.source, n.confidence, JSON.stringify(n.metadata), now, now);
-    if (this.embeddingsAvailable) {
-      const pending: Promise<void> = this.storeEmbedding(id, n.content)
-        .catch((err) => {
-          console.error(`[anima-entity-store] embedding failed for neuron ${id}:`, err);
-        })
-        .finally(() => this.pendingEmbeddings.delete(pending));
-      this.pendingEmbeddings.add(pending);
-    }
+    this.scheduleEmbedding(id, n.content);
     return id;
   }
 
-  /** Wait for embeddings started by addNeuronRecord; call before close() or they are written to a closed DB and lost. */
+  /** Wait for in-flight embeddings; call before close() or they are written to a closed DB and lost. */
   async flushEmbeddings(): Promise<void> {
     while (this.pendingEmbeddings.size > 0) await Promise.all([...this.pendingEmbeddings]);
+  }
+
+  /**
+   * Embed every neuron that has no stored embedding yet and return the ids
+   * that were filled. A write-time embedding failure (rate limit, provider
+   * outage) leaves the neuron unreachable by vector search; this is the
+   * backfill that repairs those neurons. FTS recall is unaffected.
+   *
+   * A failed row is logged and skipped rather than thrown: this pass is the
+   * repair job, so one transient provider failure must not abandon the neurons
+   * behind it. They keep their missing embedding and are retried next pass.
+   *
+   * This runs unattended, long after the memory was written, so each row goes
+   * through `embeddingEgressDecision` before its content leaves the process:
+   * a locked scope (column or legacy metadata marker) or an explicit
+   * confidentiality flag keeps the neuron off the provider entirely.
+   *
+   * The scan pages by `(created_at, id)` and reads content only for rows that
+   * are eligible, so an ineligible row neither starves a later eligible one
+   * nor has its content loaded to decide.
+   */
+  async backfillEmbeddings(limit = 100): Promise<string[]> {
+    if (!this.embeddingsAvailable) return [];
+    const batchSize = 100;
+    const filled: string[] = [];
+    let cursor: { createdAt: string; id: string } | null = null;
+
+    while (filled.length < limit) {
+      const pending = this.stmt(
+        `SELECT n.id AS id, n.created_at AS created_at, n.scope AS scope, n.type AS type, n.metadata AS metadata
+         FROM neurons n
+         LEFT JOIN embeddings e ON e.neuron_id = n.id AND e.model = ?
+         WHERE e.neuron_id IS NULL
+           AND (? IS NULL OR n.created_at > ? OR (n.created_at = ? AND n.id > ?))
+         ORDER BY n.created_at ASC, n.id ASC
+         LIMIT ?`,
+      ).all(
+        EMBEDDING_MODEL,
+        cursor?.createdAt ?? null,
+        cursor?.createdAt ?? null,
+        cursor?.createdAt ?? null,
+        cursor?.id ?? null,
+        batchSize,
+      ) as Array<{
+        id: string;
+        created_at: string;
+        scope: string | null;
+        type: string | null;
+        metadata: string | null;
+      }>;
+      if (pending.length === 0) break;
+      cursor = { createdAt: pending[pending.length - 1].created_at, id: pending[pending.length - 1].id };
+
+      for (const row of pending) {
+        if (filled.length >= limit) break;
+        const decision = embeddingEgressDecision({
+          scope: row.scope,
+          type: row.type,
+          metadata: row.metadata,
+        });
+        if (!decision.eligible) continue;
+        // Content is read only for a row that may leave the process.
+        const content = this.stmt("SELECT content FROM neurons WHERE id = ?").get(row.id) as
+          | { content: string }
+          | undefined;
+        if (!content) continue;
+        // One failed row (rate limit, provider outage) must not abandon the
+        // rest of the pass: log it and move on. The neuron keeps no embedding,
+        // so the next pass picks it up again.
+        try {
+          await this.storeEmbedding(row.id, content.content);
+        } catch (err) {
+          console.error(`[anima-entity-store] embedding backfill failed for neuron ${row.id}:`, err);
+          continue;
+        }
+        // storeEmbedding reports success by leaving a row in `embeddings`.
+        if (this.getEmbedding(row.id) !== null) filled.push(row.id);
+      }
+    }
+    return filled;
+  }
+
+  /** Start an embedding for a neuron and track it so `flushEmbeddings()` can await it. */
+  private scheduleEmbedding(neuronId: string, text: string): void {
+    if (!this.embeddingsAvailable) return;
+    if (this.neuronHeld(neuronId)) return;
+    const pending: Promise<void> = this.storeEmbedding(neuronId, text)
+      .catch((err) => {
+        console.error(`[anima-entity-store] embedding failed for neuron ${neuronId}:`, err);
+      })
+      .finally(() => this.pendingEmbeddings.delete(pending));
+    this.pendingEmbeddings.add(pending);
   }
 
   /** Run fn in one SQLite transaction: any throw rolls back every write made inside. */
@@ -441,22 +628,42 @@ export class AnimaEntityStore {
     metadata?: Record<string, unknown>,
     confidence?: number,
   ): void {
-    const existing = this.getNeuron(id);
-    if (!existing) return;
+    // The row as stored, raw `metadata` included. `getNeuron` parses that blob and turns an
+    // unreadable one into `{}`, which would erase the conservative hold an unclassified
+    // legacy row carries — so the hold is decided and the blob preserved from this read.
+    const stored = this.stmt("SELECT content, scope, type, metadata FROM neurons WHERE id = ?").get(id) as
+      | { content: string; scope: string | null; type: string; metadata: string }
+      | undefined;
+    if (!stored) return;
+    const heldBeforeWrite = isHeldScope(stored);
 
     const now = new Date().toISOString();
-    const newContent = content ?? existing.content;
-    const newMeta = metadata
-      ? JSON.stringify({ ...existing.metadata, ...metadata })
-      : JSON.stringify(existing.metadata);
+    const newContent = content ?? stored.content;
+    const readable = parseMetaOrNull(stored.metadata);
+    // The blob as stored, merged with the caller's metadata. Two things a caller may not do
+    // through this API:
+    //  - clear a stored locked marker: `metadata.scope = "private"` survives an update that
+    //    passes `{ scope: "fact" }`, so the row stays held for later egress and retention runs;
+    //  - normalize an unreadable blob into `{}`: it is kept byte-for-byte, so the row stays
+    //    unclassified (held) rather than becoming the `fact` its `type` names. Caller metadata
+    //    is dropped in that case — the row has to be classified before it can be described.
+    const newMeta = readable ? JSON.stringify(mergeMetaPreservingLocks(readable, metadata)) : stored.metadata;
+    // The markers the row carries *after* this write: the columns the update keeps and the
+    // metadata blob it is about to store. A row that is ordinary now but is being marked
+    // private/heartwood by this very update is held too, and an existing hold is never
+    // cleared by rewriting the blob.
+    const heldAfterWrite = isHeldScope({
+      scope: stored.scope,
+      type: stored.type,
+      metadata: newMeta,
+    });
+
     this.stmt(
       "UPDATE neurons SET content = ?, metadata = ?, updated_at = ?, confidence = COALESCE(?, confidence) WHERE id = ?",
     ).run(newContent, newMeta, now, confidence ?? null, id);
 
-    if (content && this.embeddingsAvailable) {
-      this.storeEmbedding(id, content).catch((err) => {
-        console.error(`[anima-entity-store] embedding failed for neuron ${id}:`, err);
-      });
+    if (content && !heldBeforeWrite && !heldAfterWrite) {
+      this.scheduleEmbedding(id, content);
     }
   }
 
@@ -648,11 +855,15 @@ export class AnimaEntityStore {
     db_size_bytes: number;
   } {
     const total_entries = (this.stmt("SELECT COUNT(*) as c FROM neurons").get() as { c: number }).c;
-    const rows = this.stmt("SELECT scope, type FROM neurons").all() as Array<{ scope: string | null; type: string }>;
+    const rows = this.stmt("SELECT scope, type, metadata FROM neurons").all() as Array<{
+      scope: string | null;
+      type: string;
+      metadata: string | null;
+    }>;
     const by_scope: Record<string, number> = {};
-    for (const r of rows) {
-      const s = r.scope || r.type || "unknown";
-      by_scope[s] = (by_scope[s] ?? 0) + 1;
+    for (const row of rows) {
+      const scope = effectiveScope(markers(row));
+      by_scope[scope] = (by_scope[scope] ?? 0) + 1;
     }
     const low_confidence_count = (this.stmt("SELECT COUNT(*) as c FROM neurons WHERE confidence < 0.4").get() as { c: number }).c;
     const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
@@ -663,6 +874,84 @@ export class AnimaEntityStore {
       db_size_bytes = statSync(this.dbPath).size;
     } catch { /* ok */ }
     return { total_entries, by_scope, low_confidence_count, stale_count, db_size_bytes };
+  }
+
+  /**
+   * Every neuron not updated since `cutoffIso`, with the scope markers a
+   * confidentiality decision needs. Used by both the preview and the purge, so
+   * the two cannot drift apart.
+   */
+  private staleNeuronRows(cutoffIso: string): Array<Row & { id: string }> {
+    return this.stmt("SELECT id, scope, type, metadata FROM neurons WHERE updated_at < ?").all(
+      cutoffIso,
+    ) as Array<Row & { id: string }>;
+  }
+
+  /** The stale neurons a purge would remove: confidential rows are never expired. */
+  private purgeableNeuronIds(cutoffIso: string, exemptScopes: readonly string[]): string[] {
+    return this.staleNeuronRows(cutoffIso)
+      .filter((row) => !isHeldScope(markers(row), exemptScopes))
+      .map((row) => row.id);
+  }
+
+  /** How many neurons `purgeStaleNeurons` would remove, without removing them. */
+  countStaleNeurons(cutoffIso: string, exemptScopes: readonly string[] = []): number {
+    return this.purgeableNeuronIds(cutoffIso, exemptScopes).length;
+  }
+
+  /**
+   * Expire neurons not updated since `cutoffIso`, except those held by a
+   * confidentiality marker. Synapses and embeddings go with them: both cascade
+   * from `neurons` through a foreign key, so one delete keeps the graph
+   * consistent.
+   */
+  purgeStaleNeurons(cutoffIso: string, exemptScopes: readonly string[] = []): number {
+    const ids = this.purgeableNeuronIds(cutoffIso, exemptScopes);
+    for (const chunk of chunkIds(ids)) {
+      this.db.run(`DELETE FROM neurons WHERE id IN (${chunk.map(() => "?").join(", ")})`, chunk);
+    }
+    return ids.length;
+  }
+
+  /**
+   * The embeddings stored for neurons that must be held — rows written before
+   * the policy existed, or by a caller that bypassed it. This is why the sweep
+   * exists rather than trusting write-time checks.
+   */
+  private disallowedEmbeddingRows(disallowedScopes: readonly string[]): Array<Row & { neuron_id: string }> {
+    // A memory database written before embeddings existed has no table to sweep.
+    if (!this.hasTable("embeddings")) return [];
+    const rows = this.stmt(
+      `SELECT e.neuron_id AS neuron_id, n.scope AS scope, n.type AS type, n.metadata AS metadata
+         FROM embeddings e JOIN neurons n ON n.id = e.neuron_id`,
+    ).all() as Array<Row & { neuron_id: string }>;
+    return rows.filter((row) => isHeldScope(markers(row), disallowedScopes));
+  }
+
+  /** Whether this database has `name`; a read-only preview must not create it to find out. */
+  private hasTable(name: string): boolean {
+    return this.db
+      .query("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(name) !== null;
+  }
+
+  /** How many stored embeddings `purgeDisallowedEmbeddings` would remove, without removing them. */
+  countDisallowedEmbeddings(disallowedScopes: readonly string[]): number {
+    return this.disallowedEmbeddingRows(disallowedScopes).length;
+  }
+
+  /** Drop embeddings already stored for neurons that must be held. */
+  purgeDisallowedEmbeddings(disallowedScopes: readonly string[]): number {
+    if (disallowedScopes.length === 0) return 0;
+    const ids = [...new Set(this.disallowedEmbeddingRows(disallowedScopes).map((row) => row.neuron_id))];
+    let removed = 0;
+    for (const chunk of chunkIds(ids)) {
+      removed += this.db.run(
+        `DELETE FROM embeddings WHERE neuron_id IN (${chunk.map(() => "?").join(", ")})`,
+        chunk,
+      ).changes;
+    }
+    return removed;
   }
 
   invalidateBySource(source: string): number {
@@ -678,8 +967,10 @@ export class AnimaEntityStore {
   exportAll(scopes?: string[]): { neurons: unknown[]; synapses: unknown[] } {
     let neurons: unknown[];
     if (scopes && scopes.length > 0) {
-      const placeholders = scopes.map(() => "?").join(", ");
-      neurons = this.stmt(`SELECT * FROM neurons WHERE scope IN (${placeholders}) OR type IN (${placeholders})`).all(...scopes, ...scopes);
+      // Filter on the resolved scope, not one column: a legacy row can keep its
+      // privacy marker in `metadata.scope` while `type` says "fact".
+      neurons = (this.stmt("SELECT * FROM neurons").all() as Row[])
+        .filter((row) => scopes.includes(effectiveScope(markers(row))));
     } else {
       neurons = this.stmt("SELECT * FROM neurons").all();
     }
@@ -687,11 +978,47 @@ export class AnimaEntityStore {
     return { neurons, synapses };
   }
 
-  listAll(scope?: string, limit = 20, offset = 0): unknown[] {
-    if (scope) {
-      return this.stmt("SELECT id, type, content, metadata, access_count, created_at, updated_at, scope, tags, source, confidence, parent_ids, constraints FROM neurons WHERE type = ? OR JSON_EXTRACT(metadata, '$.scope') = ? ORDER BY created_at DESC LIMIT ? OFFSET ?").all(scope, scope, limit, offset);
+  /**
+   * Restore a full snapshot, edges included, into a store that holds nothing.
+   * It writes every record as given, locked scopes too, so it is not reachable
+   * from a tool call: only `privilegedImport` (src/memory/privileged-snapshot.ts)
+   * calls it. Applied in one transaction, so a failure leaves the store empty.
+   */
+  restoreSnapshotIntoEmpty(neurons: unknown[], synapses: unknown[]): { imported: number; edges: number } {
+    const counts = this.stats();
+    if (counts.total_neurons !== 0 || counts.total_synapses !== 0) {
+      throw new Error("privileged import requires an empty store");
     }
-    return this.stmt("SELECT id, type, content, metadata, access_count, created_at, updated_at, scope, tags, source, confidence, parent_ids, constraints FROM neurons ORDER BY created_at DESC LIMIT ? OFFSET ?").all(limit, offset);
+    const now = new Date().toISOString();
+    const apply = this.db.transaction(() => {
+      for (const n of neurons as Array<Record<string, unknown>>) {
+        this.db.run(
+          "INSERT INTO neurons (id, type, content, metadata, access_count, created_at, updated_at, scope, tags, source, confidence, parent_ids, constraints) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          [n.id, n.type ?? "fact", n.content, n.metadata ?? "{}", n.access_count ?? 0, n.created_at ?? now, n.updated_at ?? now, n.scope ?? null, n.tags ?? "[]", n.source ?? null, n.confidence ?? 0.5, n.parent_ids ?? "[]", n.constraints ?? "[]"] as SQLQueryBindings[],
+        );
+      }
+      for (const e of synapses as Array<Record<string, unknown>>) {
+        this.db.run(
+          "INSERT INTO synapses (id, source_id, target_id, type, weight, metadata) VALUES (?, ?, ?, ?, ?, ?)",
+          [e.id, e.source_id, e.target_id, e.type, e.weight ?? 1.0, e.metadata ?? "{}"] as SQLQueryBindings[],
+        );
+      }
+    });
+    apply();
+    return { imported: neurons.length, edges: synapses.length };
+  }
+
+  listAll(scope?: string, limit = 20, offset = 0): unknown[] {
+    const columns =
+      "id, type, content, metadata, access_count, created_at, updated_at, scope, tags, source, confidence, parent_ids, constraints";
+    // Same resolver as exportAll and recall, so the same row is classified the same way
+    // in every read path: `metadata.scope`, then `scope`, then `type`, a locked marker first.
+    if (scope) {
+      return (this.stmt(`SELECT ${columns} FROM neurons ORDER BY created_at DESC`).all() as Row[])
+        .filter((row) => effectiveScope(markers(row)) === scope)
+        .slice(offset, offset + limit);
+    }
+    return this.stmt(`SELECT ${columns} FROM neurons ORDER BY created_at DESC LIMIT ? OFFSET ?`).all(limit, offset);
   }
 
   importAll(neurons: unknown[], synapses: unknown[], merge: boolean): { imported: number; skipped: number; errors: string[] } {
@@ -785,18 +1112,19 @@ export class AnimaEntityStore {
   /*  Internal — Embedding storage                                       */
   /* ------------------------------------------------------------------ */
 
+  /**
+   * Embed `text` and store it. Throws on a provider or write failure so the
+   * caller decides: `scheduleEmbedding` logs and drops it (a later backfill
+   * repairs the neuron), `backfillEmbeddings` logs and continues the pass.
+   */
   private async storeEmbedding(neuronId: string, text: string): Promise<void> {
-    try {
-      const values = await this.generateEmbedding(text);
-      const f32 = new Float32Array(values);
-      const buf = Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength);
+    const values = await this.generateEmbedding(text);
+    const f32 = new Float32Array(values);
+    const buf = Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength);
 
-      this.stmt(
-        "INSERT OR REPLACE INTO embeddings (neuron_id, embedding, model) VALUES (?, ?, ?)",
-      ).run(neuronId, buf, EMBEDDING_MODEL);
-    } catch {
-      // Graceful fallback
-    }
+    this.stmt(
+      "INSERT OR REPLACE INTO embeddings (neuron_id, embedding, model) VALUES (?, ?, ?)",
+    ).run(neuronId, buf, EMBEDDING_MODEL);
   }
 
   /* ------------------------------------------------------------------ */
@@ -836,7 +1164,7 @@ export class AnimaEntityStore {
     return {
       id: row.id as string,
       content: row.content as string,
-      scope: (row.scope || row.type || "fact") as MemoryScope,
+      scope: effectiveScope(markers(row), "fact") as MemoryScope,
       tags,
       confidence: (row.confidence as number) ?? 0.5,
       source: (row.source || (meta._source as string) || "unknown") as string,
@@ -848,12 +1176,27 @@ export class AnimaEntityStore {
     };
   }
 
+  /**
+   * Whether a stored row must be held: any of its scope markers is locked, or its
+   * metadata cannot be classified. Checked before an update re-embeds content, so a
+   * legacy row whose privacy lives in `metadata.scope` is not disclosed.
+   */
+  private neuronHeld(id: string): boolean {
+    const row = this.stmt("SELECT scope, type, metadata FROM neurons WHERE id = ?").get(id) as
+      | { scope: string | null; type: string; metadata: string }
+      | undefined;
+    return row ? isHeldScope(row) : true;
+  }
+
   private mapNeuron(row: Row): Neuron {
     return {
       id: row.id as string,
+      // Same resolution as `toAgentMemoryEntry`: the column, then the legacy
+      // `type`, then "fact". A guard reading this must never see `undefined`.
+      scope: (row.scope || row.type || "fact") as MemoryScope,
       type: row.type as string,
       content: row.content as string,
-      metadata: JSON.parse((row.metadata as string) || "{}"),
+      metadata: parseMeta(row.metadata as string | undefined),
       accessCount: row.access_count as number,
       createdAt: row.created_at as string,
       updatedAt: row.updated_at as string,
@@ -878,9 +1221,65 @@ export class AnimaEntityStore {
 
 type Row = Record<string, unknown>;
 
+/** View a raw row as the scope markers the embedding policy reads. */
+function markers(row: Row): StoredScopeMarkers {
+  return row as unknown as StoredScopeMarkers;
+}
+
+/** SQLite caps bound parameters per statement; a big sweep is deleted in batches. */
+const DELETE_BATCH_SIZE = 500;
+
+function chunkIds(ids: readonly string[]): string[][] {
+  const chunks: string[][] = [];
+  for (let i = 0; i < ids.length; i += DELETE_BATCH_SIZE) chunks.push(ids.slice(i, i + DELETE_BATCH_SIZE));
+  return chunks;
+}
+
+/** The metadata keys that carry a scope marker, in resolution order. */
+const SCOPE_META_KEYS = ["scope", "_scope"] as const;
+
+/**
+ * Merge caller metadata over a readable stored blob, keeping any locked marker the row
+ * already carries. A lock is not the caller's to clear: an update may tighten a scope, never
+ * loosen one, so `updateNeuron` cannot be used to walk a private row into an ordinary one.
+ */
+function mergeMetaPreservingLocks(
+  stored: Record<string, unknown>,
+  update: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...stored };
+  if (!update) return merged;
+  for (const [key, value] of Object.entries(update)) {
+    if ((CONFIDENTIAL_METADATA_FLAGS as readonly string[]).includes(key) && stored[key] === true) {
+      continue;
+    }
+    const isScopeKey = (SCOPE_META_KEYS as readonly string[]).includes(key);
+    const storedMarker = stored[key];
+    if (isScopeKey && storedMarker !== undefined && storedMarker !== null) {
+      // A locked marker stays. A marker that is not a plain string is what makes the row
+      // unclassifiable — held — so it stays too, rather than being normalized by an update.
+      const locked = typeof storedMarker === "string" && NO_EGRESS_SCOPES.includes(storedMarker);
+      if (locked || typeof storedMarker !== "string") continue;
+    }
+    merged[key] = value;
+  }
+  return merged;
+}
+
 function parseMeta(raw: string | undefined): Record<string, unknown> {
-  if (!raw) return {};
-  try { return JSON.parse(raw); } catch { return {}; }
+  return parseMetaOrNull(raw) ?? {};
+}
+
+/** The parsed object, or null when the blob is absent or not a JSON object. */
+function parseMetaOrNull(raw: string | undefined): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
 }
 
 function cosineSimilarity(a: number[], b: number[]): number {

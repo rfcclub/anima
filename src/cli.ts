@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { animaPaths } from "./core/paths";
 import { existsSync, statSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -9,11 +10,13 @@ import { headlessAgent } from "./agents/headless";
 import { AutoModeNotEnabledError } from "./agents/session";
 import { createAutoGuard } from "./agents/auto-guard";
 import { buildSystemPrompt } from "./agents/prompter";
+import { sharedKnowledgeCatalogText } from "./shared-knowledge/composition";
 import { buildSessionMessages, buildSessionMessagesFromTurns } from "./agents/messages";
 import { runLoopMode } from "./agents/loop";
 import { createTalkProvider, runTalkToolLoop, type TalkProviderDeps } from "./agents/talk-runtime";
 import { buildToolDefinitions } from "./tools/definitions";
 import type { ExecuteToolOptions } from "./tools/executor";
+
 export { buildSessionMessages } from "./agents/messages";
 import { resolveTalkMessage } from "./utils/talk-message";
 import type { ModeMap, PermissionMode, ProviderDef, ProviderType, TaskMode } from "./config/types";
@@ -27,19 +30,27 @@ import { isAsyncGenerator } from "./utils/async-generator";
 import { ProviderError, type Provider, type ProviderMessage, type ProviderResponse } from "./providers/interface";
 import { ProviderRegistry } from "./providers/registry";
 import { Compactor } from "./session/compactor";
+import { compactOverThreshold } from "./session/castle-compaction";
 import { SessionManager } from "./session/manager";
+import { buildSessionEndHandler } from "./session/cross-session-memory";
+import { rotateTalkSession } from "./session/rotate-talk-session";
 import type { SessionContext } from "./session/types";
 import type { TurnRecord } from "./memory/session-store";
 import { MeetingRoom } from "./meeting/room";
 import type { MeetingOptions } from "./meeting/types";
 import { MailChecker } from "./meeting/daemon";
 import { CartridgeRegistry } from "./cartridge/registry";
-import { buildHeadlessPromptParts, headlessCacheKey, headlessReviewTools } from "./cartridge/headless-profile";
+import { buildHeadlessPromptParts, headlessCacheKey } from "./cartridge/headless-profile";
+import { readReviewTree, reviewTurnPolicy } from "./mesh-jobs/review-policy";
+import { applyGithubProfileEnv, GITHUB_PROFILE_ENV } from "./tools/github-actions";
+import { reviewRound, reviewThread, type ReviewRound } from "./mesh-jobs/review-thread";
 import { runCartridgeCli } from "./cartridge/cli";
+import { runSkillsCli } from "./skills/cli";
 import { runMeshTool } from "./mesh-a2a/agent-tools";
 import { rotateBearerToken } from "./services/abel-mem";
 import { appendBeamEntries, type BeamEntry } from "./dream/light-nap";
 import { meterProvider } from "./cost/meter";
+import { createReviewSessionCloser } from "./session/review-session-close";
 
 interface ParsedArgs {
   positional: string[];
@@ -97,24 +108,120 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
     case "status":
       await status();
       return;
+    case "budget":
+      await budgetCommand(rest);
+      return;
     case "work": {
+      if (rest[0] === "orders") {
+        const { parseWorkOrdersArgs, runWorkOrdersCommand, runWorkOrdersMigrateCommand } = await import("./work/order-cli");
+        const { WorkOrderQueue } = await import("./work/order-queue");
+        const cmd = parseWorkOrdersArgs(rest);
+        const queue = WorkOrderQueue.open();
+        try {
+          if (cmd.sub === "migrate") {
+            const { WorkStore } = await import("./work/store");
+            const { spawnGh } = await import("./mesh-jobs/github");
+            const { ghOrderScannerGitHub } = await import("./work/gh-adapter");
+            const store = WorkStore.open();
+            try {
+              process.stdout.write(await runWorkOrdersMigrateCommand({
+                store,
+                queue,
+                github: ghOrderScannerGitHub(spawnGh()),
+              }, cmd));
+            } finally {
+              store.close();
+            }
+          } else {
+            process.stdout.write(runWorkOrdersCommand(queue, cmd));
+          }
+        } finally {
+          queue.close();
+        }
+        return;
+      }
       const { WorkStore } = await import("./work/store");
       const { gitInRecoveryTree } = await import("./work/production");
+      if (rest[0] === "telemetry") {
+        // The lane report (rfcclub/anima#715): per adapter, per author and per model over a window.
+        const { readLaneReport, formatLaneReport } = await import("./work/telemetry");
+        const { resolveWorkDbPath } = await import("./work/store");
+        const flags = parseArgs(rest.slice(1));
+        const range = {
+          ...(typeof flags.flags.since === "string" ? { since: flags.flags.since } : {}),
+          ...(typeof flags.flags.until === "string" ? { until: flags.flags.until } : {}),
+        };
+        const report = readLaneReport(resolveWorkDbPath(), range);
+        process.stdout.write(flags.flags.json === true ? `${JSON.stringify(report, null, 2)}\n` : formatLaneReport(report));
+        return;
+      }
       if (rest[0] === "retry-revise") {
-        const { parseRetryRevisionArgs, requestRevisionRetry } = await import("./work/retry-revise");
-        const input = parseRetryRevisionArgs(rest);
+        const { parseRetryRevisionArgs, runRetryRevisionCommand } = await import("./work/retry-revise");
+        // Parse before opening the store or spawning `gh`: a malformed invocation must not touch either.
+        parseRetryRevisionArgs(rest);
         const { defaultMeshJobsConfigPath, loadMeshJobsConfig } = await import("./mesh-jobs/config");
-        const config = loadMeshJobsConfig(defaultMeshJobsConfigPath())?.work;
-        if (!config) throw new Error("retry refused: the work loop is not configured");
+        const config = loadMeshJobsConfig(defaultMeshJobsConfigPath())?.work ?? null;
         const { ghReader, spawnGh } = await import("./mesh-jobs/github");
         const { ghWorkGitHub } = await import("./work/gh-adapter");
+        if (!config) throw new Error("retry refused: the work loop is not configured");
         const gh = spawnGh();
         const store = WorkStore.open();
         try {
-          const result = await requestRevisionRetry({
+          await runRetryRevisionCommand({
             store, read: gitInRecoveryTree, github: ghWorkGitHub(gh), issue: ghReader(gh).issue, config,
-          }, input);
-          process.stdout.write(`Revision retry ${result.inserted ? "requested" : "already requested"}: ${result.key}; the reconciler validates and dispatches it.\n`);
+            write: (text) => process.stdout.write(text),
+          }, rest);
+        } finally {
+          store.close();
+        }
+        return;
+      }
+      if (rest[0] === "budget") {
+        const { parseBudgetArgs, readBudgetReport } = await import("./work/budget-cli");
+        const input = parseBudgetArgs(rest);
+        const store = WorkStore.open();
+        try {
+          const report = readBudgetReport(store, input.agent);
+          for (const budget of report.budgets) {
+            process.stdout.write(`budget ${budget.agent}: ${Math.round(budget.remainingMs / 60_000)}m left of ${Math.round(budget.grantedMs / 60_000)}m (${Math.round(budget.spentMs / 60_000)}m spent, ${Math.round(budget.heldMs / 60_000)}m held)\n`);
+          }
+          for (const request of report.openRequests) {
+            process.stdout.write(`request ${request.requestId} on ${request.workId} by ${request.agent}: ${Math.round(request.requestedMs / 60_000)}m${request.needsPerson ? " (needs a person)" : ""}; done ${request.evidence.done ?? "unstated"}; left ${request.evidence.left ?? "unstated"}; head ${request.evidence.head ?? "unstated"}\n`);
+          }
+          for (const waiting of report.waitingWorks) {
+            process.stdout.write(`waiting ${waiting.workId} (${waiting.agent}): ${waiting.reason}\n`);
+          }
+        } finally {
+          store.close();
+        }
+        return;
+      }
+      if (rest[0] === "status") {
+        // One read for the orchestrator (rfcclub/anima#801): the slots, every blocked work with its raise status and
+        // the candidates the owner can approve from. It never starts or approves anything.
+        const { defaultPipelineConfigPath, loadPipelineConfig } = await import("./mesh-jobs/pipeline");
+        const { defaultMeshJobsConfigPath, loadMeshJobsConfig } = await import("./mesh-jobs/config");
+        const { spawnGh } = await import("./mesh-jobs/github");
+        const { formatLaneStatus, laneStatus } = await import("./mesh-jobs/lane-status");
+        const { gitInTree } = await import("./work/production");
+        const pipeline = loadPipelineConfig(defaultPipelineConfigPath());
+        const work = loadMeshJobsConfig(defaultMeshJobsConfigPath())?.work;
+        if (!pipeline || !work) throw new Error("work status refused: the pipeline and work loop must be configured");
+        const store = WorkStore.open();
+        try {
+          // The author pool and the tree reader are the same ones the dispatcher uses, so a candidate marked `lane` is
+          // one the dispatcher takes on its own, never a retry it would refuse (rfcclub/anima#801 review).
+          const status = await laneStatus({
+            store, work, readTree: gitInTree, maxStartRedispatch: pipeline.maxStartRedispatch,
+            repos: pipeline.repos, gh: spawnGh(),
+            issueLabel: pipeline.issueLabel, intentLabel: pipeline.intentLabel, parkedLabel: pipeline.parkedLabel,
+            // The dispatcher's own bounds, so this one caller does not read against the defaults (rfcclub/anima#801
+            // review): the same stall window it counts slots with, and the same start gates it applies.
+            ...(pipeline.laneLabel === undefined ? {} : { laneLabel: pipeline.laneLabel }),
+            reviseStallMs: work.reviseStallMs, notBefore: pipeline.notBefore,
+            ...(pipeline.dispatchMode === undefined ? {} : { dispatchMode: pipeline.dispatchMode }),
+          });
+          process.stdout.write(`${formatLaneStatus(status)}\n`);
         } finally {
           store.close();
         }
@@ -139,6 +246,9 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
       return;
     case "cartridge":
       process.exitCode = await runCartridgeCli(rest);
+      break;
+    case "skills":
+      process.exitCode = await runSkillsCli(rest);
       break;
     case "seed":
       await seed(rest);
@@ -177,14 +287,30 @@ async function talk(args: ParsedArgs): Promise<void> {
   if (headlessReview && (loopMode || typeof reviewRepo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(reviewRepo))) {
     throw new Error("headless review requires a repository in owner/name form and cannot use loop mode");
   }
+  // A read-only checkout of the reviewed head (#725): the reviewer reads the code it reviews through it. The tree
+  // comes from the job consumer and only ever grants reads; no path outside it becomes readable.
+  const reviewTree = headlessReview ? readReviewTree(args.flags["review-tree"]) : undefined;
+  // The pull request under review, so only a review POST for this PR counts as posted (#725).
+  const reviewPrFlag = Number(args.flags["review-pr"]);
+  const reviewPr = headlessReview && Number.isInteger(reviewPrFlag) && reviewPrFlag > 0 ? reviewPrFlag : undefined;
   const agent = headlessReview
     ? await (async () => {
       const config = await loader.loadConfig(agentName);
-      const policy = { ...config.policy, allowedTools: headlessReviewTools(config.policy.allowedTools ?? []) };
-      const roomDir = join(process.env.ANIMA_ROOMS_DIR ?? join(process.env.HOME ?? "~", ".anima", "rooms"), agentName);
+      const policy = reviewTurnPolicy(config.policy, reviewTree);
+      const roomDir = join(animaPaths().roomsDir, agentName);
       return headlessAgent({ name: config.identity.name, label: config.identity.label }, { ...config, policy }, roomDir);
     })()
-    : await loader.load(agentName);
+    : await (async () => {
+      // A job that names its session profile in the environment (#280) gets that profile's GitHub action allowlist,
+      // so an intent-review turn can approve or comment and nothing else. The child is where the tool runs.
+      const loaded = await loader.load(agentName);
+      const policy = applyGithubProfileEnv(loaded.config.policy, process.env[GITHUB_PROFILE_ENV]);
+      if (policy === loaded.config.policy) return loaded;
+      return { ...loaded, config: { ...loaded.config, policy } };
+    })();
+  // A review turn's tools resolve repository-relative paths inside the checkout of the reviewed head (#725), so
+  // `read src/x.ts` there reads the code under review instead of the agent's room. Ordinary talk keeps the room.
+  const turnCwd = reviewTree ?? agent.roomDir;
   const modelOverride = typeof args.flags.model === "string" ? args.flags.model : undefined;
   const providerName = readProvider(args.flags.provider ?? agent.config.provider.type);
   const taskMode = taskModeOverride ?? await readCurrentTaskMode();
@@ -200,34 +326,85 @@ async function talk(args: ParsedArgs): Promise<void> {
     maxTokens: agent.config.session.compactThreshold * 4,
   });
 
-  const session = headlessReview ? sessionStore.createSession(agent.name, "review") : sessionManager.openSession(agent.name, "talk");
-  const sessionId = session.id;
-  if (headlessReview) sessionStore.ensureMainBranch(sessionId);
-  const turns = headlessReview ? [] : sessionManager.getTurns(sessionId);
-
-  let mailContext: string | undefined;
-  if (!headlessReview) {
-    const mailChecker = new MailChecker();
-    const lastActivity = turns.length > 0 ? turns[turns.length - 1].ts : "1970-01-01T00:00:00Z";
-    const unreadMail = await mailChecker.check(agent.name, lastActivity);
-    mailContext = unreadMail.length > 0 ? mailChecker.formatMailContext(unreadMail) : undefined;
-    eventStore.append(agent.name, {
-      timestamp: new Date().toISOString(), type: "mail_check", sessionId, unread: unreadMail.length,
+  // Only ordinary talk uses the resettable talk channel; loops use their own
+  // `loop`/work session and headless reviews use the `review` channel.
+  // A talk session has a bounded life (#631): when it is older than the age limit or holds more
+  // turns than the limit, this call closes it — running the session-end summary first — and opens
+  // a fresh one, so pulse stages and mesh talks cannot grow one context for weeks.
+  if (!headlessReview && !loopMode) {
+    const onEnd = agent.memoryStore
+      ? buildSessionEndHandler(agent.memoryStore, provider, sessionStore, modelOverride ?? agent.config.provider.model, agent.roomDir)
+      : undefined;
+    await rotateTalkSession({
+      store: sessionStore,
+      agent: agent.name,
+      maxAgeMs: agent.config.session.talkRotateAgeMs,
+      maxTurns: agent.config.session.talkRotateTurns,
+      onEnd,
+      log: structuredLog,
     });
   }
+  const foreground = !headlessReview && !loopMode ? sessionManager.beginForegroundTurn(agent.name, "talk") : null;
+  const session = foreground?.session ?? (headlessReview ? sessionStore.createSession(agent.name, "review") : sessionManager.openSession(agent.name, "talk"));
+  try {
+  const sessionId = session.id;
+  // One-shot close (rfcclub/anima#679 review): a throwing endSession marks the close as attempted and is reported,
+  // so the exit path cannot close twice or replace an error already being thrown.
+  const { close: closeReviewSession } = createReviewSessionCloser({
+    enabled: headlessReview === true,
+    onError: () => process.stderr.write("Headless review session could not be closed cleanly.\n"),
+    close: () => sessionStore.endSession(sessionId),
+  });
+  const onReviewTerm = () => {
+    try {
+      closeReviewSession();
+    } catch {
+      process.stderr.write("Headless review session could not be closed after SIGTERM.\n");
+    }
+    process.exit(143);
+  };
+  const finishReview = () => {
+    if (!headlessReview) return;
+    process.removeListener("SIGTERM", onReviewTerm);
+    closeReviewSession();
+  };
+  if (headlessReview) process.once("SIGTERM", onReviewTerm);
+  let priorSummary: string | undefined;
+  const { turns, mailContext, effectiveMode, autoGuard } = await (async () => {
+    try {
+      if (headlessReview) sessionStore.ensureMainBranch(sessionId);
+      const turns = headlessReview ? [] : sessionManager.getTurns(sessionId);
+      priorSummary = headlessReview ? undefined : sessionStore.getSummary(sessionId)?.summary;
 
-  const effectiveMode = permissionMode ?? agent.config.session.defaultMode;
-  if (effectiveMode === "auto" && !agent.config.session.autoModeOptIn) {
-    throw new AutoModeNotEnabledError(agent.name);
-  }
+      let mailContext: string | undefined;
+      if (!headlessReview) {
+        const mailChecker = new MailChecker();
+        const lastActivity = turns.length > 0 ? turns[turns.length - 1].ts : "1970-01-01T00:00:00Z";
+        const unreadMail = await mailChecker.check(agent.name, lastActivity);
+        mailContext = unreadMail.length > 0 ? mailChecker.formatMailContext(unreadMail) : undefined;
+        eventStore.append(agent.name, {
+          timestamp: new Date().toISOString(), type: "mail_check", sessionId, unread: unreadMail.length,
+        });
+      }
 
-  const autoGuard = effectiveMode === "auto" ? createAutoGuard(
-    (event) => eventStore.append(agent.name, { timestamp: new Date().toISOString(), ...event, sessionId }),
-    agent.config.policy.allowedTools,
-    (stats) => structuredLog("info", "auto execution complete", {
-      type: "auto_execution_complete", agent: agent.name, sessionId, ...stats,
-    }),
-  ) : undefined;
+      const effectiveMode = permissionMode ?? agent.config.session.defaultMode;
+      if (effectiveMode === "auto" && !agent.config.session.autoModeOptIn) {
+        throw new AutoModeNotEnabledError(agent.name);
+      }
+
+      const autoGuard = effectiveMode === "auto" ? createAutoGuard(
+        (event) => eventStore.append(agent.name, { timestamp: new Date().toISOString(), ...event, sessionId }),
+        agent.config.policy.allowedTools,
+        (stats) => structuredLog("info", "auto execution complete", {
+          type: "auto_execution_complete", agent: agent.name, sessionId, ...stats,
+        }),
+      ) : undefined;
+      return { turns, mailContext, effectiveMode, autoGuard };
+    } catch (error) {
+      finishReview();
+      throw error;
+    }
+  })();
 
   if (loopMode) {
     const result = await runLoopMode(agent, message, provider, sessionManager, sessionStore, {
@@ -261,7 +438,14 @@ async function talk(args: ParsedArgs): Promise<void> {
     const memoryRecall = headlessReview ? [] : await recallTalkMemory(agent, message, sessionStore, sessionId);
     const toolDefinitions = buildToolDefinitions(agent.config.policy.allowedTools ?? []);
     const prompt = () => {
-      if (!headlessReview) return buildSystemPrompt(agent, { mode: effectiveMode, memoryRecall });
+      if (!headlessReview) {
+        return buildSystemPrompt(agent, {
+          mode: effectiveMode,
+          memoryRecall,
+          sharedKnowledgeCatalog: sharedKnowledgeCatalogText(provider),
+          provider,
+        });
+      }
       return buildHeadlessPromptParts({ name: agent.name, label: agent.label, repo: reviewRepo as string, profile: "review" });
     };
     const { full: system, staticPrefix, staticHash } = prompt();
@@ -276,13 +460,13 @@ async function talk(args: ParsedArgs): Promise<void> {
       agent: agent.name,
       sessionId,
       mode: effectiveMode,
-      cwd: agent.roomDir,
+      cwd: turnCwd,
       model: modelOverride ?? agent.config.provider.model,
       system,
       cachePrefix: staticPrefix,
       staticHash,
       ...(headlessReview ? { promptCacheKey: headlessCacheKey(staticPrefix, toolDefinitions) } : {}),
-      messages: buildSessionMessagesFromTurns(turns, message, mailContext),
+      messages: buildSessionMessagesFromTurns(turns, message, mailContext, priorSummary),
       tools: toolDefinitions,
       canUseTool: autoGuard?.handler,
     })) as ProviderResponse;
@@ -292,39 +476,75 @@ async function talk(args: ParsedArgs): Promise<void> {
 
     sessionManager.appendTurn(sessionId, "user", message);
 
+    const conversation = buildSessionMessagesFromTurns(turns, message, mailContext, priorSummary);
+    // The last model response that completed in this turn: if a later tool execution throws, the review keeps the
+    // text the model wrote last, not only the first response (rfcclub/anima#729 review).
+    let lastResponse: ProviderResponse = providerResult;
+    const queryWith = async (messages: ProviderMessage[]): Promise<ProviderResponse> => {
+      const { full: sys2, staticPrefix: sp2, staticHash: sh2 } = prompt();
+      const next = await provider.query({
+        agent: agent.name,
+        sessionId,
+        mode: effectiveMode,
+        cwd: turnCwd,
+        model: modelOverride ?? agent.config.provider.model,
+        system: sys2,
+        cachePrefix: sp2,
+        staticHash: sh2,
+        ...(headlessReview ? { promptCacheKey: headlessCacheKey(sp2, toolDefinitions) } : {}),
+        messages,
+        tools: toolDefinitions,
+        canUseTool: autoGuard?.handler,
+      });
+      if (isAsyncGenerator(next)) {
+        throw new Error("streaming not supported by talk");
+      }
+      lastResponse = next;
+      return next;
+    };
     // Execute tools and send their results back as tool messages (rfcclub/anima#97).
-    const { result: currentResult, toolOutputs: allToolOutputs } = await runTalkToolLoop({
-      first: providerResult,
-      messages: buildSessionMessagesFromTurns(turns, message, mailContext),
+    const runRounds = (first: ProviderResponse, messages: ProviderMessage[]) => runTalkToolLoop({
+      first,
+      messages,
       canUseTool: autoGuard?.handler,
-      execution: { cwd: agent.roomDir, agentName: agent.name, memoryStore: agent.memoryStore, contextEngine: agent.contextEngine as ExecuteToolOptions["contextEngine"], policy: agent.config.policy },
+      execution: { cwd: turnCwd, agentName: agent.name, memoryStore: agent.memoryStore, contextEngine: agent.contextEngine as ExecuteToolOptions["contextEngine"], policy: agent.config.policy },
       onRoundError: (round, err) => {
         process.stderr.write(`[talk] round ${round} failed: ${err instanceof Error ? err.message : String(err)}\n`);
       },
-      query: async (messages) => {
-        const { full: sys2, staticPrefix: sp2, staticHash: sh2 } = prompt();
-        const next = await provider.query({
-          agent: agent.name,
-          sessionId,
-          mode: effectiveMode,
-          cwd: agent.roomDir,
-          model: modelOverride ?? agent.config.provider.model,
-          system: sys2,
-          cachePrefix: sp2,
-          staticHash: sh2,
-          ...(headlessReview ? { promptCacheKey: headlessCacheKey(sp2, toolDefinitions) } : {}),
-          messages,
-          tools: toolDefinitions,
-          canUseTool: autoGuard?.handler,
-        });
-        if (isAsyncGenerator(next)) {
-          throw new Error("streaming not supported by talk");
-        }
-        return next;
-      },
+      query: queryWith,
     });
 
-    const finalText = responseContent(currentResult) || allToolOutputs.join("\n") || "(no output)";
+    // A failed tool execution throws out of the talk loop, which is the right exit for an ordinary conversation.
+    // A review turn must instead keep the answer it can still report, because a throw here would end the process
+    // before the one re-ask and the job would report a tool error where the turn's own outcome belongs (#725).
+    const onReviewRoundError = (error: unknown) => {
+      process.stderr.write(`[talk] review round failed: ${error instanceof Error ? error.message : String(error)}\n`);
+    };
+    const first = headlessReview
+      ? await reviewRound(
+        () => runRounds(providerResult, conversation),
+        () => ({ result: lastResponse, toolOutputs: [], toolCalls: [] }),
+        onReviewRoundError,
+      )
+      : await runRounds(providerResult, conversation);
+    // One round of the same conversation, as `reviewThread` asks for it: the query, then the tools it calls.
+    const round = async (messages: ProviderMessage[]): Promise<ReviewRound> => {
+      const next = await runRounds(await queryWith(messages), messages);
+      return { text: responseContent(next.result), toolOutputs: next.toolOutputs, toolCalls: next.toolCalls };
+    };
+    // A reviewer that writes its review as plain text instead of calling the tool loses it (#725). A headless review
+    // gets exactly one more round of the same conversation to post it; only a successful review call for this pull
+    // request counts as posted, so a GitHub read or a refused submission does not suppress that re-ask.
+    const turn = headlessReview
+      ? await reviewThread({
+        agent: agent.name, repo: reviewRepo as string, pr: reviewPr, conversation,
+        first: { text: responseContent(first.result), toolOutputs: first.toolOutputs, toolCalls: first.toolCalls },
+        rounds: round,
+        onRoundError: onReviewRoundError,
+      })
+      : { text: responseContent(first.result), toolOutputs: first.toolOutputs, toolCalls: first.toolCalls };
+
+    let finalText = turn.text || turn.toolOutputs.join("\n") || "(no output)";
     sessionManager.appendTurn(sessionId, "assistant", finalText);
     process.stdout.write(finalText + "\n");
 
@@ -336,22 +556,26 @@ async function talk(args: ParsedArgs): Promise<void> {
     if (providerResult.usage) {
       const compaction = sessionManager.checkCompaction(sessionId);
       if (compaction.needed) {
-        const currentTurns = sessionManager.getTurns(sessionId);
-        const compactor = new Compactor({
-          provider,
+        await compactOverThreshold({
           store: sessionStore,
           sessionId,
+          agent: agent.name,
+          provider,
           model: modelOverride ?? agent.config.provider.model,
+          branching: agent.config.contextManagement?.mode === "branching",
         });
-        await compactor.summarize(currentTurns.map(t => ({ timestamp: t.ts, type: "turn", sessionId: t.sessionId, role: t.role, content: t.content })));
-        if (compaction.level === "hard") {
-          await sessionManager.compact(sessionId, "hard");
-        }
+        priorSummary = sessionStore.getSummary(sessionId)?.summary;
       }
     }
   } finally {
-    autoGuard?.complete();
-    if (headlessReview) sessionStore.endSession(sessionId);
+    try {
+      autoGuard?.complete();
+    } finally {
+      finishReview();
+    }
+  }
+  } finally {
+    if (foreground) sessionStore.finishForegroundTurn(foreground.token);
   }
 }
 
@@ -814,6 +1038,7 @@ export async function restartCommand(args: ParsedArgs, runner: ProcessRunner): P
   return 1;
 }
 
+
 function responseContent(response: ProviderResponse): string {
   return typeof response.message.content === "string" ? response.message.content : JSON.stringify(response.message.content);
 }
@@ -984,6 +1209,16 @@ export async function beamCommand(args: ParsedArgs): Promise<void> {
   process.stdout.write(`Beam written for ${agentName} (source=${source})\n`);
 }
 
+/** `anima budget approve <agent> <usd>`: extra budget for the agent's current day (anima #30). */
+async function budgetCommand(rest: string[]): Promise<void> {
+  const [sub, agent, amount] = rest;
+  const usd = Number(amount);
+  if (sub !== "approve" || !agent || !(Number.isFinite(usd) && usd > 0)) usage();
+  const { approveBudget } = await import("./cost/budget");
+  const result = await approveBudget({ agent, usd, roomsDir: animaPaths().roomsDir });
+  process.stdout.write(`${agent}: approved $${usd} more for ${result.day}; today's cap is now $${result.capUsd} ($${result.dailyUsd} configured + $${result.approvedUsd} approved).\n`);
+}
+
 function usage(): never {
   process.stderr.write([
     'Usage:',
@@ -999,15 +1234,22 @@ function usage(): never {
     '  anima beam <agent> --content "<text>" [--source <source>] [--keywords a,b] [--session <id>]',
     '  anima mode [chatting|programming|image|private|philosophy|creative]',
     '  anima status',
-    '  anima work recover <workId> --base <full SHA> [--caps key=value ...]',
+    '  anima budget approve <agent> <usd>',
+    '  anima work telemetry [--since <ISO>] [--until <ISO>] [--json]',
+    '  anima work recover <workId> --base <full SHA> [--caps key=value ...] [--quarantine <path> ...]',
+    '  anima work budget list [--agent <agent>]',
+    '  Budget decisions use /work-budget in the authenticated Mesh work-loop inbox.',
     '  anima work retry-revise <workId> --job <failed-job-id> --head <full-sha> [--reviewer <login> ...]',
+    '  anima cartridge <validate|expand <name>|list|preview <agent> [--message <text>] [--mode <plan|edit|auto>]>',
+    '  anima skills eval <skill> --eval-set <path> --agent <room> [--runs N] [--budget N] [--tool <name>] [--description <text>] [--dry-run]',
+    '  anima work orders <create|list|pull|claim|complete|handoff|drop|cleanup|stats|migrate> [options]',
     '  anima seed <agent> <path>',
     '  anima restart [--dev-only]',
   ].join("\n") + "\n");
   process.exit(1);
 }
 
-function structuredLog(level: "info" | "error", msg: string, fields: Record<string, unknown> = {}): void {
+function structuredLog(level: "info" | "warn" | "error", msg: string, fields: Record<string, unknown> = {}): void {
   console.error(JSON.stringify({ level, ts: new Date().toISOString(), msg, ...fields }));
 }
 

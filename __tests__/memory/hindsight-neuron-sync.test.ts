@@ -1,7 +1,7 @@
 import { test, expect, describe } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { entityPairs, syncHindsightBank, HindsightSyncError, type SyncSink } from "../../src/memory/hindsight-neuron-sync";
+import { entityPairs, hindsightSourcesForBank, isRetainTargetBank, syncHindsightBank, HindsightSyncError, type SyncSink } from "../../src/memory/hindsight-neuron-sync";
 
 const TOKEN = "SECRET-TOKEN-VALUE";
 
@@ -41,7 +41,7 @@ function memSink(initial: Record<string, string> = {}) {
       log.push(depth > 0 ? "neuron:in-tx" : "neuron:out-of-tx");
       const id = `n${neurons.length + 1}`;
       neurons.push({ id, source: n.source, content: n.content, type: n.type, scope: n.scope, tags: n.tags, metadata: n.metadata });
-      existing.set(n.source.replace(/^hindsight:/, ""), id);
+      existing.set(String(n.metadata.hindsight_id), id);
       return id;
     },
     addSynapse: (a, b, type, weight, metadata) => {
@@ -87,7 +87,7 @@ describe("syncHindsightBank", () => {
     const n = s.neurons[0]!;
     expect(n.type).toBe("hindsight-sync");
     expect(n.scope).toBe("cleo");
-    expect(n.source).toBe("hindsight:h1");
+    expect(n.source).toBe('hindsight-v2:["b","h1"]');
     expect(n.tags).toEqual(["hindsight", "experience", "episodic", "migrated"]);
     expect(n.metadata).toMatchObject({ hindsight_id: "h1", entities: "Foo, Bar", fact_type: "experience", occurred_at: "2026-10-27T12:00:00+00:00" });
     expect(s.synapses[0]).toMatchObject({ type: "co_entity", weight: 0.5, metadata: { entity: "foo" } });
@@ -159,7 +159,7 @@ describe("syncHindsightBank", () => {
     const s = memSink();
     const r = await syncHindsightBank({ ...base, fetchFn: fakeFetch([{ ...item("x", "numeric"), id: 42 }]).fn, sink: s.sink, apply: true });
     expect(r).toMatchObject({ created: 1, skipped: 0 });
-    expect(s.neurons[0]!.source).toBe("hindsight:42");
+    expect(s.neurons[0]!.source).toBe('hindsight-v2:["b","42"]');
   });
 
   test("Hindsight failure throws HindsightSyncError without the token and writes nothing", async () => {
@@ -187,7 +187,27 @@ describe("AnimaEntityStore sync helpers", () => {
     expect(store.sourceIndex("hindsight:").get("hindsight:h9")).toBe(id);
     const n = store.getNeuron(id);
     expect(n?.type).toBe("hindsight-sync");
+    // Both columns are bound separately: type must never receive scope.
+    const [entry] = await store.bootstrap();
+    expect(entry?.scope).toBe("cleo");
     store.close();
+  });
+
+  test("bank-qualified and legacy sources are selected from a real entity-store index", async () => {
+    const store = await openStore();
+    try {
+      const add = (source: string) => store.addNeuronRecord({
+        type: "hindsight-sync", scope: "fixture", content: source,
+        tags: [], source, confidence: 0.8, metadata: {},
+      });
+      const qualified = add("hindsight:first:same");
+      add("hindsight:second:other");
+      const legacy = add("hindsight:old");
+      const found = hindsightSourcesForBank(store.sourceIndex("hindsight:"), "first");
+      expect(found.get("same")).toBe(qualified);
+      expect(found.get("old")).toBe(legacy);
+      expect(found.has("other")).toBe(false);
+    } finally { store.close(); }
   });
 
   async function openStore() {
@@ -226,5 +246,73 @@ describe("AnimaEntityStore sync helpers", () => {
     ).toThrow("crash");
     expect(store.sourceIndex("hindsight:").size).toBe(0);
     store.close();
+  });
+});
+
+describe("syncHindsightBank retain-target loop guard (#764)", () => {
+  test("isRetainTargetBank matches only when bank is configured with hindsightPrimary or hindsightRetain", () => {
+    expect(isRetainTargetBank("anima-alpha", { hindsightBank: "anima-alpha", hindsightPrimary: true })).toBe(true);
+    expect(isRetainTargetBank("anima-alpha", { hindsightBank: "anima-alpha", hindsightRetain: true })).toBe(true);
+    expect(isRetainTargetBank("anima-alpha", { hindsightBank: "anima-alpha" })).toBe(false);
+    expect(isRetainTargetBank("other-bank", { hindsightBank: "anima-alpha", hindsightPrimary: true })).toBe(false);
+    expect(isRetainTargetBank("anima-alpha", undefined)).toBe(false);
+  });
+
+  test("refuses before calling fetchFn or sink when pointed at agent's retain target bank", async () => {
+    let fetchCalls = 0;
+    let sinkCalls = 0;
+    const sink: SyncSink = {
+      existing: () => { sinkCalls++; return new Map(); },
+      addNeuron: () => { sinkCalls++; return "n1"; },
+      addSynapse: () => { sinkCalls++; },
+    };
+    const fetchFn = (async () => {
+      fetchCalls++;
+      return new Response(JSON.stringify({ items: [], total: 0 }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    await expect(
+      syncHindsightBank({
+        bank: "anima-alpha",
+        agent: "alpha",
+        apiUrl: "http://127.0.0.1:8899",
+        apiToken: TOKEN,
+        sink,
+        apply: true,
+        fetchFn,
+        memoryConfig: { hindsightBank: "anima-alpha", hindsightPrimary: true },
+      }),
+    ).rejects.toThrow(HindsightSyncError);
+    expect(fetchCalls).toBe(0);
+    expect(sinkCalls).toBe(0);
+
+    await expect(
+      syncHindsightBank({
+        bank: "anima-alpha",
+        agent: "alpha",
+        apiUrl: "http://127.0.0.1:8899",
+        apiToken: TOKEN,
+        sink,
+        apply: true,
+        fetchFn,
+        retainTargetBank: "anima-alpha",
+      }),
+    ).rejects.toThrow(HindsightSyncError);
+    expect(fetchCalls).toBe(0);
+    expect(sinkCalls).toBe(0);
+
+    // Syncing from a different read-only bank is still allowed
+    const report = await syncHindsightBank({
+      bank: "shared-readonly",
+      agent: "alpha",
+      apiUrl: "http://127.0.0.1:8899",
+      apiToken: TOKEN,
+      sink,
+      apply: true,
+      fetchFn,
+      memoryConfig: { hindsightBank: "anima-alpha", hindsightPrimary: true },
+    });
+    expect(report.applied).toBe(true);
+    expect(fetchCalls).toBe(1);
   });
 });

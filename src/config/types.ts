@@ -1,4 +1,8 @@
 import yaml from "js-yaml";
+import { BudgetConfigError, parseBudgetBlock, type BudgetOverrides } from "../cost/budget";
+import type { SkillsConfig } from "../skills/types";
+
+export type { SkillsConfig };
 
 export type ProviderType = string;
 export type PermissionMode = "plan" | "edit" | "auto";
@@ -10,6 +14,8 @@ export interface ProviderModelDef {
   id: string;
   label?: string;
   extraParams?: Record<string, unknown>;
+  /** reasoning_effort values this model accepts per request (OpenAI-compatible chat). Absent: a request value is never sent. */
+  reasoningEfforts?: string[];
 }
 
 export interface ProviderDef {
@@ -62,19 +68,40 @@ export interface ToolPolicy {
   allowedRoots: string[];
   readOnlyRoots?: string[];
   allowedTools?: string[];
+  /** The `anima_github` actions this session may call (#280). Absent: no session allowlist applies, which is a
+   *  host-side path (publisher, review poster) whose actions the host chooses and no model does. */
+  allowedGithubActions?: string[];
   deniedPatterns?: string[];
-  /** Rollout flag for path/pattern enforcement. Default `warn`: log violations, change nothing. */
+  /** Rollout flag for path/pattern enforcement. Default `warn` (#751): log violations, change nothing. */
   enforce?: PolicyEnforceMode;
 }
 
 export type PolicyEnforceMode = "off" | "warn" | "block";
 
+/** The mode a room gets when its `policy` block declares no `enforce` (#751). */
+export const DEFAULT_POLICY_ENFORCE: PolicyEnforceMode = "warn";
+
 export interface SessionConfig {
   defaultMode: PermissionMode;
   autoModeOptIn: boolean;
+  /** Token threshold for castle compaction; the loader's default (60,000) applies when config.yaml omits it. */
   compactThreshold: number;
-  idleTimeoutMs?: number;
+  /** True only when config.yaml named `session.compactThreshold`; absent, `compactThreshold` is the default. */
+  compactThresholdExplicit?: boolean;
+  /** Max response tokens — the provider's reply cap, not the context window. */
   maxTokens?: number;
+  /** The model's context window when the room names one; the talk path derives its compaction trigger T from it. */
+  contextWindow?: number;
+  /** Token budget for the substrate section of the compiled prompt (default 2000). */
+  substrateViewMaxTokens?: number;
+  /** End this agent's idle conversational sessions after the nightly consolidation. Default true. */
+  resetAfterDream?: boolean;
+  /** Idle threshold for that reset; a session with a newer turn is left alone. Default 30 minutes. */
+  resetIdleMs?: number;
+  /** Age at which the next `anima talk` closes this agent's open talk session and starts a fresh one. Default one day. */
+  talkRotateAgeMs?: number;
+  /** Turn count at which the next `anima talk` rotates the open talk session. Default 200. */
+  talkRotateTurns?: number;
 }
 
 export interface BootConfig {
@@ -99,7 +126,13 @@ export interface ExtraAction {
 
 export type RecallMode = "normal" | "semantic" | "neural";
 
+/** Which memory store serves an agent. Registries key on this, never on the agent name. */
+export const MEMORY_BACKENDS = ["abel-mem", "bruno-entity", "entity-store", "module", "custom"] as const;
+export type MemoryBackend = (typeof MEMORY_BACKENDS)[number];
+
 export interface MemoryConfig {
+  /** Memory backend. Default: derived from `type` and `crossSessionBootstrap` (unchanged behaviour). */
+  backend?: MemoryBackend;
   type?: "module" | "custom" | "shared";
   adapterModule?: string;
   substrateDir?: string;
@@ -114,10 +147,28 @@ export interface MemoryConfig {
   recallScope?: "full" | "pin" | "none";
   /** Pilot: also recall from this Hindsight bank beside the normal adapter. Recall only, never blocks a turn. */
   hindsightBank?: string;
+  /** Also retain this agent's reflections and review verdicts to Hindsight. Default false. */
+  hindsightRetain?: boolean;
+  /** Opt in to Hindsight-primary recall across all recall paths and automatic retain on memory writes. Default false. */
+  hindsightPrimary?: boolean;
   /** Wait for the Hindsight leg before giving up on it. Default 6000. */
   hindsightTimeoutMs?: number;
   /** Rows the Hindsight leg may add on top of the normal topK rows. Default 2. */
   hindsightTopK?: number;
+  /**
+   * Route this agent's episodic memory to a dedicated backend database instead
+   * of the per-agent `~/.anima/agents/<agent>/memory.db`. `agent` is the row
+   * owner written into the backend; `dbPath` is the backend database file.
+   * When set, no memory is written to or read from the per-agent store.
+   */
+  dedicatedStore?: DedicatedStoreConfig;
+}
+
+export interface DedicatedStoreConfig {
+  /** Row owner name recorded on every memory written to the dedicated backend. */
+  agent: string;
+  /** Absolute (or `~`-prefixed) path to the dedicated backend database. */
+  dbPath: string;
 }
 
 export type GateProfile = "gentle" | "standard" | "full";
@@ -147,6 +198,22 @@ export interface RoomIdentity {
   identityAnchor?: string;
 }
 
+/** Room-level cartridge preferences — all optional; no block keeps today's behaviour. */
+export interface CartridgesConfig {
+  /** Always-on cartridge names. */
+  universal?: string[];
+  /** Tie-break preference for cartridge names. */
+  defaults?: string[];
+  /** Cartridge name preferred on a turn with no stronger signal. */
+  defaultRole?: string;
+  /** Cartridge name or category the agent picks for itself. */
+  selfSelect?: string;
+  /** Per-turn cartridge token budget. */
+  budgetTokens?: number;
+  /** Legacy path: category -> keywords. */
+  taskPatterns?: Record<string, string[]>;
+}
+
 export interface RoomConfig {
   identity: RoomIdentity;
   provider: ProviderConfig;
@@ -159,6 +226,11 @@ export interface RoomConfig {
   contextManagement?: ContextManagementConfig;
   reflection?: ReflectionConfig;
   continuity?: ContinuityConfig;
+  cartridges?: CartridgesConfig;
+  /** Optional Agent Skills (agentskills.io) configuration. Off by default. */
+  skills?: SkillsConfig;
+  /** Daily budget cap for this agent (anima #30); fields it leaves out come from the colony default. */
+  budget?: BudgetOverrides;
 }
 
 /** Phase 0 (`continuity-ports`): opt-in IncarnationPort.join() call site. Default off. */
@@ -166,6 +238,8 @@ export interface ContinuityConfig {
   incarnationPort?: boolean;
   /** Phase 1: use an injected IdentityRuntime only after exact prompt parity passes. */
   identityRuntime?: boolean;
+  /** Selects the continuity service config (a tenant id) instead of a class per agent. */
+  tenant?: string;
 }
 
 export interface ReflectionConfig {
@@ -182,7 +256,17 @@ export class ConfigValidationError extends Error {
 }
 
 export function loadRoomConfig(yamlText: string): RoomConfig {
+  return parseRoomConfig(yaml.load(yamlText));
+}
+
+/** Detect default inheritance in a valid room config before normalization hides it. */
+export function inheritsToolPolicyEnforce(yamlText: string): boolean {
   const parsed = yaml.load(yamlText);
+  parseRoomConfig(parsed);
+  return isRecord(parsed) && isRecord(parsed.policy) && parsed.policy.enforce === undefined;
+}
+
+function parseRoomConfig(parsed: unknown): RoomConfig {
   if (!isRecord(parsed)) {
     throw new ConfigValidationError("config must be a YAML object");
   }
@@ -205,6 +289,7 @@ export function loadRoomConfig(yamlText: string): RoomConfig {
   const sessionContext = requireSessionContextArray(boot, "boot.sessionContext");
 
   const autoModeOptIn = readBoolean(session, "session.autoModeOptIn", false);
+  const configThreshold = readNumber(session, "session.compactThreshold");
   const allowedTools = readStringArray(policy, "policy.allowedTools");
   if (autoModeOptIn && allowedTools === undefined) {
     throw new ConfigValidationError("allowedTools required when autoModeOptIn is true");
@@ -223,15 +308,23 @@ export function loadRoomConfig(yamlText: string): RoomConfig {
       allowedRoots,
       readOnlyRoots: readStringArray(policy, "policy.readOnlyRoots") ?? [],
       allowedTools,
-      deniedPatterns: readStringArray(policy, "policy.deniedPatterns"),
+      deniedPatterns: readDeniedPatterns(policy, "policy.deniedPatterns"),
       enforce: readEnforceMode(policy, "policy.enforce"),
     },
     session: {
       defaultMode,
       autoModeOptIn,
-      compactThreshold: readNumber(session, "session.compactThreshold") ?? 60000,
-      idleTimeoutMs: readNumber(session, "session.idleTimeoutMs"),
+      compactThreshold: configThreshold ?? 60000,
+      // Only a positive value the room actually named counts as an override of the talk path's window-derived T; the
+      // 60,000 default above is not one, so an explicit 60000 stays distinguishable from an absent key.
+      ...(configThreshold === undefined || !(configThreshold > 0) ? {} : { compactThresholdExplicit: true }),
       maxTokens: readNumber(session, "session.maxTokens"),
+      contextWindow: readNumber(session, "session.contextWindow"),
+      substrateViewMaxTokens: readNumber(session, "session.substrateViewMaxTokens"),
+      resetAfterDream: readOptionalBoolean(session, "session.resetAfterDream"),
+      resetIdleMs: readNumber(session, "session.resetIdleMs"),
+      talkRotateAgeMs: readNumber(session, "session.talkRotateAgeMs"),
+      talkRotateTurns: readNumber(session, "session.talkRotateTurns"),
     },
     boot: {
       gene,
@@ -244,6 +337,7 @@ export function loadRoomConfig(yamlText: string): RoomConfig {
     gate: isRecord(gate) ? readGateConfig(gate, "gate") : undefined,
     memory: isRecord(memory)
       ? {
+          backend: readMemoryBackend(memory, "memory.backend"),
           type: readString(memory, "memory.type") as any,
           adapterModule: readString(memory, "memory.adapterModule"),
           substrateDir: readString(memory, "memory.substrateDir"),
@@ -255,11 +349,17 @@ export function loadRoomConfig(yamlText: string): RoomConfig {
           crossSessionBootstrap: readOptionalBoolean(memory, "memory.crossSessionBootstrap"),
           recallScope: readRecallScope(memory, "memory.recallScope"),
           hindsightBank: readString(memory, "memory.hindsightBank"),
+          hindsightRetain: readOptionalBoolean(memory, "memory.hindsightRetain"),
+          hindsightPrimary: readOptionalBoolean(memory, "memory.hindsightPrimary"),
           hindsightTimeoutMs: readNumber(memory, "memory.hindsightTimeoutMs"),
           hindsightTopK: readNumber(memory, "memory.hindsightTopK"),
+          dedicatedStore: isRecord(readAtPath(memory, "memory.dedicatedStore"))
+            ? readDedicatedStore(memory, "memory.dedicatedStore")
+            : undefined,
         }
       : undefined,
     mcp: isRecord(mcp) ? readMcpConfig(mcp, "mcp") : undefined,
+    budget: readBudget(parsed.budget),
     contextManagement: isRecord(parsed.contextManagement) ? readContextManagementConfig(parsed.contextManagement, "contextManagement") : undefined,
     reflection: isRecord(parsed.reflection)
       ? {
@@ -272,9 +372,74 @@ export function loadRoomConfig(yamlText: string): RoomConfig {
       ? {
           incarnationPort: readOptionalBoolean(parsed.continuity as Record<string, unknown>, "continuity.incarnationPort"),
           identityRuntime: readOptionalBoolean(parsed.continuity as Record<string, unknown>, "continuity.identityRuntime"),
+          tenant: readString(parsed.continuity as Record<string, unknown>, "continuity.tenant"),
         }
       : undefined,
+    cartridges: readCartridgesConfig(parsed.cartridges, "cartridges"),
+    skills: readSkillsConfig(parsed.skills, "skills"),
   };
+}
+
+function readSkillsConfig(value: unknown, path: string): SkillsConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) {
+    throw new ConfigValidationError(`invalid field: ${path}`);
+  }
+  return withoutUndefined({
+    enabled: readOptionalBoolean(value, `${path}.enabled`),
+    projectDirs: readStringArray(value, `${path}.projectDirs`),
+    userDirs: readStringArray(value, `${path}.userDirs`),
+    enabledSkills: readStringArray(value, `${path}.enabledSkills`),
+    trustedWorkspace: readOptionalBoolean(value, `${path}.trustedWorkspace`),
+    cleanProfile: readOptionalBoolean(value, `${path}.cleanProfile`),
+  });
+}
+
+function readCartridgesConfig(value: unknown, path: string): CartridgesConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) {
+    throw new ConfigValidationError(`invalid field: ${path}`);
+  }
+  return withoutUndefined({
+    universal: readStringArray(value, `${path}.universal`),
+    defaults: readStringArray(value, `${path}.defaults`),
+    defaultRole: readNullableString(value, `${path}.defaultRole`),
+    selfSelect: readNullableString(value, `${path}.selfSelect`),
+    budgetTokens: readNumber(value, `${path}.budgetTokens`),
+    taskPatterns: readTaskPatterns(value, `${path}.taskPatterns`),
+  });
+}
+
+function readTaskPatterns(parent: Record<string, unknown>, path: string): Record<string, string[]> | undefined {
+  const value = readAtPath(parent, path);
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) {
+    throw new ConfigValidationError(`invalid field: ${path}`);
+  }
+  const patterns: Record<string, string[]> = {};
+  for (const [category, keywords] of Object.entries(value)) {
+    if (!Array.isArray(keywords) || keywords.some((keyword) => typeof keyword !== "string")) {
+      throw new ConfigValidationError(`invalid field: ${path}.${category}`);
+    }
+    patterns[category] = keywords as string[];
+  }
+  return patterns;
+}
+
+function readNullableString(parent: Record<string, unknown>, path: string): string | undefined {
+  const value = readAtPath(parent, path);
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new ConfigValidationError(`invalid field: ${path}`);
+  }
+  return value;
+}
+
+function withoutUndefined<T extends Record<string, unknown>>(value: T): T {
+  for (const key of Object.keys(value)) {
+    if (value[key] === undefined) delete value[key];
+  }
+  return value;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -431,9 +596,18 @@ function requireStringArray(parent: Record<string, unknown>, path: string): stri
   return value;
 }
 
+function readBudget(value: unknown): BudgetOverrides | undefined {
+  try {
+    return parseBudgetBlock(value, "budget");
+  } catch (error) {
+    if (error instanceof BudgetConfigError) throw new ConfigValidationError(error.message);
+    throw error;
+  }
+}
+
 function readEnforceMode(parent: Record<string, unknown>, path: string): PolicyEnforceMode {
   const value = readAtPath(parent, path);
-  if (value === undefined) return "warn";
+  if (value === undefined) return DEFAULT_POLICY_ENFORCE;
   if (value !== "off" && value !== "warn" && value !== "block") {
     throw new ConfigValidationError(`invalid field: ${path}`);
   }
@@ -449,6 +623,21 @@ function readStringArray(parent: Record<string, unknown>, path: string): string[
     throw new ConfigValidationError(`invalid field: ${path}`);
   }
   return value;
+}
+
+/** Denied patterns are regular expressions matched against shell commands. Refuse a config whose pattern
+ *  does not compile: silently falling back to a substring match would weaken the rule without a word. */
+function readDeniedPatterns(parent: Record<string, unknown>, path: string): string[] | undefined {
+  const patterns = readStringArray(parent, path);
+  if (patterns === undefined) return undefined;
+  patterns.forEach((pattern, index) => {
+    try {
+      new RegExp(pattern);
+    } catch (err) {
+      throw new ConfigValidationError(`invalid field: ${path}.${index} (${err instanceof Error ? err.message : String(err)})`);
+    }
+  });
+  return patterns;
 }
 
 function requireProviderType(parent: Record<string, unknown>, path: string): ProviderType {
@@ -510,6 +699,33 @@ function readRecallMode(parent: Record<string, unknown>, path: string): RecallMo
     throw new ConfigValidationError(`invalid field: ${path}`);
   }
   return value as RecallMode;
+}
+
+function readDedicatedStore(parent: Record<string, unknown>, path: string): DedicatedStoreConfig {
+  const value = readAtPath(parent, path);
+  if (!isRecord(value)) {
+    throw new ConfigValidationError(`invalid field: ${path}`);
+  }
+  const agent = value["agent"];
+  if (typeof agent !== "string" || agent.length === 0) {
+    throw new ConfigValidationError(`missing required field: ${path}.agent`);
+  }
+  const dbPath = value["dbPath"];
+  if (typeof dbPath !== "string" || dbPath.length === 0) {
+    throw new ConfigValidationError(`missing required field: ${path}.dbPath`);
+  }
+  return { agent, dbPath };
+}
+
+function readMemoryBackend(parent: Record<string, unknown>, path: string): MemoryBackend | undefined {
+  const value = readString(parent, path);
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!(MEMORY_BACKENDS as readonly string[]).includes(value)) {
+    throw new ConfigValidationError(`invalid field: ${path}`);
+  }
+  return value as MemoryBackend;
 }
 
 function readRecallScope(parent: Record<string, unknown>, path: string): "full" | "pin" | "none" | undefined {

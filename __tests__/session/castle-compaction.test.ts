@@ -88,6 +88,29 @@ test("AC-1 size: over 200,000 estimated tokens with eligible messages compacts w
   expect(store.getSummary(id)?.summary).toBe("SUMMARY#1");
 });
 
+test("AC-1 an empty kept tail yields nothing, not a failed compaction, however far over T", async () => {
+  // 6 messages [user, assistant x 5] of 11,111 tokens: 66,666 pre-turn, far over T = 64,000, but the newest
+  // exchange is all 6 messages, so `keptTailStart` clamps to 0 and there is nothing to fold.
+  const id = store.createSession("jade", "ui");
+  for (let i = 0; i < 6; i++) {
+    store.appendTurn(id.id, i % 2 === 0 ? "user" : "assistant", "x".repeat(11_111 * 4));
+  }
+  expect(keptTailStart(store.getTurns(id.id))).toBe(0);
+
+  const failures = new Map<string, number>();
+  const calls: Array<{ previousSummary?: string; turns: string[] }> = [];
+  const result = await compactIfNeeded(
+    deps(fakeSummarizer(calls), { failures }),
+    { sessionId: id.id, agent: "jade", incomingMessage: "now", thresholdTokens: 64_000 },
+  );
+
+  // Not "failed": without the guard `decideCompaction` returns reason "size" with an empty eligible list, publish
+  // throws on `eligible.at(-1)!.id`, and `failures.set` then latches the session for COMPACT_RETRY_MS (30 min).
+  expect(result.status).toBe("nothing");
+  expect(calls.length).toBe(0);
+  expect(failures.size).toBe(0);
+});
+
 test("AC-1 the size estimate counts the stored summary and the incoming message", () => {
   // 30 turns of 6,600 tokens = 198,000; the incoming message adds 2,500.
   const id = session(30, 6600, 60_000);
@@ -338,6 +361,9 @@ test("startCastleCompaction runs a triggered compaction in the background, once 
   expect(startCastleCompaction({ ...input, sessionId: quiet, now: Date.now() })).toEqual({ summary: undefined, budget: CASTLE_PRIOR_HISTORY_BUDGET });
   const branching = session(20, 10, COMPACT_IDLE_MS + 60_000);
   expect(startCastleCompaction({ ...input, sessionId: branching, branching: true })).toEqual({ budget: COMPACTING_TURN_BUDGET });
+  // A branching room's turn is never compacted, but its budget still honours a tighter T (rfcclub/anima#689): a
+  // small-window room (T below COMPACTING_TURN_BUDGET) gets its own T, not the fixed 30,000.
+  expect(startCastleCompaction({ ...input, sessionId: branching, branching: true, priorHistoryBudget: 8_000 })).toEqual({ budget: 8_000 });
   expect(calls).toBe(1);
 });
 

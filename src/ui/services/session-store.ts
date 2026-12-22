@@ -1,3 +1,4 @@
+import { animaPaths } from "../../core/paths";
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import yaml from "js-yaml";
@@ -44,7 +45,7 @@ export function getSessionStore(): SessionStore {
 }
 
 export function defaultRoomsDir(): string {
-  return Bun.env.ANIMA_ROOMS_DIR ?? join(process.env.HOME ?? "~", ".anima", "rooms");
+  return animaPaths().roomsDir;
 }
 
 export function defaultStateDir(): string {

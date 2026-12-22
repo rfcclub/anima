@@ -4,6 +4,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -88,6 +89,14 @@ sbx("work bash tool", () => {
     const out = await run("find / -name x");
     expect(out).toStartWith("Error: policy violation (broad-scan):");
     expect(violations).toEqual([expect.objectContaining({ event: "policy_violation", agent: "cleo", tool: "bash", rule: "broad-scan", target: "/", mode: "block" })]);
+  });
+
+  test("stopping processes by name is refused before anything runs, and the refusal is logged", async () => {
+    // a name no process has: without the rule this command really runs
+    const out = await run(`echo ran-anyway; killall no-such-process-${randomUUID()}`);
+    expect(out).toStartWith("Error: policy violation (kill-by-name):");
+    expect(out).not.toContain("ran-anyway");
+    expect(violations).toEqual([expect.objectContaining({ event: "policy_violation", agent: "cleo", tool: "bash", rule: "kill-by-name", target: "killall", mode: "block" })]);
   });
 
   test("every bash call is logged with the agent, the tree and the masked command", async () => {
