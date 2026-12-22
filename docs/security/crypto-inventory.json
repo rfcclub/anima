@@ -1282,6 +1282,7 @@
       "file": "src/memory/anima-entity-store.ts",
       "symbols": [
         "AnimaEntityStore",
+        "AnimaEntityStore.importSynapses",
         "AnimaEntityStore.insertEntry"
       ],
       "apis": [
