@@ -4,6 +4,8 @@
 
 - [Repository README](../README.md): setup and operation at a glance.
 - [Architecture](ARCHITECTURE.md): room runtime, memory and the optional work control plane.
+- [Reference](REFERENCE.md): CLI commands, room configuration, providers,
+  environment variables and remote access.
 - [Room configuration](ROOM_CONFIG.md), [provider setup](PROVIDER_SETUP.md)
   and [CLI reference](CLI_REFERENCE.md): configuration and command references.
 - [Server operations](SERVER_OPS.md), [memory and sessions](MEMORY.md) and

@@ -201,6 +201,25 @@ describe("documentation", () => {
     expect(ops).toContain("ANIMA_BIND");
     expect(ops).toContain("startup failure");
   });
+
+  test("Remote access references point at docs/REFERENCE.md, not the README", async () => {
+    const http = await read("docs-site/channels/http.md");
+    expect(http).not.toContain("README's");
+    const httpLinks = http.split("\n").filter(
+      (line) => line.includes("docs/REFERENCE.md") && line.includes("#remote-access"),
+    );
+    expect(httpLinks).toHaveLength(2);
+
+    const ops = await read("docs/SERVER_OPS.md");
+    expect(ops).not.toContain("README's");
+    const opsLink = ops.split("\n").find((line) => line.includes("](REFERENCE.md#remote-access)"));
+    expect(opsLink).toContain("docs/REFERENCE.md");
+  });
+
+  test("the documentation map lists docs/REFERENCE.md", async () => {
+    const map = await read("docs/README.md");
+    expect(map).toContain("- [Reference](REFERENCE.md)");
+  });
 });
 
 describe("Web UI path (no listener)", () => {
