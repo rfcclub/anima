@@ -89,6 +89,12 @@ import {
 import { buildKiroOrderPrompt, createKiroAdapter } from "./adapter-kiro";
 import { hostHandleThreads, publisherThreadActions, THREAD_REPLY_FILE } from "./order-thread-host";
 import type { BudgetEvidence, SessionRecord, StopRecord, WorkRecord } from "./store";
+import { createRemoteSuite, formatRemoteSuite, loadRemoteSuiteConfig, spawnRemoteRunner, type RemoteSuite } from "./remote-suite";
+
+/** One remote suite per host process, so runs from all sessions share one queue. */
+let remoteSuite: RemoteSuite | undefined;
+const hostRemoteSuite = (): RemoteSuite =>
+  (remoteSuite ??= createRemoteSuite({ config: loadRemoteSuiteConfig(), runner: spawnRemoteRunner }));
 
 export interface ProductionWorkInput {
   config: MeshJobsWorkConfig;
@@ -939,6 +945,8 @@ export async function createProductionOrderWorker(input: {
           orderId: order.orderId, index: record.index, tool: record.tool, ok: record.ok, chars: record.chars,
         }),
         logLine: (line) => log("info", line, { orderId: order.orderId }),
+        // The host runs the remote step; the session sees only the outcome text.
+        fullSuite: async (commit, signal) => formatRemoteSuite(await hostRemoteSuite().run(commit, signal)),
       });
       const workEnvelope: WorkRecord = {
         workId: order.orderId,
