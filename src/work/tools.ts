@@ -9,7 +9,7 @@ import { lstatSync } from "node:fs";
 import type { LoopHostTools } from "../agents/loop";
 import type { ProviderToolCall, ProviderToolDefinition } from "../providers/interface";
 import { bashCommandRecord, defaultLogCommand, defaultLogViolation, type PolicyViolationRecord, type ToolCommandRecord } from "../tools/executor";
-import { checkBroadScan, checkKillByName } from "../tools/policy-enforcer";
+import { checkBroadScan, checkFullSuite, checkKillByName } from "../tools/policy-enforcer";
 import { sandboxCommand, sanitizedEnv, SANDBOX_BINARY } from "./sandbox";
 import { spawnSession, sweepRoot, type SessionHandle, type StopResult } from "./supervisor";
 import { CODE_MAP_DEFINITION, runFovea, type FoveaAction, type FoveaConfig } from "./fovea";
@@ -47,6 +47,8 @@ export interface WorkToolsInput {
   logCommand?: (record: ToolCommandRecord) => void;
   /** Receives a refused bash call. Defaults to a JSON line on console.warn, as in executeTool. */
   logViolation?: (record: PolicyViolationRecord) => void;
+  /** The host's remote full-suite step. When set, the full_suite tool is offered; the session never sees its settings. */
+  fullSuite?: (commit: string, signal?: AbortSignal) => Promise<string>;
   /** Optional opt-in read-only code_map tool via configured fovea binary. Off by default. */
   codeMap?: FoveaConfig;
   /** Optional opt-in sandboxed plugins loaded once for this work session. Off by default. */
@@ -132,6 +134,9 @@ function definitionsFor(
     ...plugins,
   ];
   const offered = [...base];
+  if (input.fullSuite) {
+    offered.push(def("full_suite", "Run the whole test suite for a commit on the host's build machine and return pass or fail with the failing test names. Use it instead of a bare bun test, which is refused here.", { commit: { type: "string", description: "Commit hash (7 to 40 hex digits); it must be reachable by the build machine" } }, ["commit"]));
+  }
   if (input.program?.enabled) {
     const problem = programRuntimeProblem();
     if (problem !== null) input.logLine?.(`program tool is configured but not offered: ${problem}`);
@@ -283,7 +288,9 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
           // owner for access on behalf of the server. ~ here is the session's own home, so it is not a broad root.
           const scan = checkBroadScan({ tool: "bash", args: { command }, cwd: input.tree, shellHome: input.home });
           // It does not confine signals either: killing by name would reach the runtime and the other workers.
-          const refused = scan.allowed ? checkKillByName({ tool: "bash", args: { command } }) : scan;
+          const killed = scan.allowed ? checkKillByName({ tool: "bash", args: { command } }) : scan;
+          // Nor may it run the whole suite here: that is the host's remote step (full_suite).
+          const refused = killed.allowed ? checkFullSuite({ tool: "bash", args: { command } }) : killed;
           if (!refused.allowed) {
             (input.logViolation ?? defaultLogViolation)({
               event: "policy_violation", agent: input.agent, tool: "bash", target: refused.target, rule: refused.rule, reason: refused.reason, mode: "block",
@@ -327,6 +334,13 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
           // only an explicit OK is success; an exit code alone is not trusted here
           if (!/^OK \d+/m.test(r.text)) return { text: `Error: ${(describe(r).trim() || "edit did not complete").replace(/^ERR /, "")}`, ok: false };
           return { text: `edited ${path}: replaced ${oldString.length} characters`, ok: true };
+        }
+        case "full_suite": {
+          if (!input.fullSuite) return { text: `Error: unknown tool ${call.name}`, ok: false };
+          const commit = str("commit");
+          if (commit === null) return { text: "Error: full_suite needs a commit string", ok: false };
+          const text = await input.fullSuite(commit, signal);
+          return { text, ok: text.startsWith("PASS") };
         }
         case "code_map": {
           if (!input.codeMap?.enabled) return { text: `Error: unknown tool ${call.name}`, ok: false };

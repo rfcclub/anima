@@ -7,7 +7,7 @@ export type PolicyDecision =
   | { allowed: true }
   | { allowed: false; rule: PolicyRule; reason: string; target: string };
 
-export type PolicyRule = "outside-roots" | "read-only-root" | "denied-pattern" | "cwd-outside-roots" | "secrets-path" | "broad-scan" | "kill-by-name";
+export type PolicyRule = "outside-roots" | "read-only-root" | "denied-pattern" | "cwd-outside-roots" | "secrets-path" | "broad-scan" | "kill-by-name" | "full-suite";
 
 export interface PolicyCheckInput {
   tool: string;
@@ -612,6 +612,74 @@ export function checkKillByName(input: { tool: string; args: Record<string, unkn
     allowed: false,
     rule: "kill-by-name",
     reason: `${name} here can stop processes this session did not start; stop only the PID or process group you started (kill "$!", kill -- -<pgid>)`,
+    target: name,
+  };
+}
+
+/** `bun test` options that take the next word as their value, so that word is not a path. */
+const TEST_VALUE_FLAGS = new Set([
+  "--timeout", "-t", "--test-name-pattern", "--rerun-each", "--retry", "--bail", "--coverage-reporter", "--coverage-dir",
+  "--reporter", "--reporter-outfile", "--preload", "-r", "--max-concurrency", "--seed", "--shard", "--path-ignore-patterns",
+]);
+const PACKAGE_RUNNERS = new Set(["bun", "npm", "pnpm", "yarn"]);
+
+/** True when the words are a `bun test` or `<runner> run test` call that names no test file, directory or filter. */
+function runsFullSuite(name: string, args: string[]): boolean {
+  let rest: string[];
+  if (name === "bun" && args[0] === "test") rest = args.slice(1);
+  else if (PACKAGE_RUNNERS.has(name) && args[0] === "run" && args[1] === "test") rest = args.slice(2);
+  else if (name !== "bun" && PACKAGE_RUNNERS.has(name) && args[0] === "test") rest = args.slice(1);
+  else return false;
+  for (let i = 0; i < rest.length; i++) {
+    const word = rest[i]!;
+    if (word === "--") continue;
+    if (word.startsWith("-")) {
+      if (TEST_VALUE_FLAGS.has(word)) i++;
+      continue;
+    }
+    // a bare "." or "./" still selects everything
+    if (word !== "." && word !== "./") return false;
+  }
+  return true;
+}
+
+function fullSuiteProgram(command: string): string | undefined {
+  let words: string[] = [];
+  const segment = (): string | undefined => {
+    const seg = words;
+    words = [];
+    const run = commandProgram(seg);
+    if (!run) return undefined;
+    if (runsFullSuite(run.name, run.args)) return run.name;
+    if (run.name === "eval") return fullSuiteProgram(run.args.join(" "));
+    if (SHELLS.has(run.name)) {
+      const c = run.args.findIndex((a) => /^-[A-Za-z]*c[A-Za-z]*$/.test(a));
+      if (c !== -1) return fullSuiteProgram(run.args[c + 1] ?? "");
+    }
+    return undefined;
+  };
+  for (const token of shellTokens(command)) {
+    if (token.kind === "word") {
+      words.push(token.text);
+      continue;
+    }
+    const found = segment();
+    if (found) return found;
+  }
+  return segment();
+}
+
+/** A work session runs targeted tests only: the whole suite loads the agent host, and the host offers a remote
+ *  run (the full_suite tool) instead. Like kill-by-name, this guards against mistakes by cooperative agents;
+ *  it is word matching, not a sandbox. */
+export function checkFullSuite(input: { tool: string; args: Record<string, unknown> }): PolicyDecision {
+  if (input.tool !== "bash") return { allowed: true };
+  const name = fullSuiteProgram(String(input.args.command ?? ""));
+  if (name === undefined) return { allowed: true };
+  return {
+    allowed: false,
+    rule: "full-suite",
+    reason: "the full test suite does not run on the agent host; run the test files or directories you changed (bun test <path>), and use the full_suite tool to run the whole suite on the build machine, or rely on CI when it is not configured",
     target: name,
   };
 }
