@@ -29,7 +29,7 @@ function batch(overrides: Partial<RemoteConsolidateRequest["batch"]> = {}): Remo
     sessionId: "session-1",
     sequence: 0,
     summary: "Refactored the ingestion path and fixed a flaky test.",
-    candidates: [{ claim: "the ingestion path is now streaming", evidence: "one test went green", confidence: 0.7 }],
+    candidates: [{ claim: "the ingestion path is now streaming", confidence: 0.7 }],
     ...overrides,
   };
 }
@@ -128,7 +128,11 @@ describe("remote session-end consolidate", () => {
     })).rejects.toBeInstanceOf(ConsolidateRejectedError);
     expect(calls).toEqual([]);
 
-    // An unknown session token proves no lease is held and writes nothing either.
+    await expect(runtime.consolidate({
+      ...auth, stateHash, idempotencyKey: "k-ev",
+      batch: { sessionId: "session-ev", sequence: 0, summary: "Summary.", candidates: [{ claim: "c", evidence: "raw excerpt", confidence: 0.5 } as unknown as { claim: string; confidence: number }] },
+    })).rejects.toBeInstanceOf(ConsolidateRejectedError);
+    expect(calls).toEqual([]);
     await expect(runtime.consolidate({
       ...auth, sessionToken: "not-the-session", stateHash, idempotencyKey: "k3", batch: batch(),
     })).rejects.toBeInstanceOf(ConsolidateRejectedError);

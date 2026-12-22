@@ -36,7 +36,7 @@ const batch = (overrides: Partial<Parameters<ReturnType<typeof subject>["consoli
   sessionId: "session-1",
   sequence: 0,
   summary: "Refactored the ingestion path and fixed a flaky test.",
-  candidates: [{ claim: "the ingestion path is now streaming", evidence: "one test went green", confidence: 0.7 }],
+  candidates: [{ claim: "the ingestion path is now streaming", confidence: 0.7 }],
   ...overrides,
 });
 
@@ -72,7 +72,6 @@ describe("remote session-end consolidation", () => {
         source: "codex",
         sessionId: "session-1",
         sequence: 0,
-        evidence: "one test went green",
         confidence: 0.7,
       },
     });
@@ -116,7 +115,7 @@ describe("remote session-end consolidation", () => {
         batch: batch({
           sessionId: "s-2",
           sequence: 0,
-          candidates: [{ claim: "second claim", evidence: "ok", confidence: 0.8 }],
+          candidates: [{ claim: "second claim", confidence: 0.8 }],
         }),
       },
       { surfaceId: "codex" },
@@ -155,8 +154,8 @@ describe("remote session-end consolidation", () => {
           sessionId: "s-4",
           sequence: 0,
           candidates: [
-            { claim: "day2-1", evidence: "e1", confidence: 0.7 },
-            { claim: "day2-2", evidence: "e2", confidence: 0.7 },
+            { claim: "day2-1", confidence: 0.7 },
+            { claim: "day2-2", confidence: 0.7 },
           ],
         }),
       },
@@ -172,8 +171,8 @@ describe("remote session-end consolidation", () => {
             sessionId: "s-5",
             sequence: 0,
             candidates: [
-              { claim: "day2-3", evidence: "e3", confidence: 0.7 },
-              { claim: "day2-4", evidence: "e4", confidence: 0.7 },
+              { claim: "day2-3", confidence: 0.7 },
+              { claim: "day2-4", confidence: 0.7 },
             ],
           }),
         },
@@ -193,8 +192,8 @@ describe("remote session-end consolidation", () => {
           sessionId: "s-dup",
           sequence: 0,
           candidates: [
-            { claim: "day2-1", evidence: "e1", confidence: 0.7 },
-            { claim: "day2-2", evidence: "e2", confidence: 0.7 },
+            { claim: "day2-1", confidence: 0.7 },
+            { claim: "day2-2", confidence: 0.7 },
           ],
         }),
       },
@@ -289,7 +288,7 @@ describe("remote session-end consolidation", () => {
           sessionId: "remote-1",
           sequence: 0,
           summary: "Implemented and verified nightly consolidation.",
-          candidates: [{ claim: "remote sessions land in inbox first", evidence: "test log", confidence: 0.85 }],
+          candidates: [{ claim: "remote sessions land in inbox first", confidence: 0.85 }],
         },
       });
       expect(res.episodeId).toBeTruthy();

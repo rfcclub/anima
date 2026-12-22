@@ -187,7 +187,6 @@ export function assertRemoteRecallRequest(input: RemoteRecallRequest): RemoteRec
  */
 export interface RemoteConsolidateCandidate {
   claim: string;
-  evidence: string;
   confidence: number;
 }
 
@@ -218,7 +217,6 @@ export const REMOTE_CONSOLIDATE_LIMITS = {
   summaryChars: 2000,
   maxCandidates: 12,
   claimChars: 280,
-  evidenceChars: 500,
   maxBatchesPerDay: 24,
   maxProposalsPerDay: 48,
 } as const;
@@ -259,12 +257,14 @@ export function assertRemoteConsolidateRequest(input: RemoteConsolidateRequest):
   }
   for (const candidate of candidates) {
     if (!candidate || typeof candidate !== "object") throw new Error("remote consolidate candidates are invalid");
+    if ("evidence" in candidate && (candidate as Record<string, unknown>).evidence !== undefined) {
+      throw new Error("remote consolidate candidates must not include raw evidence");
+    }
+    if ("transcript" in candidate && (candidate as Record<string, unknown>).transcript !== undefined) {
+      throw new Error("remote consolidate candidates must not include raw transcripts");
+    }
     if (typeof candidate.claim !== "string" || !candidate.claim.trim()
       || candidate.claim.length > REMOTE_CONSOLIDATE_LIMITS.claimChars) {
-      throw new Error("remote consolidate candidates are invalid");
-    }
-    if (typeof candidate.evidence !== "string" || !candidate.evidence.trim()
-      || candidate.evidence.length > REMOTE_CONSOLIDATE_LIMITS.evidenceChars) {
       throw new Error("remote consolidate candidates are invalid");
     }
     if (typeof candidate.confidence !== "number" || !Number.isFinite(candidate.confidence)

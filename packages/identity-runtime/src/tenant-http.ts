@@ -308,11 +308,16 @@ function consolidateInput(body: Record<string, unknown>): TenantConsolidateInput
       sequence: typeof batch.sequence === "number" ? batch.sequence : Number.NaN,
       summary: typeof batch.summary === "string" ? batch.summary : "",
       ...(candidates !== undefined ? {
-        candidates: (candidates as unknown[]).map((candidate) => isRecord(candidate) ? {
-          claim: typeof candidate.claim === "string" ? candidate.claim : "",
-          evidence: typeof candidate.evidence === "string" ? candidate.evidence : "",
-          confidence: typeof candidate.confidence === "number" ? candidate.confidence : Number.NaN,
-        } : { claim: "", evidence: "", confidence: Number.NaN }),
+        candidates: (candidates as unknown[]).map((candidate) => {
+          if (!isRecord(candidate)) return { claim: "", confidence: Number.NaN };
+          if (candidate.evidence !== undefined || candidate.transcript !== undefined) {
+            throw new ConsolidateRejectedError("remote consolidate candidates must not include raw evidence or transcripts");
+          }
+          return {
+            claim: typeof candidate.claim === "string" ? candidate.claim : "",
+            confidence: typeof candidate.confidence === "number" ? candidate.confidence : Number.NaN,
+          };
+        }),
       } : {}),
     },
   };

@@ -131,7 +131,6 @@ export function remoteConsolidate(
         source: surfaceId,
         sessionId: batch.sessionId,
         sequence: batch.sequence,
-        evidence: candidate.evidence,
         confidence: candidate.confidence,
       });
       if (outcome.status === "appended") proposals++;
