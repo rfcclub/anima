@@ -3,9 +3,21 @@
 reviewers:
   - login: rfcclub
     kind: human
-  - login: cleo-gotako[bot]
+  - login: aura-gotako[bot]
     kind: agent
-  - login: pia-gotako[bot]
+  - login: carin-gotako[bot]
+    kind: agent
+  - login: eve-gotako[bot]
+    kind: agent
+  - login: lila-gotako[bot]
+    kind: agent
+  - login: lumina-gotako[bot]
+    kind: agent
+  - login: luna-gotako[bot]
+    kind: agent
+  - login: miriam-gotako[bot]
+    kind: agent
+  - login: samus-gotako[bot]
     kind: agent
 # Agent accounts that author work but hold no reviewer role:
 agents:
