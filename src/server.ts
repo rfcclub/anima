@@ -25,6 +25,7 @@ import { fireDailyIfDue, fireWeeklyIfDue } from "./continuity/wall-clock-schedul
 import { CrossingManager } from "./continuity/crossing";
 import { AnimaEntityStore } from "./memory/anima-entity-store";
 import { createAgentMemoryStore } from "./memory";
+import { runNightlyHindsightCuration } from "./memory/hindsight-curation";
 import { retainBankFor } from "./memory/hindsight-retain";
 import type { AgentMemoryStore } from "./memory/contract";
 import { TrustSystem } from "./evaluation/trust-system";
@@ -952,6 +953,17 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
       const deepDream = new DeepDream();
       await deepDream.run(roomsDir());
       log("info", "deep dream completed", {});
+      const curation = await runNightlyHindsightCuration({
+        roomsDir: roomsDir(),
+        resolveMemoryStore: resolveAgentMemoryStore,
+        log: (level, msg, fields) => log(level === "warn" ? "error" : level, msg, fields),
+      });
+      log("info", "nightly hindsight curation completed", {
+        agents: curation.agentsProcessed,
+        proposed: curation.totalProposed,
+        skipped: curation.totalSkipped,
+        conflicts: curation.totalConflicts,
+      });
       // After the dream, agents start a fresh session (rfcclub/anima#669): each agent's idle
       // private conversational sessions (talk, ui) end through the same path as newSession —
       // a handoff turn first, then onEnd, so the summary reaches memory before the context is dropped.
@@ -1306,9 +1318,19 @@ if (import.meta.main) {
     if (agentGateways.length > 0) {
       log("info", "telegram per-agent gateways started", { count: agentGateways.length });
     }
-    onShutdown(() => {
-      gateway?.stopPolling();
-      for (const agentGateway of agentGateways) agentGateway.stopPolling();
+    onShutdown(async () => {
+      await stopIndependently(
+        [
+          ...(gateway ? [{ name: "telegram-gateway", stop: () => gateway.stop() }] : []),
+          ...agentGateways.map((agentGateway, index) => ({
+            name: `telegram-agent-gateway-${index}`,
+            stop: () => agentGateway.stop(),
+          })),
+        ],
+        (name, error) => log("error", "telegram gateway stop failed", {
+          producer: name, error: error instanceof Error ? error.message : String(error),
+        }),
+      );
     });
 
     // rfcclub/anima#103: every hosted agent holds its own mesh ID, reads its A2A inbox and answers on the

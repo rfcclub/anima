@@ -2402,6 +2402,29 @@
       ]
     },
     {
+      "id": "work-progress-fingerprint",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Compare tool calls and results across observations to detect repeated work without retaining raw arguments or output in the progress table",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the work's lifetime",
+      "trustBoundary": "Local work database, advisory progress detection only",
+      "retention": "Per-work observation rows and call hashes in progress events",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "src/work",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/work/progress-guard.ts",
+      "symbols": [
+        "digest"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
       "id": "work-handoff-fingerprint",
       "category": "integrity-digest",
       "algorithm": "SHA-256, full 64 hex characters",
@@ -3342,6 +3365,52 @@
       ],
       "apis": [
         "createHash"
+      ]
+    },
+    {
+      "id": "proposal-inbox-content-hash",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Content hash over normalized proposal claims so identical remote or Hindsight-curated proposals deduplicate per agent",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "retained alongside the proposal row in proposal_inbox",
+      "trustBoundary": "local only: deduplication key in sqlite, never an authorization token",
+      "retention": "kept while the proposal row exists",
+      "externalConstraints": "none",
+      "rotation": "recomputed per proposal",
+      "owner": "src/memory",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/memory/proposal-inbox.ts",
+      "symbols": [
+        "proposalContentHash"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "uuid-src-memory-proposal-inbox-ts",
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "Unique identifier for a pending memory proposal row",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the proposal row exists",
+      "trustBoundary": "local only: an identifier, never an authorization or secret",
+      "retention": "stored with the proposal_inbox row",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "src/memory",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/memory/proposal-inbox.ts",
+      "symbols": [
+        "ProposalInbox.append"
+      ],
+      "apis": [
+        "randomUUID"
       ]
     }
   ]

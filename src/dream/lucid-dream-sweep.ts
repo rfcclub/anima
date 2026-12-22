@@ -2,10 +2,11 @@ import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { LucidDream, reflectionConclusion } from "./lucid-dream";
-import { extractInboxFromMemory } from "./inbox";
+import { extractInboxFromMemory, writeInbox, type InboxProposal } from "./inbox";
 import { runReflectionTurn } from "./reflection-turn";
 import type { Provider } from "../providers/interface";
 import type { AgentMemoryStore } from "../memory/contract";
+import { ProposalInbox, defaultProposalInboxDbPath, type Proposal } from "../memory/proposal-inbox";
 import { retainConclusion, type RetainConclusionOptions, type RetainConclusionResult } from "../memory/hindsight-retain";
 
 export interface LucidDreamSweepState {
@@ -54,7 +55,23 @@ export interface LucidDreamSweepOptions {
   };
   /** Overridable for tests. */
   retainConclusionFn?: typeof retainConclusion;
+  /** Optional hook to read pending untrusted proposals (remote consolidation & Hindsight curation). */
+  openProposalInbox?: (agent: string) => ProposalInbox | undefined;
   prompt: string;
+}
+
+function toInboxProposal(proposal: Proposal): InboxProposal {
+  return {
+    claim: proposal.claim,
+    tags: [
+      proposal.provenance.kind,
+      ...(proposal.provenance.conflictsWith ? ["contradicts-existing-neuron"] : []),
+    ],
+    sources: [proposal.proposalId],
+    ...(proposal.provenance.evidence ? { supporting: [proposal.provenance.evidence] } : {}),
+    evidenceCount: 1,
+    confidence: proposal.provenance.confidence ?? 0.5,
+  };
 }
 
 /**
@@ -116,13 +133,33 @@ export class LucidDreamSweep {
           // Without a store there is nothing to extract, so the legacy free
           // reflection still runs.
           if (memoryStore) {
-            const proposals = await extractInboxFromMemory(roomDir, agent, memoryStore);
-            if (proposals.length > 0) {
-              const outcome = await runReflectionTurn({ roomDir, agentName: agent, provider, memoryStore, backupRoot });
-              if (outcome.error) throw new Error(outcome.error);
-              // The judged turn ends with the same `## Conclusion` the free reflection asks for:
-              // that section — never the note as a whole — is what may leave the process.
-              conclusion = reflectionConclusion(outcome.note);
+            const memoryProposals = await extractInboxFromMemory(roomDir, agent, memoryStore);
+            const inboxPath = defaultProposalInboxDbPath(agent);
+            const proposalInbox = options.openProposalInbox
+              ? options.openProposalInbox(agent)
+              : existsSync(inboxPath) ? new ProposalInbox(inboxPath) : undefined;
+            let pendingProposals: Proposal[] = [];
+            try {
+              pendingProposals = proposalInbox ? proposalInbox.list(agent, "pending") : [];
+              const combinedProposals = [
+                ...memoryProposals,
+                ...pendingProposals.map(toInboxProposal),
+              ];
+              if (pendingProposals.length > 0) {
+                await writeInbox(roomDir, agent, combinedProposals);
+              }
+              if (combinedProposals.length > 0) {
+                const outcome = await runReflectionTurn({ roomDir, agentName: agent, provider, memoryStore, backupRoot });
+                if (outcome.error) throw new Error(outcome.error);
+                if (proposalInbox && pendingProposals.length > 0) {
+                  proposalInbox.markReviewed(agent, pendingProposals.map((item) => item.proposalId));
+                }
+                // The judged turn ends with the same `## Conclusion` the free reflection asks for:
+                // that section — never the note as a whole — is what may leave the process.
+                conclusion = reflectionConclusion(outcome.note);
+              }
+            } finally {
+              proposalInbox?.close();
             }
             reflected = true;
           } else {
