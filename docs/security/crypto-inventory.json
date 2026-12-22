@@ -2403,6 +2403,29 @@
       ]
     },
     {
+      "id": "work-progress-fingerprint",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Compare tool calls and results across observations to detect repeated work without retaining raw arguments or output in the progress table",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the work's lifetime",
+      "trustBoundary": "Local work database, advisory progress detection only",
+      "retention": "Per-work observation rows and call hashes in progress events",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "src/work",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/work/progress-guard.ts",
+      "symbols": [
+        "digest"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
       "id": "work-handoff-fingerprint",
       "category": "integrity-digest",
       "algorithm": "SHA-256, full 64 hex characters",

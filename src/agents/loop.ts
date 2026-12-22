@@ -139,6 +139,8 @@ export interface LoopHost {
    * visible from the work store. Never receives the untrusted tool name beyond the host's own sanitising.
    */
   recordToolResult?(info: { stepId?: string; toolName: string; outcome: "ok" | "error" | "empty"; durationMs: number }): void;
+  /** Optional advisory observation after a tool marker has been closed. */
+  observeTool?(entry: { call: ProviderToolCall; result: string; iteration: number; completed: boolean }): Promise<{ warning?: string; warningKey?: string; clearWarningKey?: string; stop?: boolean }>;
   /** Markers still open from earlier sessions of this work, oldest first. */
   openSteps(): LoopHostStep[];
   /** Check what the open steps left behind and mark them verified; returns text for the model's first message. */
@@ -342,6 +344,7 @@ export async function runLoopMode(
     return { iterations, exitReason, checkpoint, ...(interruptionSource ? { interruptionSource } : {}) };
   };
 
+  let warnedAtIteration: number | undefined;
   // The handoff task's first and last iteration, and what ended the working part of the run.
   let handoffFrom: number | undefined;
   let handoffLast = 0;
@@ -449,6 +452,8 @@ export async function runLoopMode(
 
     // Host-run tools: each call has its own marker, runs one after another, and its result goes into the next message.
     let toolResults = "";
+    const progressWarnings = new Map<string, string>();
+    let progressStop = false;
     const hostTools = turnTools;
     if (hostTools && toolCalls.length > 0) {
       const sections: string[] = [];
@@ -462,6 +467,8 @@ export async function runLoopMode(
         }
         let toolStep: string | undefined;
         let text: string;
+        let rawResult: string | undefined;
+        let completed = false;
         const callStartedAt = now();
         const recordResult = (outcome: "ok" | "error" | "empty") => {
           if (!toolStep || !options.host!.recordToolResult) return;
@@ -512,14 +519,17 @@ export async function runLoopMode(
             let ok = true;
             if (hostTools.executeWithOutcome) {
               const outcome = await hostTools.executeWithOutcome(toolCall, options.signal);
-              text = capToolResult(outcome.text);
+              rawResult = outcome.text;
+              text = capToolResult(rawResult);
               ok = outcome.ok;
             } else {
-              text = capToolResult(await hostTools.execute(toolCall, options.signal));
+              rawResult = await hostTools.execute(toolCall, options.signal);
+              text = capToolResult(rawResult);
               const trimmed = text.trim();
               ok = !/^Error:/i.test(trimmed) && !/(?:^|\n)(?:\[exit code [1-9]\d*\]|\[timed out after \d+s and stopped\]|\[aborted:[^\n]*\])$/.test(trimmed);
             }
             options.host!.endStep(toolStep, "completed");
+            completed = true;
             recordResult(ok ? (text.trim() === "" ? "empty" : "ok") : "error");
             if (!inHandoff && activePhase && options.prewalk?.afterToolCall?.(toolCall, activePhase, text, ok)) {
               pendingSwap = true;
@@ -534,6 +544,23 @@ export async function runLoopMode(
         }
         if (!inHandoff) degenerate.observe(toolCall.name, text);
         sections.push(`#${toolCall.id} ${toolCall.name} ${toolCall.arguments.slice(0, 300)}\n${text}`);
+        // Handoff is a separate, bounded task: ordinary loop enforcement must not interrupt its note.
+        if (inHandoff) continue;
+        try {
+          const progress = await options.host?.observeTool?.({ call: toolCall, result: rawResult ?? text, iteration: i, completed });
+          if (progress?.clearWarningKey !== undefined) progressWarnings.delete(progress.clearWarningKey);
+          if (progress?.warning) {
+            progressWarnings.set(progress.warningKey ?? "", progress.warning);
+            warnedAtIteration ??= i;
+          }
+          // Never stop until the warning appeared in the message for a subsequent provider turn.
+          if (progress?.stop && warnedAtIteration !== undefined && i > warnedAtIteration) {
+            progressStop = true;
+            break;
+          }
+        } catch {
+          // Telemetry is advisory and must not turn a completed tool into a failure.
+        }
       }
       toolResults = sections.join("\n\n");
     }
@@ -556,6 +583,10 @@ export async function runLoopMode(
 
     if (interrupted) {
       return finish("interrupted", i, { reason: "interrupted", outcome: "completed" });
+    }
+    if (progressStop) {
+      remaining = "repeated unchanged tool call after progress warning";
+      return finish("blocked", i, { reason: "blocked", outcome: "completed" });
     }
 
     if (inHandoff) {
@@ -669,6 +700,7 @@ export async function runLoopMode(
       currentMessage += `\n\n${pendingSteering}`;
       pendingSteering = undefined;
     }
+    if (progressWarnings.size) currentMessage += `\n\n${[...progressWarnings.values()].join("\n\n")}`;
     const hint = options.windDown?.(i, last);
     if (hint) currentMessage += `\n\n${hint}`;
   }
