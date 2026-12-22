@@ -192,7 +192,9 @@ export function runGuard(opts: GuardOptions): Finding[] {
   };
   const add = (level: Level, rule: string, where: string, detail: string): void => { findings.push({ level, rule, where: safe(where), detail }); };
 
-  // 1. identities and messages: every author, committer and tagger address, and every address inside a message, must be a noreply address
+  // 1. identities and messages: every author, committer and tagger address, and every address inside a message, must be a noreply address.
+  // There is no exception for generic examples in prose: an indented continuation line of a folded Git trailer is part of the trailer
+  // value, not prose, and the physical line alone cannot tell them apart, so the rule fails closed (#812).
   // NUL cannot occur in a commit message or an address, so it is the only safe field separator (a control byte can)
   const records = (out: string, fields: number): string[][] => {
     const parts = out.split("\0");
