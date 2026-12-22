@@ -123,6 +123,7 @@ describe("scope authority and import robustness", () => {
     const dump = await call("anima_export", {});
     expect(dump.neurons.map((n: { id: string }) => n.id).sort()).toEqual([fact.id, other.id].sort());
     expect(dump.synapses.every((s: { source_id: string; target_id: string }) => s.source_id !== id && s.target_id !== id)).toBe(true);
+    expect(dump.excluded.locked_neurons).toBe(1);
     const empty = new AnimaEntityStore(":memory:");
     await empty.initialize();
     try {

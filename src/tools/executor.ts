@@ -827,7 +827,8 @@ async function handleAnimaMemoryTool(
       const synapses = (data.synapses as Array<Record<string, unknown>>).filter(
         (synapse) => !lockedIds.has(String(synapse.source_id)) && !lockedIds.has(String(synapse.target_id)),
       );
-      return JSON.stringify({ neurons, synapses });
+      // Say what was left out, so a restore never looks complete when it is not.
+      return JSON.stringify({ ...data, neurons, synapses, excluded: { locked_neurons: lockedIds.size, note: "locked scopes (identity, private, heartwood) are omitted; request them with an explicit scopes filter" } });
     }
     case "anima_import": {
       if (!entityStore.importAll) return JSON.stringify({ status: "error", message: "import not supported" });
