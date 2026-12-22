@@ -31,9 +31,11 @@ export interface CommitFacts {
   signature: "good" | "none" | "bad";
   /** Fingerprint of the key that verified it, when the signature is good. */
   fingerprint: string | null;
+  /** True when the commit reached the branch through a merge (not on its first-parent chain). */
+  viaMerge?: boolean;
 }
 export type CommitProblem = { sha: string | null; reason:
-  | "no_commits" | "key_unregistered" | "unsigned" | "bad_signature" | "foreign_key"
+  | "no_commits" | "key_unregistered" | "unsigned" | "bad_signature" | "foreign_key" | "foreign_commit"
   | "agent_trailer_missing" | "agent_trailer_mismatch" };
 
 export interface ReviewFacts {
@@ -149,6 +151,12 @@ export function auditCommits(agent: string, publicKey: string | null, commits: C
   for (const commit of commits) {
     const reason = ((): CommitProblem["reason"] | null => {
       if (!expected) return "key_unregistered";
+      if (commit.viaMerge) {
+        const { named, count } = trailer(commit.message);
+        return commit.signature === "good" && commit.fingerprint === expected && count === 1 && named === agent
+          ? null
+          : "foreign_commit";
+      }
       if (commit.signature === "none") return "unsigned";
       if (commit.signature === "bad" || !commit.fingerprint) return "bad_signature";
       if (commit.fingerprint !== expected) return "foreign_key";
