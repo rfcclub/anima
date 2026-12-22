@@ -127,17 +127,27 @@ describe("publish guard", () => {
     expect(tagBodyEmails[0]!.detail).not.toContain("git commit --amend --reset-author");
   });
 
-  test("a folded trailer continuation line gets no local-example exception, and a folded trailer without an address passes (#812)", () => {
+  test("a folded trailer continuation line is reported like any other address, and ordinary prose is not exempt (#812)", () => {
     const commitWith = (message: string): string => {
       const dir = repo({ "a.txt": "x\n" });
       git(dir, "-c", "user.name=t", "-c", "user.email=noreply@github.com", "commit", "--allow-empty", "-q", "-m", message);
       return dir;
     };
-    for (const message of [
-      "Change\n\nSigned-off-by: Example\n  user@host.local",
-      "Change\n\nSigned-off-by: Example\n  other@host.local",
-    ]) expect(rules(commitWith(message), { publicMode: true, history: true })).toContain("email");
-    expect(rules(commitWith("Change\n\nSigned-off-by: Example\n  Person"), { publicMode: true, history: true })).not.toContain("email");
+    const emailFindings = (message: string) =>
+      runGuard({ repo: commitWith(message), publicMode: true, history: true, secretFiles: [] }).filter((f) => f.rule === "email");
+    // The guard fails closed: it has no local-example exception, so a folded trailer value is reported like any other address.
+    // The masked address in the detail shows the finding comes from the continuation line, not from some other address.
+    for (const [message, masked] of [
+      ["Change\n\nSigned-off-by: Example\n  user@host.local", "u***@host.local"],
+      ["Change\n\nSigned-off-by: Example\n  other@host.local", "o***@host.local"],
+      ["Change\n\nsee user@host.local in the prose", "u***@host.local"],
+    ] as const) {
+      const found = emailFindings(message);
+      expect(found).toHaveLength(1);
+      expect(found[0]!.detail).toContain(masked);
+    }
+    // A folded trailer value with no address is not an email finding: the rule is about addresses, not about folding.
+    expect(emailFindings("Change\n\nSigned-off-by: Example\n  Person")).toEqual([]);
   });
 
   test("a lightweight tag pointing to a commit reports the commit message remedy (#1083)", () => {
