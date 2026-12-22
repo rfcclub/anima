@@ -11,7 +11,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { Database } from "bun:sqlite";
+import { Database, constants } from "bun:sqlite";
 import { spawnGh } from "../src/mesh-jobs/github";
 import type { WorkGitHub } from "../src/work/evidence";
 import { ghWorkGitHub } from "../src/work/gh-adapter";
@@ -87,7 +87,10 @@ function assertCheckpointedSnapshot(path: string): void {
  * then neither creates nor consults the sidecars, and the report only reads the bytes it hashed.
  */
 function openSnapshot(path: string): Database {
-  return new Database(`${pathToFileURL(path).href}?immutable=1`, { readonly: true, strict: true });
+  return new Database(
+    `${pathToFileURL(path).href}?immutable=1`,
+    constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI,
+  );
 }
 
 /** The snapshot digest covers every file the rows can come from: the main database and a checkpointed WAL. */
