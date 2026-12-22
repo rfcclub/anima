@@ -41,6 +41,14 @@ export interface MeshJobsWorkConfig {
   /** Optional stronger exploration model for native prewalk (#276). */
   walker?: { provider: string; model: string };
   externalAdapter?: "off" | "low";
+  /** Observe repeated calls by default; enforcement requires explicit operator opt-in. */
+  progressGuardEnforce?: boolean;
+  /** Total snapshot time per session; exhaustion skips observations and disables enforcement. */
+  progressObservationBudgetMs?: number;
+  /** Exact relative paths whose read calls are known polling. */
+  progressPollingReadPaths?: string[];
+  /** Exact shell command strings whose executions are known polling. */
+  progressPollingCommands?: string[];
   /**
    * Pull-based work order lane cutover mode (#917).
    * - `shadow` (default): scanner & Backops run beside the legacy work loop while skipping live legacy issues.
@@ -242,7 +250,7 @@ function parseWorker(value: unknown, index: number): MeshJobsWorker {
 }
 
 const MESH_ID = /^[a-z0-9][a-z0-9_.-]*@[a-z0-9][a-z0-9_.-]*$/;
-const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "walker", "caps", "budget", "profiles", "defaultProfile", "providerCaps", "externalAdapter", "orderMode", "reviewOrderMode", "hostPublish", "silentToolRepairs", "codeMap", "skills", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "reviewerLoadCap", "reviewersPerPullRequestCap", "externalReviewers", "staleChangeRequestMs", "reviseStallMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs", "providedClaimers", "providedCaps"]);
+const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "walker", "caps", "budget", "profiles", "defaultProfile", "providerCaps", "externalAdapter", "orderMode", "reviewOrderMode", "hostPublish", "progressGuardEnforce", "progressObservationBudgetMs", "progressPollingReadPaths", "progressPollingCommands", "silentToolRepairs", "codeMap", "skills", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "reviewerLoadCap", "reviewersPerPullRequestCap", "externalReviewers", "staleChangeRequestMs", "reviseStallMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs", "providedClaimers", "providedCaps"]);
 
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BASE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -373,6 +381,30 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   if (reviewOrderMode !== undefined && reviewOrderMode !== "shadow" && reviewOrderMode !== "active") fail("reviewOrderMode");
   const hostPublish = raw.hostPublish === undefined ? false : raw.hostPublish;
   if (typeof hostPublish !== "boolean") fail("hostPublish");
+  const progressGuardEnforce = raw.progressGuardEnforce === undefined ? false : raw.progressGuardEnforce;
+  if (typeof progressGuardEnforce !== "boolean") fail("progressGuardEnforce");
+  const progressObservationBudgetMs = ms("progressObservationBudgetMs", 1_000, 0);
+  let progressPollingReadPaths: string[] = [];
+  if (raw.progressPollingReadPaths !== undefined) {
+    if (!Array.isArray(raw.progressPollingReadPaths) || raw.progressPollingReadPaths.length > 64) fail("progressPollingReadPaths");
+    progressPollingReadPaths = (raw.progressPollingReadPaths as unknown[]).map((path) => {
+      if (typeof path !== "string" || path.length === 0 || path.length > 512 || /[\\\x00-\x1f\x7f]/.test(path) ||
+          path.startsWith("/") || path.split("/").some((part) => part === "" || part === "." || part === "..")) {
+        return fail("progressPollingReadPaths");
+      }
+      return path;
+    });
+  }
+  let progressPollingCommands: string[] = [];
+  if (raw.progressPollingCommands !== undefined) {
+    if (!Array.isArray(raw.progressPollingCommands) || raw.progressPollingCommands.length > 64) fail("progressPollingCommands");
+    progressPollingCommands = (raw.progressPollingCommands as unknown[]).map((command) => {
+      if (typeof command !== "string" || command.length === 0 || command.length > 512 || /[\x00-\x1f\x7f]/.test(command)) {
+        return fail("progressPollingCommands");
+      }
+      return command;
+    });
+  }
   if (!workers.some((worker) => worker.agent === author)) fail("author");
   let provider: string | undefined;
   let model: string | undefined;
@@ -535,6 +567,7 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
     rereviewFirstDeadlineMs: ms("rereviewFirstDeadlineMs", 15 * 60_000, 60_000),
     rereviewSecondDeadlineMs: ms("rereviewSecondDeadlineMs", 45 * 60_000, 120_000),
     providedClaimers, providedCaps,
+    progressGuardEnforce: progressGuardEnforce as boolean, progressObservationBudgetMs, progressPollingReadPaths, progressPollingCommands,
     releaseBackoffMs: ms("releaseBackoffMs", 30_000, 5_000),
     reconcileIntervalMs: ms("reconcileIntervalMs", 60_000, 10_000),
     perToolCallMs: ms("perToolCallMs", 120_000, 1_000, 600_000),
