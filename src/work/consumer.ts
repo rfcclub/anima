@@ -1180,7 +1180,8 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     // automatic rule) decides on what was actually done, never on an estimate (#776).
     const evidence = deps.budgetEvidence?.(work);
     const startHead = deps.readStartHead?.(work) ?? null;
-    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id, head: startHead, ...(evidence ? { evidence } : {}) },
+    const controller = new AbortController();
+    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id, domainSignal: controller.signal, head: startHead, ...(evidence ? { evidence } : {}) },
       adapter, executor.handoffGraceMs ?? 0, kind,
       { switchTo, profiles: config.profiles, providerCaps: config.providerCaps,
         ...(work.profile !== null ? { repin: { provider: pinned.provider, model: pinned.model, caps: pinned.caps } } : {}) });
@@ -1225,7 +1226,6 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       }
     };
 
-    const controller = new AbortController();
     let leaseLost = false;
     // One heartbeat request at a time, so answers cannot arrive out of order, and the pending one is awaited
     // (`settle`) before any decision that depends on `leaseLost`: a lost lease can arrive after the session ends.
@@ -1241,16 +1241,21 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       });
       inflight = Promise.race([request, unanswered]).then(() => { inflight = null; }, (error) => {
         inflight = null;
-        if (error instanceof LeaseLostError) {
+        if (error instanceof LeaseLostError || error instanceof HeartbeatUnanswered || error instanceof MeshJobsTimeoutError) {
+          // An unanswered heartbeat also means the lease is uncertain: stop writing.
           leaseLost = true;
           round.leaseLost = true;
+          try {
+            store.revokeDomainLease(reserved.session.sessionId, claim.id, reserved.session.generation);
+          } catch (revokeError) {
+            log("error", "domain progress lease revocation could not be persisted", {
+              workId: work.workId, error: revokeError instanceof Error ? revokeError.message : String(revokeError),
+            });
+          }
           controller.abort();
-        } else if (error instanceof HeartbeatUnanswered || error instanceof MeshJobsTimeoutError) {
-          // Whether the lease still holds is unknown: stop writing, as for a lost lease.
-          leaseLost = true;
-          round.leaseLost = true;
-          controller.abort();
-          log("error", "work heartbeat unanswered; treating the lease as lost", { claimId: claim.id, timeoutMs: heartbeatTimeoutMs });
+          if (error instanceof HeartbeatUnanswered || error instanceof MeshJobsTimeoutError) {
+            log("error", "work heartbeat unanswered; treating the lease as lost", { claimId: claim.id, timeoutMs: heartbeatTimeoutMs });
+          }
         } else {
           log("error", "work heartbeat failed", { claimId: claim.id, error: error instanceof Error ? error.message : String(error) });
         }

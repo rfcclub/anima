@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync, readdirSync,
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { LucidDreamSweep } from "./lucid-dream-sweep";
+import { readInbox } from "./inbox";
+import { ProposalInbox } from "../memory/proposal-inbox";
 import type { AgentMemoryStore, AgentMemoryEntry } from "../memory/contract";
 import type { Provider, ProviderRequest, ProviderResponse } from "../providers/interface";
 
@@ -712,4 +714,36 @@ test("the judged reflection turn's own conclusion is what is retained, never its
   expect(seen[0]!.items).toHaveLength(1);
   expect(seen[0]!.items[0]!.content).toBe("I judge sources before trusting them.");
   expect(JSON.stringify(seen)).not.toContain("I keep my notes");
+});
+
+test("pending ProposalInbox entries from remote consolidation / hindsight curation are written to INBOX.md and marked reviewed", async () => {
+  const inboxDbPath = join(animaHome, "lena-inbox.db");
+  const seeded = new ProposalInbox(inboxDbPath, () => 1_000);
+  seeded.append("lena", "Wait for health check before declaring readiness.", {
+    kind: "remote-session",
+    source: "codex",
+    sessionId: "remote-s1",
+    sequence: 0,
+    evidence: "verified locally",
+    confidence: 0.8,
+  });
+  seeded.close();
+
+  const { store } = makeMemoryStoreSpy();
+  await new LucidDreamSweep().run({
+    roomsDir,
+    resolveProvider: async () => concludingProvider,
+    resolveMemoryStore: async (dir) => (dir.endsWith("/lena") ? store : undefined),
+    openProposalInbox: (agent) => (agent === "lena" ? new ProposalInbox(inboxDbPath) : undefined),
+    prompt: "reflect",
+  });
+
+  const written = await readInbox(join(roomsDir, "lena"));
+  expect(written?.map((p) => p.claim)).toContain("Wait for health check before declaring readiness.");
+
+  const verifyInbox = new ProposalInbox(inboxDbPath);
+  expect(verifyInbox.list("lena", "pending")).toEqual([]);
+  expect(verifyInbox.list("lena", "all")).toHaveLength(1);
+  expect(verifyInbox.list("lena", "all")[0]!.status).toBe("reviewed");
+  verifyInbox.close();
 });
