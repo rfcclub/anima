@@ -5,6 +5,9 @@
  * report that aggregates them per adapter, per author and per model. Records hold counts and enumerated facts only:
  * no prompt text, model output, file contents or secret values, and nothing leaves the machine.
  *
+ * `testsRun` and `testsPassed` stay in the schema and are always `null`: test run and pass counts are not measured
+ * (rfcclub/anima#817). `null` means "not measured", never zero; do not read it as "no tests ran".
+ *
  * Recording never moves a session: the recorder catches every failure, logs it and returns, so a broken cost
  * database or a misconfigured tree read leaves the session's result exactly as it was.
  */
@@ -164,7 +167,7 @@ export function createSessionTelemetryRecorder(
         stopCause: input.session.stopCause ?? "unknown",
         commits: diff?.commits ?? null,
         filesChanged: diff?.files ?? null,
-        // Nothing records a session's own test runs yet; null is the honest value, not a guess.
+        // Not measured (rfcclub/anima#817): null means "not measured", never zero.
         testsRun: null,
         testsPassed: null,
         // Set when the pull request is recorded (`WorkStore.recordPullRequest`), which happens after the session ends.
