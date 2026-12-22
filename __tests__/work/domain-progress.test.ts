@@ -25,9 +25,9 @@ const progress = (store: WorkStore) => store as unknown as Progress;
 function open(path = ":memory:") { const store = WorkStore.open(path); stores.push(store); return store; }
 function close(store: WorkStore) { stores.splice(stores.indexOf(store), 1); store.close(); }
 function ownerFor(store: WorkStore, workId: string, leaseId: string) {
-  const reservation = store.reserveSession(workId, { jobId: "job-1", claimId: leaseId });
-  if (!reservation.ok) throw new Error(`session reservation failed: ${reservation.reason}`);
   const controller = new AbortController();
+  const reservation = store.reserveSession(workId, { domainSignal: controller.signal, jobId: "job-1", claimId: leaseId });
+  if (!reservation.ok) throw new Error(`session reservation failed: ${reservation.reason}`);
   const owner = { workId, sessionId: reservation.session.sessionId, leaseId, generation: reservation.session.generation, signal: controller.signal };
   return { owner, controller };
 }
@@ -76,14 +76,27 @@ describe("review regressions", () => {
     expect(updateCurrent(api, owner, "item-1", underway).status).toBe("in_progress");
   });
 
+  test("regression: unauthorized replacement signal cannot write before revocation", () => {
+    const { store, owner } = setup();
+    const api = progress(store);
+    expect(() => api.createDomainItem!({ ...owner, signal: new AbortController().signal }, "item-1")).toThrow();
+    expect(api.getDomainItem!(owner.workId, "item-1")).toBeNull();
+    api.createDomainItem!(owner, "item-1");
+  });
+
   test("review-revocation: a valid lease stays fenced if persisting revocation fails", () => {
     const path = tempDb(); const { store, owner } = setup(path); const api = progress(store);
     api.createDomainItem!(owner, "item-1");
+    const second = progress(open(path));
     const fault = new Database(path);
     fault.run("CREATE TRIGGER fail_revocation BEFORE INSERT ON work_domain_revoked_leases BEGIN SELECT RAISE(FAIL, 'injected failure'); END");
     fault.close();
     expect(() => api.revokeDomainLease!(owner.sessionId, owner.leaseId, owner.generation)).toThrow();
     expect(() => updateCurrent(api, owner, "item-1", underway)).toThrow(/revoked/);
+    for (const signal of [new AbortController().signal, owner.signal]) {
+      expect(() => updateCurrent(second, { ...owner, signal }, "item-1", underway)).toThrow();
+    }
+    expect(second.getDomainItem!(owner.workId, "item-1")?.status).toBe("not_started");
   });
 
   test("review-revision: missing or invalid revision is rejected without a write", () => {

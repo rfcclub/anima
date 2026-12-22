@@ -820,6 +820,7 @@ export class WorkStore {
   private readonly budgetDecisionPolicy?: BudgetDecisionPolicy;
   /** The deployment's grant and automatic-rule bounds; never attached to a work (rfcclub/anima#776). */
   readonly budget: BudgetConfig;
+  private readonly domainSessions = new WeakMap<AbortSignal, string>();
   private readonly revokedDomainSessions = new Set<string>();
 
   private constructor(private readonly db: Database, options: StoreOptions) {
@@ -1597,7 +1598,7 @@ export class WorkStore {
 
   reserveSession(
     workId: string,
-    claim: { jobId: string; claimId: string; estimateMs?: number; evidence?: BudgetEvidence; head?: string | null },
+    claim: { domainSignal?: AbortSignal; jobId: string; claimId: string; estimateMs?: number; evidence?: BudgetEvidence; head?: string | null },
     adapter?: string, graceMs = 0,
     kind: "start-work" | "revise" = "start-work",
     admission: {
@@ -1608,7 +1609,8 @@ export class WorkStore {
       repin?: { provider: string; model: string; caps: WorkCaps };
     } = {},
   ): ReserveResult {
-    return this.db.transaction((): ReserveResult => {
+    const domainSignal = claim.domainSignal;
+    const reservation = this.db.transaction((): ReserveResult => {
       const w = this.getWork(workId);
       if (!w) return { ok: false, reason: "no-work" };
       if (!RESERVABLE.has(w.state)) return { ok: false, reason: "state" };
@@ -1723,6 +1725,10 @@ export class WorkStore {
       // last slot (rfcclub/anima#740 review).
       return { ok: true, session: this.mustSession(sessionId), maxIterations: caps.maxIterationsPerSession, deadlineMs };
     }).immediate();
+    if (reservation.ok && domainSignal instanceof AbortSignal) {
+      this.domainSessions.set(domainSignal, reservation.session.sessionId);
+    }
+    return reservation;
   }
 
   closeSession(sessionId: string, result: { iterations: number; execMs: number; stopCause: string }): void {
@@ -3106,6 +3112,9 @@ export class WorkStore {
       if (this.revokedDomainSessions.has(owner.sessionId) ||
           this.db.query("SELECT 1 FROM work_domain_revoked_leases WHERE session_id = ?").get(owner.sessionId)) {
         throw new Error("domain progress lease is revoked");
+      }
+      if (this.domainSessions.get(owner.signal) !== owner.sessionId) {
+        throw new Error("domain progress lease is not bound to this store and signal");
       }
       const work = this.getWork(owner.workId);
       const session = this.getSession(owner.sessionId);

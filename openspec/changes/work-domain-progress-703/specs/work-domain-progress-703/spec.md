@@ -15,6 +15,7 @@ The work store MUST create, claim, update and query domain items with validated 
 ### Requirement: Durable, fenced writes
 
 The work store MUST bind every item write to a live session lease signal, the recorded lease claim and the current generation.
+The exact signal and reserving store MUST match. Even if recording revocation fails, another connection cannot reuse the old tuple with either the original or a replacement signal. Recovery requires a new reservation.
 
 #### Scenario: Restart mid-item
 - **WHEN** a store is reopened after a session stops midway through an item and a later session claims it

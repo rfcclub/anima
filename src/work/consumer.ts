@@ -1180,7 +1180,8 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     // automatic rule) decides on what was actually done, never on an estimate (#776).
     const evidence = deps.budgetEvidence?.(work);
     const startHead = deps.readStartHead?.(work) ?? null;
-    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id, head: startHead, ...(evidence ? { evidence } : {}) },
+    const controller = new AbortController();
+    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id, domainSignal: controller.signal, head: startHead, ...(evidence ? { evidence } : {}) },
       adapter, executor.handoffGraceMs ?? 0, kind,
       { switchTo, profiles: config.profiles, providerCaps: config.providerCaps,
         ...(work.profile !== null ? { repin: { provider: pinned.provider, model: pinned.model, caps: pinned.caps } } : {}) });
@@ -1225,7 +1226,6 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       }
     };
 
-    const controller = new AbortController();
     let leaseLost = false;
     // One heartbeat request at a time, so answers cannot arrive out of order, and the pending one is awaited
     // (`settle`) before any decision that depends on `leaseLost`: a lost lease can arrive after the session ends.

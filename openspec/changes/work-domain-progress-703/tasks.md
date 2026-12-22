@@ -37,3 +37,6 @@
 - [x] Capture a failing sparse-evidence test; reject sparse and malformed indexed entries without mutating the row.
 - [x] Capture a failing delayed-retry test; require an expected revision, allow an immediate identical retry, reject stale writes and allow deliberate reopening at the current revision.
 - [x] Capture a failing mismatched-revocation test; validate the tuple before marking it revoked, while preserving the local fence if the database write fails.
+
+### Review 6453134308
+- [x] Bind the exact host signal to the reserving store and session after a successful reservation. Reject replacement signals and other stores, even after a failed durable revoke. Test both paths and preserve restart with a new reservation.

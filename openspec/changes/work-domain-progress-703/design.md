@@ -11,3 +11,5 @@ Creating an item starts it as `not_started` under the caller's claim. Claiming a
 The runtime boundary validates item ids, revisions, the four status literals, dense evidence arrays containing only entries (`note` or `reference` with text), and discriminated text/number/boolean/JSON results. JSON values must be finite, acyclic and serializable. A completed item requires a result. Invalid inputs throw before mutation.
 
 Tests use temporary SQLite databases and the existing fake consumer heartbeat. They cover persistence across close and reopen, current and stale claims, an actual consumer lease-loss abort followed by writes using both the aborted signal and a replacement signal, invalid values, duplicate writes and unchanged existing reads.
+
+Only the reserving store holds a weak binding from the host signal to its session. Other connections may read, but must reserve a new session after recovery to write. The signal is never persisted. Reservations without a signal grant no domain writes.
