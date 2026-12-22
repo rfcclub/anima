@@ -22,7 +22,7 @@ export default function App() {
 
   const store = useMemo(() => createSettingsStore(localStorageBackend()), []);
   const api = useMemo(
-    () => createApiClient(() => store.getApiUrl(), defaultTransport()),
+    () => createApiClient(() => store.getApiUrl(), defaultTransport(), () => store.getApiToken() || undefined),
     [store],
   );
 
@@ -54,9 +54,16 @@ export default function App() {
       setEpoch((e) => e + 1);
       void poller.restart();
     });
+    // A token change (installed or corrected) is retried immediately too.
+    const unsubscribeToken = store.subscribeToken(() => {
+      setStatus(null);
+      setEpoch((e) => e + 1);
+      void poller.restart();
+    });
 
     return () => {
       unsubscribe();
+      unsubscribeToken();
       poller.stop();
       pollerRef.current = null;
     };

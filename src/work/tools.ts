@@ -9,9 +9,24 @@ import { lstatSync } from "node:fs";
 import type { LoopHostTools } from "../agents/loop";
 import type { ProviderToolCall, ProviderToolDefinition } from "../providers/interface";
 import { bashCommandRecord, defaultLogCommand, defaultLogViolation, type PolicyViolationRecord, type ToolCommandRecord } from "../tools/executor";
-import { checkBroadScan } from "../tools/policy-enforcer";
+import { checkBroadScan, checkFullSuite, checkKillByName } from "../tools/policy-enforcer";
 import { sandboxCommand, sanitizedEnv, SANDBOX_BINARY } from "./sandbox";
 import { spawnSession, sweepRoot, type SessionHandle, type StopResult } from "./supervisor";
+import { CODE_MAP_DEFINITION, runFovea, type FoveaAction, type FoveaConfig } from "./fovea";
+import { executePluginTool, prepareWorkPlugins, type WorkPluginsConfig } from "../plugins/runner";
+import { formatInvalidPathForm, WORK_KEY_ERRORS } from "./tool-errors";
+import {
+  EXEC_TOOL,
+  execDefinition,
+  execOffered,
+  execRuntimeProblem,
+  formatExecResult,
+  runExec,
+  type ExecCallRecord,
+  type ExecConfig,
+  type ExecToolGrant,
+} from "../codemode/exec";
+import { PROGRAM_DEFINITION, programRuntimeProblem, runProgram, type ProgramCall, type ProgramConfig } from "../codemode/program";
 
 export interface WorkToolsInput {
   root: string;
@@ -32,9 +47,32 @@ export interface WorkToolsInput {
   logCommand?: (record: ToolCommandRecord) => void;
   /** Receives a refused bash call. Defaults to a JSON line on console.warn, as in executeTool. */
   logViolation?: (record: PolicyViolationRecord) => void;
+  /** The host's remote full-suite step. When set, the full_suite tool is offered; the session never sees its settings. */
+  fullSuite?: (commit: string, signal?: AbortSignal) => Promise<string>;
+  /** Optional opt-in read-only code_map tool via configured fovea binary. Off by default. */
+  codeMap?: FoveaConfig;
+  /** Optional opt-in sandboxed plugins loaded once for this work session. Off by default. */
+  plugins?: WorkPluginsConfig;
+  /** Optional opt-in `exec` tool (rfcclub/anima#273): one script that calls the tools above. Off by default. */
+  exec?: ExecConfig;
+  /** Receives each inner call of a script, so the caller can record it with its parent script. */
+  execStep?: (record: ExecCallRecord) => void;
+  /** Optional opt-in program tool (anima #901): one model-written script, each inner call through the tools above. */
+  program?: ProgramConfig;
+  /** Receives one log line when the program tool is configured but this runtime cannot host it. */
+  logLine?: (line: string) => void;
+  /** Opens a tool step for each inner call of a program; the returned callback closes it. */
+  programStep?: (call: ProgramCall) => (ok: boolean) => void;
+}
+
+export interface WorkToolOutcome {
+  text: string;
+  ok: boolean;
 }
 
 export interface WorkTools extends LoopHostTools {
+  /** Execute a tool call and return both the model-facing text and the structured execution outcome. */
+  executeWithOutcome(call: ProviderToolCall, signal?: AbortSignal): Promise<WorkToolOutcome>;
   /** Stops anything still running from this session's tools and looks for strays in the work root. */
   stopAll(): Promise<StopResult>;
 }
@@ -81,10 +119,43 @@ const EDIT_SCRIPT = [
   "}catch(e){console.log('ERR '+(e&&e.message?e.message:String(e)));process.exit(3)}",
 ].join("");
 
+/**
+ * The offered tools. `program` is appended only when the operator enabled it and this runtime can host it; when it is
+ * enabled but the Bun release is too old, one log line says why and the list is unchanged.
+ */
+function definitionsFor(
+  input: WorkToolsInput,
+  plugins: readonly ProviderToolDefinition[],
+  execGrants: () => ExecToolGrant[],
+): ProviderToolDefinition[] {
+  const base = [
+    ...DEFINITIONS,
+    ...(input.codeMap?.enabled ? [CODE_MAP_DEFINITION] : []),
+    ...plugins,
+  ];
+  const offered = [...base];
+  if (input.fullSuite) {
+    offered.push(def("full_suite", "Run the whole test suite for a commit on the host's build machine and return pass or fail with the failing test names. Use it instead of a bare bun test, which is refused here.", { commit: { type: "string", description: "Commit hash (7 to 40 hex digits); it must be reachable by the build machine" } }, ["commit"]));
+  }
+  if (input.program?.enabled) {
+    const problem = programRuntimeProblem();
+    if (problem !== null) input.logLine?.(`program tool is configured but not offered: ${problem}`);
+    else offered.push(PROGRAM_DEFINITION);
+  }
+  if (input.exec?.enabled) {
+    // `execOffered` also runs the runtime gate, so the answer here and the answer in a direct call are the same one.
+    const problem = execRuntimeProblem();
+    if (problem !== null) input.logLine?.(`exec tool is configured but not offered: ${problem}`);
+    else offered.push(execDefinition(execGrants()));
+  }
+  return offered;
+}
+
 export function createWorkTools(input: WorkToolsInput): WorkTools {
   const binary = input.binary ?? SANDBOX_BINARY;
   const maxOutput = input.maxOutput ?? 60_000;
   const active = new Set<SessionHandle>();
+  const plugins = prepareWorkPlugins(input.plugins);
 
   const run = async (argv: string[], opts: { stdin?: string; signal?: AbortSignal } = {}) => {
     // A prior tool may have removed tmp or replaced it with a file. Let a later tool repair it
@@ -134,72 +205,215 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
 
   const failed = (r: Awaited<ReturnType<typeof run>>) => r.code !== 0 || r.timedOut || r.aborted;
 
-  const execute = async (call: ProviderToolCall, signal?: AbortSignal): Promise<string> => {
+  /**
+   * The functions the `exec` guest is granted: the four work tools, each dispatching through the same
+   * `executeWithOutcome` path a direct call takes, so a script can do nothing a direct call cannot. The checked
+   * signatures mirror the tool definitions above, so a script that reaches for anything else is a type error.
+   */
+  const execGrants = (): ExecToolGrant[] => [
+    {
+      signature: { name: "bash", description: "Run a shell command in the work tree.", parameters: "{ command: string }" },
+      call: (a, s) => dispatch({ id: "exec-bash", name: "bash", arguments: JSON.stringify(a) }, s),
+    },
+    {
+      signature: {
+        name: "read", description: "Read a file (optionally a window of lines).",
+        parameters: "{ path: string; offset?: number; limit?: number }",
+      },
+      call: (a, s) => dispatch({ id: "exec-read", name: "read", arguments: JSON.stringify(a) }, s),
+    },
+    {
+      signature: {
+        name: "write", description: "Write content to a file in the work tree.",
+        parameters: "{ path: string; content: string }",
+      },
+      call: (a, s) => dispatch({ id: "exec-write", name: "write", arguments: JSON.stringify(a) }, s),
+    },
+    {
+      signature: {
+        name: "edit", description: "Replace the first occurrence of old_string with new_string.",
+        parameters: "{ path: string; old_string: string; new_string: string }",
+      },
+      call: (a, s) => dispatch({ id: "exec-edit", name: "edit", arguments: JSON.stringify(a) }, s),
+    },
+  ];
+
+  /** One inner call, through the same path a direct call takes; a refusal keeps the direct call's text. */
+  const dispatch = async (call: ProviderToolCall, signal?: AbortSignal): Promise<{ text: string; ok: boolean }> => {
+    const outcome = await executeWithOutcome(call, signal);
+    return { text: outcome.text, ok: outcome.ok };
+  };
+
+  const runExecTool = async (args: Record<string, unknown>, signal?: AbortSignal): Promise<WorkToolOutcome> => {
+    const script = typeof args.script === "string" ? args.script : "";
+    const record = (entry: ExecCallRecord) => {
+      // One audit line per inner call names its parent script, so a call inside `exec` is as visible as a direct one.
+      (input.logCommand ?? defaultLogCommand)(bashCommandRecord(
+        input.agent, input.tree,
+        `exec:${entry.index} ${entry.tool} ${entry.ok ? "ok" : "refused"} ${entry.chars}ch`,
+      ));
+      input.execStep?.(entry);
+    };
+    const result = await runExec({
+      script,
+      grants: execGrants(),
+      config: input.exec!,
+      root: input.root, tree: input.tree, tmp: input.tmp, home: input.home,
+      denyReadRoots: input.denyReadRoots, parentEnv: input.parentEnv, signal,
+      sandboxBinary: binary,
+      onCall: record,
+      onHandle: (h) => active.add(h),
+      onHandleDone: (h) => active.delete(h),
+    });
+    return { text: formatExecResult(result), ok: result.ok };
+  };
+
+  const executeWithOutcome = async (call: ProviderToolCall, signal?: AbortSignal): Promise<WorkToolOutcome> => {
     let args: Record<string, unknown>;
     try {
       const parsed = JSON.parse(call.arguments);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
       args = parsed as Record<string, unknown>;
     } catch {
-      return `Error: invalid arguments for ${call.name}: expected a JSON object`;
+      return { text: `Error: invalid arguments for ${call.name}: expected a JSON object`, ok: false };
     }
     const str = (name: string): string | null => (typeof args[name] === "string" ? (args[name] as string) : null);
     try {
       switch (call.name) {
         case "bash": {
           const command = str("command");
-          if (command === null) return "Error: bash needs a command (string)";
+          if (command === null) return { text: WORK_KEY_ERRORS.bash, ok: false };
           (input.logCommand ?? defaultLogCommand)(bashCommandRecord(input.agent, input.tree, command));
           // The sandbox confines writes, not reads: a scan of / or the owner's Library still makes macOS ask the
           // owner for access on behalf of the server. ~ here is the session's own home, so it is not a broad root.
           const scan = checkBroadScan({ tool: "bash", args: { command }, cwd: input.tree, shellHome: input.home });
-          if (!scan.allowed) {
+          // It does not confine signals either: killing by name would reach the runtime and the other workers.
+          const killed = scan.allowed ? checkKillByName({ tool: "bash", args: { command } }) : scan;
+          // Nor may it run the whole suite here: that is the host's remote step (full_suite).
+          const refused = killed.allowed ? checkFullSuite({ tool: "bash", args: { command } }) : killed;
+          if (!refused.allowed) {
             (input.logViolation ?? defaultLogViolation)({
-              event: "policy_violation", agent: input.agent, tool: "bash", target: scan.target, rule: scan.rule, reason: scan.reason, mode: "block",
+              event: "policy_violation", agent: input.agent, tool: "bash", target: refused.target, rule: refused.rule, reason: refused.reason, mode: "block",
             });
-            return `Error: policy violation (${scan.rule}): ${scan.reason}`;
+            return { text: `Error: policy violation (${refused.rule}): ${refused.reason}`, ok: false };
           }
-          return describe(await run(["bash", "-c", command], { signal }));
+          const r = await run(["bash", "-c", command], { signal });
+          return { text: describe(r), ok: !failed(r) };
         }
         case "read": {
           const path = str("path");
-          if (!path) return "Error: read needs a path (string)";
+          if (!path) return { text: WORK_KEY_ERRORS.read, ok: false };
+          if (path.startsWith("file://")) return { text: formatInvalidPathForm("read", path), ok: false };
           const offset = typeof args.offset === "number" && args.offset > 0 ? Math.floor(args.offset) : 0;
           const limit = typeof args.limit === "number" && args.limit > 0 ? Math.floor(args.limit) : 100_000;
           const script = offset > 0 ? 'sed -n "${2},$(( $2 + $3 - 1 ))p" "$1"' : 'head -c 200000 "$1"';
           const r = await run(["sh", "-c", script, "sh", operand(path), String(offset), String(limit)], { signal });
-          return failed(r) ? `Error: ${describe(r).trim()}` : r.text + (r.truncated ? "\n…[output truncated]" : "");
+          return failed(r)
+            ? { text: `Error: ${describe(r).trim()}`, ok: false }
+            : { text: r.text + (r.truncated ? "\n…[output truncated]" : ""), ok: true };
         }
         case "write": {
           const path = str("path");
           const content = str("content");
-          if (!path) return "Error: write needs a path (string)";
-          if (content === null) return "Error: write needs content (string)";
+          if (!path) return { text: WORK_KEY_ERRORS.writePath, ok: false };
+          if (path.startsWith("file://")) return { text: formatInvalidPathForm("write", path), ok: false };
+          if (content === null) return { text: WORK_KEY_ERRORS.writeContent, ok: false };
           const r = await run(["sh", "-c", 'mkdir -p "$(dirname "$1")" && cat > "$1"', "sh", operand(path)], { stdin: content, signal });
-          return failed(r) ? `Error: ${describe(r).trim()}` : `wrote ${Buffer.byteLength(content)} bytes to ${path}`;
+          return failed(r)
+            ? { text: `Error: ${describe(r).trim()}`, ok: false }
+            : { text: `wrote ${Buffer.byteLength(content)} bytes to ${path}`, ok: true };
         }
         case "edit": {
           const path = str("path");
           const oldString = str("old_string");
           const newString = str("new_string");
-          if (!path || oldString === null || newString === null) return "Error: edit needs path, old_string and new_string (strings)";
+          if (!path || oldString === null || newString === null) return { text: WORK_KEY_ERRORS.edit, ok: false };
+          if (path.startsWith("file://")) return { text: formatInvalidPathForm("edit", path), ok: false };
           const r = await run([process.execPath, "-e", EDIT_SCRIPT], { stdin: JSON.stringify({ path, old: oldString, new: newString }), signal });
-          if (r.text.includes("NOTFOUND")) return `Error: old_string not found in ${path}`;
+          if (r.text.includes("NOTFOUND")) return { text: `Error: old_string not found in ${path}`, ok: false };
           // only an explicit OK is success; an exit code alone is not trusted here
-          if (!/^OK \d+/m.test(r.text)) return `Error: ${(describe(r).trim() || "edit did not complete").replace(/^ERR /, "")}`;
-          return `edited ${path}: replaced ${oldString.length} characters`;
+          if (!/^OK \d+/m.test(r.text)) return { text: `Error: ${(describe(r).trim() || "edit did not complete").replace(/^ERR /, "")}`, ok: false };
+          return { text: `edited ${path}: replaced ${oldString.length} characters`, ok: true };
         }
-        default:
-          return `Error: unknown tool ${call.name}`;
+        case "full_suite": {
+          if (!input.fullSuite) return { text: `Error: unknown tool ${call.name}`, ok: false };
+          const commit = str("commit");
+          if (commit === null) return { text: "Error: full_suite needs a commit string", ok: false };
+          const text = await input.fullSuite(commit, signal);
+          return { text, ok: text.startsWith("PASS") };
+        }
+        case "code_map": {
+          if (!input.codeMap?.enabled) return { text: `Error: unknown tool ${call.name}`, ok: false };
+          const text = await runFovea(
+            {
+              action: args.action as FoveaAction,
+              query: args.query as string | undefined,
+              base: args.base as string | undefined,
+              tokens: args.tokens as number | undefined,
+            },
+            {
+              config: input.codeMap, root: input.root, tree: input.tree, tmp: input.tmp, home: input.home,
+              denyReadRoots: input.denyReadRoots, parentEnv: input.parentEnv, perCallMs: input.perCallMs,
+              sandboxBinary: binary, signal,
+              onHandle: (h) => active.add(h),
+              onHandleDone: (h) => active.delete(h),
+            },
+          );
+          return { text, ok: !text.startsWith("Error:") };
+        }
+        case EXEC_TOOL: {
+          // The same gate the tool list uses: a runtime that cannot host the tool does not run it either, so a direct
+          // call is refused wherever `exec` is absent from the model's surface.
+          if (!execOffered(input.exec)) return { text: `Error: unknown tool ${call.name}`, ok: false };
+          return await runExecTool(args, signal);
+        }
+        case "program": {
+          const script = str("script");
+          if (script === null) return { text: "Error: program needs a script string", ok: false };
+          if (!input.program?.enabled) return { text: `Error: unknown tool ${call.name}`, ok: false };
+          const text = await runProgram({
+            script,
+            config: input.program,
+            root: input.root, tree: input.tree, tmp: input.tmp, home: input.home,
+            denyReadRoots: input.denyReadRoots, parentEnv: input.parentEnv, sandboxBinary: binary,
+            onHandle: (h) => active.add(h),
+            onHandleDone: (h) => active.delete(h),
+            callTool: async (inner) => {
+              const close = input.programStep?.(inner);
+              const outcome = await executeWithOutcome({ id: `${call.id}:${inner.name}`, name: inner.name, arguments: JSON.stringify(inner.args) }, inner.signal ?? signal);
+              close?.(outcome.ok);
+              return outcome;
+            },
+            ...(signal ? { signal } : {}),
+          });
+          return { text, ok: !text.startsWith("Error:") };
+        }
+        default: {
+          const pluginEntry = plugins.tools.get(call.name);
+          if (pluginEntry && input.plugins) {
+            return await executePluginTool(pluginEntry, args, {
+              config: input.plugins, root: input.root, tree: input.tree, tmp: input.tmp, home: input.home,
+              denyReadRoots: input.denyReadRoots, parentEnv: input.parentEnv, perCallMs: input.perCallMs,
+              maxOutput, agent: input.agent, sandboxBinary: binary, signal,
+              onHandle: (h) => active.add(h),
+              onHandleDone: (h) => active.delete(h),
+            });
+          }
+          return { text: `Error: unknown tool ${call.name}`, ok: false };
+        }
       }
     } catch (error) {
-      return `Error: ${call.name} could not run: ${error instanceof Error ? error.message : String(error)}`;
+      return { text: `Error: ${call.name} could not run: ${error instanceof Error ? error.message : String(error)}`, ok: false };
     }
   };
 
+  const execute = async (call: ProviderToolCall, signal?: AbortSignal): Promise<string> =>
+    (await executeWithOutcome(call, signal)).text;
+
   return {
-    definitions: DEFINITIONS,
+    definitions: definitionsFor(input, plugins.definitions, execGrants),
     execute,
+    executeWithOutcome,
     async stopAll(): Promise<StopResult> {
       const results = await Promise.all([...active].map((handle) => handle.stopAndProve({ graceMs: 200 })));
       const sweep = await sweepRoot(input.root);

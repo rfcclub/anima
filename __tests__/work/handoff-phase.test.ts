@@ -22,6 +22,7 @@ import { createWorkHandler, type SessionExecutor, type SessionResult } from "../
 import { createLoopHost } from "../../src/work/runner";
 import { createStopRecorder } from "../../src/work/stops";
 import { WorkStore } from "../../src/work/store";
+import { approvedSnapshot } from "../helpers/approved-issue";
 import { createProgressGuard } from "../../src/work/progress-guard";
 
 let dir: string;
@@ -186,6 +187,8 @@ const github: GitHubReader = {
   async pullRequest() { return { headSha: "a".repeat(40), state: "open", merged: false, title: "PR", body: "", author: "author" }; },
   async diff() { throw new Error("not used"); },
   async issue() { return { title: "t", body: BODY }; },
+  // The claim-time approval gate reads the snapshot before any session is reserved (rfcclub/anima#780).
+  async issueState() { return approvedSnapshot("t", BODY); },
   async reviews() { return []; },
 };
 const jobs: JobsPort = {

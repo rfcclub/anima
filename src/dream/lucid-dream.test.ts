@@ -2,7 +2,7 @@ import { test, expect, beforeEach, afterEach } from "bun:test";
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { LucidDream, MAX_DEEP_DREAM_PROMPT_CHARS, boundDeepDreamReports } from "./lucid-dream";
+import { LucidDream, MAX_DEEP_DREAM_PROMPT_CHARS, boundDeepDreamReports, reflectionConclusion } from "./lucid-dream";
 import { appendBeamEntries, type BeamEntry } from "./light-nap";
 import type { AgentMemoryStore, AgentMemoryEntry } from "../memory/contract";
 import type { Provider, ProviderRequest, ProviderResponse } from "../providers/interface";
@@ -274,4 +274,31 @@ test("bounds the raw-beam fallback, newest beams first", async () => {
   expect(capturedPrompt.length).toBeLessThanOrEqual(MAX_DEEP_DREAM_PROMPT_CHARS + 4_000);
   expect(capturedPrompt).toContain("beam-399 ");
   expect(capturedPrompt).toContain("older beams omitted");
+});
+
+// rfcclub/anima#664 — only the model's own conclusion may leave the process.
+test("reflectionConclusion reads only the ## Conclusion section, never the rest of the answer", () => {
+  const answer = "private context echo\n\n## Patterns\nsomething\n\n## Conclusion\nI carry the migration forward.\nSecond sentence.";
+  expect(reflectionConclusion(answer)).toBe("I carry the migration forward.\nSecond sentence.");
+  expect(reflectionConclusion(answer)).not.toContain("private context echo");
+});
+
+test("an answer with no ## Conclusion section has no eligible conclusion", () => {
+  expect(reflectionConclusion("a reflection that never named a conclusion")).toBe("");
+  expect(reflectionConclusion("## Conclusion\n\n")).toBe("");
+});
+
+test("the reflection prompt asks for its own conclusion section", async () => {
+  let capturedPrompt = "";
+  const spy: Provider = {
+    name: "fake" as Provider["name"],
+    async query(req: ProviderRequest): Promise<ProviderResponse> {
+      capturedPrompt = req.messages[0].content as string;
+      return { message: { role: "assistant", content: "## Conclusion\ncarry it forward" } };
+    },
+  };
+  const result = await new LucidDream().run({ roomDir, roomsDir, agentName: "lena", provider: spy });
+  expect(capturedPrompt).toContain("## Conclusion");
+  expect(result.conclusion).toBe("carry it forward");
+  expect(result.response).toContain("## Conclusion");
 });

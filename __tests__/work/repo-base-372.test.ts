@@ -116,8 +116,8 @@ describe("baseForRepo", () => {
 
 function work(over: Partial<WorkRecord> = {}): WorkRecord {
   return {
-    workId: "w372", repo: GARDEN, issue: 11, approvedDigest: "abcdef123456", author: "finn",
-    provider: "agnes", model: "agnes-3.0-flash", state: "running", generation: 1,
+    workId: "w372", repo: GARDEN, issue: 11, lane: "anima", approvedDigest: "abcdef123456", author: "finn",
+    provider: "agnes", model: "agnes-3.0-flash", profile: null, state: "running", generation: 1,
     branch: "work/11-w372", root: "/w/garden/w372", caps: {} as WorkRecord["caps"],
     sessionsUsed: 0, iterationsUsed: 0, execMsUsed: 0, blockedReason: null,
     prNumber: null, prHead: null, prUrl: null, startJobId: null,
@@ -173,7 +173,7 @@ describe("consumers resolve the same per-repo base", () => {
       const created = store.createWork({ repo: GARDEN, issue: 11, approvedDigest: "d1d1d1d1d1d1", config: { author: "finn", provider: "agnes", model: "agnes-3.0-flash", externalAdapter: "off", caps: { maxSessions: 3, maxIterationsPerSession: 5, sessionWallMs: 600_000, workWallMs: 1_800_000 } } }).work;
       store.setState(created.workId, "running");
       const config: ReconcilerConfig = {
-        base: "master", repoBases: { [GARDEN]: "main" }, authorActor: "finn-gotako[bot]", authorMeshIds: ["finn@anima"],
+        base: "master", repoBases: { [GARDEN]: "main" }, authorActorByAgent: { finn: "finn-gotako[bot]" }, authorMeshIds: ["finn@anima"],
         reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }], retryBackoffMs: 60_000,
       };
       const pr = (baseRef: string) => ({

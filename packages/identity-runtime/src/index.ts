@@ -51,6 +51,7 @@ export {
   type TenantMeshRegistrationPort,
   type TenantRuntimeTenant,
   type TenantKind,
+  type ServiceTenantAdmission,
 } from "./tenant-runtime.ts";
 export {
   StaticServiceContinuity,
@@ -60,14 +61,30 @@ export {
 } from "./service-continuity.ts";
 export {
   startTenantIdentityRuntimeHttp,
+  tenantIdentityRuntimeFetch,
 } from "./tenant-http.ts";
+export {
+  assertConfidentialServiceTransport,
+  defaultListenerHost,
+  isLoopbackHostname,
+  listenerScheme,
+  resolveListenerTls,
+  type ListenerTls,
+} from "./listener-transport.ts";
 export {
   privateTenantRuntimeSecurity,
   uuidBearerTenantSecurity,
+  servicePrincipalTenantSecurity,
+  parseServicePrincipals,
+  unauthenticatedTenantCaller,
+  type ServicePrincipal,
+  type ServicePrincipalTenantSecurityOptions,
+  type TenantCaller,
   type TenantRuntimeSecurity,
 } from "./tenant-security.ts";
 export {
   createDefaultTenantDefinitions,
+  parseServiceTenants,
   type DefaultTenantDefinitionsOptions,
   type ServiceTenantDefinition,
 } from "./default-tenants.ts";
@@ -88,3 +105,53 @@ export {
   type RecallSource as BrunoRecallSource,
 } from "./bruno-recall-policy.ts";
 export { isTenantId, readRosterAgentIds, resolveColonyPath } from "./roster.ts";
+export {
+  AGENT_ID_PATTERN,
+  IDENTITY_MUTATION_DOMAIN,
+  KEY_ALGORITHMS,
+  KEY_ID_PATTERN,
+  KEY_PURPOSES,
+  KEY_STATE_TRANSITIONS,
+  authorizeKey,
+  canTransitionKey,
+  canonicalJson,
+  classifyHistoricalEvidence,
+  encodeIdentityMutation,
+  recoveryAuthority,
+  type AgentIdentityKey,
+  type AgentIdentityRecord,
+  type AuthorizeKeyInput,
+  type EvidenceCheckpoint,
+  type GrantFreshness,
+  type HistoricalEvidenceInput,
+  type HistoricalEvidenceRefusal,
+  type HistoricalEvidenceVerdict,
+  type IdentityMutation,
+  type IdentityOperationKind,
+  type KeyAlgorithm,
+  type KeyAuthority,
+  type KeyAuthorityRefusal,
+  type KeyPurpose,
+  type KeyState,
+  type RecoveryAuthorityInput,
+  type RecoveryAuthorityRefusal,
+  type RevocationReason,
+} from "../../../src/identity-runtime/contract/agent-identity.ts";
+export {
+  AgentIdentityStore,
+  type AgentIdentityStoreOptions,
+  type Authorization,
+  type AuthorizeInput,
+  type EnrollInput,
+  type ExportedIdentityMetadata,
+  type IdentityAuditEvent,
+  type IdentityFailureReason,
+  type IdentityResult,
+  type MutationVerifier,
+  type OperationFence,
+  type RecoverInput,
+  type RevokeInput,
+  type RotateInput,
+  type RotationReason,
+  type TrustAnchorGrant,
+} from "../../../src/identity-runtime/agent-identity-store.ts";

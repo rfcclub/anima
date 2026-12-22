@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dispatchApprovedIssues, issueDigest, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
+import { intentRevision, ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
 import { loadWorkConfig } from "../../src/work/config";
 import { WorkStore } from "../../src/work/store";
 
@@ -19,7 +20,7 @@ afterEach(() => { store.close(); rmSync(root, { recursive: true, force: true });
 
 function stopped(issue = 7, blocked = false, trusted = true, author = "worker") {
   const work = store.createWork({ repo: "example/repo", issue, approvedDigest: digest,
-    config: loadWorkConfig({ author, caps: { maxSessions: 1, workWallMs: 1000, sessionWallMs: 1000 } }) }).work;
+    config: loadWorkConfig({ author, caps: { sessionWallMs: 1000 } }) }).work;
   const reserved = store.reserveSession(work.workId, { jobId: `old-${issue}`, claimId: `claim-${issue}` });
   if (!reserved.ok) throw new Error(reserved.reason);
   store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 1000, stopCause: "deadline" });
@@ -50,6 +51,22 @@ const gh = async (args: string[]) => args[0] === "issue"
 async function dispatch(mesh: ReturnType<typeof gateway>["mesh"], ghRunner = gh) {
   return dispatchApprovedIssues({ config, work: workConfig, store, mesh, gh: ghRunner, log: () => {}, now: () => 1000 });
 }
+
+test("assigned issue with an open PR stays out of legacy allowance recovery dispatch", async () => {
+  const work = stopped(7, true);
+  store.recordPullRequest(work.workId, { number: 12, head: "a".repeat(40), url: "https://github.com/example/repo/pull/12" });
+  store.setState(work.workId, "blocked", "sessions exhausted (2 of 2 used)");
+  const { mesh, enqueued } = gateway("expired");
+  const labels = [{ name: "orca:approved" }, { name: "orca:assigned" }];
+  const readIssue = async (args: string[]) => args[0] === "issue"
+    ? JSON.stringify([{ number: 7, body, labels, createdAt: "2026-11-01T00:00:00Z" }])
+    : JSON.stringify({ data: { repository: { issue: { state: "OPEN", body,
+        labels: { nodes: labels, pageInfo: { hasNextPage: false } },
+        closedByPullRequestsReferences: { nodes: [{ number: 12, state: "OPEN" }], pageInfo: { hasNextPage: false } } } } } });
+  expect(await dispatch(mesh, readIssue)).toBe(0);
+  expect(enqueued).toEqual([]);
+  expect(store.getWork(work.workId)).toMatchObject({ state: "blocked", prNumber: 12 });
+});
 
 describe("Slice 1 checkpointed work dispatch", () => {
   for (const blocked of [false, true]) {
@@ -110,29 +127,102 @@ describe("Slice 1 checkpointed work dispatch", () => {
     expect(enqueued).toHaveLength(0);
   });
 
+  test("a work blocked only because a per-work allowance ran out is eligible again (#776)", async () => {
+    // The reason an older deployment wrote: nothing about the work itself, only the allowance it used to carry.
+    const work = stopped(7, true);
+    store.setState(work.workId, "blocked", "sessions exhausted (3 of 3 used)");
+    const { mesh, enqueued } = gateway("expired");
+    expect(await dispatch(mesh)).toBe(1);
+    expect(store.getWork(work.workId)).toMatchObject({ state: "checkpointed", blockedReason: null });
+    expect(enqueued).toHaveLength(1);
+  });
+
   test("Slice 1 a qualifying blocked work continues and dispatches", async () => {
     const work = stopped(7, true);
     const { mesh, enqueued } = gateway("expired");
     expect(await dispatch(mesh)).toBe(1);
-    expect(store.getWork(work.workId)).toMatchObject({ state: "checkpointed", caps: { maxSessions: 2 } });
+    expect(store.getWork(work.workId)).toMatchObject({ state: "checkpointed" });
+    // A work carries no allowance any more: the continuation only re-arms it, and the agent's budget decides the session.
+    expect(store.getWork(work.workId)?.blockedReason).toBeNull();
     expect(enqueued).toHaveLength(1);
   });
 
-  test("Slice 1 the blocked backlog waits while two works are already in flight", async () => {
+  /** A blocked work that already continued once: it holds a backlog slot while it runs or waits for its job. */
+  function continued(issue: number) {
+    const work = stopped(issue, true);
+    const session = store.listSessions(work.workId).at(-1)!;
+    const next = store.continueAfterLimit({ workId: work.workId, root: work.root, generation: work.generation,
+      sessionId: session.sessionId, jobType: "start-work", state: "blocked" });
+    expect(next?.state).toBe("checkpointed");
+    return work.workId;
+  }
+
+  test("Slice 1 new work in the lane does not hold the blocked backlog back (#844)", async () => {
     const blocked = stopped(7, true);
-    for (const issue of [20, 21]) {
+    for (const issue of [20, 21, 22, 23]) {
       const other = store.createWork({ repo: "example/repo", issue, approvedDigest: digest, config: loadWorkConfig({}) }).work;
       expect(other.state).toBe("queued");
     }
+    const { mesh, enqueued } = gateway("expired");
+    expect(await dispatch(mesh)).toBe(1);
+    expect(store.getWork(blocked.workId)?.state).toBe("checkpointed");
+    expect(enqueued).toHaveLength(1);
+  });
+
+  function freshAheadOfBlocked(args: string[]) {
+    const labels = [{ name: "orca:approved" }];
+    if (args[0] === "issue") return Promise.resolve(JSON.stringify([
+      { number: 20, body, labels, createdAt: "2026-11-02T00:00:00Z" },
+      { number: 7, body, labels, createdAt: "2026-11-01T00:00:00Z" },
+    ]));
+    // The approval label names no text, so a fresh issue is dispatched only with evidence bound to its revision: the
+    // owner's own hand label, as the installed workflow records it (#780). The issue title is empty in this fixture.
+    if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+      const number = Number(/\/issues\/(\d+)\//.exec(args[1] ?? "")?.[1]);
+      return Promise.resolve(JSON.stringify({
+        id: 900 + number, user: { login: "github-actions[bot]" }, html_url: "u",
+        body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision("", body))}`,
+      }));
+    }
+    if (args[0] === "api" && args[1] !== "graphql") return Promise.resolve(JSON.stringify(["orca:approved"]));
+    return gh(args);
+  }
+
+  test("the sole poll slot resumes the pinned work before a new approval (#844)", async () => {
+    const blocked = stopped(7, true);
+    const { mesh, enqueued } = gateway("expired");
+    expect(await dispatch(mesh, freshAheadOfBlocked)).toBe(1);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]).toMatchObject({
+      workRef: `${blocked.workId}.${digest}`, eligible: ["worker@mesh"],
+    });
+    expect(store.getWork(blocked.workId)?.state).toBe("checkpointed");
+  });
+
+  test("fresh work may use the poll slot while the continuation cap is full (#844)", async () => {
+    continued(30);
+    continued(31);
+    const blocked = stopped(7, true);
+    const { mesh, enqueued } = gateway("expired");
+    expect(await dispatch(mesh, freshAheadOfBlocked)).toBe(1);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]).toMatchObject({ target: { number: 20 } });
+    expect(store.getWork(blocked.workId)?.state).toBe("blocked");
+  });
+
+  test("Slice 1 the blocked backlog waits while two continued works already hold slots (#844)", async () => {
+    continued(30);
+    continued(31);
+    const blocked = stopped(7, true);
     const { mesh, enqueued } = gateway("expired");
     expect(await dispatch(mesh)).toBe(0);
     expect(store.getWork(blocked.workId)?.state).toBe("blocked");
     expect(enqueued).toHaveLength(0);
   });
 
-  test("Slice 1 the blocked backlog continues while fewer than two works are in flight", async () => {
+  test("Slice 1 the blocked backlog continues while one continued work holds a slot (#844)", async () => {
+    continued(30);
     const blocked = stopped(7, true);
-    store.createWork({ repo: "example/repo", issue: 20, approvedDigest: digest, config: loadWorkConfig({}) });
     const { mesh, enqueued } = gateway("expired");
     expect(await dispatch(mesh)).toBe(1);
     expect(store.getWork(blocked.workId)?.state).toBe("checkpointed");

@@ -402,9 +402,12 @@ test("GET /api/session/:agent returns session JSON", async () => {
     const body = await res.json();
     expect(body).toHaveProperty("sessionId");
     expect(body).toHaveProperty("turnCount");
-    expect(body).toHaveProperty("estimatedTokens");
-    expect(body).toHaveProperty("hasBaseline");
-    expect(body).toHaveProperty("unreadMailCount");
+    expect(body).toHaveProperty("context");
+    expect(body.context).toHaveProperty("sections");
+    expect(body.context).toHaveProperty("sectionTotalEstimated");
+    expect(body.context).toHaveProperty("receivedTokens");
+    expect(body.context).toHaveProperty("maxTokens");
+    expect(body.context).toHaveProperty("percent");
     expect(typeof body.sessionId).toBe("string");
     expect(body.sessionId.length).toBeGreaterThan(0);
   } finally {

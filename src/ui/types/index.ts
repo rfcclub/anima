@@ -18,12 +18,25 @@ export interface StatusResponse {
   meetingTopics: string[];
 }
 
+export interface SessionContext {
+  /** Estimated sections of the latest assembled prompt; null when none was ever recorded. */
+  sections: Array<{ name: string; tokens: number }> | null;
+  /** Sum of the estimated sections. */
+  sectionTotalEstimated: number | null;
+  recordedAt: string | null;
+  /** Tokens the provider reported receiving in the latest call (measured); null when unavailable. */
+  receivedTokens: number | null;
+  receivedAt: string | null;
+  model: string | null;
+  /** Model maximum context; null when the model has no entry in the limit table. */
+  maxTokens: number | null;
+  percent: number | null;
+}
+
 export interface SessionResponse {
   sessionId: string;
   turnCount: number;
-  estimatedTokens: number;
-  hasBaseline: boolean;
-  unreadMailCount: number;
+  context: SessionContext;
 }
 
 export interface ModeResponse {
@@ -43,6 +56,8 @@ export interface UIServerDeps {
   meetingRoom?: MeetingRoom;
   /** Origin guard config (default: loopback origins of ANIMA_UI_PORT plus ANIMA_UI_ALLOWED_ORIGINS) */
   guard?: GuardConfig;
+  /** True when the server requires ANIMA_API_TOKEN: `/api/health` reports it so the SPA prompts for login. */
+  apiAuthRequired?: boolean;
 }
 
 export interface ModelOption {

@@ -23,6 +23,7 @@ import type { RuntimeProjection } from "./contract/runtime-projection.ts";
 import type { AgentMemoryEntry, MemoryScope } from "../memory/contract";
 import { ScopeMapper } from "./contract/scope-mapper.ts";
 import { ProjectionGrantStore } from "./projection-grant-store";
+import { withCoreIdentity } from "./core-identity-section";
 
 const DEFAULT_GRANT_TTL_MS = 30 * 60 * 1000;
 
@@ -39,7 +40,7 @@ export interface AnimaContinuityServiceOptions {
   remember(request: RemoteRememberRequest): Promise<RemoteRememberResult>;
   recall(request: RemoteRecallRequest, scopes: readonly MemoryScope[]): Promise<AgentMemoryEntry[]>;
   /** Free-text recall over this identity's own store; absent means the identity has none to offer. */
-  directRecall?(request: { query: string }): Promise<RemoteDirectRecallResult>;
+  directRecall?(request: { query: string; kind?: string; since?: string }): Promise<RemoteDirectRecallResult>;
   readRoom?(callerId: string, placeId: string, conversationId: string): SharedRoomReadResult;
   commitRoom?(callerId: string, input: SharedRoomCommitInput, signal?: AbortSignal,
     authorizeGrant?: () => void): Promise<SharedRoomCommitResult>;
@@ -70,7 +71,16 @@ export class AnimaContinuityService implements RemoteContinuityPort {
     if (intent.identity !== this.options.identity) {
       throw new Error("active join identity does not match ANIMA continuity identity");
     }
-    const projection = await this.options.compileProjection(intent);
+    const compiled = await this.options.compileProjection(intent);
+    // Every tenant's compile carries the core section: it is the one part of
+    // the identity a client must always hold. The loader pointer is added only
+    // when the hosting runtime says this join can actually reach a loader.
+    const projection = {
+      ...compiled,
+      prompt: withCoreIdentity(compiled.prompt, this.options.identity, {
+        substrateLoading: intent.substrateLoading === true,
+      }),
+    };
     const issuedAt = this.now();
     const grant = {
       grantId: this.generateId(),
@@ -129,7 +139,11 @@ export class AnimaContinuityService implements RemoteContinuityPort {
     if (!grant) throw new Error("projection grant is unavailable");
     if (request.stateHash !== grant.stateHash) throw new Error("remote direct-recall stateHash is stale");
     if (!this.options.directRecall) throw new Error("direct recall is not configured for this identity");
-    return this.options.directRecall({ query: request.query });
+    return this.options.directRecall({
+      query: request.query,
+      ...(request.kind ? { kind: request.kind } : {}),
+      ...(request.since ? { since: request.since } : {}),
+    });
   }
 
   async readRoom(input: RemoteRoomReadRequest): Promise<SharedRoomReadResult> {

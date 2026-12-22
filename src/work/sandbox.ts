@@ -13,7 +13,7 @@
  */
 
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const SANDBOX_BINARY = "/usr/bin/sandbox-exec";
@@ -98,9 +98,10 @@ const ENV_ALLOW = ["PATH", "LANG", "LC_ALL", "TERM"];
 /**
  * The identity every commit made inside a work session defaults to. Without it git derives one from the host
  * account (the account's full name and `user@host.local`), which would put a real name and machine name into
- * the history of every work branch. It is neutral and a GitHub noreply address.
+ * the history of every work branch. It is the lane's fallback author identity (also used by `workAuthorIdentity`),
+ * neutral and uses the reserved `.invalid` domain, which no account can claim.
  */
-export const WORK_COMMIT_IDENTITY = { name: "ANIMA work", email: "anima-work@users.noreply.github.com" } as const;
+export const WORK_COMMIT_IDENTITY = { name: "ANIMA work", email: "anima-work@anima.invalid" } as const;
 
 /**
  * The only environment a session's tools get: no tokens, no `ANIMA_*`, HOME and TMPDIR inside the work root.
@@ -218,6 +219,35 @@ try {
 }
 `;
 
+export const UNIX_SOCKET_PROBE_TIMEOUT_REASON = "isolation unavailable: Unix socket probe timed out";
+/** Shared wall-clock deadline covering all attempts and retry pauses of `probeWorkUnixSocketsWithRetry`. */
+export const UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS = 10_000;
+export const UNIX_SOCKET_PROBE_EXTRA_RETRIES = 2;
+export const UNIX_SOCKET_PROBE_RETRY_PAUSE_MS = 250;
+
+export function classifyUnixSocketProbeResult(outcome: {
+  exitCode: number | null;
+  signalCode: string | null;
+  timerTriggeredKill: boolean;
+  stdout: string;
+  stderr: string;
+}): ProbeResult {
+  const stderrDetail = outcome.stderr.trim().slice(0, 200);
+  const stdoutTrimmed = outcome.stdout.trim();
+  const violationDetail = stderrDetail || (stdoutTrimmed && stdoutTrimmed !== "ok" ? stdoutTrimmed.slice(0, 200) : "");
+  const failed = outcome.exitCode !== 0 || outcome.stdout !== "ok";
+  if (failed && violationDetail) {
+    return { ok: false, reason: `isolation unavailable: Unix socket boundary: ${violationDetail}` };
+  }
+  if (outcome.timerTriggeredKill && outcome.signalCode === "SIGKILL") {
+    return { ok: false, reason: UNIX_SOCKET_PROBE_TIMEOUT_REASON };
+  }
+  if (failed) {
+    return { ok: false, reason: "isolation unavailable: Unix socket boundary: probe did not complete" };
+  }
+  return { ok: true };
+}
+
 /**
  * Check the exact work-tool socket policy against real listeners and alias paths on this host. A missing tool,
  * timeout, unexpected output or unenforced boundary all fail closed; no network service is contacted.
@@ -225,9 +255,9 @@ try {
 export async function probeWorkUnixSockets(options: { binary?: string; timeoutMs?: number } = {}): Promise<ProbeResult> {
   const binary = options.binary ?? SANDBOX_BINARY;
   if (!existsSync(binary)) return { ok: false, reason: `isolation unavailable: ${binary} not found` };
-  const timeoutMs = options.timeoutMs ?? 10_000;
-  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 10_000) {
-    return { ok: false, reason: "isolation unavailable: Unix socket probe timeout must be between 1 and 10000 ms" };
+  const timeoutMs = options.timeoutMs ?? UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS;
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS) {
+    return { ok: false, reason: `isolation unavailable: Unix socket probe timeout must be between 1 and ${UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS} ms` };
   }
   let base: string | undefined;
   try {
@@ -244,9 +274,10 @@ export async function probeWorkUnixSockets(options: { binary?: string; timeoutMs
       stdout: "pipe",
       stderr: "pipe",
     });
-    let timedOut = false;
+    let timerTriggeredKill = false;
     const timer = setTimeout(() => {
-      timedOut = true;
+      // Only a child killed by this timer's SIGKILL (and without printed violation output) counts as a timeout (#1087).
+      if (child.exitCode === null && child.signalCode === null) timerTriggeredKill = true;
       try { process.kill(-child.pid, "SIGKILL"); } catch {
         try { child.kill("SIGKILL"); } catch { /* already stopped */ }
       }
@@ -259,16 +290,72 @@ export async function probeWorkUnixSockets(options: { binary?: string; timeoutMs
     } finally {
       clearTimeout(timer);
     }
-    if (timedOut) return { ok: false, reason: "isolation unavailable: Unix socket probe timed out" };
-    if (exitCode !== 0 || stdout !== "ok") {
-      const detail = stderr.trim().slice(0, 200) || "probe did not complete";
-      return { ok: false, reason: `isolation unavailable: Unix socket boundary: ${detail}` };
-    }
-    return { ok: true };
+    return classifyUnixSocketProbeResult({
+      exitCode,
+      signalCode: child.signalCode,
+      timerTriggeredKill,
+      stdout,
+      stderr,
+    });
   } catch (error) {
     return { ok: false, reason: `isolation unavailable: Unix socket probe failed (${error instanceof Error ? error.message : String(error)})` };
   } finally {
     if (base) rmSync(base, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Run `probeWorkUnixSockets` and retry only when it returns `UNIX_SOCKET_PROBE_TIMEOUT_REASON`
+ * (transient scheduling delay under host load, rfcclub/anima#932). All attempts and retry pauses
+ * share a single wall-clock deadline (`totalTimeoutMs`, default `UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS`,
+ * rfcclub/anima#1086): each attempt receives the remaining budget capped at
+ * `UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS`, and if the remaining time cannot cover `pauseMs` plus
+ * another attempt (at least 1 ms), it fails closed immediately without sleeping or retrying.
+ * Any other failure reason or exhausting the capped extra retries fails closed immediately.
+ */
+export async function probeWorkUnixSocketsWithRetry(options: {
+  probe?: (timeoutMs: number) => Promise<ProbeResult> | ProbeResult;
+  maxRetries?: number;
+  pauseMs?: number;
+  totalTimeoutMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+} = {}): Promise<ProbeResult> {
+  const probe = options.probe ?? ((timeoutMs: number) => probeWorkUnixSockets({ timeoutMs }));
+  const maxRetries = Math.max(0, options.maxRetries ?? UNIX_SOCKET_PROBE_EXTRA_RETRIES);
+  const pauseMs = Math.max(0, options.pauseMs ?? UNIX_SOCKET_PROBE_RETRY_PAUSE_MS);
+  const totalTimeoutMs = options.totalTimeoutMs ?? UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS;
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
+
+  if (!Number.isFinite(totalTimeoutMs) || totalTimeoutMs <= 0) {
+    return { ok: false, reason: UNIX_SOCKET_PROBE_TIMEOUT_REASON };
+  }
+  const deadline = now() + totalTimeoutMs;
+
+  for (let attempt = 0; ; attempt++) {
+    const remainingMs = deadline - now();
+    if (remainingMs <= 0) {
+      return { ok: false, reason: UNIX_SOCKET_PROBE_TIMEOUT_REASON };
+    }
+    const attemptTimeoutMs = Math.min(UNIX_SOCKET_PROBE_TOTAL_TIMEOUT_MS, Math.floor(remainingMs));
+    if (attemptTimeoutMs < 1) {
+      return { ok: false, reason: UNIX_SOCKET_PROBE_TIMEOUT_REASON };
+    }
+    const result = await probe(attemptTimeoutMs);
+    if (result.ok) return result;
+    if (result.reason !== UNIX_SOCKET_PROBE_TIMEOUT_REASON || attempt >= maxRetries) {
+      return result;
+    }
+    const remainingBeforePause = deadline - now();
+    if (remainingBeforePause <= pauseMs || remainingBeforePause - pauseMs < 1) {
+      return result;
+    }
+    if (pauseMs > 0) {
+      try { await sleep(pauseMs); } catch (error) {
+        return { ok: false, reason: `isolation unavailable: Unix socket probe retry pause failed (${error instanceof Error ? error.message : String(error)})` };
+      }
+    }
   }
 }
 
@@ -309,4 +396,14 @@ export async function probeLoopbackOnly(options: { binary?: string } = {}): Prom
     unix.stop(true);
     rmSync(base, { recursive: true, force: true });
   }
+}
+
+/** Credentials and state the model's tools must not be able to read, when they exist on this host. */
+export function defaultDenyReadRoots(home = homedir()): string[] {
+  const candidates = [
+    join(home, ".anima", "secrets"), join(home, ".anima", "auth"), join(home, ".anima", "providers.d"),
+    join(home, ".anima", "work.db"), join(home, ".ssh"), join(home, ".config/gh"), join(home, ".aws"),
+    join(home, ".gnupg"), join(home, ".netrc"), join(home, "Library", "Keychains"),
+  ];
+  return candidates.filter((path) => existsSync(path));
 }

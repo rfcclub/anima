@@ -14,12 +14,25 @@ export interface AgentStatus {
   provider?: string;
 }
 
+export interface SessionContext {
+  /** Estimated sections of the latest assembled prompt; null when none was ever recorded. */
+  sections: Array<{ name: string; tokens: number }> | null;
+  /** Sum of the estimated sections. */
+  sectionTotalEstimated: number | null;
+  recordedAt: string | null;
+  /** Tokens the provider reported receiving in the latest call (measured); null when unavailable. */
+  receivedTokens: number | null;
+  receivedAt: string | null;
+  model: string | null;
+  /** Model maximum context; null when the model has no entry in the limit table. */
+  maxTokens: number | null;
+  percent: number | null;
+}
+
 export interface SessionResponse {
   sessionId: string;
   turnCount: number;
-  estimatedTokens: number;
-  hasBaseline: boolean;
-  unreadMailCount: number;
+  context: SessionContext;
 }
 
 /** Agent identity colours */

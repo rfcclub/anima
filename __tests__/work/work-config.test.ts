@@ -95,6 +95,27 @@ describe("work block", () => {
     expect(errorOf(() => loadMeshJobsConfig(path))).toContain(`work.${field}`);
   });
 
+  test("a re-review owner notice needs a work.ownerMeshId, and the deadlines default", () => {
+    write(base(workBlock()));
+    const w = loadMeshJobsConfig(path)!.work!;
+    expect(w.ownerMeshId).toBeUndefined();
+    expect(w.rereviewFirstDeadlineMs).toBe(900_000);
+    expect(w.rereviewSecondDeadlineMs).toBe(2_700_000);
+
+    write(base(workBlock({ ownerMeshId: "owner-anima-1@mac", rereviewFirstDeadlineMs: 60_000, rereviewSecondDeadlineMs: 180_000 })));
+    const set = loadMeshJobsConfig(path)!.work!;
+    expect(set.ownerMeshId).toBe("owner-anima-1@mac");
+    expect(set.rereviewFirstDeadlineMs).toBe(60_000);
+    expect(set.rereviewSecondDeadlineMs).toBe(180_000);
+  });
+
+  test("a malformed work.ownerMeshId or re-review deadline is refused, naming the field", () => {
+    for (const [field, value] of [["ownerMeshId", "not a mesh id"], ["ownerMeshId", ""], ["rereviewFirstDeadlineMs", 1000], ["rereviewSecondDeadlineMs", "soon"]] as const) {
+      write(base(workBlock({ [field]: value })));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toContain(`work.${field}`);
+    }
+  });
+
   test("an unknown field is refused instead of ignored", () => {
     write(base(workBlock({ shell: "unrestricted" })));
     expect(errorOf(() => loadMeshJobsConfig(path))).toContain("work.shell");
@@ -116,5 +137,58 @@ describe("work.hostPublish", () => {
       write(base(workBlock({ hostPublish: value })));
       expect(errorOf(() => loadMeshJobsConfig(path))).toContain("work.hostPublish");
     }
+  });
+});
+
+describe("work.providedClaimers and work.providedCaps", () => {
+  const withWorkers = (over: Record<string, unknown> = {}) =>
+    ({ gatewayUrl: "http://127.0.0.1:1526", workers: [{ agent: "finn" }, { agent: "jade" }], work: workBlock(over) });
+
+  test("absent means no provided claimer and the default caps", () => {
+    write(withWorkers());
+    const w = loadMeshJobsConfig(path)!.work!;
+    expect(w.providedClaimers).toEqual([]);
+    expect(w.providedCaps).toEqual({ checkpointEveryMs: 600_000, maxSilentMs: 1_800_000, maxSessionsPerWork: 6 });
+  });
+
+  test("a listed worker is accepted as a provided claimer and the caps are read", () => {
+    write(withWorkers({
+      providedClaimers: ["jade"],
+      providedCaps: { checkpointEveryMs: 120_000, maxSilentMs: 300_000, maxSessionsPerWork: 3 },
+    }));
+    const w = loadMeshJobsConfig(path)!.work!;
+    expect(w.providedClaimers).toEqual(["jade"]);
+    expect(w.providedCaps).toEqual({ checkpointEveryMs: 120_000, maxSilentMs: 300_000, maxSessionsPerWork: 3 });
+  });
+
+  test("the allow-list names a configured worker by its agent name, never by mesh ID or login", () => {
+    // A claim carries the worker's agent name (`worker.agent`), which is the identity the allow-list is matched
+    // against. An entry in any other shape could never match a claimant: it is refused here rather than accepted and
+    // silently never running a provided work. Guards the two validators against drifting apart (anima #741 review).
+    write(withWorkers({ providedClaimers: ["jade"] }));
+    const config = loadMeshJobsConfig(path)!;
+    expect(config.work!.providedClaimers).toEqual(["jade"]);
+    expect(config.workers.map((worker) => worker.agent)).toContain("jade");
+    for (const entry of ["jade-anima-1@mac", "jade.gotako", "jade-gotako[bot]"]) {
+      write(withWorkers({ providedClaimers: [entry] }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toContain("work.providedClaimers");
+    }
+  });
+
+  test.each([
+    ["providedClaimers", "jade"],
+    ["providedClaimers", ["someone"]],
+    ["providedClaimers", ["Jade"]],
+    // The author and a reviewer cannot also be provided claimers: one agent has one lane kind.
+    ["providedClaimers", ["finn"]],
+    ["providedClaimers", ["cleo"]],
+    ["providedClaimers", ["jade", "jade"]],
+    ["providedCaps", { checkpointEveryMs: 0, maxSilentMs: 300_000, maxSessionsPerWork: 3 }],
+    ["providedCaps", { checkpointEveryMs: 120_000, maxSilentMs: 1.5, maxSessionsPerWork: 3 }],
+    ["providedCaps", { checkpointEveryMs: 120_000, maxSilentMs: 300_000, maxSessionsPerWork: 3, extra: 1 }],
+    ["providedCaps", "often"],
+  ])("%s = %p is refused, naming the field", (field, value) => {
+    write(withWorkers({ [field]: value }));
+    expect(errorOf(() => loadMeshJobsConfig(path))).toContain(`work.${field}`);
   });
 });

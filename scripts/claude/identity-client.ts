@@ -4,6 +4,7 @@
  *   identity-client.ts hook                    UserPromptSubmit hook: recall for this turn, inject as context
  *   identity-client.ts recall <query...>       one recall, prints JSON
  *   identity-client.ts remember --content <text> [--scope observation] [--tags a,b] [--confidence 0.7] [--source claude-code-cli]
+ *   identity-client.ts substrate [<id>]        list the substrate files this lease may load, or print one file by its virtual id
  *   identity-client.ts join                    join (or reuse the stored session), prints a summary
  *
  * Session lives in ~/.agent-runtime/<tenant>/session.json (0600). Recall goes
@@ -20,6 +21,8 @@ import { jevRelevance, type RelevanceFilter } from "./relevance-filter.ts";
 import { defaultSensitiveGuard, type SensitiveGuard } from "./sensitive-terms.ts";
 import { deduplicateRecall, type DedupOptions } from "./recall-dedup.ts";
 import { jevDuplicates } from "./duplicate-filter.ts";
+import { committedOrientation, type OrientationSource } from "./orientation.ts";
+import { observedFreshness } from "./orientation-freshness.ts";
 
 const MAX_QUERY_CHARS = 300;
 const MIN_QUERY_CHARS = 12;
@@ -106,6 +109,10 @@ export interface HookDeps {
   filterDeadlineMs?: number;
   /** Current project, appended to short queries for context. */
   project?: string;
+  /** Project orientation heads for the projects this prompt names (or the working directory's). */
+  orientation?: OrientationSource;
+  /** Working directory of the turn, so an orientation for the project being worked in is injected too. */
+  directory?: string;
   noteGate: NoteGate;
   /** Cap on each remote/local step so a slow runtime can never hold the turn. */
   deadlineMs?: number;
@@ -156,18 +163,28 @@ async function applyRelevance(query: string, blocks: string[][], deps: HookDeps)
 
 /** Returns the hook's JSON stdout, or undefined when there is nothing to inject. */
 export async function runHook(input: { prompt?: unknown; session_id?: unknown }, deps: HookDeps): Promise<string | undefined> {
-  const query = typeof input.prompt === "string" ? composeQuery(input.prompt, deps.project) : undefined;
-  if (!query) return undefined;
+  const prompt = typeof input.prompt === "string" ? input.prompt : "";
+  const query = composeQuery(prompt, deps.project);
+  // Orientation is chosen from the raw prompt, so a bare project name shorter than
+  // MIN_QUERY_CHARS still reaches the agent; ordinary recall keeps its minimum.
+  const guard = deps.guard ?? defaultSensitiveGuard();
+  const rawHeads = deps.orientation?.heads(prompt, deps.directory) ?? [];
+  const orientationKept = rawHeads.filter((head) => !guard.isSensitive(head.text));
+  const orientationCandidates = deps.orientation?.candidates
+    ? deps.orientation.candidates(prompt, deps.directory).filter((head) => !guard.isSensitive(head.text))
+    : orientationKept;
+  if (!query && orientationCandidates.length === 0) return undefined;
   const ms = deps.deadlineMs ?? DEFAULT_DEADLINE_MS;
 
   // Runtime and Hindsight are independent sources: ask both at once, each under its own deadline.
   const [runtime, hindsight] = await Promise.all([
-    settle(withDeadline(deps.recall(query), ms)),
-    settle(deps.hindsight ? withDeadline(deps.hindsight.recall(query), ms) : Promise.resolve("")),
+    settle(query ? withDeadline(deps.recall(query), ms) : Promise.resolve([] as RecallResult[])),
+    settle(query && deps.hindsight ? withDeadline(deps.hindsight.recall(query), ms) : Promise.resolve("")),
   ]);
 
   const parts: string[] = [];
   const notes: string[] = [];
+  if (orientationKept.length > 0) parts.push(`PROJECT ORIENTATION:\n${orientationKept.map((head) => head.text).join("\n\n")}`);
   let runtimeText = "";
   if (runtime.ok) {
     runtimeText = formatRecall(runtime.value);
@@ -184,7 +201,7 @@ export async function runHook(input: { prompt?: unknown; session_id?: unknown },
   // Local recall only stands in for a runtime that could not answer; an empty answer is a real "nothing".
   const localItems = runtime.ok ? [] : lines(await tryLocal(query, deps, ms));
 
-  const [hindsightKept, localKept] = await applyRelevance(query, [hindsightItems, localItems], deps);
+  const [hindsightKept, localKept] = query ? await applyRelevance(query, [hindsightItems, localItems], deps) : [[], []];
   if (hindsightKept.length > 0 && deps.hindsight) {
     parts.push(`RECALLED MEMORY (Hindsight, bank ${deps.hindsight.label}):\n${hindsightKept.join("\n")}`);
   }
@@ -193,8 +210,11 @@ export async function runHook(input: { prompt?: unknown; session_id?: unknown },
   }
 
   const deduped = await deduplicateRecall(input.session_id, {
-    runtime: runtime.ok ? runtime.value : [], hindsight: hindsightKept, local: localKept, hindsightLabel: deps.hindsight?.label,
-  }, deps.dedup, deps.guard ?? defaultSensitiveGuard());
+    runtime: runtime.ok ? runtime.value : [], hindsight: hindsightKept, local: localKept,
+    orientation: orientationCandidates.map((head) => ({ key: head.key, text: head.text })),
+    orientationBudgetChars: deps.orientation?.budgetChars,
+    hindsightLabel: deps.hindsight?.label,
+  }, deps.dedup, guard);
   const output = deduped === undefined ? parts : [...notes, ...deduped];
   if (output.length === 0) return undefined;
   return JSON.stringify({
@@ -306,7 +326,8 @@ async function main(args: string[]): Promise<void> {
     // Always exit 0 with (possibly) no output: a memory hook must never block a turn.
     try {
       const input = JSON.parse(await Bun.stdin.text()) as { prompt?: unknown; cwd?: unknown; session_id?: unknown };
-      const project = projectName(typeof input.cwd === "string" ? input.cwd : process.cwd());
+      const directory = typeof input.cwd === "string" ? input.cwd : process.cwd();
+      const project = projectName(directory);
       const out = await runHook(input, {
         recall: (q) => session.directRecall(q),
         localRecall: tenant === "bruno" ? (q) => brunoEntityLocalRecall(q) : undefined,
@@ -317,6 +338,8 @@ async function main(args: string[]): Promise<void> {
           decision: Bun.env.IDENTITY_HOOK_JEV === "0" || !Bun.env.OPENROUTER_API_KEY ? undefined : jevDuplicates({ apiKey: Bun.env.OPENROUTER_API_KEY }),
         },
         project,
+        directory,
+        orientation: Bun.env.IDENTITY_HOOK_ORIENTATION === "0" ? undefined : committedOrientation({ freshness: observedFreshness() }),
         noteGate: new FileNoteGate(`${statePath}.note`),
       });
       if (out) console.log(out);
@@ -346,13 +369,19 @@ async function main(args: string[]): Promise<void> {
     return;
   }
 
+  if (command === "substrate") {
+    const id = rest.join(" ").trim();
+    console.log(JSON.stringify(id ? await session.loadSubstrate(id) : await session.listSubstrate(), null, 2));
+    return;
+  }
+
   if (command === "join") {
     const s = await session.ensure();
     console.log(JSON.stringify({ ok: true, tenant, leaseId: s.leaseId, expiresAt: new Date(s.expiresAt).toISOString(), statePath }));
     return;
   }
 
-  console.error("usage: identity-client.ts <hook|recall <query>|remember --content <text>|join>");
+  console.error("usage: identity-client.ts <hook|recall <query>|remember --content <text>|substrate [id]|join>");
   process.exitCode = 2;
 }
 

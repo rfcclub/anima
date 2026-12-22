@@ -35,6 +35,12 @@ export function relayCapacityDiagnostics(
             limit: 80_000,
           }),
         );
+      if (
+        /^\{"event":"web_chat_private_registry_eviction","evicted":\d{1,6},"totalEvicted":\d{1,9},"retained":\d{1,6},"quota":\d{1,6}\}$/.test(
+          diagnostic,
+        )
+      )
+        console.warn(diagnostic);
       diagnostic = "";
     }
   });

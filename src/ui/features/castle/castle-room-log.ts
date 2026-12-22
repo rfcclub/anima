@@ -7,6 +7,7 @@
  * held at that room.
  */
 
+import { animaPaths } from "../../../core/paths";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { JsonlGardenEventStore } from "../../../garden/event-store";
@@ -184,7 +185,7 @@ export interface RoomLogStreamOptions {
   since?: string;
 }
 
-const DEFAULT_ROOMS_DIR = () => process.env.ANIMA_ROOMS_DIR ?? join(homedir(), ".anima", "rooms");
+const DEFAULT_ROOMS_DIR = () => animaPaths().roomsDir;
 
 function eventsPath(roomsDir: string): string {
   return join(roomsDir, "_shared", "garden", "events.jsonl");

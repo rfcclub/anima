@@ -488,6 +488,30 @@ describe("TenantIdentityRuntime", () => {
     runtime.close();
   });
 
+  test("a direct recall policy receives the question's optional kind and since filters", async () => {
+    root = mkdtempSync(join(tmpdir(), "tenant-identity-runtime-"));
+    const seen: unknown[] = [];
+    const runtime = new TenantIdentityRuntime({
+      dbPath: join(root, "runtime.db"),
+      tenants: new Map([["bruno", {
+        continuity: createContinuity("bruno").port,
+        recallPolicy: { recall: async (query, filters) => { seen.push({ query, filters }); return []; } },
+      }]]),
+      now: () => 1_000,
+    });
+    const bruno = await runtime.join("bruno", { clientId: "bruno-cli", surfaceId: "claude", message: "hello" });
+    const auth = { leaseId: bruno.leaseId, clientId: "bruno-cli", sessionToken: bruno.sessionToken, stateHash: bruno.stateHash };
+
+    await runtime.directRecall({ ...auth, query: "lantern protocol", kind: "notes", since: "2026-01-01" });
+    // A question without filters keeps the old single-argument call shape.
+    await runtime.directRecall({ ...auth, query: "lantern protocol" });
+    expect(seen).toEqual([
+      { query: "lantern protocol", filters: { kind: "notes", since: "2026-01-01" } },
+      { query: "lantern protocol", filters: undefined },
+    ]);
+    runtime.close();
+  });
+
   // Regression: direct recall was the one read path with no
   // stateHash, so a caller could pull memory without proving which projection
   // state it was holding. recall/remember already refuse a stale hash.
