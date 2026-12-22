@@ -1,6 +1,12 @@
 import { sandboxCommand, sanitizedEnv } from "./sandbox";
 import type { Workspace } from "./workspace";
 
+// Bun startup inside the macOS sandbox can exhaust the snapshot budget before Git runs.
+// Only search host installation directories, never the workspace or the supplied PATH.
+export const SNAPSHOT_RUNTIME = process.platform === "darwin"
+  ? Bun.which("node", { PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin" }) ?? process.execPath
+  : process.execPath;
+
 /**
  * Runs in a sandboxed child, so inspecting worker-controlled paths cannot acquire more read authority than the
  * worker. Git lists tracked and nonignored files; links are hashed as links, never followed. Limits make an
@@ -130,7 +136,7 @@ export async function fingerprintWorkState(input: {
     } catch { /* the guardian has already closed its control pipe */ }
   };
   try {
-    const argv = sandboxCommand({ writableRoots: [ws.root], denyReadRoots: input.denyReadRoots }, [process.execPath, "-e", SNAPSHOT_GUARDIAN, SNAPSHOT_PROGRAM, ws.root, ws.tree, ws.gitDir]);
+    const argv = sandboxCommand({ writableRoots: [ws.root], denyReadRoots: input.denyReadRoots }, [SNAPSHOT_RUNTIME, "-e", SNAPSHOT_GUARDIAN, SNAPSHOT_PROGRAM, ws.root, ws.tree, ws.gitDir]);
     child = Bun.spawn(argv, { cwd: ws.tree, env: sanitizedEnv(input.parentEnv, { home: ws.home, tmp: ws.tmp }), detached: true, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
     input.signal.addEventListener("abort", stop, { once: true });
     if (input.signal.aborted) stop();

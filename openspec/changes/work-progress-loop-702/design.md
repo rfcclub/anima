@@ -27,3 +27,5 @@ An optional work setting enables enforcement and defaults to false. Operators mu
 ## Tests
 
 Unit tests exercise classification, persistence between sessions, stale/duplicate isolation, polling false positives, unknown snapshots, and observe-only behavior. Loop tests use a fake provider and host to prove real warning delivery and a later stop, and same-turn safety. Integration tests exercise the default setting, operator polling configuration, sandboxed snapshot changes, and the host execution seam. Existing lease, idempotency, recovery and marker tests run unchanged.
+
+On macOS the snapshot guardian prefers Node in fixed host installation directories. It uses the current executable if Node is absent. The guardian and its child share a runtime and the existing sandbox. Timing limits and the cancellation pipe stay unchanged.

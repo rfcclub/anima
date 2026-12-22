@@ -30,12 +30,28 @@ const sandboxTest = sandboxAvailable ? test : test.skip;
 
 function sampleSnapshotLogic(ws: ReturnType<typeof workspace>) {
   expect(typeof implementation.SNAPSHOT_PROGRAM).toBe("string");
-  return Bun.spawnSync([process.execPath, "-e", implementation.SNAPSHOT_PROGRAM, ws.root, ws.tree, ws.gitDir], {
+  return Bun.spawnSync([implementation.SNAPSHOT_RUNTIME, "-e", implementation.SNAPSHOT_PROGRAM, ws.root, ws.tree, ws.gitDir], {
     cwd: ws.tree, env: { ...process.env, HOME: ws.home, TMPDIR: ws.tmp }, stdout: "pipe", stderr: "pipe",
   });
 }
 
 describe("progress state fingerprint", () => {
+  test("regression #705: snapshot launcher ignores worker PATH and uses the host runtime", async () => {
+    const ws = workspace();
+    const spawn = Bun.spawn;
+    let argv: string[] = [];
+    (Bun as any).spawn = (args: string[]) => { argv = args; throw new Error("capture only"); };
+    try {
+      await implementation.fingerprintWorkState({
+        workspace: ws, denyReadRoots: [], signal: new AbortController().signal, parentEnv: { PATH: ws.tree },
+      });
+    } finally { (Bun as any).spawn = spawn; }
+    const node = process.platform === "darwin" ? Bun.which("node", { PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin" }) : null;
+    const index = argv.indexOf(implementation.SNAPSHOT_GUARDIAN);
+    expect(index).toBeGreaterThan(1);
+    expect(argv[index - 2]).toBe(node ?? process.execPath);
+  });
+
   test("review-pid: abort after child exit never signals a remembered process group", async () => {
     const ws = workspace();
     const originalSpawn = Bun.spawn; const originalKill = process.kill;
@@ -59,7 +75,7 @@ describe("progress state fingerprint", () => {
     const root = mkdtempSync(join(tmpdir(), "progress-guardian-")); dirs.push(root);
     const marker = join(root, "worker-pid");
     const worker = 'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 3000);';
-    const child = Bun.spawn([process.execPath, "-e", implementation.SNAPSHOT_GUARDIAN, worker, marker], { stdin: "pipe", stdout: "pipe", stderr: "pipe", detached: true });
+    const child = Bun.spawn([implementation.SNAPSHOT_RUNTIME, "-e", implementation.SNAPSHOT_GUARDIAN, worker, marker], { stdin: "pipe", stdout: "pipe", stderr: "pipe", detached: true });
     try {
       const deadline = Date.now() + 2_000;
       while (!existsSync(marker) && Date.now() < deadline) await Bun.sleep(10);
@@ -104,6 +120,7 @@ describe("progress state fingerprint", () => {
     const third = await sample(ws); expect(third).not.toBe(second);
     writeFileSync(join(ws.tree, "untracked.txt"), "def");
     expect(await sample(ws)).not.toBe(third);
+    console.info("sandbox verified: detects same-size changes to tracked and nonignored untracked files");
   });
 
   sandboxTest("does not follow a worktree symlink to an outside file", async () => {

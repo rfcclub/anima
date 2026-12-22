@@ -40,3 +40,7 @@
 - [x] Run the relevant suites, typecheck and build after the rebase.
 
 Before pushing, rerun Orca gates and compare publish-guard findings with the published master baseline.
+
+### macOS snapshot startup regression
+- [x] Reproduce the seven sandbox timeouts with original deadlines. On Darwin prefer Node from fixed system installation directories for the existing guardian and worker, keeping the same sandbox, control pipe and Bun fallback. Never resolve the runtime from the work tree or caller PATH.
+- [x] Check the real sandbox, executor classifications, cancellation and budget tests without extending timeouts. Report unrelated master failures separately.
