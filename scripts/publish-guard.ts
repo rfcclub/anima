@@ -40,6 +40,8 @@ export interface GuardOptions {
 export class GuardError extends Error {}
 
 const NOREPLY = /^(\d+\+)?[A-Za-z0-9-]+@users\.noreply\.github\.com$|^noreply@github\.com$|^noreply@anthropic\.com$/;
+const USERS_NOREPLY = /([^\s<>()"'`,;:=@]+)@users\.noreply\.github\.com/g;
+const ID_LOCAL = /^\d+\+[A-Za-z0-9-]+(\[bot\])?$/;
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
 /** The work lane's identity for an agent without a bot id (and its default): a reserved .invalid address no account can claim. Only accepted in a commit's author and committer fields. */
 const WORK_INVALID = /^[a-z0-9-]+@anima\.invalid$/;
@@ -225,12 +227,24 @@ export function runGuard(opts: GuardOptions): Finding[] {
     if (values.some((v) => text.includes(v))) add("error", "secret-value", where, "contains a value found in a local secrets file");
     if (opts.publicMode && [...text].some((c) => c.codePointAt(0)! > 127 && /\p{L}/u.test(c))) add("error", "non-english", where, "public repositories are English only");
   };
+  // `<login>@users.noreply.github.com` passes the noreply rule above but GitHub credits it to whoever owns that
+  // login, so a commit made under a bare name is attributed to a stranger. Identities and messages must carry the id.
+  const seenBare = new Set<string>();
+  const checkBare = (where: string, text: string): void => {
+    for (const m of text.matchAll(USERS_NOREPLY)) {
+      if (ID_LOCAL.test(m[1]!) || seenBare.has(m[0])) continue;
+      seenBare.add(m[0]);
+      add("error", "email", where, "address " + m[0].replace(/^(.).*@/, "$1***@") + " has no account id, so GitHub credits it to whoever owns that login; use '<id>+<login>@users.noreply.github.com', or an address at anima.invalid for an identity without an account");
+    }
+  };
   for (const [sha, ae, ce, body] of log) {
+    checkBare("commit " + sha, [ae, ce, body ?? ""].join("\n"));
     checkText("commit " + sha, [ae, ce].join("\n"), { alsoOk: WORK_INVALID, emailField: "identity" });
     checkText("commit " + sha, body ?? "", { emailField: "message" });
   }
   const tags = records(git(repo, ["for-each-ref", "refs/tags", "--format=%(refname:short)%00%(objecttype)%00%(taggeremail)%00%(contents)%00"]).out, 4);
   for (const [name, objectType, email, body] of tags) {
+    checkBare("tag " + name, [email ?? "", body ?? ""].join("\n"));
     if (objectType === "tag") {
       checkText("tag " + name, email ?? "", { emailField: "tagger" });
       checkText("tag " + name, body ?? "", { emailField: "tag-message" });

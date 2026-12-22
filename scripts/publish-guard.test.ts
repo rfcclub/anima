@@ -46,7 +46,33 @@ describe("publish guard", () => {
   });
 
   test("the GitHub noreply forms are accepted", () => {
-    for (const email of ["noreply@github.com", "rfcclub@users.noreply.github.com", "99+rfcclub@users.noreply.github.com"]) expect(rules(repo({ "a.txt": "x\n" }, email))).not.toContain("email");
+    for (const email of ["noreply@github.com", "99+rfcclub@users.noreply.github.com", "7+zorblax-app[bot]@users.noreply.github.com"]) expect(rules(repo({ "a.txt": "x\n" }, email))).not.toContain("email");
+  });
+
+  // GitHub credits `<login>@users.noreply.github.com` to whoever owns that login, so a name without an account id
+  // hands the commit to a stranger on the contributors graph.
+  test("a users.noreply address without an account id is an error as author, masked", () => {
+    for (const email of ["zorblax@users.noreply.github.com", "zorblax-app[bot]@users.noreply.github.com"]) {
+      const found = runGuard({ repo: repo({ "a.txt": "x\n" }, email), publicMode: false, history: false, secretFiles: [] });
+      expect(found.filter((f) => f.rule === "email" && f.level === "error")).toHaveLength(1);
+      expect(JSON.stringify(found)).not.toContain(email);
+      expect(found[0]!.detail).toContain("account id");
+    }
+  });
+
+  test("a users.noreply address without an account id is an error in a trailer and in a tag", () => {
+    const dir = repo({ "a.txt": "x\n" });
+    git(dir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "c\n\nCo-authored-by: zorblax <zorblax@users.noreply.github.com>");
+    expect(rules(dir, { history: true })).toContain("email");
+    const tagged = repo({ "a.txt": "x\n" });
+    git(tagged, "-c", "user.name=t", "-c", "user.email=quuxnaut@users.noreply.github.com", "tag", "-a", "v1", "-m", "release");
+    expect(rules(tagged, { history: true })).toContain("email");
+  });
+
+  test("trailers with an account id pass, and the remedy placeholder in prose is not an address", () => {
+    const dir = repo({ "a.txt": "x\n" });
+    git(dir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "set user.email=12345+t@users.noreply.github.com or '<id>+<login>@users.noreply.github.com'\n\nCo-authored-by: app <7+zorblax-app[bot]@users.noreply.github.com>");
+    expect(rules(dir, { history: true })).not.toContain("email");
   });
 
   test("the work lane's identities are accepted in commit metadata: bot form and the reserved .invalid address", () => {
