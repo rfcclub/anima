@@ -1,6 +1,7 @@
 import { animaPaths } from "../core/paths";
 import { AgentLoader, type LoadedAgent } from "../agents/loader";
 import { AgentSession } from "../agents/session";
+import { BACKGROUND_JOB_TRIGGER_PROMPT } from "../agents/turn-prompt-assembler";
 import { CartridgeLoader } from "../cartridge/loader";
 import { CartridgeRegistry } from "../cartridge/registry";
 import type { Store } from "../memory/jsonl-store";
@@ -19,6 +20,7 @@ import type { ThreadStore } from "../memory/thread-store";
 import { SessionManager } from "../session/manager";
 import type { SessionLifecycle } from "../session/lifecycle";
 import type { ChannelHandler, ChannelMessage, ChannelResponse } from "./types";
+import type { ChatBackgroundJobRegistry } from "./background-jobs";
 import { join, resolve } from "node:path";
 import { meterProvider } from "../cost/meter";
 
@@ -33,6 +35,10 @@ export interface AgentSessionChannelOptions {
   modelOverride?: string;
   /** Test seam for provider selection (registry, direct and chain providers, breaker). */
   providerDeps?: Partial<TalkProviderDeps>;
+  /** Opt-in per-chat background bash job registry (off by default). */
+  backgroundJobs?: ChatBackgroundJobRegistry;
+  /** Optional structured logger forwarded to AgentSession. */
+  log?: (level: "info" | "error", msg: string, fields?: Record<string, unknown>) => void;
 }
 
 export class AgentSessionChannel implements ChannelHandler {
@@ -48,6 +54,8 @@ export class AgentSessionChannel implements ChannelHandler {
   private readonly agentCache = new Map<string, LoadedAgent>();
   private readonly cartridgeLoader: CartridgeLoader;
   private readonly cartridgeRegistry: CartridgeRegistry;
+  private readonly backgroundJobs?: ChatBackgroundJobRegistry;
+  private readonly log?: (level: "info" | "error", msg: string, fields?: Record<string, unknown>) => void;
   modelOverride?: string;
   providerTypeOverride?: string;
 
@@ -63,9 +71,33 @@ export class AgentSessionChannel implements ChannelHandler {
     this.modelOverride = options.modelOverride;
     this.cartridgeLoader = new CartridgeLoader();
     this.cartridgeRegistry = new CartridgeRegistry({ projectRoot: options.roomsDir ? resolve(options.roomsDir, "..") : process.cwd() });
+    this.backgroundJobs = options.backgroundJobs;
+    this.log = options.log;
   }
 
   async handleMessage(msg: ChannelMessage): Promise<ChannelResponse> {
+    return this.runAgentTurn(msg);
+  }
+
+  /** Run a follow-up turn summarizing finished background job output without putting raw output in role:'user'. */
+  async handleBackgroundJobResult(input: {
+    agentName: string;
+    channelId: string;
+    backgroundJobOutput: string;
+    signal?: AbortSignal;
+  }): Promise<ChannelResponse> {
+    return this.runAgentTurn(
+      {
+        agentName: input.agentName,
+        message: BACKGROUND_JOB_TRIGGER_PROMPT,
+        channelId: input.channelId,
+        signal: input.signal,
+      },
+      input.backgroundJobOutput,
+    );
+  }
+
+  private async runAgentTurn(msg: ChannelMessage, backgroundJobOutput?: string): Promise<ChannelResponse> {
     let agent = this.agentCache.get(msg.agentName) ?? null;
     if (!agent) {
       agent = await this.loader.load(msg.agentName);
@@ -85,6 +117,7 @@ export class AgentSessionChannel implements ChannelHandler {
       provider,
       cartridgeLoader: this.cartridgeLoader,
       cartridgeRegistry: this.cartridgeRegistry,
+      ...(this.log ? { log: this.log } : {}),
     });
 
     const bootKey = `${msg.agentName}:${msg.channelId}`;
@@ -92,25 +125,22 @@ export class AgentSessionChannel implements ChannelHandler {
     if (!alreadyBooted) this.bootedSessions.add(bootKey);
     const bootContext = alreadyBooted ? undefined : lifecycleContext?.systemContext;
 
-    let result: Awaited<ReturnType<typeof session.run>>;
-    try {
-      result = await session.run({
-        agent,
-        message: msg.message,
-        signal: msg.signal,
-        mode: agent.config.session.defaultMode,
-        modelOverride: this.modelOverride,
-        sessionId,
-        channelId: msg.channelId,
-        memoryAdapter: agent.memoryAdapter,
-        memoryStore: agent.memoryStore,
-        sessionStore: this.sessionStore,
-        threadStore: this.threadStore,
-        lifecycleContext: bootContext,
-      });
-    } catch (runErr) {
-      throw runErr;
-    }
+    const result = await session.run({
+      agent,
+      message: msg.message,
+      signal: msg.signal,
+      mode: agent.config.session.defaultMode,
+      modelOverride: this.modelOverride,
+      sessionId,
+      channelId: msg.channelId,
+      memoryAdapter: agent.memoryAdapter,
+      memoryStore: agent.memoryStore,
+      sessionStore: this.sessionStore,
+      threadStore: this.threadStore,
+      lifecycleContext: bootContext,
+      ...(this.backgroundJobs ? { backgroundJobs: this.backgroundJobs.hooksFor(msg.channelId, msg.agentName) } : {}),
+      ...(backgroundJobOutput ? { backgroundJobOutput } : {}),
+    });
 
     const rawText = typeof result.response.message.content === "string"
       ? result.response.message.content

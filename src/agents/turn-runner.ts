@@ -39,6 +39,7 @@ export interface TurnContext {
   skillCatalog?: SkillCatalog;
   contextEngine?: ExecuteToolOptions["contextEngine"];
   webChatClient?: ExecuteToolOptions["webChatClient"];
+  backgroundJobs?: ExecuteToolOptions["backgroundJobs"];
   skillSession?: SkillSessionManager;
   guard?: ProviderPermissionHandler;
   mcpManager?: {
@@ -76,6 +77,7 @@ export class TurnRunner {
     const emit = (event: TurnEvent): TurnEvent => { context.onEvent?.(event); return event; };
     const surface = context.surface;
     const toolsDisabled = surface?.kind === "stream" && Boolean(surface.disableTools);
+    let toolsDisabledAfterBackground = false;
     const talk = surface?.kind === "talk";
     let lastResponse: ProviderResponse | undefined;
     try {
@@ -84,9 +86,16 @@ export class TurnRunner {
           if (lastResponse) { yield emit({ type: "done", response: lastResponse }); return; }
           throw new Error("the turn was aborted before the provider was called");
         }
+        const queryContext = toolsDisabledAfterBackground
+          ? {
+            ...context,
+            tools: [],
+            ...(surface?.kind === "stream" ? { surface: { ...surface, disableTools: true } } : {}),
+          }
+          : context;
         let response: ProviderResponse;
         try {
-          response = talk && iteration === 0 ? surface.first : yield* queryTurn(context, messages, emit);
+          response = talk && iteration === 0 ? surface.first : yield* queryTurn(queryContext, messages, emit);
         } catch (error) {
           // Talk historically recovers only post-tool query failures, never execution failures.
           if (!talk || !lastResponse) throw error;
@@ -97,7 +106,7 @@ export class TurnRunner {
         if (!response.tool_calls?.length || context.signal?.aborted || (talk && iteration >= context.limits.maxIterations)) {
           yield emit({ type: "done", response }); return;
         }
-        if (surface?.kind === "stream" && surface.disableTools) {
+        if ((surface?.kind === "stream" && surface.disableTools) || toolsDisabledAfterBackground) {
           yield emit({ type: "tools-disabled", calls: response.tool_calls });
           yield emit({ type: "done", response }); return;
         }
@@ -110,6 +119,12 @@ export class TurnRunner {
         });
         for (const call of response.tool_calls) {
           if (context.signal?.aborted) break;
+          if (toolsDisabledAfterBackground) {
+            const skipped = "Skipped: turn yielded to a background job.";
+            messages.push({ role: "tool", tool_call_id: call.id, content: skipped });
+            yield emit({ type: "tool-result", call, result: skipped, iteration, blocked: true });
+            continue;
+          }
           yield emit({ type: "tool-call", call, iteration });
           if (context.signal?.aborted) break;
           const requestedSkill = call.name === ACTIVATE_SKILL_TOOL_NAME ? skillNameArg(call.arguments) : undefined;
@@ -148,6 +163,8 @@ export class TurnRunner {
               signal: context.signal, webChatClient: context.webChatClient,
               memoryStore: context.memoryStore, contextEngine: context.contextEngine, policy: context.policy,
               skillCatalog: context.skillCatalog,
+              backgroundJobs: context.backgroundJobs,
+              onBackgroundStarted: () => { toolsDisabledAfterBackground = true; },
             });
           }
           yield emit({ type: "tool-result", call, result, iteration, blocked: false });

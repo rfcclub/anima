@@ -1306,9 +1306,19 @@ if (import.meta.main) {
     if (agentGateways.length > 0) {
       log("info", "telegram per-agent gateways started", { count: agentGateways.length });
     }
-    onShutdown(() => {
-      gateway?.stopPolling();
-      for (const agentGateway of agentGateways) agentGateway.stopPolling();
+    onShutdown(async () => {
+      await stopIndependently(
+        [
+          ...(gateway ? [{ name: "telegram-gateway", stop: () => gateway.stop() }] : []),
+          ...agentGateways.map((agentGateway, index) => ({
+            name: `telegram-agent-gateway-${index}`,
+            stop: () => agentGateway.stop(),
+          })),
+        ],
+        (name, error) => log("error", "telegram gateway stop failed", {
+          producer: name, error: error instanceof Error ? error.message : String(error),
+        }),
+      );
     });
 
     // rfcclub/anima#103: every hosted agent holds its own mesh ID, reads its A2A inbox and answers on the
