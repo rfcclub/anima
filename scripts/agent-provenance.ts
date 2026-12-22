@@ -113,13 +113,16 @@ function isCleanMerge(ctx: Context, sha: string): boolean {
 
 /** Read the commits a branch adds on top of `base`, with their signature facts. */
 export function readCommits(ctx: Context, range: string): CommitFacts[] {
+  const firstParent = new Set(git(ctx, ["rev-list", "--first-parent", range]).split("\n").filter(Boolean));
   const shas = git(ctx, ["rev-list", "--reverse", range]).split("\n").filter(Boolean).filter((sha) => !isCleanMerge(ctx, sha));
   return shas.map((sha) => {
     const status = git(ctx, ["log", "-1", "--format=%G?", sha]).trim();
     const signature = status === "G" ? "good" : status === "N" ? "none" : "bad";
     const message = git(ctx, ["log", "-1", "--format=%B", sha]);
     const key = git(ctx, ["log", "-1", "--format=%GK", sha]).trim();
-    return { sha, message, signature, fingerprint: signature === "good" && key ? key : null } as CommitFacts;
+    const facts: CommitFacts = { sha, message, signature, fingerprint: signature === "good" && key ? key : null };
+    if (!firstParent.has(sha)) facts.viaMerge = true;
+    return facts;
   });
 }
 
