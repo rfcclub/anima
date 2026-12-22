@@ -115,6 +115,25 @@ describe("scope authority and import robustness", () => {
     expect(store.getNeuron(id)?.content).toBe("protected memory");
   });
 
+  test("an export of a store with locked records restores into an empty store", async () => {
+    const fact = await store.remember({ content: "writable memory", scope: "fact", source: "agent-tool", tags: [], confidence: 0.8 });
+    const other = await store.remember({ content: "second fact", scope: "fact", source: "agent-tool", tags: [], confidence: 0.8 });
+    store.addSynapse(id, fact.id, "derives_from");
+    store.addSynapse(other.id, fact.id, "related");
+    const dump = await call("anima_export", {});
+    expect(dump.neurons.map((n: { id: string }) => n.id).sort()).toEqual([fact.id, other.id].sort());
+    expect(dump.synapses.every((s: { source_id: string; target_id: string }) => s.source_id !== id && s.target_id !== id)).toBe(true);
+    const empty = new AnimaEntityStore(":memory:");
+    await empty.initialize();
+    try {
+      const raw = await executeTool({ id: "t", name: "anima_import", arguments: JSON.stringify({ data: JSON.stringify(dump) }) }, { policy: null, memoryStore: empty });
+      expect(JSON.parse(raw)).toMatchObject({ imported: 2, errors: [] });
+      expect(empty.getNeuron(fact.id)).not.toBeNull();
+      expect(empty.getNeuron(id)).toBeNull();
+    } finally {
+      empty.close();
+    }
+  });
   test("a backend that cannot preflight an invalidation is refused, not bypassed", async () => {
     // Without `dryRunInvalidateBySource` there is no set to guard, so the write
     // must not proceed unenumerated (#986 review, finding 1).

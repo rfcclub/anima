@@ -808,7 +808,26 @@ async function handleAnimaMemoryTool(
       if (!entityStore.exportAll) return JSON.stringify({ status: "error", message: "export not supported" });
       const scopes = Array.isArray(args.scopes) ? args.scopes as string[] : undefined;
       const data = entityStore.exportAll(scopes);
-      return JSON.stringify(data);
+      // An unfiltered dump must be restorable through `anima_import`, which
+      // refuses any snapshot carrying a locked scope (#986). Leave locked
+      // records out of it, and the edges that touch them, so an edge never
+      // points at a record the dump does not hold (#1004). Naming scopes is an
+      // explicit request and is returned as asked.
+      if (scopes && scopes.length > 0) return JSON.stringify(data);
+      const lockedIds = new Set<string>();
+      const neurons = (data.neurons as Array<Record<string, unknown>>).filter((neuron) => {
+        const locked = lockedScopeOf({
+          scope: neuron.scope || neuron.type || "fact",
+          type: neuron.type,
+          metadata: neuron.metadata,
+        });
+        if (locked) lockedIds.add(String(neuron.id));
+        return !locked;
+      });
+      const synapses = (data.synapses as Array<Record<string, unknown>>).filter(
+        (synapse) => !lockedIds.has(String(synapse.source_id)) && !lockedIds.has(String(synapse.target_id)),
+      );
+      return JSON.stringify({ neurons, synapses });
     }
     case "anima_import": {
       if (!entityStore.importAll) return JSON.stringify({ status: "error", message: "import not supported" });
