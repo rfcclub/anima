@@ -133,7 +133,7 @@ describe("domain progress", () => {
     const api = progress(store);
     api.createDomainItem?.(owner, "item-1");
     updateCurrent(api, owner, "item-1", underway);
-    const prior = api.getDomainItem?.(owner.workId, "item-1");
+    const prior = api.getDomainItem!(owner.workId, "item-1");
     expect(prior?.status).toBe("in_progress");
     const cyclic: { self?: unknown } = {}; cyclic.self = cyclic;
     const invalid = [
@@ -216,7 +216,7 @@ describe("domain progress", () => {
     const { store, owner } = setup();
     const api = progress(store);
     api.createDomainItem?.(owner, "item-1");
-    const first = api.updateDomainItem?.(owner, "item-1", { ...complete, expectedRevision: 0, result: { type: "json", value: { a: 1, b: 2 } } });
+    const first = api.updateDomainItem!(owner, "item-1", { ...complete, expectedRevision: 0, result: { type: "json", value: { a: 1, b: 2 } } });
     expect(first?.status).toBe("completed");
     const second = api.updateDomainItem!(owner, "item-1", { ...complete, expectedRevision: 0, result: { type: "json", value: { b: 2, a: 1 } } });
     expect(second).toEqual(first);
