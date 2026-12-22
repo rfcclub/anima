@@ -1,8 +1,12 @@
+import { animaPaths } from "../core/paths";
 import { AgentLoader } from "../agents/loader";
 import { DualStore } from "../memory/dual-store";
 import { SqliteStore } from "../memory/sqlite-store";
 import type { SessionStore } from "../memory/session-store";
 import { TelegramChannel } from "./telegram";
+import type { ChatBackgroundJobRegistry } from "./background-jobs";
+import { BACKGROUND_JOB_TRIGGER_PROMPT } from "../agents/turn-prompt-assembler";
+import type { Provider } from "../providers/interface";
 import type { MemoryAdapter } from "../memory/adapter";
 import type { ThreadStore } from "../memory/thread-store";
 import { SessionLifecycle } from "../session/lifecycle";
@@ -26,7 +30,7 @@ type LogFn = (level: "info" | "error", msg: string, fields?: Record<string, unkn
 /** Internal orchestration port; default callers use the real TelegramChannel. */
 export type TelegramSessionChannel = Pick<TelegramChannel,
   "parseMention" | "parseCommand" | "observe" | "handleInbound" | "modelOverride" | "providerTypeOverride"
->;
+> & Partial<Pick<TelegramChannel, "handleBackgroundJobResult">>;
 
 /**
  * Channel metadata that travels with an inbound message. It comes from the channel's
@@ -59,6 +63,12 @@ export interface TelegramSessionOptions {
    * as an owner instruction; every other message keeps the untrusted frame.
    */
   ownerSenderIds?: string[];
+  /** Opt-in per-chat background bash job registry (off by default). */
+  backgroundJobs?: ChatBackgroundJobRegistry;
+  /** Called when ending the session cancels one or more active background jobs. */
+  onBackgroundJobsCancelled?: (chatId: string, count: number) => void | Promise<void>;
+  /** Optional provider forwarded to the default TelegramChannel (tests and custom wiring). */
+  provider?: Provider;
 }
 
 export class TelegramMeetingSession {
@@ -73,6 +83,8 @@ export class TelegramMeetingSession {
   private readonly onEnd?: (chatId: string) => void;
   private readonly log: LogFn;
   private readonly ownerSenderIds: string[];
+  private readonly backgroundJobs?: ChatBackgroundJobRegistry;
+  private readonly onBackgroundJobsCancelled?: (chatId: string, count: number) => void | Promise<void>;
   private showThinkTags = false;
   private modelOverride: string | null = null;
   private providerTypeOverride: string | null = null;
@@ -92,15 +104,20 @@ export class TelegramMeetingSession {
     this.onEnd = undefined; // set by TelegramSessionStore
     this.log = options.log ?? (() => {});
     this.ownerSenderIds = options.ownerSenderIds ?? [];
+    this.backgroundJobs = options.backgroundJobs;
+    this.onBackgroundJobsCancelled = options.onBackgroundJobsCancelled;
     this.defaultAgent = options.defaultAgent;
     this.channel = options.channel ?? new TelegramChannel({
       reply: async () => {},
       roomsDir: options.roomsDir,
+      provider: options.provider,
       memoryAdapter: options.memoryAdapter,
       sessionStore: options.sessionStore,
       threadStore: options.threadStore,
       lifecycle: this.lifecycle,
       onEnd: options.onEnd,
+      backgroundJobs: options.backgroundJobs,
+      log: this.log,
     });
   }
 
@@ -374,9 +391,52 @@ export class TelegramMeetingSession {
     this.log("info", "channel action receipt", { ...receipt, chatId: this.chatId });
   }
 
+  /** Process a completed background job batch by routing it to the originating agent. */
+  async processBackgroundJobResult(agentName: string, backgroundJobOutput: string): Promise<{ reply: string | null }> {
+    this.resetInactivityTimer();
+    this.channel.modelOverride = this.modelOverride ?? undefined;
+    this.channel.providerTypeOverride = this.providerTypeOverride ?? undefined;
+    if (!this.channel.handleBackgroundJobResult) {
+      this.log("error", "channel does not support background job results", {
+        type: "telegram_background_result_unsupported",
+        chatId: this.chatId,
+        agent: agentName,
+      });
+      return { reply: null };
+    }
+    if (!this.participants.has(agentName)) {
+      this.participants.add(agentName);
+      await this.lifecycle.onOpen(agentName, this.chatId, BACKGROUND_JOB_TRIGGER_PROMPT);
+    }
+    try {
+      const result = await this.channel.handleBackgroundJobResult(this.chatId, agentName, backgroundJobOutput);
+      return { reply: this.applyThinkFilter(result.text || null) };
+    } catch (err) {
+      const errMsg = err instanceof Error ? `${err.message}\n${err.stack}` : String(err);
+      this.log("error", "background job result processing failed", {
+        type: "telegram_background_result_error",
+        chatId: this.chatId,
+        agent: agentName,
+        error: errMsg,
+      });
+      return { reply: `*${agentName}*: could not report background job result` };
+    }
+  }
+
   /** End the session now. */
   async end(): Promise<void> {
     this.clearTimer();
+    if (this.backgroundJobs) {
+      const { cancelled } = await this.backgroundJobs.cancelChat(this.chatId);
+      if (cancelled.length > 0) {
+        this.log("info", "background jobs cancelled on session end", {
+          type: "telegram_background_jobs_cancelled",
+          chatId: this.chatId,
+          count: cancelled.length,
+        });
+        await this.onBackgroundJobsCancelled?.(this.chatId, cancelled.length);
+      }
+    }
     const names = [...this.participants];
     for (const name of names) {
       this.threadStore?.clear(this.chatId, name);
@@ -674,7 +734,7 @@ export class TelegramMeetingSession {
 
   private async getRegistry(): Promise<ProviderRegistry | null> {
     if (this.registryPromise) return this.registryPromise;
-    const dir = join(process.env.ANIMA_ROOMS_DIR ?? join(process.cwd(), "rooms"), "..", "providers.d");
+    const dir = join(animaPaths().roomsDir, "..", "providers.d");
     this.registryPromise = ProviderRegistry.load(dir).catch(() => null);
     return this.registryPromise;
   }

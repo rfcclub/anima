@@ -7,7 +7,7 @@ import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MeshJobConsumer, type JobsPort, type GitHubReader } from "../../src/mesh-jobs/consumer";
+import { MeshJobConsumer, type JobsPort, type GitHubReader, type IssueState } from "../../src/mesh-jobs/consumer";
 import { LeaseLostError, type MeshClaim, type MeshJob, type MeshJobReport } from "../../src/mesh-jobs/client";
 import { WorkStore } from "../../src/work/store";
 import { createWorkHandler, type SessionExecutor, type SessionResult } from "../../src/work/consumer";
@@ -18,9 +18,11 @@ import { loadWorkConfig } from "../../src/work/config";
 import { captureLimitHandoff, shouldContinueAfterLimit } from "../../src/work/production";
 import { publishCommittedWork } from "../../src/work/publish-fallback";
 import { createSessionExecutor } from "../../src/work/executor";
+import { createLowAdapter } from "../../src/work/adapter-low";
 import { createStopRecorder, reconcileLimitCheckpoints } from "../../src/work/stops";
 import { runHostCheckpoint, type HostCheckpointCommit } from "../../src/work/publish-checkpoint";
 import { readTreeGit } from "../../src/work/workspace";
+import { APPROVAL_LABEL, intentRevision, ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
 
 const BODY = "Intent body v1";
 const DIGEST = issueDigest12(BODY);
@@ -90,14 +92,57 @@ class FakeJobs implements JobsPort {
   async release(claimId: string) { this.released.push(claimId); const claim = this.claimsMade.find((c) => c.id === claimId)!; this.queued.push(this.jobsById.get(claim.jobId)!); return { id: claimId } as MeshClaim; }
 }
 
+/** The text the reader serves for an issue number; the snapshot below must carry approval for exactly this. */
+const issueText = (n: number): { title: string; body: string } =>
+  ({ title: "t", body: n === 7 || n === 8 ? currentBody : `PR #${n} body` });
+
 const github: GitHubReader = {
   async pullRequest() { return { headSha: "a".repeat(40), state: "open", merged: false, title: "PR", body: "", author: "author" }; },
   async diff() { throw new Error("not used"); },
-  async issue(_repo, n) { return { title: "t", body: n === 7 || n === 8 ? currentBody : `PR #${n} body`, labels: currentLabels }; },
+  async issue(_repo, n) { return { ...issueText(n), labels: currentLabels }; },
   async reviews() { return []; },
+  /**
+   * The claim-time approval gate (rfcclub/anima#780) reads the issue snapshot and the evidence bound to it. These tests
+   * are about the loop after the approval, so the snapshot carries the owner's revision-scoped grant for the text the
+   * reader serves; the gate's own refusals are covered in intent-approval-claim.test.ts.
+   */
+  async issueState(_repo, n) {
+    const { title, body } = issueText(n);
+    return {
+      // These tests cover the loop after an approval, so the snapshot carries the label the gate requires; the gate's
+      // own refusals (an unlabelled or edited issue) are covered in intent-approval-claim.test.ts.
+      title, body, labels: [...new Set([...currentLabels, APPROVAL_LABEL])], authorLogin: "author",
+      comments: [{
+        id: 900, author: "github-actions[bot]", updatedAt: "", url: "https://example/900",
+        body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision(title, body))}`,
+      }],
+    };
+  },
 };
 let currentBody = BODY;
 let currentLabels: string[] = [];
+
+/** The snapshot the approval gate reads, carrying the owner's revision-scoped grant for `title`/`body`. */
+function approvedSnapshot(title: string, body: string, labels: string[]): IssueState {
+  return {
+    title, body, labels, authorLogin: "author",
+    comments: [{
+      id: 900, author: "github-actions[bot]", updatedAt: "", url: "https://example/900",
+      body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision(title, body))}`,
+    }],
+  };
+}
+
+/**
+ * A reader that serves one fixed issue for every number, with the approval evidence bound to that exact text: a test
+ * that gives its own title must not leave the gate reading the shared snapshot of another revision.
+ */
+function issueServing(title: string, body: string) {
+  return {
+    issue: async () => ({ title, body, labels: [...new Set([...currentLabels, APPROVAL_LABEL])] }),
+    issueState: async () => approvedSnapshot(title, body, [...new Set([...currentLabels, APPROVAL_LABEL])]),
+  };
+}
 beforeEach(() => { currentBody = BODY; currentLabels = []; });
 
 class FakeExecutor implements SessionExecutor {
@@ -181,7 +226,7 @@ test("work-pool-lane-limit: four lanes run six queued works without duplicate wr
     },
   };
   const handler = createWorkHandler({
-    store, executor, github: { ...github, issue: async () => ({ title: "Work", body: BODY }) },
+    store, executor, github: { ...github, ...issueServing("Work", BODY) },
     heartbeatMs: 1000, authors: agents.slice(1), ...{ maxConcurrentWorks: 4 },
     collectEvidence: async () => ({ ok: false, reason: "no pull request" }),
   });
@@ -195,7 +240,9 @@ test("work-pool-lane-limit: four lanes run six queued works without duplicate wr
     workRef: `w${(1000 + index).toString(16).padStart(10, "0")}.${DIGEST}`,
   })));
   const tick = consumer.tick();
-  await new Promise<void>((resolve) => setImmediate(resolve));
+  // The claim-time approval gate (rfcclub/anima#780) reads the issue snapshot before a session is reserved, so reaching
+  // the four running sessions takes more than one turn of the event loop; wait for them instead of counting turns.
+  for (let i = 0; i < 200 && started.length < 4; i++) await new Promise<void>((resolve) => setImmediate(resolve));
   const overlapped = started.length;
   const persisted = store.listWorks().length;
   const returned = jobs.queued.map((job) => job.id).sort();
@@ -797,6 +844,55 @@ describe("lease loss", () => {
       process.env.PATH = oldPath;
     }
   }, 15_000);
+
+  test("a heartbeat lease loss prevents the aborted session from writing domain progress", async () => {
+    const executor = new FakeExecutor();
+    let writeRejected = false;
+    let replacementSignalRejected = false;
+    executor.runSession = async (input) => {
+      const owner = {
+        workId: input.work.workId, sessionId: input.session.sessionId, leaseId: input.claim.id,
+        generation: input.session.generation, signal: input.signal,
+      };
+      const api = store as unknown as {
+        createDomainItem?: (subject: typeof owner, id: string) => unknown;
+        updateDomainItem?: (subject: typeof owner, id: string, update: unknown) => unknown;
+        getDomainItem?: (workId: string, id: string) => unknown;
+      };
+      api.createDomainItem?.(owner, "item-1");
+      if (!api.getDomainItem?.(owner.workId, "item-1")) {
+        return { stopCause: "interrupted", iterations: 1, execMs: 1, cessation: "proven" };
+      }
+      await new Promise<void>((resolve) => {
+        if (input.signal.aborted) resolve();
+        else input.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      try {
+        api.updateDomainItem?.(owner, "item-1", { status: "completed", evidence: [], result: { type: "text", value: "done" } });
+      } catch {
+        writeRejected = true;
+      }
+      try {
+        api.updateDomainItem?.(
+          { ...owner, signal: new AbortController().signal },
+          "item-1",
+          { status: "completed", evidence: [], result: { type: "text", value: "done" } },
+        );
+      } catch {
+        replacementSignalRejected = true;
+      }
+      return { stopCause: "interrupted", iterations: 1, execMs: 1, cessation: "proven" };
+    };
+    const { jobs, consumer } = build({ executor });
+    jobs.heartbeatError = new LeaseLostError(409, "lease-lost");
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    const api = store as unknown as { getDomainItem?: (workId: string, id: string) => { status: string } | null };
+    expect(api.getDomainItem?.("wabc1234ef0", "item-1")?.status).toBe("not_started");
+    expect(writeRejected).toBe(true);
+    expect(replacementSignalRejected).toBe(true);
+    expect(jobs.reports).toEqual([]);
+  });
 
   test("a lost lease aborts the session; with proven cessation the work is checkpointed and nothing is reported", async () => {
     const executor = new FakeExecutor();
@@ -2033,6 +2129,55 @@ describe("host-observed deadline recovery", () => {
   test.each(["sigint", "unknown"] as const)("an independent or unknown %s interruption stays interrupted even if the timer fired", async (source) => {
     const { session } = await runDeadline({ source });
     expect(session.stopCause).toBe("interrupted");
+  });
+
+  test("a low session aborted at its deadline is recorded as deadline and reaches the limit-terminal fallback", async () => {
+    // The external adapter stops on the host's abort with `interrupted`, and the consumer rewrites that into the
+    // deadline it caused only when the adapter reports the abort provenance. Without it the session is recorded as
+    // `interrupted`, its stop is untrusted, and the limit-terminal host publish never runs.
+    agentGrant(1);
+    const config = loadWorkConfig({ author: "finn", externalAdapter: "low", caps: { sessionWallMs: 30 } });
+    const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config }).work;
+    const jobs = new FakeJobs();
+    const job = workJob();
+    const fallbacks: Array<{ stopCause: string; limitTerminal?: boolean }> = [];
+    const executor: SessionExecutor = {
+      adapterKind: "low",
+      ready: () => ({ ok: true }),
+      async runSession(input) {
+        const started = Date.now();
+        // The low adapter hangs in provider setup, so no session gateway is needed: the consumer's deadline abort is
+        // what ends it, exactly as a real `low` session that runs out of time.
+        const low = createLowAdapter({
+          store,
+          runner: { start: async () => { throw new Error("a VM must not start"); } },
+          createProvider: () => new Promise(() => {}),
+          buildTask: async () => "task",
+          treeGit: () => "a".repeat(40),
+          author: () => ({ name: "finn", email: "finn@example.invalid" }),
+        });
+        const result = await low.run({
+          work: input.work, session: input.session, claim: input.claim, kind: input.kind,
+          maxIterations: input.maxIterations, deadlineMs: input.deadlineMs, signal: input.signal,
+          workspace: { root: input.work.root, tree: join(input.work.root, "tree"), gitDir: join(input.work.root, "git"),
+            tmp: join(input.work.root, "tmp"), home: join(input.work.root, "home"), branch: input.work.branch, created: false },
+        });
+        return { ...result, execMs: Math.max(0, Date.now() - started) };
+      },
+    };
+    const handler = createWorkHandler({
+      store, config, executor, github, heartbeatMs: 5, heartbeatTimeoutMs: 100,
+      continuation: () => ({ ok: true }),
+      recordStop: createStopRecorder({ store, read: (_tree, args) => args[0] === "rev-parse" ? "a".repeat(40) : "" }),
+      collectEvidence: async () => ({ ok: false, reason: "unused" }),
+      publishFallback: async (input) => { fallbacks.push({ stopCause: input.stopCause, ...(input.limitTerminal !== undefined ? { limitTerminal: input.limitTerminal } : {}) }); return { published: false, reason: "working tree is not clean" }; },
+    });
+    await handler.run({ worker: "finn", claim: { id: "claim-1", jobId: job.id } as MeshClaim, job, jobs });
+
+    const session = store.listSessions(work.workId)[0]!;
+    expect(session.stopCause).toBe("deadline");
+    expect(store.getStop(session.sessionId)).toMatchObject({ stopCause: "deadline", cessation: "proven", trusted: true });
+    expect(fallbacks).toEqual([{ stopCause: "deadline", limitTerminal: true }]);
   });
 });
 

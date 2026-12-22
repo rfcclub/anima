@@ -2,7 +2,10 @@ import { redactSecrets } from "../work/publish-secrets";
 import { intentRevision, type IntentTarget } from "../tools/review-budget";
 import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob, type MeshJobReport } from "./client";
 import { buildIntentReviewMessage, buildReviewMessage } from "./review-message";
+import { reviewerDecision } from "./intent-quorum";
 import { parseReviewText, reviewConclusion, type ReviewEvent } from "./review-text";
+import type { ReviewLoadGuard } from "./review-limits";
+import { githubActionsFor } from "../tools/github-actions";
 
 /** The `/jobs` calls one worker makes; `MeshJobsClient` implements it. */
 export interface JobsPort {
@@ -44,6 +47,7 @@ export interface GitHubReader {
     headSha: string; state: "open" | "closed"; merged: boolean; title: string; body: string; author: string; baseRef?: string;
   }>;
   diff(repo: string, n: number): Promise<string>;
+  /** The issue's text; `labels` (when the adapter reports them) names a work's provider profile at creation. */
   issue(repo: string, n: number): Promise<{ title: string; body: string; labels?: string[] }>;
   reviews(repo: string, n: number): Promise<PullRequestReview[]>;
   /** Issue snapshot with comments; required for review-intent jobs. */
@@ -114,6 +118,13 @@ export interface MeshJobConsumerOptions {
    * tree and must review from the diff alone. The checkout is disposed by the consumer when the turn ends.
    */
   prepareReviewTree?(input: { repo: string; headSha: string; baseRef?: string; signal?: AbortSignal }): Promise<ReviewTreeHandle | null>;
+  /**
+   * Caps review load (rfcclub/anima#823): a pool reviewer at its open-review cap, or a pull request that already
+   * carries its cap of pool reviewers, has the claim handed back and retried instead of running the review. The
+   * check and the reservation share one store transaction, so a refused claim records nothing. Absent keeps the old
+   * behavior exactly.
+   */
+  reviewLoad?: ReviewLoadGuard;
   /**
    * Computes an optional untrusted code-map impact summary for a checked-out review tree (#278).
    * Failure-soft: returning null or throwing omits impact from the prompt without failing the review.
@@ -381,11 +392,51 @@ export class MeshJobConsumer {
       if (job.type === "start-work" || job.type === "revise") {
         return await this.runWorkClaim(worker, claim, job);
       }
+      if (job.type === "review" && this.options.reviewLoad) {
+        // The check and the reservation are one store transaction (rfcclub/anima#823 review): two claims landing
+        // together cannot both pass a cap neither of them alone would fail, and a refusal writes nothing to undo.
+        const refusal = this.options.reviewLoad.reserve({
+          agent: worker.agent, claimId: claim.id, job,
+          // The queue's own lease expiry is the evidence the unposted row lives on: it keeps counting while the
+          // worker heartbeats and is expired only once the lease really stopped being renewed (rfcclub/anima#823).
+          ...(typeof claim.leaseExpiresAt === "number" ? { leaseExpiresAt: claim.leaseExpiresAt } : {}),
+        });
+        if (refusal) {
+          // Fail closed: the claim is handed back, so the job stays on the queue and is offered again on the next poll.
+          this.log("info", "review claim refused: review load limit", {
+            agent: worker.agent, claimId: claim.id, repo: job.target.repo, pr: job.target.number,
+            head: job.target.headSha, limit: refusal.limit, reason: refusal.reason,
+          });
+          await this.handBack(worker, claim);
+          return false;
+        }
+      }
+      if (job.type === "review-intent" || job.type === "review") {
+        // The session profile and the GitHub actions it grants are part of the job's own record (#280): a reviewer
+        // that was refused an action can be told apart from one that never asked.
+        const profile = job.type === "review-intent" ? "intent-review" : "review";
+        this.log("info", "mesh job profile", {
+          agent: worker.agent, claimId: claim.id, jobId: claim.jobId, profile, githubActions: githubActionsFor(profile),
+        });
+      }
       const outcome = job.type === "review-intent"
         ? await this.runIntentReview(worker, claim, job, claimedAt)
         : await this.runReview(worker, claim, job, claimedAt);
-      if (outcome === "lease-lost") return false;
+      if (outcome === "lease-lost") {
+        // The claim is gone from under us, and the review may already be on GitHub (the turn can lose the lease after
+        // posting it). Dropping the row here would free the reviewer's slot without any evidence the pull request
+        // closed, so the row is left for the lease/liveness prune, which only clears an *unposted* claim
+        // (rfcclub/anima#823 review).
+        return false;
+      }
       report = outcome;
+      if (job.type === "review") {
+        if (report.outcome === "done") {
+          this.bookkeeping(worker.agent, claim.id, "complete", () => this.options.reviewLoad?.complete({ claimId: claim.id }));
+        } else {
+          this.bookkeeping(worker.agent, claim.id, "drop", () => this.options.reviewLoad?.drop({ claimId: claim.id }));
+        }
+      }
     } catch (error) {
       if (error instanceof LeaseLostError) {
         this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
@@ -393,6 +444,10 @@ export class MeshJobConsumer {
       }
       this.log("error", "mesh job failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
       report = { outcome: "failed" };
+      // A review that threw posted nothing: its slot is free at once rather than waiting for the pull request to close.
+      if (job.type === "review") {
+        this.bookkeeping(worker.agent, claim.id, "drop", () => this.options.reviewLoad?.drop({ claimId: claim.id }));
+      }
     }
     try {
       await worker.jobs.report(claim.id, report);
@@ -432,6 +487,20 @@ export class MeshJobConsumer {
     } catch (error) {
       this.log("error", "mesh job report failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
       return false;
+    }
+  }
+
+  /**
+   * Records the review claim's bookkeeping without ever letting it suppress the report (rfcclub/anima#823 review).
+   * The store is a second connection beside the work lane's, so a write here can hit `SQLITE_BUSY`: a busy store is
+   * a reason to leave the row for the lease prune, never to fail a review that was already posted or to lose the
+   * report the queue needs. The failure is logged and the caller goes on.
+   */
+  private bookkeeping(agent: string, claimId: string, what: "complete" | "drop", write: () => void): void {
+    try {
+      write();
+    } catch (error) {
+      this.log("error", "mesh job review claim bookkeeping failed", { agent, claimId, what, error: errorText(error) });
     }
   }
 
@@ -483,7 +552,7 @@ export class MeshJobConsumer {
     };
     // One bounded lifecycle covers the checkout, the diff read, the turn, the evidence lookup and the host-side
     // write, so the checkout is disposed on every exit and every failure is logged with its reason (#725).
-    const lease = this.leaseWatch(worker, claim);
+    const lease = this.leaseWatch(worker, claim, this.reviewLeaseEvidence(worker, claim, job));
     let tree: ReviewTreeHandle | null = null;
     let turn: TurnOutcome = { leaseLost: false, timedOut: false, finalText: "" };
     try {
@@ -719,9 +788,11 @@ export class MeshJobConsumer {
   }
 
   /**
-   * An intent-review job: one independent reviewer reads the issue and records the decision only through the
-   * workflow-owned approval checkbox. Evidence is that checkbox comment being ticked at or after the claim; the
-   * orca workflow then applies `orca:approved` and the issue dispatcher starts the work.
+   * An intent-review job: one independent reviewer reads the issue and records its decision on the revision it read.
+   * The evidence is that reviewer's own marker at or after the claim — an approval marker in its own posted
+   * comment, or its own marked "not ready" comment. One "not ready" completes the job: reviewing a revision
+   * stops there and no other reviewer is spent on it. The workflow applies `orca:approved` once a quorum of
+   * independent reviewers approved the same revision, and the issue dispatcher then starts the work.
    */
   private async runIntentReview(worker: Worker, claim: MeshClaim, job: MeshJob, claimedAt: number): Promise<MeshJobReport | "lease-lost"> {
     const { repo, kind, number } = job.target;
@@ -740,6 +811,7 @@ export class MeshJobConsumer {
     const issueUrl = `https://github.com/${repo}/issues/${number}`;
     const approvalLabel = this.options.approvalLabel ?? "orca:approved";
     if (before.labels.includes(approvalLabel)) return { outcome: "done", evidenceRef: issueUrl };
+    const revision = intentRevision(before.title, before.body);
     // Fail closed: an issue with no author cannot prove four-eyes, and a reviewer may never approve its own intent.
     if (!before.authorLogin) {
       this.log("info", "intent review refused: the issue has no author login", {
@@ -758,31 +830,43 @@ export class MeshJobConsumer {
       agent: worker.agent, repo, issue: number, title: before.title, body: before.body, labels: before.labels,
     });
     // One verdict per review turn (#300): the turn's process refuses a second comment or approval on this issue.
-    const turn = await this.runTurnUnderLease(worker, claim, message, { intent: { repo, issue: number, revision: intentRevision(before.title, before.body) } });
+    const turn = await this.runTurnUnderLease(worker, claim, message, { intent: { repo, issue: number, revision } });
     if (turn.leaseLost) return "lease-lost";
 
     const after = await issueState.call(this.options.github, repo, number);
     const since = Math.floor(claimedAt / 1000) * 1000;
-    // The button is the workflow's own comment; a lookalike comment from anyone else is not evidence.
-    const button = after.comments.find((comment) =>
-      comment.body.includes("<!-- orca-approve -->") && isWorkflowBot(comment.author));
-    const ticked = Boolean(button)
-      && /- \[x\] Approve/i.test(button!.body)
-      && Date.parse(button!.updatedAt) >= since;
-    // Only the workflow's label is authority; comments can be forged by anyone with write access.
-    const approvedByWorkflow = after.labels.includes(approvalLabel);
-    if (!ticked || !approvedByWorkflow) {
-      this.log("info", "intent review did not record an approval", {
-        agent: worker.agent, claimId: claim.id, repo, issue: number, ticked, approvedByWorkflow,
+    // The evidence is this reviewer's own record of this revision: a comment GitHub attributes to this reviewer's
+    // App carrying its approval or its "not ready" marker. A record for older text is not one, and neither is a
+    // comment by anyone else (rfcclub/anima#780). The label is the workflow's to apply once a quorum approves, so
+    // its absence here says nothing about this reviewer's decision.
+    const comments = after.comments.map((comment) => ({
+      id: comment.id, body: comment.body, author: comment.author, url: comment.url, updatedAt: comment.updatedAt,
+    }));
+    const decision = reviewerDecision(comments, revision, reviewer.login);
+    // The record must be this reviewer's own comment about this revision, written at or after the claim.
+    const record = decision?.url ? after.comments.find((comment) => comment.url === decision.url) : undefined;
+    const recordedAt = record ? Date.parse(record.updatedAt) : NaN;
+    if (!decision || !Number.isFinite(recordedAt) || recordedAt < since) {
+      this.log("info", "intent review did not record a decision", {
+        agent: worker.agent, claimId: claim.id, repo, issue: number, revision,
       });
       return { outcome: "failed" };
     }
-    // A proposal verdict is a collective conclusion when the repository is public (#664). Its conclusion is
-    // the intent of record's title — GitHub data, never the reviewer's private reasoning.
-    await this.retainVerdict(worker, {
-      repo, number, on: "issue", kind: "proposal", verdict: "APPROVE", conclusion: `Intent approved: ${before.title}`,
-    });
-    return { outcome: "done", evidenceRef: button!.url };
+    if (decision.verdict === "objection") {
+      // The first "not ready" ends review of this revision: the job is complete, the reason is on the issue, and no
+      // other reviewer is spent on it.
+      this.log("info", "intent review recorded not ready", {
+        agent: worker.agent, claimId: claim.id, repo, issue: number, revision, url: decision.url,
+      });
+    }
+    if (decision.verdict === "approved") {
+      // A proposal verdict is a collective conclusion when the repository is public (#664). Its conclusion is
+      // the intent of record's title — GitHub data, never the reviewer's private reasoning.
+      await this.retainVerdict(worker, {
+        repo, number, on: "issue", kind: "proposal", verdict: "APPROVE", conclusion: `Intent approved: ${before.title}`,
+      });
+    }
+    return { outcome: "done", evidenceRef: decision.url ?? issueUrl };
   }
 
   /**
@@ -820,11 +904,32 @@ export class MeshJobConsumer {
   }
 
   /**
+   * The lease evidence a review claim row lives on (rfcclub/anima#823 review): every *confirmed* queue heartbeat
+   * renews the row's lease, so an unposted claim is expired only after its lease really stopped being renewed, never
+   * by the wall clock. A store that cannot record the renewal is logged and skipped: it must never fail a review that
+   * is already running.
+   */
+  private reviewLeaseEvidence(worker: Worker, claim: MeshClaim, job: MeshJob): ((leaseExpiresAt: number) => void) | undefined {
+    const reviewLoad = this.options.reviewLoad;
+    if (!reviewLoad || job.type !== "review") return undefined;
+    return (leaseExpiresAt: number) => {
+      if (typeof leaseExpiresAt !== "number") return;
+      try {
+        reviewLoad.renew({ claimId: claim.id, leaseExpiresAt });
+      } catch (error) {
+        this.log("error", "review claim lease renewal failed", {
+          agent: worker.agent, claimId: claim.id, error: errorText(error),
+        });
+      }
+    };
+  }
+
+  /**
    * Heartbeats and one timeout spanning a whole claim lifecycle: the checkout, the diff read, the turn, the
    * evidence lookup and the host-side write all happen under the same live lease (#725). `alive()` asks GitHub
    * once more before the host writes, so a review is never posted for a claim that was taken over meanwhile.
    */
-  private leaseWatch(worker: Worker, claim: MeshClaim): LeaseWatch {
+  private leaseWatch(worker: Worker, claim: MeshClaim, onLive?: (leaseExpiresAt: number) => void): LeaseWatch {
     const controller = new AbortController();
     const log = this.log.bind(this);
     const watch: LeaseWatch = {
@@ -848,7 +953,8 @@ export class MeshJobConsumer {
       async alive() {
         if (watch.lost) return false;
         try {
-          await worker.jobs.heartbeat(claim.id);
+          const live = await worker.jobs.heartbeat(claim.id);
+          onLive?.(live.leaseExpiresAt);
           return !watch.lost;
         } catch (error) {
           // Fail closed on any unconfirmed lease (409, timeout, 5xx, or transport failure) so postReview
@@ -867,7 +973,7 @@ export class MeshJobConsumer {
       },
     };
     const heartbeat = setInterval(() => {
-      worker.jobs.heartbeat(claim.id).catch((error) => {
+      worker.jobs.heartbeat(claim.id).then((live) => onLive?.(live.leaseExpiresAt)).catch((error) => {
         if (error instanceof LeaseLostError || error instanceof MeshJobsTimeoutError) {
           watch.lost = true;
           controller.abort();
@@ -897,11 +1003,6 @@ export class MeshJobConsumer {
       return null;
     }
   }
-}
-
-/** The Orca workflow posts its button and audit comments as this exact bot login. */
-function isWorkflowBot(login: string): boolean {
-  return login.toLowerCase() === "github-actions[bot]";
 }
 
 /** A head prefix shorter than 7 characters is too ambiguous to match anything. */

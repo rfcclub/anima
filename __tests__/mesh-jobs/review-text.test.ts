@@ -90,6 +90,13 @@ describe("parseReviewText (#725)", () => {
     expect(parseReviewText("Reviewer: jade\nCOMMENT\n- a\nCOMMENT", "jade")?.event).toBe("COMMENT");
   });
 
+  test("the verdict line may carry a Verdict: prefix or emphasis, as agents write it", () => {
+    expect(parseReviewText("Reviewer: jade\nVerdict: REQUEST_CHANGES\n- src/a.ts:1", "jade")?.event).toBe("REQUEST_CHANGES");
+    expect(parseReviewText("Reviewer: jade\n**Verdict: APPROVE**\nNo findings", "jade")?.event).toBe("APPROVE");
+    expect(parseReviewText("Reviewer: jade\nVerdict: COMMENT (incomplete review)\nMissing files", "jade")).toBeNull();
+    expect(parseReviewText("Reviewer: jade\nVerdict: APPROVE\nREQUEST_CHANGES", "jade")).toBeNull();
+  });
+
   test("text without findings after the verdict is still a review", () => {
     expect(parseReviewText("Reviewer: jade\nAPPROVE", "jade")?.event).toBe("APPROVE");
     expect(parseReviewText("Reviewer: jade\nAPPROVE\n\n", "jade")?.event).toBe("APPROVE");

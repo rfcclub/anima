@@ -164,6 +164,24 @@ export class TokenLedger {
     return Number(result.lastInsertRowid);
   }
 
+  /**
+   * Tokens the provider received in the session's most recent call: uncached input plus cache
+   * read and cache write (`input_tokens` alone excludes cached input). Null when the session has
+   * no call, or the provider reported no input count.
+   */
+  latestReceivedTokens(sessionId: string): { tokens: number; model: string; at: string } | null {
+    const call = this.db.query(
+      `SELECT call_id, started_at FROM provider_calls WHERE session_id = ? AND status = 'ok' ORDER BY started_at DESC, rowid DESC LIMIT 1`,
+    ).get(sessionId) as { call_id: string; started_at: string } | null;
+    if (!call) return null;
+    const rows = this.db.query(
+      "SELECT model, input_tokens, cache_read_tokens, cache_write_tokens FROM token_usage WHERE call_id = ?",
+    ).all(call.call_id) as Array<{ model: string; input_tokens: number | null; cache_read_tokens: number | null; cache_write_tokens: number | null }>;
+    if (rows.length === 0 || rows.every((r) => r.input_tokens === null)) return null;
+    const tokens = rows.reduce((sum, r) => sum + (r.input_tokens ?? 0) + (r.cache_read_tokens ?? 0) + (r.cache_write_tokens ?? 0), 0);
+    return { tokens, model: rows[0]!.model, at: call.started_at };
+  }
+
   /** Writes or updates a call and its model details in one transaction, keyed
    *  by call_id: a later settlement of the same call replaces the parent's
    *  outcome and the detail set, never adds a second record. */

@@ -20,8 +20,10 @@ import {
   type PipelineConfig,
 } from "../../src/mesh-jobs/pipeline";
 import { issueDigest12 } from "../../src/work/approval";
+import { approvalMarker, objectionMarker, ownerGrantLabelMarker, revisionMarker } from "../../src/mesh-jobs/intent-quorum";
 import type { IssueClaimPort } from "../../src/work/issue-claims";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
+import { DEFAULT_PROVIDED_CAPS } from "../../src/work/lane";
 import { HIGH_PRIORITY, HIGH_PRIORITY_LABEL, hasHighPriority } from "../../src/work/priority";
 import { WorkStore, type WorkRecord } from "../../src/work/store";
 import { loadWorkConfig } from "../../src/work/config";
@@ -49,6 +51,8 @@ const WORK: MeshJobsWorkConfig = {
   releaseBackoffMs: 30_000,
   reconcileIntervalMs: 60_000,
   perToolCallMs: 120_000,
+  providedClaimers: [],
+  providedCaps: DEFAULT_PROVIDED_CAPS,
   cloneUrl: "/Users/user/work/{repo}",
 };
 
@@ -62,8 +66,20 @@ function issue(number: number, body: string, labels = ["orca:intent", "orca:appr
   return { number, title: `issue ${number}`, body, createdAt, labels: labels.map((name) => ({ name })) };
 }
 
-/** A gh stub for the dispatcher: the issue list, and the per-issue label read taken right before an enqueue. */
-function ghList(issues: Array<{ number: number; labels: Array<{ name: string }> }>, labelsNow?: (number: number) => string[] | "unreadable") {
+/** The owner's hand approval as the installed workflow records it: a per-revision grant (#780). */
+function ownerGrant(entry: { title?: string; body?: string }): string {
+  return JSON.stringify({
+    id: 900, user: { login: "github-actions[bot]" }, html_url: "u",
+    body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision(entry.title ?? "", entry.body ?? ""))}`,
+  });
+}
+
+/**
+ * A gh stub for the dispatcher: the issue list, the per-issue label read taken right before an enqueue, and the
+ * per-issue comment read the approval decision takes. The label names no text, so the comment read answers the one
+ * approval a label alone carries: the installed workflow's record of the owner's own hand grant for that text (#780).
+ */
+function ghList(issues: Array<{ number: number; title?: string; labels: Array<{ name: string }>; body?: string }>, labelsNow?: (number: number) => string[] | "unreadable") {
   return async (args: string[]): Promise<string> => {
     if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) {
       const number = Number(args[1]!.split("/").pop());
@@ -71,14 +87,31 @@ function ghList(issues: Array<{ number: number; labels: Array<{ name: string }> 
       if (now === "unreadable") throw new Error("gh: HTTP 502");
       return JSON.stringify(now);
     }
+    if (args[0] === "api" && /^repos\/.+\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+      const number = Number(/\/issues\/(\d+)\//.exec(args[1] ?? "")?.[1]);
+      const found = issues.find((entry) => entry.number === number);
+      return found && typeof found.body === "string" ? ownerGrant(found) : "";
+    }
+    return JSON.stringify(issues);
+  };
+}
+
+/**
+ * A gh stub for the intent poll: the issue list, and an empty comment read (no reviewer has decided yet). The
+ * comments read is a separate paginated call now, so a fake that answered it with the list would look like a
+ * malformed decision read (#780).
+ */
+function intentGh(issues: unknown[]): (args: string[]) => Promise<string> {
+  return async (args: string[]) => {
+    if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) return "";
     return JSON.stringify(issues);
   };
 }
 
 function workRecord(overrides: Partial<WorkRecord> = {}): WorkRecord {
   return {
-    workId: "w13873f3ae3", repo: "rfcclub/anima", issue: 7, approvedDigest: "abcdef123456",
-    author: "finn", provider: "agnes", model: "agnes-3.0-flash", state: "accepted",
+    workId: "w13873f3ae3", repo: "rfcclub/anima", issue: 7, lane: "anima", approvedDigest: "abcdef123456",
+    author: "finn", provider: "agnes", model: "agnes-3.0-flash", profile: null, state: "accepted",
     generation: 1, branch: "work/7-w13873f3ae3", root: "/tmp/work", caps: {} as WorkRecord["caps"],
     sessionsUsed: 0, iterationsUsed: 0, execMsUsed: 0, blockedReason: null,
     prNumber: null, prHead: null, prUrl: null, startJobId: null,
@@ -245,15 +278,17 @@ describe("dispatchApprovedIssues", () => {
   test("a configured parked label keeps an approved issue from starting", async () => {
     const enqueued: unknown[] = [];
     const config = { ...CONFIG, parkedLabel: "orca:hold" };
-    // The label re-read before the first enqueue is a plain `api` call; the list poll is the issue snapshot.
-    const gh = async (args: string[]) => args[0] === "api" && args[1] !== "graphql"
-      ? JSON.stringify((args[1] ?? "").endsWith("/8") ? ["orca:approved"] : ["orca:approved", "orca:hold"])
-      : JSON.stringify([issue(7, "body", ["orca:approved", "orca:hold"]), issue(8, "other", ["orca:approved"])]);
+    // Both issues carry the parked label check's own snapshot; the dispatched one still needs the approval evidence
+    // bound to its revision, so the stub answers the comment read too (rfcclub/anima#780).
     const count = await dispatchApprovedIssues({
       config, work: WORK,
       store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-      gh, log: () => {}, now: () => 1_000,
+      gh: ghList([
+        issue(7, "body", ["orca:approved", "orca:hold"]),
+        issue(8, "other", ["orca:approved"]),
+      ]),
+      log: () => {}, now: () => 1_000,
     });
     // Only the issue the custom label does not park starts; the default label would have let both through.
     expect(count).toBe(1);
@@ -880,21 +915,30 @@ describe("dispatchApprovedIssues", () => {
 });
 
 describe("intent review dispatch", () => {
-  test("buildIntentReviewJob is one job per revision for the independent reviewers only", () => {
+  test("buildIntentReviewJob is one job per revision and reviewer, for that reviewer only", () => {
     const job = buildIntentReviewJob({
       repo: "rfcclub/anima", issue: 7, revision: "abcdef123456",
-      reviewerMeshIds: ["cleo@anima", "pia@anima"], authorMeshId: WORK.authorMeshId, now: 1_000,
+      reviewerMeshId: "cleo@anima", authorMeshId: WORK.authorMeshId, now: 1_000,
     });
     expect(job).toMatchObject({
       type: "review-intent",
       target: { repo: "rfcclub/anima", kind: "issue", number: 7 },
       slots: 1,
-      eligible: ["cleo@anima", "pia@anima"],
+      eligible: ["cleo@anima"],
       excluded: [WORK.authorMeshId],
-      idempotencyKey: "intent:rfcclub/anima#7@abcdef123456",
+      // The reviewer is part of the key: the next reviewer is a new job, a replay is the same one (#780).
+      idempotencyKey: "intent:rfcclub/anima#7@abcdef123456:cleo@anima",
     });
+    // The revision is the one the review tool writes into every decision marker.
     expect(intentRevision("title", "body")).toBe(
-      createHash("sha256").update(JSON.stringify(["title", "body"])).digest("hex").slice(0, 12),
+      createHash("sha256").update("title\nbody").digest("hex").slice(0, 12),
+    );
+    // It is a hash of the arguments, not a constant: a fixed value would still match the one above for this input,
+    // but the dispatcher would then never agree with the tool on any other revision (#783 review).
+    expect(intentRevision("title", "body edited")).not.toBe(intentRevision("title", "body"));
+    expect(intentRevision("other title", "body")).not.toBe(intentRevision("title", "body"));
+    expect(intentRevision("title", "body edited")).toBe(
+      createHash("sha256").update("title\nbody edited").digest("hex").slice(0, 12),
     );
   });
 
@@ -903,7 +947,7 @@ describe("intent review dispatch", () => {
     const count = await dispatchIntentReviews({
       config: CONFIG, work: WORK, store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent"])]),
+      gh: intentGh([issue(7, "body", ["orca:intent"])]),
       log: () => {},
     });
     expect(count).toBe(1);
@@ -913,13 +957,154 @@ describe("intent review dispatch", () => {
   test("an intent authored by a configured reviewer excludes that reviewer", async () => {
     const enqueued: Array<Record<string, any>> = [];
     const authored = { ...issue(7, "body", ["orca:intent"]), author: { login: "cleo-gotako[bot]" } };
+    // One reviewer at a time (#780): the author's own account is never dispatched, so pia is the one offered here.
+    const TWO = { ...WORK, reviewers: [
+      ...WORK.reviewers,
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
     await dispatchIntentReviews({
-      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      config: CONFIG, work: TWO, store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([authored]),
+      gh: intentGh([authored]),
       log: () => {},
     });
+    expect(enqueued).toHaveLength(1);
     expect(enqueued[0]!.excluded).toEqual(["finn-anima-cab0dbd4@host-1", "cleo-anima-cab0dbd4@host-1"]);
+  });
+
+  test("decides against the union of the runtime roster and the default-branch actor list (#780 review)", async () => {
+    // The lane's configured reviewer list and `openspec/actors.yaml` on the default branch are read in different
+    // places. Each side counted only its own list before, so a login approving on one side was invisible to the other.
+    const enqueued: Array<Record<string, any>> = [];
+    const logs: Array<{ message: string; fields?: Record<string, unknown> }> = [];
+    const TWO = { ...WORK, reviewers: [
+      ...WORK.reviewers,
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const approval = (login: string) => JSON.stringify({
+      id: 1, user: { login }, html_url: "u",
+      body: `Approved.\n\n<!-- anima-approval:${intentRevision("issue 7", "body")} -->`,
+    });
+    const gh = async (args: string[]) => {
+      if (args[0] === "api" && args[1]?.includes("/contents/")) {
+        return "reviewers:\n  - login: cleo-gotako[bot]\n  - login: jade-gotako[bot]\n";
+      }
+      if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+        // cleo is configured and on the branch; jade is only on the branch.
+        return `${approval("cleo-gotako[bot]")}\n${approval("jade-gotako[bot]")}`;
+      }
+      return JSON.stringify([issue(7, "body", ["orca:intent"])]);
+    };
+    const count = await dispatchIntentReviews({
+      config: CONFIG, work: TWO, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh, log: (_level, message, fields) => logs.push({ message, fields }),
+    });
+    // The two approvals are a quorum on the joined roster, so no further reviewer is spent, even though the runtime
+    // roster alone sees only one of them.
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    expect(logs.some((line) => line.message === "intent review finished for this revision")).toBe(true);
+    const mismatch = logs.find((line) => line.message === "intent reviewer roster differs from the default branch");
+    expect(mismatch?.fields).toMatchObject({ configuredOnly: ["pia-gotako[bot]"], branchOnly: ["jade-gotako[bot]"] });
+  });
+
+  // `gh api --paginate --jq '.[]'` prints an indented object across many lines, and a line-split read threw on the
+  // first fragment: every intent with comments was skipped (rfcclub/anima#783 review).
+  test("reads pretty-printed comments, so a quorum on the issue ends the revision", async () => {
+    const OTHER = { ...WORK, reviewers: [
+      ...WORK.reviewers,
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const revision = intentRevision("issue 7", "body");
+    const approval = (login: string) => JSON.stringify({
+      id: 1, user: { login }, html_url: "u",
+      body: `Approved.\n\n${approvalMarker(revision, login)}`,
+    }, null, 2);
+    const enqueued: unknown[] = [];
+    const errors: string[] = [];
+    const count = await dispatchIntentReviews({
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh: async (args) => {
+        if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+          return `${approval("cleo-gotako[bot]")}\n${approval("pia-gotako[bot]")}`;
+        }
+        return JSON.stringify([issue(7, "body", ["orca:intent"])]);
+      },
+      log: (level, message) => { if (level === "error") errors.push(message); },
+    });
+    expect(errors).toEqual([]);
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+  });
+
+  // GitHub keeps an edited comment at its original position, so only `updated_at` says when the reviewer last spoke:
+  // without it an objection edited into an old comment is read as the approval it used to be (#783 review).
+  test("an edit that turns an old approval into an objection is the reviewer's last word", async () => {
+    const OTHER = { ...WORK, reviewers: [
+      ...WORK.reviewers,
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const revision = intentRevision("issue 7", "body");
+    const comments = [
+      // Position 0, edited last: the reviewer's latest word is a "not ready".
+      JSON.stringify({
+        id: 1, user: { login: "cleo-gotako[bot]" }, html_url: "u1", updated_at: "2026-11-01T12:00:00Z",
+        body: `Not ready after all.\n\n${revisionMarker(revision)}\n${objectionMarker(revision)}`,
+      }),
+      // Position 1, written earlier than that edit: an approval that no longer stands.
+      JSON.stringify({
+        id: 2, user: { login: "cleo-gotako[bot]" }, html_url: "u2", updated_at: "2026-11-01T10:00:00Z",
+        body: `Approved.\n\n${approvalMarker(revision, "cleo-gotako[bot]")}`,
+      }),
+    ];
+    const enqueued: unknown[] = [];
+    const logs: Array<{ message: string; fields?: Record<string, unknown> }> = [];
+    const count = await dispatchIntentReviews({
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh: async (args) => {
+        if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) return comments.join("\n");
+        return JSON.stringify([issue(7, "body", ["orca:intent"])]);
+      },
+      log: (_level, message, fields) => logs.push({ message, fields }),
+    });
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    expect(logs.find((line) => line.message === "intent review finished for this revision")?.fields?.reason).toBe("not-ready");
+  });
+
+  // The issue dispatcher reads the same comments through the same reader: a pretty-printed approval quorum must admit
+  // work instead of being skipped as an unreadable evidence read (rfcclub/anima#783 review).
+  test("dispatchApprovedIssues reads pretty-printed approval comments", async () => {
+    const OTHER = { ...WORK, reviewers: [
+      ...WORK.reviewers,
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const revision = intentRevision("issue 7", "body");
+    const approval = (login: string) => JSON.stringify({
+      id: 1, user: { login }, html_url: "u",
+      body: `Approved.\n\n${approvalMarker(revision, login)}`,
+    }, null, 2);
+    const enqueued: Array<Record<string, unknown>> = [];
+    const errors: string[] = [];
+    const count = await dispatchApprovedIssues({
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
+      gh: async (args) => {
+        if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+          return `${approval("cleo-gotako[bot]")}\n${approval("pia-gotako[bot]")}`;
+        }
+        if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) return JSON.stringify(["orca:intent", "orca:approved"]);
+        return JSON.stringify([issue(7, "body")]);
+      },
+      log: (level, message) => { if (level === "error") errors.push(message); },
+      now: () => 1_000,
+    });
+    expect(errors).toEqual([]);
+    expect(count).toBe(1);
+    expect(enqueued[0]).toMatchObject({ type: "start-work", target: { repo: "rfcclub/anima", kind: "issue", number: 7 } });
   });
 
   test("does not re-review an already approved intent", async () => {
@@ -1573,6 +1758,444 @@ describe("pull request review dispatch", () => {
     expect(enqueued).toHaveLength(0);
   });
 
+  test("a pull request the poll no longer lists frees the review claims it held (rfcclub/anima#823)", async () => {
+    const finished: Array<{ repo: string; number: number }> = [];
+    await dispatchPrReviews({
+      config: CONFIG, work: WORK,
+      store: {
+        listWorks: () => [],
+        reviewClaimNumbers: () => [230, 231],
+        finishReviewClaims: (input) => { finished.push(input); },
+      },
+      mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+      gh: async () => JSON.stringify([pr(230)]),
+      log: () => {},
+    });
+    // 230 is still open; 231 closed or merged since it was claimed.
+    expect(finished).toEqual([{ repo: "rfcclub/anima", number: 231 }]);
+  });
+
+  test("a list at the poll limit proves nothing is closed, so no claim is freed", async () => {
+    const finished: Array<{ repo: string; number: number }> = [];
+    await dispatchPrReviews({
+      config: CONFIG, work: WORK,
+      store: {
+        listWorks: () => [],
+        reviewClaimNumbers: () => [1],
+        finishReviewClaims: (input) => { finished.push(input); },
+      },
+      mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+      gh: async () => JSON.stringify(Array.from({ length: 100 }, (_, i) => pr(i + 10))),
+      log: () => {},
+    });
+    expect(finished).toEqual([]);
+  });
+
+  /**
+   * rfcclub/anima#823 review: assignee mode's list is filtered by `--assignee`, so a claimed pull request missing from
+   * it has not necessarily closed. Closing a claim there needs a per-claim state read instead; an open one keeps its
+   * slot, and a closed one frees it — otherwise a `done` row outside the work loop would lock its reviewer forever.
+   */
+  const assigneeDispatch = (stateOf: (number: number) => "open" | "closed") => async (args: string[]): Promise<string> => {
+    if (args[0] !== "api") return JSON.stringify([pr(230)]);
+    // Only the claimed pull requests the filtered list does not prove open are read.
+    const number = Number(args[1]!.split("/").pop());
+    return JSON.stringify({ number, state: stateOf(number), draft: false, created_at: "2026-11-01T20:30:00Z" });
+  };
+  const assigneeConfig: PipelineConfig = {
+    ...CONFIG, dispatchMode: "assignee", laneAssignee: "lane-bot", allowedAssigners: ["owner-user"],
+  };
+
+  test("assignee mode keeps the claim of an open pull request its filtered list does not show (rfcclub/anima#823)", async () => {
+    const finished: Array<{ repo: string; number: number }> = [];
+    await dispatchPrReviews({
+      config: assigneeConfig, work: WORK,
+      store: {
+        listWorks: () => [],
+        reviewClaimNumbers: () => [230, 231],
+        finishReviewClaims: (input) => { finished.push(input); },
+      },
+      mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+      // The poll returns only what is assigned to the lane: 231 is open but unassigned, not closed.
+      gh: assigneeDispatch(() => "open"),
+      log: () => {},
+    });
+    expect(finished).toEqual([]);
+  });
+
+  test("assignee mode frees the claim of a closed pull request, which nothing else would release (rfcclub/anima#823)", async () => {
+    const finished: Array<{ repo: string; number: number }> = [];
+    const read: number[] = [];
+    await dispatchPrReviews({
+      config: assigneeConfig, work: WORK,
+      store: {
+        listWorks: () => [],
+        reviewClaimNumbers: () => [230, 231, 232],
+        finishReviewClaims: (input) => { finished.push(input); },
+      },
+      mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+      gh: async (args: string[]) => {
+        if (args[0] !== "api") return JSON.stringify([pr(230)]);
+        // The per-claim state read is the pull itself; the review list of the dispatched pull request answers empty.
+        const pull = /\/pulls\/(\d+)$/.exec(args[1]!);
+        if (!pull) return "";
+        const number = Number(pull[1]);
+        read.push(number);
+        return JSON.stringify({ number, state: number === 232 ? "closed" : "open" });
+      },
+      log: () => {},
+    });
+    // 230 is proven open by the list; the other two are read, and only the closed one frees its reviewer.
+    expect(read).toEqual([231, 232]);
+    expect(finished).toEqual([{ repo: "rfcclub/anima", number: 232 }]);
+  });
+
+  test("assignee mode frees nothing when a claimed pull request cannot be read (rfcclub/anima#823)", async () => {
+    const finished: Array<{ repo: string; number: number }> = [];
+    const lines: string[] = [];
+    await dispatchPrReviews({
+      config: assigneeConfig, work: WORK,
+      store: {
+        listWorks: () => [],
+        reviewClaimNumbers: () => [231],
+        finishReviewClaims: (input) => { finished.push(input); },
+      },
+      mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+      gh: async (args: string[]) => {
+        if (args[0] !== "api") return JSON.stringify([pr(230)]);
+        throw new Error("gh api failed");
+      },
+      log: (level, message) => lines.push(`${level} ${message}`),
+    });
+    // Fail closed: an unreadable state is not evidence of closure, so the slot is kept and the failure is logged.
+    expect(finished).toEqual([]);
+    expect(lines.some((line) => line.includes("could not read a claimed pull request"))).toBe(true);
+  });
+
+  test("assignee mode reads a bounded number of claimed pull requests per poll (rfcclub/anima#823)", async () => {
+    const read: number[] = [];
+    const claims = Array.from({ length: 25 }, (_, i) => 300 + i);
+    await dispatchPrReviews({
+      config: assigneeConfig, work: WORK,
+      store: { listWorks: () => [], reviewClaimNumbers: () => claims, finishReviewClaims: () => {} },
+      mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+      gh: async (args: string[]) => {
+        if (args[0] !== "api") return JSON.stringify([pr(230)]);
+        const pull = /\/pulls\/(\d+)$/.exec(args[1]!);
+        if (!pull) return "";
+        read.push(Number(pull[1]));
+        return JSON.stringify({ number: 0, state: "open" });
+      },
+      log: () => {},
+    });
+    // One poll never becomes a scan of every claim; the rest are read on later polls, in the store's stable order.
+    expect(read).toEqual(claims.slice(0, 10));
+  });
+
+  /**
+   * rfcclub/anima#1029: the bound is fine, a fixed window is not. A claim that stays open frees nothing, so the
+   * store's list is unchanged on the next poll; without a cursor the same first ten numbers are read every time and
+   * a closed claim past them never frees its reviewer. Each poll must start after the last number it read.
+   */
+  test("assignee mode advances the bounded read past the claims the previous poll read (rfcclub/anima#1029)", async () => {
+    const claims = Array.from({ length: 25 }, (_, i) => 300 + i);
+    let cursor: number | null = null;
+    const polls: number[][] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const read: number[] = [];
+      await dispatchPrReviews({
+        config: assigneeConfig, work: WORK,
+        store: {
+          listWorks: () => [], reviewClaimNumbers: () => claims, finishReviewClaims: () => {},
+          reviewClaimReadCursor: () => cursor,
+          recordReviewClaimRead: (input) => { cursor = input.number; },
+        },
+        mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+        gh: async (args: string[]) => {
+          if (args[0] !== "api") return JSON.stringify([pr(230)]);
+          const pull = /\/pulls\/(\d+)$/.exec(args[1]!);
+          if (!pull) return "";
+          read.push(Number(pull[1]));
+          return JSON.stringify({ number: 0, state: "open" });
+        },
+        log: () => {},
+      });
+      polls.push(read);
+    }
+    // Three polls against one store read three different windows of the same ten claims.
+    expect(polls[0]).toEqual(claims.slice(0, 10));
+    expect(polls[1]).toEqual(claims.slice(10, 20));
+    expect(polls[2]).toEqual(claims.slice(20, 25).concat(claims.slice(0, 5)));
+    expect(new Set(polls.flat()).size).toBe(25);
+  });
+
+  test("assignee mode wraps the read at the highest claim, so every claim keeps being read (rfcclub/anima#1029)", async () => {
+    const claims = Array.from({ length: 12 }, (_, i) => 300 + i);
+    let cursor: number | null = null;
+    const polls: number[][] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const read: number[] = [];
+      await dispatchPrReviews({
+        config: assigneeConfig, work: WORK,
+        store: {
+          listWorks: () => [], reviewClaimNumbers: () => claims, finishReviewClaims: () => {},
+          reviewClaimReadCursor: () => cursor,
+          recordReviewClaimRead: (input) => { cursor = input.number; },
+        },
+        mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+        gh: async (args: string[]) => {
+          if (args[0] !== "api") return JSON.stringify([pr(230)]);
+          const pull = /\/pulls\/(\d+)$/.exec(args[1]!);
+          if (!pull) return "";
+          read.push(Number(pull[1]));
+          return JSON.stringify({ number: 0, state: "open" });
+        },
+        log: () => {},
+      });
+      polls.push(read);
+    }
+    // The second poll reaches the rest and wraps to the lowest claims, so the bound still holds and no poll stalls
+    // on the same first ten: the last two claims are read, then the window fills from the bottom of the list.
+    expect(polls[0]).toEqual(claims.slice(0, 10));
+    expect(polls[1]).toEqual([...claims.slice(10, 12), ...claims.slice(0, 8)]);
+    expect(polls[2]).toEqual([...claims.slice(8, 12), ...claims.slice(0, 6)]);
+  });
+
+  test("assignee mode frees a closed claim past the bound on a later poll (rfcclub/anima#1029)", async () => {
+    const claims = Array.from({ length: 25 }, (_, i) => 300 + i);
+    const closed = 324;
+    const finished: Array<{ repo: string; number: number }> = [];
+    let live = [...claims];
+    let cursor: number | null = null;
+    for (let i = 0; i < 3; i += 1) {
+      await dispatchPrReviews({
+        config: assigneeConfig, work: WORK,
+        store: {
+          listWorks: () => [], reviewClaimNumbers: () => live,
+          finishReviewClaims: (input) => {
+            finished.push(input);
+            live = live.filter((number) => number !== input.number);
+          },
+          reviewClaimReadCursor: () => cursor,
+          recordReviewClaimRead: (input) => { cursor = input.number; },
+        },
+        mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+        gh: async (args: string[]) => {
+          if (args[0] !== "api") return JSON.stringify([pr(230)]);
+          const pull = /\/pulls\/(\d+)$/.exec(args[1]!);
+          if (!pull) return "";
+          const number = Number(pull[1]);
+          return JSON.stringify({ number, state: number === closed ? "closed" : "open" });
+        },
+        log: () => {},
+      });
+    }
+    // 324 sits past the first ten claims, which stay open and so are read again on any fixed window.
+    expect(finished).toEqual([{ repo: "rfcclub/anima", number: closed }]);
+  });
+
+  /**
+   * rfcclub/anima#1029 review: an unreadable claim frees nothing, but advancing past it for good would abandon it —
+   * a closed claim that keeps failing to read would never free its reviewer. It is retried first on the next poll
+   * while the rest of the window keeps moving forward, so a transient failure costs one poll, not a whole cycle.
+   */
+  test("assignee mode retries a claim whose state read failed on the next poll (rfcclub/anima#1029 review)", async () => {
+    const claims = Array.from({ length: 25 }, (_, i) => 300 + i);
+    let cursor: number | null = null;
+    let failures: number[] = [];
+    let unreadable: number | null = 300;
+    const polls: number[][] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const read: number[] = [];
+      await dispatchPrReviews({
+        config: assigneeConfig, work: WORK,
+        store: {
+          listWorks: () => [], reviewClaimNumbers: () => claims, finishReviewClaims: () => {},
+          reviewClaimReadCursor: () => cursor,
+          recordReviewClaimRead: (input) => { cursor = input.number; },
+          reviewClaimReadFailures: () => failures,
+          recordReviewClaimReadFailures: (input) => { failures = input.numbers; },
+        },
+        mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+        gh: async (args: string[]) => {
+          if (args[0] !== "api") return JSON.stringify([pr(230)]);
+          const pull = /\/pulls\/(\d+)$/.exec(args[1]!);
+          if (!pull) return "";
+          const number = Number(pull[1]);
+          read.push(number);
+          if (number === unreadable) throw new Error("gh api failed");
+          return JSON.stringify({ number, state: "open" });
+        },
+        log: () => {},
+      });
+      polls.push(read);
+      // The failure was transient: it clears for the third poll, which must still move forward.
+      if (i === 1) unreadable = null;
+    }
+    // The failed claim is read again first, and the forward window still covers the next numbers.
+    expect(polls[0]).toEqual(claims.slice(0, 10));
+    expect(polls[1]).toEqual([300, ...claims.slice(10, 19)]);
+    // The second poll's forward window ended at 318, so this one wraps: 300 is retried first, then the last claims
+    // are read and the window continues from the bottom of the list.
+    expect(polls[2]).toEqual([300, ...claims.slice(19, 25), ...claims.slice(1, 4)]);
+    // Only the retried claim is remembered as failed; the poll that read it successfully forgets it.
+    expect(failures).toEqual([]);
+  });
+
+  /**
+   * rfcclub/anima#1029 review: a claim whose state read keeps failing must stay in the retry set and be read again,
+   * not be abandoned after one failure. A closed claim that keeps throwing would otherwise never free its reviewer.
+   */
+  test("assignee mode keeps retrying a claim that keeps failing until it reads (rfcclub/anima#1029 review)", async () => {
+    const claims = Array.from({ length: 25 }, (_, i) => 300 + i);
+    const closed = 324;
+    let cursor: number | null = null;
+    let failures: number[] = [];
+    let live = [...claims];
+    const finished: Array<{ repo: string; number: number }> = [];
+    const read: number[] = [];
+    // 324 fails to read twice in a row; only then does its state come back, and it is closed.
+    let failLeft = 2;
+    for (let i = 0; i < 5; i += 1) {
+      await dispatchPrReviews({
+        config: assigneeConfig, work: WORK,
+        store: {
+          listWorks: () => [], reviewClaimNumbers: () => live,
+          finishReviewClaims: (input) => {
+            finished.push(input);
+            live = live.filter((number) => number !== input.number);
+          },
+          reviewClaimReadCursor: () => cursor,
+          recordReviewClaimRead: (input) => { cursor = input.number; },
+          reviewClaimReadFailures: () => failures,
+          recordReviewClaimReadFailures: (input) => { failures = input.numbers; },
+        },
+        mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+        gh: async (args: string[]) => {
+          if (args[0] !== "api") return JSON.stringify([pr(230)]);
+          const pull = /\/pulls\/(\d+)$/.exec(args[1]!);
+          if (!pull) return "";
+          const number = Number(pull[1]);
+          read.push(number);
+          if (number === closed && failLeft > 0) {
+            failLeft -= 1;
+            throw new Error("gh api failed");
+          }
+          return JSON.stringify({ number, state: number === closed ? "closed" : "open" });
+        },
+        log: () => {},
+      });
+    }
+    // Two failures cost two polls; the third read succeeds, so the reviewer is freed rather than left waiting: the
+    // claim was remembered and retried on the next polls, never skipped for good.
+    expect(read.filter((number) => number === closed)).toHaveLength(3);
+    expect(finished).toEqual([{ repo: "rfcclub/anima", number: closed }]);
+    // Once the read succeeds, nothing is remembered as failed any more.
+    expect(failures).toEqual([]);
+  });
+
+  /**
+   * rfcclub/anima#1029 review: the retry set is an accelerator, not the only way a claim is ever read again. More
+   * claims can fail at once than one poll retries, so only a bounded set is remembered — otherwise the same few
+   * permanent failures would fill every retry slot forever and the fast retry would stop helping anybody. The rest
+   * are not abandoned: the forward window reads every claim on some poll.
+   */
+  test("assignee mode remembers only a bounded retry set, since the forward window still reads the rest", async () => {
+    const claims = Array.from({ length: 25 }, (_, i) => 300 + i);
+    // More failures than ASSIGNEE_CLAIM_RETRIES (5), all permanent.
+    const unreadable = new Set([300, 301, 302, 303, 304, 305, 306]);
+    let cursor: number | null = null;
+    let failures: number[] = [];
+    let recorded: number[] = [];
+    await dispatchPrReviews({
+      config: assigneeConfig, work: WORK,
+      store: {
+        listWorks: () => [], reviewClaimNumbers: () => claims, finishReviewClaims: () => {},
+        reviewClaimReadCursor: () => cursor,
+        recordReviewClaimRead: (input) => { cursor = input.number; },
+        reviewClaimReadFailures: () => failures,
+        recordReviewClaimReadFailures: (input) => { recorded = input.numbers; failures = input.numbers; },
+      },
+      mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+      gh: async (args: string[]) => {
+        if (args[0] !== "api") return JSON.stringify([pr(230)]);
+        const pull = /\/pulls\/(\d+)$/.exec(args[1]!);
+        if (!pull) return "";
+        const number = Number(pull[1]);
+        if (unreadable.has(number)) throw new Error("gh api failed");
+        return JSON.stringify({ number, state: "open" });
+      },
+      log: () => {},
+    });
+    // Seven claims failed, but only the first five are remembered for a fast retry; the rest rely on the forward
+    // window, which the poll advanced (cursor past 309), so none of them stops being read.
+    expect(recorded).toEqual([300, 301, 302, 303, 304]);
+    expect(cursor).toBe(309);
+  });
+
+  test("a store that cannot record the cursor still frees claims instead of failing the poll (rfcclub/anima#1029)", async () => {
+    const finished: Array<{ repo: string; number: number }> = [];
+    const lines: string[] = [];
+    await dispatchPrReviews({
+      config: assigneeConfig, work: WORK,
+      store: {
+        listWorks: () => [], reviewClaimNumbers: () => [231, 232],
+        finishReviewClaims: (input) => { finished.push(input); },
+        reviewClaimReadCursor: () => null,
+        recordReviewClaimRead: () => { throw new Error("database is locked"); },
+      },
+      mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+      gh: assigneeDispatch((number) => (number === 232 ? "closed" : "open")),
+      log: (level, message) => lines.push(`${level} ${message}`),
+    });
+    // The read and the release happened; only the bookkeeping of where to start next time was lost.
+    expect(finished).toEqual([{ repo: "rfcclub/anima", number: 232 }]);
+    expect(lines.some((line) => line.includes("could not record the claim read cursor"))).toBe(true);
+  });
+
+  test("a closed claim past the bound frees its reviewer through the real store (rfcclub/anima#1029)", async () => {
+    // The issue's own reproduction: one store, 25 claims (300..324), every pull request open except 324, and an
+    // assignee-mode list that proves none of them open. Before the cursor every poll read 300..309, so 324 was never
+    // probed and its reviewer stayed at the cap forever.
+    const store = WorkStore.open(":memory:", { rootBase: dir });
+    try {
+      const claims = Array.from({ length: 25 }, (_, i) => 300 + i);
+      for (const number of claims) {
+        store.reserveReviewClaim({
+          claimId: `claim-${number}`, reviewerMeshId: "cleo-anima-cab0dbd4@host-1",
+          repo: "rfcclub/anima", number, head: "a".repeat(40), admit: () => true,
+        });
+      }
+      const polls: number[][] = [];
+      for (let i = 0; i < 3; i += 1) {
+        const read: number[] = [];
+        await dispatchPrReviews({
+          config: assigneeConfig, work: WORK, store,
+          mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+          gh: async (args: string[]) => {
+            if (args[0] !== "api") return JSON.stringify([pr(230)]);
+            const pull = /\/pulls\/(\d+)$/.exec(args[1]!);
+            if (!pull) return "";
+            const number = Number(pull[1]);
+            read.push(number);
+            return JSON.stringify({ number, state: number === 324 ? "closed" : "open" });
+          },
+          log: () => {},
+        });
+        polls.push(read);
+      }
+      expect(polls[0]).toEqual(claims.slice(0, 10));
+      expect(polls[1]).toEqual(claims.slice(10, 20));
+      // The third poll reaches the claim past the old fixed window and frees exactly it.
+      expect(polls[2]).toContain(324);
+      expect(store.openReviewCountForReviewer("cleo-anima-cab0dbd4@host-1")).toBe(24);
+      // Forward progress is recorded, so the next poll starts after 304 again rather than at 300.
+      expect(store.reviewClaimReadCursor("rfcclub/anima")).toBe(304);
+    } finally {
+      store.close();
+    }
+  });
+
   test("honors the cutoff and the per-poll cap", async () => {
     const enqueued: unknown[] = [];
     const count = await dispatchPrReviews({
@@ -1598,7 +2221,12 @@ describe("orca:high-priority", () => {
   });
   // The dispatcher re-reads an issue's labels right before the first enqueue (an owner may have assigned it since
   // the poll); the api read answers "no labels" unless a test wants otherwise.
-  const ghIssues = (list: unknown, api = "[]") => async (args: string[]) => (args[0] === "api" ? api : JSON.stringify(list));
+  const ghIssues = (list: unknown, api = "[]") => async (args: string[]) => {
+    if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+      return (list as Array<{ number: number; title?: string; body?: string }>).map(ownerGrant).join("\n");
+    }
+    return args[0] === "api" ? api : JSON.stringify(list);
+  };
 
   test("the label and its priority are exported", () => {
     expect(HIGH_PRIORITY_LABEL).toBe(HIGH);
@@ -1630,9 +2258,16 @@ describe("orca:high-priority", () => {
     const count = await dispatchApprovedIssues({
       config: { ...CONFIG, repos: ["rfcclub/anima", "rfcclub/other"], maxPerPoll: 1 }, work: WORK,
       store: { listWorks: () => [] }, mesh: sink(enqueued),
-      gh: async (args) => (args[0] === "api" ? "[]" : JSON.stringify(args.includes("rfcclub/other")
-        ? [issue(9, "fast", ["orca:intent", "orca:approved", HIGH])]
-        : [issue(7, "plain")])),
+      gh: async (args) => {
+        if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+          return ownerGrant(issue(9, "fast"));
+        }
+        if (args[0] === "api") return JSON.stringify(
+          args[1]!.endsWith("/9") ? ["orca:intent", "orca:approved", HIGH] : ["orca:intent", "orca:approved"]);
+        return JSON.stringify(args.includes("rfcclub/other")
+          ? [issue(9, "fast", ["orca:intent", "orca:approved", HIGH])]
+          : [issue(7, "plain")]);
+      },
       log: () => {}, now: () => 1_000,
     });
     expect(count).toBe(1);

@@ -1,6 +1,7 @@
-import { statSync, existsSync, readFileSync } from "node:fs";
+import { statSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { animaPaths } from "./core/paths";
 
 import { handleProxyRequest } from "./proxy/index";
 import { loadRoomConfig } from "./config/types";
@@ -24,6 +25,7 @@ import { fireDailyIfDue, fireWeeklyIfDue } from "./continuity/wall-clock-schedul
 import { CrossingManager } from "./continuity/crossing";
 import { AnimaEntityStore } from "./memory/anima-entity-store";
 import { createAgentMemoryStore } from "./memory";
+import { runNightlyHindsightCuration } from "./memory/hindsight-curation";
 import { retainBankFor } from "./memory/hindsight-retain";
 import type { AgentMemoryStore } from "./memory/contract";
 import { TrustSystem } from "./evaluation/trust-system";
@@ -106,11 +108,7 @@ process.on("uncaughtException", (err) => {
   process.stderr.write(`[CRASH] uncaughtException: ${err.stack ?? String(err)}\n`);
 });
 let telegramGateway: TelegramGateway | null = null;
-let eliContinuityService: Promise<AnimaContinuityService> | undefined;
-let brunoContinuityService: Promise<AnimaContinuityService> | undefined;
-const sessionStore = new SessionStore(
-  join(process.env.ANIMA_STATE_DIR ?? join(process.cwd(), "state"), "sessions.db"),
-);
+const sessionStore = new SessionStore(animaPaths().sessionsDb());
 let sharedWriterLock: SharedWriterLock | null = null;
 if (Bun.env.ANIMA_SHARED_CONVERSATIONS === "1") {
   // This is the canonical shared store used by Castle UI and the reflection
@@ -169,71 +167,85 @@ async function readAgentStatus(name: string): Promise<StatusAgent | null> {
 }
 
 function roomsDir(): string {
-  return Bun.env.ANIMA_ROOMS_DIR ?? join(process.cwd(), "rooms");
+  return animaPaths().roomsDir;
 }
 
 function readContinuityRoom(callerId: string, placeId: string, conversationId: string) {
   return readExternalSharedRoom({
     roomsDir: roomsDir(),
-    knownAgentIds: [...new Set(["eli", "bruno", "abel", ...readRosterAgentIds(resolveColonyPath() ?? "")])],
+    knownAgentIds: knownContinuityAgentIds(),
   }, callerId, placeId, conversationId);
 }
 
 const commitContinuityRoom: NonNullable<AnimaContinuityServiceOptions["commitRoom"]> = (callerId, input, signal, authorizeGrant) => {
   return commitExternalSharedRoom({
     roomsDir: roomsDir(),
-    knownAgentIds: [...new Set(["eli", "bruno", "abel", ...readRosterAgentIds(resolveColonyPath() ?? "")])],
+    knownAgentIds: knownContinuityAgentIds(),
   }, callerId, input, signal, authorizeGrant);
 };
 
-function getEliContinuityService(): Promise<AnimaContinuityService> {
-  eliContinuityService ??= createEliContinuityService({
+/** Roster agents plus every room that has a config.yaml. */
+function knownContinuityAgentIds(): string[] {
+  const ids = new Set<string>(readRosterAgentIds(resolveColonyPath() ?? ""));
+  try {
+    for (const entry of readdirSync(roomsDir(), { withFileTypes: true })) {
+      if (entry.isDirectory() && existsSync(join(roomsDir(), entry.name, "config.yaml"))) ids.add(entry.name);
+    }
+  } catch {
+    // no rooms directory yet: the roster alone decides
+  }
+  return [...ids];
+}
+
+/** Continuity service factories keyed by tenant id, never by agent name. */
+const GENERIC_CONTINUITY_TENANT = "generic";
+const continuityTenantFactories: Record<string, (agentId: string) => Promise<AnimaContinuityService>> = {
+  eli: () => createEliContinuityService({
     roomsDir: roomsDir(),
     projectRoot: process.cwd(),
     readRoom: readContinuityRoom,
     commitRoom: commitContinuityRoom,
-  });
-  return eliContinuityService;
-}
-
-function getBrunoContinuityService(): Promise<AnimaContinuityService> {
-  brunoContinuityService ??= createBrunoContinuityService({
+  }),
+  bruno: () => createBrunoContinuityService({
     roomsDir: roomsDir(),
     readRoom: readContinuityRoom,
     commitRoom: commitContinuityRoom,
-  });
-  return brunoContinuityService;
-}
+  }),
+  [GENERIC_CONTINUITY_TENANT]: (agentId) => createAgentContinuityService({
+    agentId,
+    roomsDir: roomsDir(),
+    projectRoot: process.cwd(),
+    readRoom: readContinuityRoom,
+    commitRoom: commitContinuityRoom,
+  }),
+};
 
-/**
- * Identities served through the generic factory (identity compiled from the agent's own
- * substrate map): every roster agent except bruno and eli, which have bespoke services.
- * abel (Quin) is always included so a missing roster file cannot take her off.
- */
-let genericContinuityAgents: Set<string> | undefined;
-function isGenericContinuityAgent(agentId: string): boolean {
-  genericContinuityAgents ??= new Set([
-    "abel",
-    ...readRosterAgentIds(resolveColonyPath() ?? ""),
-  ].filter((id) => id !== "bruno" && id !== "eli"));
-  return genericContinuityAgents.has(agentId);
-}
-const genericContinuityServices = new Map<string, Promise<AnimaContinuityService>>();
-
-function getGenericContinuityService(agentId: string): Promise<AnimaContinuityService> {
-  let service = genericContinuityServices.get(agentId);
-  if (!service) {
-    service = createAgentContinuityService({ agentId, roomsDir: roomsDir(), projectRoot: process.cwd(), readRoom: readContinuityRoom, commitRoom: commitContinuityRoom });
-    genericContinuityServices.set(agentId, service);
+/** The room's `continuity.tenant`, or undefined when the room sets none. */
+function configuredContinuityTenant(agentId: string): string | undefined {
+  const configPath = join(animaPaths().roomDir(agentId), "config.yaml");
+  if (!existsSync(configPath)) return undefined;
+  try {
+    return loadRoomConfig(readFileSync(configPath, "utf-8")).continuity?.tenant;
+  } catch {
+    return undefined;
   }
-  return service;
 }
+
+const continuityServices = new Map<string, Promise<AnimaContinuityService>>();
 
 function getContinuityService(agentId: string): Promise<AnimaContinuityService> | undefined {
-  if (agentId === "eli") return getEliContinuityService();
-  if (agentId === "bruno") return getBrunoContinuityService();
-  if (isGenericContinuityAgent(agentId)) return getGenericContinuityService(agentId);
-  return undefined;
+  const tenant = configuredContinuityTenant(agentId)
+    ?? (knownContinuityAgentIds().includes(agentId) ? GENERIC_CONTINUITY_TENANT : undefined);
+  const factory = tenant ? continuityTenantFactories[tenant] : undefined;
+  if (!tenant || !factory) return undefined;
+  // Bespoke tenants share one service per tenant; the generic tenant has one per agent.
+  const key = tenant === GENERIC_CONTINUITY_TENANT ? `${tenant}:${agentId}` : tenant;
+  let service = continuityServices.get(key);
+  if (!service) {
+    service = factory(agentId);
+    continuityServices.set(key, service);
+  }
+  return service;
 }
 
 async function resolveAgentProvider(roomDir: string): Promise<Provider> {
@@ -685,6 +697,15 @@ async function dispatchRequest(req: Request): Promise<Response> {
     return json({ agents: await listAgentStatuses() });
   }
 
+  if (req.method === "GET" && url.pathname === "/agents") {
+    // Read-only dashboard agent view (rfcclub/anima#1133); same access rules as /status.
+    const { readCurrentOrders, toAgentView } = await import("./api/agents-view");
+    const { resolveWorkDbPath } = await import("./work/store");
+    const orders = readCurrentOrders(resolveWorkDbPath());
+    const statuses = await listAgentStatuses();
+    return json({ agents: statuses.map((agent) => toAgentView(agent, orders.get(agent.name))) });
+  }
+
   if (url.pathname.startsWith("/internal/continuity/")) {
     return handleTenantContinuityRequest(req, getContinuityService);
   }
@@ -740,7 +761,8 @@ async function dispatchRequest(req: Request): Promise<Response> {
   if (req.method === "POST" && url.pathname === "/reflection/tick") {
     try {
       const body = await req.json() as { agent?: string; intent?: string };
-      const agent = body.agent ?? "bruno";
+      const agent = body.agent;
+      if (!agent) return json({ error: "agent is required" }, 400);
       const intent = body.intent ?? "manual tick trigger";
       if (!reflectionScheduler) {
         return json({ error: "reflection scheduler not initialized" }, 500);
@@ -931,6 +953,17 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
       const deepDream = new DeepDream();
       await deepDream.run(roomsDir());
       log("info", "deep dream completed", {});
+      const curation = await runNightlyHindsightCuration({
+        roomsDir: roomsDir(),
+        resolveMemoryStore: resolveAgentMemoryStore,
+        log: (level, msg, fields) => log(level === "warn" ? "error" : level, msg, fields),
+      });
+      log("info", "nightly hindsight curation completed", {
+        agents: curation.agentsProcessed,
+        proposed: curation.totalProposed,
+        skipped: curation.totalSkipped,
+        conflicts: curation.totalConflicts,
+      });
       // After the dream, agents start a fresh session (rfcclub/anima#669): each agent's idle
       // private conversational sessions (talk, ui) end through the same path as newSession —
       // a handoff turn first, then onEnd, so the summary reaches memory before the context is dropped.
@@ -974,15 +1007,17 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
     }
   }, 5 * 60 * 1000);
 
-  // Lucid dream sweep cron — weekly, Sunday 1h local (same wall-clock-anchored
+  // Reflection sweep cron — weekly, Sunday 1h local (same wall-clock-anchored
   // fix as deep dream above; was setInterval(fn, 7d) since process start).
-  // Same iterate-all-agents-sequentially pattern as deep dream, but runs
-  // LucidDream with a fixed review prompt instead. This enforces WHEN the
-  // reflection happens — agents were never reliably self-triggering /dream
-  // on their own — without deciding WHAT they do with it; LucidDream still
-  // only writes to staging/dreams/. (requirement: LucidDream runs at 1 AM every week)
+  // Same iterate-all-agents-sequentially pattern as deep dream. Per agent the
+  // sweep first extracts proposals from the memory store into staging/INBOX.md,
+  // then runs an agent turn that judges them and edits its own substrate. This
+  // enforces WHEN the reflection happens — agents were never reliably
+  // self-triggering /dream on their own — without deciding WHAT they keep.
+  // Without a memory store there is nothing to extract, so the legacy free
+  // reflection still runs. (requirement: LucidDream runs at 1 AM every week)
   const LUCID_DREAM_SWEEP_PROMPT =
-    "Read your staging/INBOX.md if it exists, and go through anything waiting there. If it doesn't exist yet, just reflect freely on what you've noticed recently.";
+    "Reflect freely on what you have noticed recently.";
   const lucidDreamSweepMarkerPath = join(roomsDir(), "staging", ".lucid-sweep-schedule.json");
   const lucidDreamSweepCheckTimer = setInterval(async () => {
     try {
@@ -1259,7 +1294,7 @@ if (import.meta.main) {
       );
     });
 
-    const threadDbPath = join(process.env.ANIMA_STATE_DIR ?? join(process.cwd(), "state"), "threads.db");
+    const threadDbPath = animaPaths().threadsDb();
     const threadStore = new PersistentThreadStore(new Database(threadDbPath));
     const gateway = createGatewayFromEnv({ log, sessionStore, threadStore: threadStore as unknown as import("./memory/thread-store").ThreadStore, onEnd: voidSessionEndHandler });
     const mainServer = startServer(gateway ?? undefined);
@@ -1283,9 +1318,19 @@ if (import.meta.main) {
     if (agentGateways.length > 0) {
       log("info", "telegram per-agent gateways started", { count: agentGateways.length });
     }
-    onShutdown(() => {
-      gateway?.stopPolling();
-      for (const agentGateway of agentGateways) agentGateway.stopPolling();
+    onShutdown(async () => {
+      await stopIndependently(
+        [
+          ...(gateway ? [{ name: "telegram-gateway", stop: () => gateway.stop() }] : []),
+          ...agentGateways.map((agentGateway, index) => ({
+            name: `telegram-agent-gateway-${index}`,
+            stop: () => agentGateway.stop(),
+          })),
+        ],
+        (name, error) => log("error", "telegram gateway stop failed", {
+          producer: name, error: error instanceof Error ? error.message : String(error),
+        }),
+      );
     });
 
     // rfcclub/anima#103: every hosted agent holds its own mesh ID, reads its A2A inbox and answers on the

@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { createAutoGuard, type AutoGuard } from "./auto-guard";
 import { TurnRunner, type TurnContext } from "./turn-runner";
 import { bootstrapTurnMemory } from "./turn-memory-bootstrap";
-import { assembleTurnMessages, assembleTurnPrompt } from "./turn-prompt-assembler";
+import { assembleTurnMessages, assembleTurnPrompt, historySection } from "./turn-prompt-assembler";
 import { buildTurnToolset, type McpManagerLike } from "./turn-toolset-builder";
 import { ACTIVATE_SKILL_TOOL_NAME, resolveSkillSessionFromConfig } from "./skill-tool";
 import type { SkillSessionManager } from "../skills";
@@ -23,6 +23,8 @@ import { CartridgeRegistry } from "../cartridge/registry";
 import type { EvaluationPipeline, EvalOutput } from "../evaluation/pipeline";
 import type { TrustDomain } from "../evaluation/trust-system";
 import { ACTIVATE_TOOL, activationToolDefinition, createSkillCatalogBuilder, type SkillCatalog } from "../skills/activation";
+import { BACKGROUND_JOB_TOOL_DEFINITIONS } from "../tools/definitions";
+import type { ExecuteToolOptions } from "../tools/executor";
 import { McpManager } from "../mcp/manager";
 import { guardMemoryStore, DEFAULT_WRITE_SCOPES } from "../memory/scoped-store";
 import type { ScopedMemoryStore } from "../memory/scoped-store";
@@ -100,6 +102,10 @@ export interface RunAgentSessionOptions {
   identityRuntime?: IdentityRuntimeJoinClient;
   /** Optional Agent Skills session manager (persists activated skills across turns and compaction). */
   skillSession?: SkillSessionManager;
+  /** Optional host-gated background bash job hooks (e.g. Telegram when enabled). */
+  backgroundJobs?: ExecuteToolOptions["backgroundJobs"];
+  /** Automated background command output data placed in system context (never role:'user'). */
+  backgroundJobOutput?: string;
 }
 
 export interface AgentSessionResult {
@@ -122,6 +128,7 @@ interface PreparedTurnContext {
   /** The skills served as catalog lines this turn; present only when the turn can activate them. */
   skillCatalog?: SkillCatalog;
   skillSession?: SkillSessionManager;
+  backgroundJobs?: ExecuteToolOptions["backgroundJobs"];
   /** Phase 0 (`continuity-ports`): present only when `continuity.incarnationPort` is on. */
   manifest?: ProjectionManifest;
   leaseId?: string;
@@ -312,7 +319,14 @@ export class AgentSession {
     }
   }
 
+  private resolveBackgroundJobs(options: RunAgentSessionOptions): ExecuteToolOptions["backgroundJobs"] | undefined {
+    if (options.disableTools || !options.backgroundJobs) return undefined;
+    const allowed = options.agent.config.policy.allowedTools;
+    return !allowed || allowed.includes("bash") ? options.backgroundJobs : undefined;
+  }
+
   private executionContext(options: RunAgentSessionOptions, ctx: PreparedTurnContext): TurnContext {
+    const toolStartTimes = new Map<string, number>();
     return {
       provider: this.provider, messages: ctx.messages, tools: ctx.tools,
       policy: options.agent.config.policy, agentName: options.agent.name,
@@ -322,15 +336,26 @@ export class AgentSession {
       system: ctx.system, cachePrefix: ctx.staticPrefix, staticHash: ctx.staticHash,
       signal: options.signal, memoryStore: ctx.memoryStore, contextEngine: options.contextEngine,
       webChatClient: this.webChatClient,
+      ...(ctx.backgroundJobs ? { backgroundJobs: ctx.backgroundJobs } : {}),
       ...(ctx.skillSession ? { skillSession: ctx.skillSession } : {}),
       guard: ctx.autoGuard?.handler, mcpManager: ctx.mcpManager,
       skillCatalog: ctx.skillCatalog,
       limits: { maxIterations: MAX_TOOL_ITERATIONS },
       onEvent: (event) => {
-        if (event.type !== "tool-result" || event.blocked) return;
+        if (event.type === "tool-call") {
+          toolStartTimes.set(`${event.iteration}:${event.call.id}`, Date.now());
+          return;
+        }
+        if (event.type !== "tool-result") return;
+        const startKey = `${event.iteration}:${event.call.id}`;
+        const startedAt = toolStartTimes.get(startKey);
+        toolStartTimes.delete(startKey);
+        if (event.blocked) return;
+        const durationMs = startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : undefined;
         this.log("info", "tool executed", {
           agent: options.agent.name, tool: event.call.name,
           iteration: event.iteration, outputLen: event.result.length,
+          ...(durationMs !== undefined ? { durationMs } : {}),
         });
         if (event.call.name.startsWith("anima_") && !event.result.startsWith("Error:") && !event.result.includes('"status":"error"')) {
           this.append(options.agent.name, {
@@ -535,14 +560,17 @@ export class AgentSession {
       catalog: skillCatalogBuilder,
     }, hooks);
     const { adapter, guardEntry, executionPlan } = memory;
+    const backgroundJobs = this.resolveBackgroundJobs(options);
     // The activation tool is offered by the turn itself when a catalog line was
     // served, never by the room's policy list; in auto mode that tool must not be
     // blocked as undeclared. Other undeclared tools stay blocked.
+    const extraAllowedTools = [
+      ...(skillCatalogBuilder.empty ? [] : [ACTIVATE_TOOL]),
+      ...(backgroundJobs ? BACKGROUND_JOB_TOOL_DEFINITIONS.map((tool) => tool.name) : []),
+    ];
     const autoGuard = mode === "auto" ? createAutoGuard(
       (event) => this.append(options.agent.name, { ...event, sessionId }),
-      skillCatalogBuilder.empty
-        ? (options.agent.config.policy.allowedTools ?? [])
-        : [...(options.agent.config.policy.allowedTools ?? []), ACTIVATE_TOOL],
+      [...(options.agent.config.policy.allowedTools ?? []), ...extraAllowedTools],
       (stats) => this.log("info", "auto execution complete", {
         type: "auto_execution_complete", agent: options.agent.name, sessionId, ...stats,
       }),
@@ -580,10 +608,16 @@ export class AgentSession {
         }
       }
     }
-    const { system, staticPrefix, staticHash, substrateView } = await assembleTurnPrompt(options, {
+    const { system, staticPrefix, staticHash, substrateView, sections } = await assembleTurnPrompt(options, {
       mode, sessionId, recentEvents, runtimeEnabled, incarnationPortEnabled, memory, memoryStore, skillSession,
     }, hooks);
     const messages = assembleTurnMessages(options, this.log);
+    // Best-effort, read-only record of the section sizes for the Town panel; never alters the prompt.
+    try {
+      options.sessionStore?.recordContextBreakdown?.(sessionId, [...sections, historySection(messages)], options.modelOverride ?? options.agent.config.provider.model);
+    } catch (err) {
+      this.log("error", "context breakdown not recorded", { error: String(err) });
+    }
 
     // Phase 0 (`continuity-ports`) mint hook — manifest + lease over the prompt
     // just finalized above. Default off; a join() failure never blocks the turn.
@@ -619,10 +653,10 @@ export class AgentSession {
     });
     // A catalog line is only ever served together with the tool that loads its body.
     const skillCatalog = skillCatalogBuilder.build();
-    const toolset = await buildTurnToolset(options, this.mcpManagerFactory, skillSession, skillCatalog);
+    const toolset = await buildTurnToolset({ ...options, backgroundJobs }, this.mcpManagerFactory, skillSession, skillCatalog);
     return {
       sessionId, mode, system, staticPrefix, staticHash, messages, memoryStore, adapter, autoGuard,
-      ...toolset, skillSession, skillCatalog, manifest, leaseId,
+      ...toolset, backgroundJobs, skillSession, skillCatalog, manifest, leaseId,
     };
   }
 

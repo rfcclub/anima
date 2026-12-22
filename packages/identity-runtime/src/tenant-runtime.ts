@@ -6,26 +6,92 @@ import type { IncarnationLease } from "@anima/continuity-core";
 import { narrowProjectionGrant } from "../../../src/identity-runtime/contract/projection-grant.ts";
 import { tagProvenance } from "./remember-provenance.ts";
 import {
+  ConsolidateRejectedError,
+  assertRemoteConsolidateRequest,
   RememberRejectedError,
   RoomCommitRejectedError,
   assertRoomCommitInput,
   type SharedRoomCommitResult,
   type ActiveJoinIntent,
   type RemoteContinuityPort,
+  type RemoteConsolidateRequest,
+  type RemoteConsolidateResult,
   type RemoteRecallResult,
   type RemoteRememberResult,
 } from "../../../src/identity-runtime/contract/remote-continuity.ts";
 import { RuntimeEventStore } from "../../../src/identity-runtime/contract/runtime-events.ts";
 import { assertMeshInstallationHint, type MeshEnrollmentPort, type MeshEnrollmentResult, type MeshInstallationHint, type MeshSendInput } from "./mesh-enrollment.ts";
 import { StaticServiceContinuity, staticJoinResult } from "./service-continuity.ts";
+import { buildPathRewriter, rewriteProjectionPaths, type SubstrateFile, type SubstrateLoaderPort, type SubstrateMappingEntry } from "../../../src/identity-runtime/substrate-load.ts";
+import type { TenantCaller } from "./tenant-security.ts";
 import { tenantInstanceId } from "./tenant-instance-id.ts";
 import { TenantMutationOutbox } from "./tenant-mutation-outbox.ts";
 
 const DEFAULT_LEASE_TTL_MS = 30 * 60 * 1000;
 
+/**
+ * The substrate scopes one lease may read. This is an explicit per-lease
+ * opt-in, deliberately independent of the compile's recall scopes: file
+ * loading is a separate capability, and a tenant that does not grant it gets
+ * none (default deny). A granted scope the loader's map does not declare
+ * simply matches no file, so it cannot widen access either.
+ */
+function explicitSubstrateReadScopes(granted: readonly string[] | undefined): string[] {
+  return [...new Set(granted ?? [])];
+}
+
+/** A malformed or legacy session row grants nothing rather than failing open. */
+function parseSubstrateReadScopes(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((scope): scope is string => typeof scope === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 /** Omitted kind means a compiled model agent, which is what every pre-existing definition is. */
 function resolveTenantKind(tenant: TenantRuntimeTenant): TenantKind {
   return tenant.kind ?? "agent";
+}
+
+export function assertServiceAdmission(admission: ServiceTenantAdmission | undefined): asserts admission is ServiceTenantAdmission {
+  if (!admission) throw new Error("service tenant requires an explicit admission");
+  if (!admission.principalId || !admission.clientId || !admission.surfaceId) {
+    throw new Error("service tenant admission is invalid");
+  }
+  assertMeshInstallationHint(admission.installation);
+}
+
+/**
+ * The service join must name the configured client, surface and installation exactly.
+ * An absent `mesh` is a refusal too: a service that cannot state its installation cannot be one.
+ */
+function assertServiceJoin(
+  admission: ServiceTenantAdmission | undefined,
+  input: Pick<TenantJoinInput, "clientId" | "surfaceId" | "mesh" | "caller">,
+): void {
+  assertServiceAdmission(admission);
+  const caller = input.caller;
+  // The tuple below is request-supplied metadata: it is an additional constraint, never proof of
+  // identity. Only the listener's authenticated principal can establish "this is the poller", so a
+  // join with no service caller is refused even when every field happens to match.
+  if (!caller?.authenticated || caller.kind !== "service" || caller.principalId !== admission.principalId) {
+    throw new Error("service admission is not authenticated");
+  }
+  const mesh = input.mesh;
+  // The surface decides the Mesh instance id, so admitting another surface would let this one
+  // credential mint a second installation under the same service identity.
+  if (!mesh || input.clientId !== admission.clientId || input.surfaceId !== admission.surfaceId) {
+    throw new Error("service tenant admission is invalid");
+  }
+  for (const field of ["harness", "cwd", "machine"] as const) {
+    if (mesh[field] !== admission.installation[field]) {
+      throw new Error("service tenant admission is invalid");
+    }
+  }
 }
 
 export interface TenantMeshRegistrationPort {
@@ -57,12 +123,50 @@ export interface TenantDirectRecallPolicy {
  */
 export type TenantKind = "agent" | "service";
 
+/**
+ * The one client and the one installation a service tenant admits.
+ *
+ * A service is not a model agent and has no identity file to compile, so the operator's
+ * configuration here is the whole admission. A join must present every field exactly; anything
+ * else is refused before a lease exists. The tuple is a constraint, not proof: only the listener's
+ * authenticated principal establishes "this is the poller", so a mismatched tuple from an
+ * unauthenticated caller is refused for lack of a principal, never admitted for matching fields.
+ * The surface is part of the binding because it names the Mesh installation: without it, one
+ * credential could mint several installations for the same service identity.
+ */
+export interface ServiceTenantAdmission {
+  /**
+   * The authenticated service principal this tenant may be joined by. It is established by the
+   * listener's credential check, never by the request body, so a request-supplied tuple alone can
+   * never admit a service.
+   */
+  principalId: string;
+  clientId: string;
+  /** The one surface this service joins as; it decides the Mesh instance id. */
+  surfaceId: string;
+  installation: Pick<MeshInstallationHint, "harness" | "cwd" | "machine">;
+}
+
 export interface TenantRuntimeTenant {
   kind?: TenantKind;
   continuity: RemoteContinuityPort;
   mesh?: TenantMeshRegistrationPort;
   platform?: string;
   recallPolicy?: TenantDirectRecallPolicy;
+  /**
+   * On-demand substrate loading, authorised by the tenant's own join session.
+   * Absent means this tenant exposes no substrate over the network.
+   */
+  substrateLoader?: SubstrateLoaderPort;
+  /**
+   * Substrate-map scopes this tenant is willing to serve files from. The set
+   * is captured into each lease at join, so widening it later never widens a
+   * lease that already exists. Absent means none: a tenant with a loader but
+   * no explicit grant serves no file at all (default deny).
+   */
+  substrateReadScopes?: readonly string[];
+  /** Required for, and only meaningful on, a `"service"` tenant. */
+  serviceAdmission?: ServiceTenantAdmission;
 }
 
 export interface TenantIdentityRuntimeOptions {
@@ -105,6 +209,11 @@ export interface TenantJoinInput {
   hostContext?: string[];
   /** Installation metadata for the final best-effort Mesh enrollment. */
   mesh?: MeshInstallationHint;
+  /**
+   * The authenticated caller, set only by the HTTP boundary from its credential check. A service
+   * tenant requires an authenticated service caller; omitting it means "unauthenticated".
+   */
+  caller?: TenantCaller;
 }
 
 export interface TenantJoinResponse {
@@ -169,6 +278,17 @@ export interface TenantDirectRecallInput {
   since?: string;
 }
 
+/** No `path` lists the virtual mapping; a `path` loads that one declared file. */
+export interface TenantSubstrateLoadInput {
+  /** The agent named in the request path; it must be the session's own agent. */
+  agentId: string;
+  leaseId: string;
+  clientId: string;
+  sessionToken: string;
+  stateHash: string;
+  path?: string;
+}
+
 export interface TenantRoomReadInput extends Omit<TenantDirectRecallInput, "query"> {
   placeId: string;
   conversationId: string;
@@ -179,12 +299,23 @@ export interface TenantRoomCommitInput extends TenantRoomReadInput {
   text: string;
 }
 
+export interface TenantConsolidateInput {
+  leaseId: string;
+  clientId: string;
+  sessionToken: string;
+  stateHash: string;
+  idempotencyKey: string;
+  batch: RemoteConsolidateRequest["batch"];
+}
+
 interface TenantSession {
   leaseId: string;
   agentId: string;
   clientId: string;
   sessionToken: string;
   grantId: string;
+  /** Substrate scopes this lease may read; empty means no substrate access. */
+  substrateReadScopes: string[];
 }
 
 /**
@@ -220,6 +351,7 @@ export class TenantIdentityRuntime {
       "CREATE TABLE IF NOT EXISTS identity_runtime_sessions (" +
         "lease_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, " +
         "client_id TEXT NOT NULL, session_token TEXT NOT NULL, grant_id TEXT NOT NULL, " +
+        "substrate_read_scopes_json TEXT NOT NULL DEFAULT '[]', " +
         "kind TEXT NOT NULL DEFAULT 'agent')",
     );
     // Databases created before the service kind existed gain the column without rewriting rows:
@@ -229,6 +361,13 @@ export class TenantIdentityRuntime {
     if (!columns.some((column) => column.name === "kind")) {
       this.sessions.run("ALTER TABLE identity_runtime_sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'agent'");
     }
+    // Sessions minted before substrate loading existed have no read grant: the empty
+    // default is exactly the default-deny behaviour those leases were admitted with.
+    if (!columns.some((column) => column.name === "substrate_read_scopes_json")) {
+      this.sessions.run(
+        "ALTER TABLE identity_runtime_sessions ADD COLUMN substrate_read_scopes_json TEXT NOT NULL DEFAULT '[]'",
+      );
+    }
     for (const [agentId, tenant] of options.tenants) {
       if (resolveTenantKind(tenant) !== "service") continue;
       // A service must not carry model-agent capability. Refusing at construction means a
@@ -237,6 +376,8 @@ export class TenantIdentityRuntime {
       if (!(tenant.continuity instanceof StaticServiceContinuity)) {
         throw new Error("service tenant requires a static service continuity port");
       }
+      // No admission contract means the join would accept any client from any installation.
+      assertServiceAdmission(tenant.serviceAdmission);
       void agentId;
     }
   }
@@ -254,8 +395,25 @@ export class TenantIdentityRuntime {
       throw new Error("identity runtime mutation recovery required");
     }
     if (input.mesh) assertMeshInstallationHint(input.mesh);
+    // A service principal is one service and nothing else: it may never be spent on an agent
+    // tenant, so a service credential can never borrow a model identity.
+    if (input.caller?.authenticated && input.caller.kind === "service"
+      && resolveTenantKind(tenant) !== "service") {
+      throw new Error("service principal may not join an agent tenant");
+    }
+    // A service tenant has no compiled identity to fall back on: its explicit admission is the
+    // whole proof. Check it after the generic installation validation so a malformed hint is
+    // reported as malformed, and before any lease, session or Mesh enrollment exists.
+    if (resolveTenantKind(tenant) === "service") assertServiceJoin(tenant.serviceAdmission, input);
 
     const now = this.now();
+    // The lease's substrate read grant is fixed here, from the tenant's explicit
+    // opt-in, independently of the compile's recall scopes. It is captured once
+    // so the advertised capability and the stored grant cannot disagree.
+    // The loader owns its root, so loading and path rewriting share one source of truth.
+    const substrateReadScopes = tenant.substrateLoader
+      ? explicitSubstrateReadScopes(tenant.substrateReadScopes)
+      : [];
     // One explicit branch at the single place a compiled identity would be produced. A service
     // tenant never reaches the continuity port; everything after this point is shared, so a service
     // still goes through lease minting, session storage and Mesh registration.
@@ -267,7 +425,18 @@ export class TenantIdentityRuntime {
         message: input.message,
         cartridgeOverride: input.cartridgeOverride,
         hostContext: input.hostContext,
+        // Host capability, not client input: the compiled core only advertises
+        // the loader when this join can actually reach one.
+        substrateLoading: substrateReadScopes.length > 0,
       } satisfies ActiveJoinIntent);
+    if (tenant.substrateLoader) {
+      const substrateRoot = tenant.substrateLoader.root();
+      const rewriter = await buildPathRewriter(tenant.substrateLoader, agentId, substrateRoot, substrateReadScopes);
+      remote.projection = {
+        ...remote.projection,
+        prompt: rewriteProjectionPaths(remote.projection.prompt, rewriter, substrateRoot),
+      };
+    }
     const narrowed = narrowProjectionGrant(remote.grant, {
       identity: agentId,
       surfaceId: input.surfaceId,
@@ -301,10 +470,16 @@ export class TenantIdentityRuntime {
       expiresAt: Math.min(now + this.leaseTtlMs, narrowed.expiresAt),
     });
     const sessionToken = this.id();
+    // Persist exactly the grant the compile was told about; an empty grant is
+    // the default-deny state for a tenant that did not opt in.
     this.sessions.run(
       "INSERT INTO identity_runtime_sessions " +
-        "(lease_id, agent_id, client_id, session_token, grant_id, kind) VALUES (?, ?, ?, ?, ?, ?)",
-      [lease.leaseId, agentId, input.clientId, sessionToken, narrowed.grantId, resolveTenantKind(tenant)],
+        "(lease_id, agent_id, client_id, session_token, grant_id, substrate_read_scopes_json, kind) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [
+        lease.leaseId, agentId, input.clientId, sessionToken, narrowed.grantId,
+        JSON.stringify(substrateReadScopes), resolveTenantKind(tenant),
+      ],
     );
 
     const registeredInstanceId = tenantInstanceId(agentId, input.surfaceId);
@@ -423,6 +598,69 @@ export class TenantIdentityRuntime {
     return result;
   }
 
+  /**
+   * End-of-session sync from a remote host. The summary is stored as an
+   * episode and every candidate learning becomes an inbox proposal; nothing a
+   * remote host sends ever reaches the substrate directly.
+   */
+  async consolidate(input: TenantConsolidateInput): Promise<RemoteConsolidateResult> {
+    return this.logged("consolidate", { agentId: this.agentIdForLease(input.leaseId), leaseId: input.leaseId, clientId: input.clientId }, () => this.consolidateInternal(input));
+  }
+
+  private async consolidateInternal(input: TenantConsolidateInput): Promise<RemoteConsolidateResult> {
+    let authorized: ReturnType<TenantIdentityRuntime["authorize"]>;
+    let consolidateFn: NonNullable<RemoteContinuityPort["consolidate"]>;
+    try {
+      assertRemoteConsolidateRequest({
+        grantId: "runtime-session",
+        stateHash: input.stateHash,
+        idempotencyKey: input.idempotencyKey,
+        batch: input.batch,
+      });
+      authorized = this.authorize(input);
+      if (input.stateHash !== authorized.lease.baseManifest.stateHash) {
+        throw new Error("consolidate stateHash is stale");
+      }
+      // The lease must be allowed to write an episode; a batch that only
+      // proposes learnings still needs it, because the summary is a write.
+      if (!authorized.lease.writeScopes.includes("episode")) {
+        throw new Error("consolidate summary scope is not granted by lease");
+      }
+      const fn = authorized.tenant.continuity.consolidate;
+      if (!fn) {
+        throw new Error("remote consolidate is unavailable");
+      }
+      consolidateFn = fn.bind(authorized.tenant.continuity);
+    } catch (error) {
+      // Every refusal above happened before the outbox row was claimed, so
+      // nothing was written anywhere.
+      throw new ConsolidateRejectedError(error instanceof Error ? error.message : "remote consolidate rejected");
+    }
+    const { lease, session } = authorized;
+    const claim = this.outbox.claim(session.agentId, lease.leaseId, "consolidate", input.idempotencyKey, this.now());
+    if (claim === "pending") throw new Error("identity runtime mutation recovery required");
+    if (claim !== "claimed") return claim.result as unknown as RemoteConsolidateResult;
+    let result: RemoteConsolidateResult;
+    try {
+      result = await consolidateFn({
+        grantId: session.grantId,
+        stateHash: input.stateHash,
+        // The session id plus the batch sequence is the durable identity of a
+        // batch, so a retried batch is one write even under a new client key.
+        idempotencyKey: input.idempotencyKey,
+        batch: input.batch,
+      });
+    } catch (error) {
+      // As with remember: only a proven pre-write refusal releases the row.
+      if (error instanceof ConsolidateRejectedError) {
+        this.outbox.abandon(session.agentId, lease.leaseId, "consolidate", input.idempotencyKey);
+      }
+      throw error;
+    }
+    this.outbox.complete(session.agentId, lease.leaseId, "consolidate", input.idempotencyKey, { ...result });
+    return result;
+  }
+
   async recall(input: TenantRecallInput): Promise<RemoteRecallResult> {
     return this.logged("recall", { agentId: this.agentIdForLease(input.leaseId), leaseId: input.leaseId, clientId: input.clientId }, () => this.recallInternal(input));
   }
@@ -442,6 +680,27 @@ export class TenantIdentityRuntime {
 
   async directRecall(input: TenantDirectRecallInput): Promise<unknown> {
     return this.logged("directRecall", { agentId: this.agentIdForLease(input.leaseId), leaseId: input.leaseId, clientId: input.clientId }, () => this.directRecallInternal(input));
+  }
+
+  /**
+   * The agent's own substrate: with no path the virtual mapping (declared files
+   * only, never a real path), with a virtual id that one file after a
+   * containment check. Admission is the join session's, so a token minted for
+   * one tenant can never read another's substrate; the lease's own substrate
+   * read grant further bounds every scope the loader may list or serve.
+   */
+  async loadSubstrate(input: TenantSubstrateLoadInput): Promise<SubstrateMappingEntry[] | SubstrateFile> {
+    return this.logged("loadSubstrate", { agentId: this.agentIdForLease(input.leaseId), leaseId: input.leaseId, clientId: input.clientId }, async () => {
+      const { lease, session, tenant } = this.authorize(input);
+      // The path names the substrate being asked for; a session of another tenant is refused
+      // exactly like a forged session, so a token only ever reads its own agent's substrate.
+      if (input.agentId !== session.agentId) throw new Error("runtime session is unavailable");
+      if (input.stateHash !== lease.baseManifest.stateHash) throw new Error("substrate-load stateHash is stale");
+      const loader = tenant.substrateLoader;
+      if (!loader) throw new Error("tenant substrate loader is unavailable");
+      const granted = session.substrateReadScopes;
+      return input.path === undefined ? loader.mapping(granted) : loader.load(input.path, granted);
+    });
   }
 
   async readRoom(input: TenantRoomReadInput) {
@@ -601,9 +860,10 @@ export class TenantIdentityRuntime {
     }
     const session = this.sessions.query(
       "SELECT lease_id AS leaseId, agent_id AS agentId, client_id AS clientId, " +
-        "session_token AS sessionToken, grant_id AS grantId " +
+        "session_token AS sessionToken, grant_id AS grantId, " +
+        "substrate_read_scopes_json AS substrateReadScopesJson " +
         "FROM identity_runtime_sessions WHERE lease_id = ?",
-    ).get(input.leaseId) as TenantSession | null;
+    ).get(input.leaseId) as (Omit<TenantSession, "substrateReadScopes"> & { substrateReadScopesJson: string }) | null;
     if (
       !session
       || session.agentId !== lease.agentId
@@ -612,7 +872,11 @@ export class TenantIdentityRuntime {
     ) {
       throw new Error("runtime session is unavailable");
     }
-    return { lease, session, tenant: this.tenant(session.agentId) };
+    return {
+      lease,
+      session: { ...session, substrateReadScopes: parseSubstrateReadScopes(session.substrateReadScopesJson) },
+      tenant: this.tenant(session.agentId),
+    };
   }
 
   private tenant(agentId: string): TenantRuntimeTenant {

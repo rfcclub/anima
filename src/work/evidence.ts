@@ -36,6 +36,42 @@ export function checksGreen(checks: CheckInfo[]): boolean {
   return checks.every((check) => ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(check.state.toUpperCase()));
 }
 
+const FAILING_CHECK_STATES = new Set([
+  "FAILURE",
+  "TIMED_OUT",
+  "ACTION_REQUIRED",
+  "STARTUP_FAILURE",
+  "ERROR",
+  "CANCELLED",
+]);
+
+function normalizeCheckNames(names: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const clean: string[] = [];
+  for (const raw of names) {
+    const name = raw.replace(/[\r\n]+/g, " ").trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    clean.push(name);
+  }
+  return clean;
+}
+
+/** Unique check names whose terminal state indicates a failure rather than pass or in-progress. */
+export function failingCheckNames(checks: readonly CheckInfo[]): string[] {
+  return normalizeCheckNames(
+    checks.filter((check) => FAILING_CHECK_STATES.has(check.state.toUpperCase())).map((check) => check.name),
+  );
+}
+
+/** Formats failing check guidance for a `resolve-review` / revise prompt, or null when no checks failed. */
+export function formatFailingChecksLine(failingChecks?: readonly string[]): string | null {
+  if (!failingChecks || failingChecks.length === 0) return null;
+  const names = normalizeCheckNames(failingChecks);
+  if (names.length === 0) return null;
+  return `Failing check(s) on the current head: ${names.join(", ")}. Fix the failing check(s) and push a new commit; the order is not done until a new head is pushed without failing checks. If a failure looks unrelated to this change (for example a timing-dependent test), report it clearly as blocked so a maintainer can rerun the check or file an issue instead of claiming done on an unchanged head.`;
+}
+
 export interface ReviewInfo {
   id: number;
   state: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" | "DISMISSED" | "PENDING";

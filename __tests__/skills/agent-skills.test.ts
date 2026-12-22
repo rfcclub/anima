@@ -650,6 +650,9 @@ TRIAGE_INVARIANT: Always capture reproduction steps before patching.
         loopRequests.push(structuredClone(req));
         iterCalls++;
         if (iterCalls === 1) {
+          // Seed enough earlier turns that the compaction has something to fold before the kept tail.
+          const openSession = sessionStore.getOpenSessions("looper")[0]!;
+          for (let n = 0; n < 12; n++) sessionManager.appendTurn(openSession.id, n % 2 === 0 ? "user" : "assistant", `earlier turn ${n}`);
           return {
             message: { role: "assistant", content: 'Activating skill.\n<LOOP reason="loaded skill" />' },
             tool_calls: [{ id: "tc-loop-1", name: "activate_skill", arguments: JSON.stringify({ name: "triage-bug" }) }],
@@ -668,6 +671,8 @@ TRIAGE_INVARIANT: Always capture reproduction steps before patching.
 
       expect(result.exitReason).toBe("done");
       expect(compactorCalled).toBe(true);
+      // The summary is stored (not thrown away) and iteration 2 is prompted with it.
+      expect(JSON.stringify(loopRequests[1]!.messages)).toContain("Compacted summary of earlier loop turns.");
       expect(loopRequests).toHaveLength(2);
 
       // Iteration 1 had compact catalog only (no body)

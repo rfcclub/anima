@@ -7,7 +7,7 @@ export type PolicyDecision =
   | { allowed: true }
   | { allowed: false; rule: PolicyRule; reason: string; target: string };
 
-export type PolicyRule = "outside-roots" | "read-only-root" | "denied-pattern" | "cwd-outside-roots" | "secrets-path" | "broad-scan";
+export type PolicyRule = "outside-roots" | "read-only-root" | "denied-pattern" | "cwd-outside-roots" | "secrets-path" | "broad-scan" | "kill-by-name" | "full-suite";
 
 export interface PolicyCheckInput {
   tool: string;
@@ -545,4 +545,228 @@ export function checkBroadScan(input: {
     return { allowed: false, rule: "broad-scan", reason: `${tool} over ${target} scans too broadly; use a project directory`, target };
   }
   return { allowed: true };
+}
+
+/** Programs that signal every process whose name or command line matches. */
+const KILL_BY_NAME = new Set(["killall", "pkill"]);
+/** Programs that turn a process name into PIDs. */
+const NAME_LOOKUPS = new Set(["pgrep", "pidof", "ps"]);
+const SHELLS = new Set(["bash", "sh", "zsh", "dash"]);
+/** Shell words that can stand before a command, beyond SHELL_KEYWORDS. */
+const CONDITION_KEYWORDS = new Set(["if", "elif", "while", "until"]);
+/** Programs that run the command given after their own options, with the short options that take the next word. */
+const COMMAND_WRAPPERS: Record<string, string> = {
+  sudo: "ughpCDRTU", doas: "uC", env: "uCS", nice: "n", nohup: "", time: "fo", timeout: "sk", command: "", exec: "a",
+  xargs: "InPLsEdaRSJ", setsid: "", stdbuf: "ioe", caffeinate: "tw",
+};
+
+/** The program a simple command runs, behind assignments, shell keywords and wrappers such as sudo or xargs. */
+function commandProgram(words: string[]): { name: string; args: string[]; viaXargs: boolean } | undefined {
+  let i = 0;
+  let viaXargs = false;
+  const isAssignment = (w: string) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w);
+  for (;;) {
+    while (i < words.length && (isAssignment(words[i]!) || SHELL_KEYWORDS.has(words[i]!) || CONDITION_KEYWORDS.has(words[i]!))) i++;
+    const word = words[i];
+    if (word === undefined) return undefined;
+    const name = word.split("/").pop() ?? "";
+    // own keys only: a word such as "constructor" must not reach Object.prototype
+    if (!Object.hasOwn(COMMAND_WRAPPERS, name)) return { name, args: words.slice(i + 1), viaXargs };
+    if (name === "xargs") viaXargs = true;
+    const valueLetters = COMMAND_WRAPPERS[name]!;
+    i++;
+    let lookupOnly = false;
+    while (i < words.length && words[i]!.startsWith("-")) {
+      const flag = words[i++]!;
+      if (flag === "--") break;
+      // command -v and -V only report how a name resolves; nothing is run
+      if (name === "command" && /^-[pVv]+$/.test(flag) && /[vV]/.test(flag)) lookupOnly = true;
+      // a short option whose value is the next word (-u someone, -n 1); an attached value (-n1) takes none
+      if (/^-[A-Za-z]+$/.test(flag) && valueLetters.includes(flag.at(-1)!)) i++;
+    }
+    // the words after a lookup are names to report on, not a program to run
+    if (lookupOnly) return undefined;
+    if (name === "timeout") i++; // the duration
+  }
+}
+
+/** True when kill is aimed at -1, every process of the user. The first dash word is the signal, not a target. */
+function killsEveryProcess(args: string[]): boolean {
+  let i = 0;
+  if (args[0] === "-s" || args[0] === "-n") i = 2;
+  else if (args[0]?.startsWith("-") && args[0] !== "--") i = 1;
+  return args.slice(i).includes("-1");
+}
+
+/** Agent tools must not stop processes by name: the match covers the whole host, so it reaches the runtime that
+ *  hosts the agent and every other worker. Unconditional, like the broad-scan rule. Only the program of each
+ *  command counts, so text that mentions these names passes.
+ *  Scope: it catches accidents by cooperative agents. It is word matching, not a sandbox: a PID held in a variable
+ *  or read in a loop, a shell started on a script or on stdin, and other languages' own kill calls are not followed.
+ *  The target is the program name, never the command, so a refusal record carries no command text. */
+export function checkKillByName(input: { tool: string; args: Record<string, unknown> }): PolicyDecision {
+  if (input.tool !== "bash") return { allowed: true };
+  const name = killByNameProgram(String(input.args.command ?? ""));
+  if (name === undefined) return { allowed: true };
+  return {
+    allowed: false,
+    rule: "kill-by-name",
+    reason: `${name} here can stop processes this session did not start; stop only the PID or process group you started (kill "$!", kill -- -<pgid>)`,
+    target: name,
+  };
+}
+
+/** `bun test` options that take the next word as their value, so that word is not a path. */
+const TEST_VALUE_FLAGS = new Set([
+  "--timeout", "-t", "--test-name-pattern", "--rerun-each", "--retry", "--bail", "--coverage-reporter", "--coverage-dir",
+  "--reporter", "--reporter-outfile", "--preload", "-r", "--max-concurrency", "--seed", "--shard", "--path-ignore-patterns",
+]);
+const PACKAGE_RUNNERS = new Set(["bun", "npm", "pnpm", "yarn"]);
+
+/** True when the words are a `bun test` or `<runner> run test` call that names no test file, directory or filter. */
+function runsFullSuite(name: string, args: string[]): boolean {
+  let rest: string[];
+  if (name === "bun" && args[0] === "test") rest = args.slice(1);
+  else if (PACKAGE_RUNNERS.has(name) && args[0] === "run" && args[1] === "test") rest = args.slice(2);
+  else if (name !== "bun" && PACKAGE_RUNNERS.has(name) && args[0] === "test") rest = args.slice(1);
+  else return false;
+  for (let i = 0; i < rest.length; i++) {
+    const word = rest[i]!;
+    if (word === "--") continue;
+    if (word.startsWith("-")) {
+      if (TEST_VALUE_FLAGS.has(word)) i++;
+      continue;
+    }
+    // a bare "." or "./" still selects everything
+    if (word !== "." && word !== "./") return false;
+  }
+  return true;
+}
+
+function fullSuiteProgram(command: string): string | undefined {
+  let words: string[] = [];
+  const segment = (): string | undefined => {
+    const seg = words;
+    words = [];
+    const run = commandProgram(seg);
+    if (!run) return undefined;
+    if (runsFullSuite(run.name, run.args)) return run.name;
+    if (run.name === "eval") return fullSuiteProgram(run.args.join(" "));
+    if (SHELLS.has(run.name)) {
+      const c = run.args.findIndex((a) => /^-[A-Za-z]*c[A-Za-z]*$/.test(a));
+      if (c !== -1) return fullSuiteProgram(run.args[c + 1] ?? "");
+    }
+    return undefined;
+  };
+  for (const token of shellTokens(command)) {
+    if (token.kind === "word") {
+      words.push(token.text);
+      continue;
+    }
+    const found = segment();
+    if (found) return found;
+  }
+  return segment();
+}
+
+/** A work session runs targeted tests only: the whole suite loads the agent host, and the host offers a remote
+ *  run (the full_suite tool) instead. Like kill-by-name, this guards against mistakes by cooperative agents;
+ *  it is word matching, not a sandbox. */
+export function checkFullSuite(input: { tool: string; args: Record<string, unknown> }): PolicyDecision {
+  if (input.tool !== "bash") return { allowed: true };
+  const name = fullSuiteProgram(String(input.args.command ?? ""));
+  if (name === undefined) return { allowed: true };
+  return {
+    allowed: false,
+    rule: "full-suite",
+    reason: "the full test suite does not run on the agent host; run the test files or directories you changed (bun test <path>), and use the full_suite tool to run the whole suite on the build machine, or rely on CI when it is not configured",
+    target: name,
+  };
+}
+
+function killByNameProgram(command: string): string | undefined {
+  interface Frame {
+    /** The program of the current simple command; kept across a substitution in its arguments. */
+    program: string | undefined;
+    /** Words after a closed substitution or subshell belong to the command that contained it. */
+    continues: boolean;
+    /** A name lookup ran earlier in this pipeline. */
+    lookup: boolean;
+    /** This frame is a substitution inside the arguments of kill. */
+    feedsKill: boolean;
+    /** Whether anything appeared inside this frame before its closing delimiter. */
+    hasContent: boolean;
+    open: string;
+  }
+  const frame = (open: string, feedsKill: boolean): Frame => ({ program: undefined, continues: false, lookup: false, feedsKill, hasContent: false, open });
+  const stack: Frame[] = [frame("", false)];
+  let words: string[] = [];
+
+  const checkSegment = (): string | undefined => {
+    const segment = words;
+    words = [];
+    const f = stack[stack.length - 1]!;
+    if (segment.length === 0 || f.continues) return undefined;
+    let start = 0;
+    while (start < segment.length && (SHELL_KEYWORDS.has(segment[start]!) || CONDITION_KEYWORDS.has(segment[start]!))) start++;
+    const effective = segment[start] === "function" && segment[start + 2] === "{" ? segment.slice(start + 2) : segment;
+    const run = commandProgram(effective);
+    f.program = run?.name;
+    if (!run) return undefined;
+    if (KILL_BY_NAME.has(run.name)) return run.name;
+    if (NAME_LOOKUPS.has(run.name)) {
+      if (f.feedsKill) return "kill";
+      f.lookup = true;
+    }
+    if (run.name === "kill" && ((run.viaXargs && f.lookup) || killsEveryProcess(run.args))) return "kill";
+    if (run.name === "eval") return killByNameProgram(run.args.join(" "));
+    if (SHELLS.has(run.name)) {
+      const c = run.args.findIndex((a) => /^-[A-Za-z]*c[A-Za-z]*$/.test(a));
+      if (c !== -1) return killByNameProgram(run.args[c + 1] ?? "");
+    }
+    return undefined;
+  };
+  const close = () => {
+    if (stack.length === 1) return;
+    const inner = stack.pop()!;
+    const outer = stack[stack.length - 1]!;
+    // empty () is a function-definition header, not a subshell whose result continues the preceding word
+    if (inner.open === "(" && !inner.hasContent) {
+      outer.continues = false;
+      outer.program = undefined;
+      return;
+    }
+    outer.continues = true;
+    if (inner.open === "(" && inner.lookup) outer.lookup = true;
+  };
+
+  for (const token of shellTokens(command)) {
+    if (token.kind === "word") {
+      words.push(token.text);
+      stack[stack.length - 1]!.hasContent = true;
+      continue;
+    }
+    const empty = words.length === 0;
+    const found = checkSegment();
+    if (found) return found;
+    const f = stack[stack.length - 1]!;
+    if (token.text === "$(" || token.text === "(") {
+      f.hasContent = true;
+      stack.push(frame(token.text, token.text === "$(" && f.program === "kill"));
+    } else if (token.text === ")") close();
+    else if (token.text === "`") {
+      if (f.open === "`") close();
+      else {
+        f.hasContent = true;
+        stack.push(frame("`", f.program === "kill"));
+      }
+    } else {
+      f.hasContent = true;
+      // a line break right after a pipe continues the pipeline
+      if (token.text !== "|" && !(token.text === "\n" && empty && !f.continues)) f.lookup = false;
+      f.program = undefined;
+      f.continues = false;
+    }
+  }
+  return checkSegment();
 }

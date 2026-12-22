@@ -4,6 +4,7 @@
  *   identity-client.ts hook                    UserPromptSubmit hook: recall for this turn, inject as context
  *   identity-client.ts recall <query...>       one recall, prints JSON
  *   identity-client.ts remember --content <text> [--scope observation] [--tags a,b] [--confidence 0.7] [--source claude-code-cli]
+ *   identity-client.ts substrate [<id>]        list the substrate files this lease may load, or print one file by its virtual id
  *   identity-client.ts join                    join (or reuse the stored session), prints a summary
  *
  * Session lives in ~/.agent-runtime/<tenant>/session.json (0600). Recall goes
@@ -167,8 +168,12 @@ export async function runHook(input: { prompt?: unknown; session_id?: unknown },
   // Orientation is chosen from the raw prompt, so a bare project name shorter than
   // MIN_QUERY_CHARS still reaches the agent; ordinary recall keeps its minimum.
   const guard = deps.guard ?? defaultSensitiveGuard();
-  const orientationKept = (deps.orientation?.heads(prompt, deps.directory) ?? []).filter((head) => !guard.isSensitive(head.text));
-  if (!query && orientationKept.length === 0) return undefined;
+  const rawHeads = deps.orientation?.heads(prompt, deps.directory) ?? [];
+  const orientationKept = rawHeads.filter((head) => !guard.isSensitive(head.text));
+  const orientationCandidates = deps.orientation?.candidates
+    ? deps.orientation.candidates(prompt, deps.directory).filter((head) => !guard.isSensitive(head.text))
+    : orientationKept;
+  if (!query && orientationCandidates.length === 0) return undefined;
   const ms = deps.deadlineMs ?? DEFAULT_DEADLINE_MS;
 
   // Runtime and Hindsight are independent sources: ask both at once, each under its own deadline.
@@ -206,7 +211,9 @@ export async function runHook(input: { prompt?: unknown; session_id?: unknown },
 
   const deduped = await deduplicateRecall(input.session_id, {
     runtime: runtime.ok ? runtime.value : [], hindsight: hindsightKept, local: localKept,
-    orientation: orientationKept.map((head) => ({ key: head.key, text: head.text })), hindsightLabel: deps.hindsight?.label,
+    orientation: orientationCandidates.map((head) => ({ key: head.key, text: head.text })),
+    orientationBudgetChars: deps.orientation?.budgetChars,
+    hindsightLabel: deps.hindsight?.label,
   }, deps.dedup, guard);
   const output = deduped === undefined ? parts : [...notes, ...deduped];
   if (output.length === 0) return undefined;
@@ -362,13 +369,19 @@ async function main(args: string[]): Promise<void> {
     return;
   }
 
+  if (command === "substrate") {
+    const id = rest.join(" ").trim();
+    console.log(JSON.stringify(id ? await session.loadSubstrate(id) : await session.listSubstrate(), null, 2));
+    return;
+  }
+
   if (command === "join") {
     const s = await session.ensure();
     console.log(JSON.stringify({ ok: true, tenant, leaseId: s.leaseId, expiresAt: new Date(s.expiresAt).toISOString(), statePath }));
     return;
   }
 
-  console.error("usage: identity-client.ts <hook|recall <query>|remember --content <text>|join>");
+  console.error("usage: identity-client.ts <hook|recall <query>|remember --content <text>|substrate [id]|join>");
   process.exitCode = 2;
 }
 

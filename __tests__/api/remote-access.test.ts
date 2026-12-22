@@ -181,8 +181,8 @@ describe("handler composition (no listener)", () => {
 
 describe("documentation", () => {
   const read = (p: string) => Bun.file(p).text();
-  test("the README documents Remote access, ANIMA_BIND and ANIMA_API_TOKEN", async () => {
-    const readme = await read("README.md");
+  test("the reference documents Remote access, ANIMA_BIND and ANIMA_API_TOKEN", async () => {
+    const readme = await read("docs/REFERENCE.md");
     expect(readme).toContain("### Remote access");
     const rows = readme.split("\n").filter((line) => line.startsWith("| `ANIMA_"));
     expect(rows.some((row) => row.includes("`ANIMA_BIND`"))).toBe(true);
@@ -271,6 +271,7 @@ describe("core listener policy covers the real dispatcher", () => {
     ["POST", "/ai/v1/messages"],
     ["POST", "/ai/v1/chat/completions"],
     ["GET", "/status"],
+    ["GET", "/agents"],
     ["POST", "/internal/continuity/eli/compile"],
     ["POST", "/dream"],
     ["POST", "/colony/reflect"],

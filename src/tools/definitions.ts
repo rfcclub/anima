@@ -110,6 +110,7 @@ const TOOL_DEFS: Record<string, ProviderToolDefinition> = {
         thread: { type: "string", description: "review_resolve: thread id from review_threads" },
         event: { type: "string", enum: ["APPROVE", "REQUEST_CHANGES", "COMMENT"], description: "review: verdict" },
         issue: { type: "number", description: "issue_comment / approve_intent: issue number" },
+        verdict: { type: "string", enum: ["not-ready"], description: "issue_comment during an intent review: set to \"not-ready\" only when the comment IS your readiness verdict; omit it for an ordinary comment (a question or clarification), which then neither ends the review nor counts as your decision" },
         url: { type: "string", description: "Instead of repo + pr/issue: a GitHub link, https://github.com/rfcclub/<repo>/pull/<n> (review verbs) or /issues/<n> (approve_intent, issue_comment)" },
       },
       required: ["action"],
@@ -261,7 +262,7 @@ const TOOL_DEFS: Record<string, ProviderToolDefinition> = {
       type: "object",
       properties: {
         format: { type: "string", description: "Export format (currently: json)" },
-        scopes: { type: "array", items: { type: "string" }, description: "Filter by scopes (empty = all)" },
+        scopes: { type: "array", items: { type: "string" }, description: "Filter by scopes (empty = every writable scope; locked scopes are left out so the dump can be restored)" },
       },
       required: [],
     },
@@ -480,6 +481,30 @@ const TOOL_DEFS: Record<string, ProviderToolDefinition> = {
     },
   },
 };
+
+/** Host-gated background job management tools, offered only when a surface enables background commands. */
+export const BACKGROUND_JOB_TOOL_DEFINITIONS: ProviderToolDefinition[] = [
+  {
+    name: "background_jobs_list",
+    description: "List active background shell jobs for this chat, including job ID, command, status, and elapsed time.",
+    parameters: {
+      type: "object",
+      properties: {},
+      required: [],
+    },
+  },
+  {
+    name: "background_jobs_cancel",
+    description: "Cancel a running background shell job in this chat by job ID.",
+    parameters: {
+      type: "object",
+      properties: {
+        job_id: { type: "string", description: "The background job ID to cancel (e.g. bg_1)" },
+      },
+      required: ["job_id"],
+    },
+  },
+];
 
 /** Build tool definitions for a given allowedTools list. Unknown names are skipped. */
 export function buildToolDefinitions(allowedTools: string[]): ProviderToolDefinition[] {

@@ -1,9 +1,12 @@
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { LucidDream } from "./lucid-dream";
+import { LucidDream, reflectionConclusion } from "./lucid-dream";
+import { extractInboxFromMemory, writeInbox, type InboxProposal } from "./inbox";
+import { runReflectionTurn } from "./reflection-turn";
 import type { Provider } from "../providers/interface";
 import type { AgentMemoryStore } from "../memory/contract";
+import { ProposalInbox, defaultProposalInboxDbPath, type Proposal } from "../memory/proposal-inbox";
 import { retainConclusion, type RetainConclusionOptions, type RetainConclusionResult } from "../memory/hindsight-retain";
 
 export interface LucidDreamSweepState {
@@ -29,10 +32,15 @@ const STREAK_WARN_AT = 2;
 export interface LucidDreamSweepOptions {
   roomsDir: string;
   resolveProvider: (roomDir: string) => Promise<Provider>;
-  /** Optional — when provided, each agent's reflection is also persisted
-   *  directly via AgentMemoryStore.remember(). Omitting it keeps the sweep
+  /** Optional — when provided, each agent's memory store is distilled into
+   *  its staging/INBOX.md and the agent's judged reflection turn runs, storing
+   *  only the run's audit note back into memory. Omitting it keeps the sweep
    *  file-only, same as before this was added. */
   resolveMemoryStore?: (roomDir: string) => Promise<AgentMemoryStore | undefined>;
+  /** Where reflection turns keep pre-change copies. Defaults to
+   *  `<ANIMA_HOME>/reflection-backups`, i.e. outside `roomsDir`, so the sweep
+   *  never finds a backup directory among the agent rooms it scans. */
+  backupRoot?: string;
   /** Optional — the agent's own Hindsight bank, read per agent. It is only ever the bank the room
    *  consented to outbound retaining to (`memory.hindsightRetain: true` with her exact
    *  `anima-<agent>` bank). Absent or undefined keeps the reflection out of Hindsight: no network
@@ -47,7 +55,23 @@ export interface LucidDreamSweepOptions {
   };
   /** Overridable for tests. */
   retainConclusionFn?: typeof retainConclusion;
+  /** Optional hook to read pending untrusted proposals (remote consolidation & Hindsight curation). */
+  openProposalInbox?: (agent: string) => ProposalInbox | undefined;
   prompt: string;
+}
+
+function toInboxProposal(proposal: Proposal): InboxProposal {
+  return {
+    claim: proposal.claim,
+    tags: [
+      proposal.provenance.kind,
+      ...(proposal.provenance.conflictsWith ? ["contradicts-existing-neuron"] : []),
+    ],
+    sources: [proposal.proposalId],
+    ...(proposal.provenance.evidence ? { supporting: [proposal.provenance.evidence] } : {}),
+    evidenceCount: 1,
+    confidence: proposal.provenance.confidence ?? 0.5,
+  };
 }
 
 /**
@@ -58,14 +82,15 @@ export interface LucidDreamSweepOptions {
  * way operationally.
  *
  * This enforces WHEN a reflection happens (discipline: the agent doesn't
- * have to remember to trigger it herself) without touching WHAT she decides
- * to keep — LucidDream still just writes the raw reflection to
- * staging/dreams/; nothing here promotes anything into an agent's substrate.
+ * have to remember to trigger it herself) without deciding WHAT she keeps:
+ * the sweep only extracts proposals into staging/INBOX.md, and the agent's
+ * own judged turn is what edits her substrate. Without a memory store there
+ * is nothing to extract, so the legacy free reflection (LucidDream writing to
+ * staging/dreams/) still runs.
  */
 export class LucidDreamSweep {
   async run(options: LucidDreamSweepOptions): Promise<void> {
-    const { roomsDir, resolveProvider, resolveMemoryStore, resolveHindsightBank, hindsight } = options;
-    const { prompt } = options;
+    const { roomsDir, resolveProvider, resolveMemoryStore, backupRoot, prompt } = options;
     try {
       const stagingDir = join(roomsDir, "staging");
       await mkdir(stagingDir, { recursive: true });
@@ -99,12 +124,53 @@ export class LucidDreamSweep {
           const roomDir = join(roomsDir, agent);
           const provider = await resolveProvider(roomDir);
           const memoryStore = await resolveMemoryStore?.(roomDir);
-          const result = await lucidDream.run({ roomDir, roomsDir, agentName: agent, userPrompt: prompt, provider, memoryStore });
-          reflected = true;
+          /** The reflection's own conclusion; "" when it stated none. */
+          let conclusion = "";
+          // Extraction, then reflection: the memory store is distilled into
+          // staging/INBOX.md and only the agent's own judged turn writes its
+          // substrate. With nothing to judge the turn is not started at all:
+          // the memory store keeps the audit note, never a whole response.
+          // Without a store there is nothing to extract, so the legacy free
+          // reflection still runs.
+          if (memoryStore) {
+            const memoryProposals = await extractInboxFromMemory(roomDir, agent, memoryStore);
+            const inboxPath = defaultProposalInboxDbPath(agent);
+            const proposalInbox = options.openProposalInbox
+              ? options.openProposalInbox(agent)
+              : existsSync(inboxPath) ? new ProposalInbox(inboxPath) : undefined;
+            let pendingProposals: Proposal[] = [];
+            try {
+              pendingProposals = proposalInbox ? proposalInbox.list(agent, "pending") : [];
+              const combinedProposals = [
+                ...memoryProposals,
+                ...pendingProposals.map(toInboxProposal),
+              ];
+              if (pendingProposals.length > 0) {
+                await writeInbox(roomDir, agent, combinedProposals);
+              }
+              if (combinedProposals.length > 0) {
+                const outcome = await runReflectionTurn({ roomDir, agentName: agent, provider, memoryStore, backupRoot });
+                if (outcome.error) throw new Error(outcome.error);
+                if (proposalInbox && pendingProposals.length > 0) {
+                  proposalInbox.markReviewed(agent, pendingProposals.map((item) => item.proposalId));
+                }
+                // The judged turn ends with the same `## Conclusion` the free reflection asks for:
+                // that section — never the note as a whole — is what may leave the process.
+                conclusion = reflectionConclusion(outcome.note);
+              }
+            } finally {
+              proposalInbox?.close();
+            }
+            reflected = true;
+          } else {
+            const result = await lucidDream.run({ roomDir, roomsDir, agentName: agent, userPrompt: prompt, provider });
+            conclusion = result.conclusion;
+            reflected = true;
+          }
           // The agent's conclusion, not the transcript, goes into her own bank. Only a finished
           // reflection that actually stated a conclusion is retained, and a retain failure can
-          // never change the reflection outcome.
-          await this.retainReflection(options, agent, result.conclusion);
+          // never change the reflection outcome (rfcclub/anima#664).
+          await this.retainReflection(options, agent, conclusion);
         } catch (err) {
           console.error(
             JSON.stringify({

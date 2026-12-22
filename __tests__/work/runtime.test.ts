@@ -8,11 +8,14 @@ import { loadWorkConfig } from "../../src/work/config";
 import { buildWorkRuntime, reviewFeedback, validateRevisionFeedback } from "../../src/work/runtime";
 import { authorActorFor, authorActorsByAgent } from "../../src/work/evidence";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
+import { approvedSnapshot } from "../helpers/approved-issue";
+import { DEFAULT_PROVIDED_CAPS } from "../../src/work/lane";
 
 const config: MeshJobsWorkConfig = {
   author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn-anima-1@mac", enqueuer: "bruno", base: "master",
   reviewers: [{ agent: "cleo", meshId: "cleo-anima-1@mac", login: "cleo-gotako[bot]" }],
   releaseBackoffMs: 30_000, reconcileIntervalMs: 60_000, perToolCallMs: 120_000, cloneUrl: "https://github.com/{repo}.git",
+  providedClaimers: [], providedCaps: DEFAULT_PROVIDED_CAPS,
 };
 
 const fakes = (store: WorkStore, logs: string[] = []) => ({
@@ -62,7 +65,12 @@ test.each([
       ready: () => ({ ok: true as const }),
       runSession: async () => { ran = true; return { stopCause: "max_reached", iterations: 1, execMs: 1, cessation: "proven" }; },
     },
-    github: { issue: async () => ({ title: "t", body: "b" }), pullRequest: async () => pr, diff: async () => "", reviews: async () => [] },
+    // The claim-time approval gate reads the issue snapshot before any session is reserved (rfcclub/anima#780),
+    // so the reader serves the approval evidence bound to the very text the work was approved for.
+    github: {
+      issue: async () => ({ title: "t", body: "b" }), issueState: async () => approvedSnapshot("t", "b"),
+      pullRequest: async () => pr, diff: async () => "", reviews: async () => [],
+    },
     workGithub: {
       findPullRequest: async () => null, pullRequest: async () => pr,
       reviews: async () => [{ id: 1, state: "CHANGES_REQUESTED", commitId: head, authorLogin: "cleo-gotako[bot]", authorType: "Bot", url: "u", submittedAt: "t" }],
@@ -190,6 +198,30 @@ test("a work pinned to an extra author since removed from the config resolves no
     const { reconciler } = buildWorkRuntime(removed, { ...fakes(store), workGithub } as never);
     expect(await reconciler.collectEvidence(w.workId)).toEqual({ ok: false, reason: "the work's author jade has no GitHub actor" });
   }
+});
+
+test("a session a restart closed is recorded with the adapter it ran, not the loop default", () => {
+  const store = WorkStore.open(":memory:", { rootBase: "/w" });
+  const w = store.createWork({ repo: "a/x", issue: 4, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({ externalAdapter: "low" }) }).work;
+  const reserved = store.reserveSession(w.workId, { jobId: "j", claimId: "c" }, "low");
+  if (!reserved.ok) throw new Error(reserved.reason);
+  // The host dies mid-session: recovery closes it and the runtime records it (rfcclub/anima#715).
+  buildWorkRuntime(config, { ...fakes(store), baseSha: () => null } as never);
+  const rows = store.listSessionTelemetry();
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ sessionId: reserved.session.sessionId, adapter: "low", stopCause: "unknown" });
+  store.close();
+});
+
+test("a revise session a restart closed is recorded as revise, not start-work", () => {
+  const store = WorkStore.open(":memory:", { rootBase: "/w" });
+  const w = store.createWork({ repo: "a/x", issue: 3, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({}) }).work;
+  const reserved = store.reserveSession(w.workId, { jobId: "j", claimId: "c" }, "loop", 0, "revise");
+  if (!reserved.ok) throw new Error(reserved.reason);
+  buildWorkRuntime(config, { ...fakes(store), baseSha: () => null } as never);
+  const rows = store.listSessionTelemetry();
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ sessionId: reserved.session.sessionId, kind: "revise" });
   store.close();
 });
 
@@ -342,4 +374,55 @@ test("the runtime hands the configured stall limit to the reconciler, which park
   await reconciler.tick();
   expect(store.getWork(w.workId)!.state).toBe("blocked");
   store.close();
+});
+
+test("assignee mode's runtime forwards the skipped claim-time gate to the handler (#780 review)", async () => {
+  // The dispatcher applies no review gate in assignee mode, so the work handler it feeds must not either: an assigned
+  // issue carries no approval label, and the label-mode gate would block every assignee-mode start as "approval changed".
+  const { mkdtempSync, realpathSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { issueDigest12 } = await import("../../src/work/approval");
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "work-gate-skip-")));
+  const store = WorkStore.open(":memory:", { rootBase: root });
+  try {
+    for (const skipApprovalGate of [true, false]) {
+      const w = store.createWork({
+        repo: "a/x", issue: 4, approvedDigest: issueDigest12("b"), config: loadWorkConfig({ author: "finn" }),
+      }).work;
+      let ran = 0;
+      const { handler } = buildWorkRuntime(config, {
+        ...fakes(store),
+        ...(skipApprovalGate ? { skipApprovalGate: true } : {}),
+        // No approval evidence at all: no label, no owner grant, no quorum.
+        github: {
+          issue: async () => ({ title: "t", body: "b" }),
+          issueState: async () => ({ title: "t", body: "b", labels: [], authorLogin: "author", comments: [] }),
+          pullRequest: async () => { throw new Error("x"); }, diff: async () => "", reviews: async () => [],
+        },
+        executor: {
+          ready: () => ({ ok: true as const }),
+          runSession: async () => { ran += 1; return { stopCause: "max_reached", iterations: 1, execMs: 1, cessation: "proven" as const }; },
+        },
+      } as never);
+      const job = {
+        id: "job-a", type: "start-work", slots: 1, state: "queued", claims: [], eligible: ["finn-anima-1@mac"],
+        target: { repo: "a/x", kind: "issue", number: 4 }, workRef: `${w.workId}.${w.approvedDigest.slice(0, 12)}`,
+        createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+      };
+      const claim = { id: "claim-a", jobId: "job-a" };
+      await handler.run({ worker: "finn", claim, job, jobs: { pending: async () => 0 } } as never);
+      if (skipApprovalGate) {
+        // The skipped gate spends a session despite the missing label.
+        expect(ran).toBe(1);
+      } else {
+        // Without the skip the same start is refused: the gate is only bypassed when the dispatcher bypassed it.
+        expect(ran).toBe(0);
+        expect(store.getWork(w.workId)).toMatchObject({ state: "blocked", blockedReason: "approval changed" });
+      }
+    }
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

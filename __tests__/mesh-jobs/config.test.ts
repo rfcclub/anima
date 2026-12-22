@@ -170,6 +170,36 @@ describe("loadMeshJobsConfig", () => {
     });
   });
 
+  describe("work.ownerMeshId", () => {
+    const work = (extra: Record<string, unknown> = {}) => valid({
+      workers: [{ agent: "finn" }],
+      work: {
+        enabled: true, author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima", enqueuer: "finn",
+        base: "master", reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }], ...extra,
+      },
+    });
+
+    test("absent leaves the lane report on the log", () => {
+      write(work());
+      expect(loadMeshJobsConfig(path)!.work!.ownerMeshId).toBeUndefined();
+    });
+
+    test("a mesh ID is accepted and kept; anything else is refused", () => {
+      write(work({ ownerMeshId: "owner-mesh-1a2b@m" }));
+      const ownerMeshId = loadMeshJobsConfig(path)!.work!.ownerMeshId;
+      expect(ownerMeshId).toBe("owner-mesh-1a2b@m");
+      // The validated string itself, never the validator that produced it: the scheduled send compares its machine
+      // part before anything is sent.
+      expect(typeof ownerMeshId).toBe("string");
+      // The field is really on the returned config, not merely parsed: the scheduled report reads it from here.
+      expect(Object.hasOwn(loadMeshJobsConfig(path)!.work!, "ownerMeshId")).toBe(true);
+      for (const value of ["owner", "", 7]) {
+        write(work({ ownerMeshId: value }));
+        expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.ownerMeshId/);
+      }
+    });
+  });
+
   describe("work.staleChangeRequestMs", () => {
     const work = (extra: Record<string, unknown> = {}) => valid({
       workers: [{ agent: "finn" }],
@@ -291,6 +321,49 @@ describe("loadMeshJobsConfig", () => {
     ])("%s is rejected", (_name, value) => {
       write(work({ fallback: value }));
       expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.fallback/);
+    });
+  });
+
+  describe("work.providerCaps", () => {
+    const work = (extra: Record<string, unknown> = {}) => valid({
+      workers: [{ agent: "finn" }],
+      work: {
+        enabled: true, author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima", enqueuer: "finn",
+        base: "master", reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }],
+        provider: "kourier", model: "deepseek-v4.1-flash", ...extra,
+      },
+    });
+
+    test("a provider's session pool is kept", () => {
+      write(work({ providerCaps: { kourier: { maxConcurrentSessions: 1 } } }));
+      expect(loadMeshJobsConfig(path)!.work!.providerCaps).toEqual({ kourier: { maxConcurrentSessions: 1 } });
+    });
+
+    test("a bad pool is named providerCaps even when profiles are present (issue #740)", () => {
+      // Both maps present and only the pool bad: the report must name the pool, not the profiles.
+      write(work({
+        defaultProfile: "steady",
+        profiles: { steady: { provider: "kourier", model: "m" } },
+        providerCaps: { kourier: { maxConcurrentSessions: 0 } },
+      }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.providerCaps/);
+    });
+
+    test("a pool is validated with the profiles it belongs to", () => {
+      write(work({ providerCaps: { kourier: { maxConcurrentSessions: 0 } } }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.providerCaps/);
+      write(work({ providerCaps: { kourier: { maxConcurrentSessions: 1, key: "x" } } }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.providerCaps/);
+    });
+
+    test("a partial profile cap inherits the host's work caps, not the built-in defaults", () => {
+      write(work({
+        caps: { sessionWallMs: 120_000, maxIterationsPerSession: 11 },
+        defaultProfile: "steady",
+        profiles: { steady: { provider: "kourier", model: "m", caps: { maxStalledRounds: 6 } } },
+      }));
+      const profiles = loadMeshJobsConfig(path)!.work!.profiles!;
+      expect(profiles.profiles.steady!.caps).toMatchObject({ maxStalledRounds: 6, sessionWallMs: 120_000, maxIterationsPerSession: 11 });
     });
   });
 
@@ -463,6 +536,33 @@ describe("loadMeshJobsConfig", () => {
         write(work({ walker: bad }));
         expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.walker/);
       }
+    });
+  });
+
+  describe("work reviewers outside the pool (rfcclub/anima#823)", () => {
+    const work = (extra: Record<string, unknown> = {}) => valid({
+      workers: [{ agent: "finn" }],
+      work: {
+        enabled: true, author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima", enqueuer: "finn",
+        base: "master", reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }], ...extra,
+      },
+    });
+
+    test("a reviewer declared outside the pool keeps that flag, and the default keeps no flag", () => {
+      write(work({ reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]", pool: false }] }));
+      expect(loadMeshJobsConfig(path)!.work!.reviewers).toEqual([
+        { agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]", pool: false },
+      ]);
+      write(work());
+      expect(Object.keys(loadMeshJobsConfig(path)!.work!.reviewers[0]!)).not.toContain("pool");
+    });
+
+    test.each([
+      ["a string", "false"],
+      ["a number", 0],
+    ])("%s is rejected", (_name, pool) => {
+      write(work({ reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]", pool }] }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.reviewers/);
     });
   });
 });

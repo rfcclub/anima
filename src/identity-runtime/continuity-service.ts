@@ -14,6 +14,10 @@ import {
   type RemoteRecallResult,
   type RemoteRememberRequest,
   type RemoteRememberResult,
+  assertRemoteConsolidateRequest,
+  ConsolidateRejectedError,
+  type RemoteConsolidateRequest,
+  type RemoteConsolidateResult,
   assertRoomCommitInput, RoomCommitRejectedError,
   type RemoteRoomReadRequest, type SharedRoomReadResult,
   type RemoteRoomCommitRequest, type SharedRoomCommitInput, type SharedRoomCommitResult,
@@ -23,6 +27,7 @@ import type { RuntimeProjection } from "./contract/runtime-projection.ts";
 import type { AgentMemoryEntry, MemoryScope } from "../memory/contract";
 import { ScopeMapper } from "./contract/scope-mapper.ts";
 import { ProjectionGrantStore } from "./projection-grant-store";
+import { withCoreIdentity } from "./core-identity-section";
 
 const DEFAULT_GRANT_TTL_MS = 30 * 60 * 1000;
 
@@ -40,6 +45,11 @@ export interface AnimaContinuityServiceOptions {
   recall(request: RemoteRecallRequest, scopes: readonly MemoryScope[]): Promise<AgentMemoryEntry[]>;
   /** Free-text recall over this identity's own store; absent means the identity has none to offer. */
   directRecall?(request: { query: string; kind?: string; since?: string }): Promise<RemoteDirectRecallResult>;
+  /** Applies one remote session-end batch (summary -> episode, learnings -> inbox) when a tenant accepts one. */
+  consolidate?(
+    request: RemoteConsolidateRequest,
+    context: { surfaceId: string },
+  ): Promise<RemoteConsolidateResult>;
   readRoom?(callerId: string, placeId: string, conversationId: string): SharedRoomReadResult;
   commitRoom?(callerId: string, input: SharedRoomCommitInput, signal?: AbortSignal,
     authorizeGrant?: () => void): Promise<SharedRoomCommitResult>;
@@ -70,7 +80,16 @@ export class AnimaContinuityService implements RemoteContinuityPort {
     if (intent.identity !== this.options.identity) {
       throw new Error("active join identity does not match ANIMA continuity identity");
     }
-    const projection = await this.options.compileProjection(intent);
+    const compiled = await this.options.compileProjection(intent);
+    // Every tenant's compile carries the core section: it is the one part of
+    // the identity a client must always hold. The loader pointer is added only
+    // when the hosting runtime says this join can actually reach a loader.
+    const projection = {
+      ...compiled,
+      prompt: withCoreIdentity(compiled.prompt, this.options.identity, {
+        substrateLoading: intent.substrateLoading === true,
+      }),
+    };
     const issuedAt = this.now();
     const grant = {
       grantId: this.generateId(),
@@ -134,6 +153,30 @@ export class AnimaContinuityService implements RemoteContinuityPort {
       ...(request.kind ? { kind: request.kind } : {}),
       ...(request.since ? { since: request.since } : {}),
     });
+  }
+
+  /**
+   * Remote session-end sync. Every refusal made before the batch is applied is
+   * a typed "nothing landed"; a failure after delegation is an unknown outcome
+   * (the runtime keeps its outbox row pending and the client retries).
+   */
+  async consolidate(input: RemoteConsolidateRequest): Promise<RemoteConsolidateResult> {
+    let request: RemoteConsolidateRequest;
+    let surfaceId: string;
+    try {
+      request = assertRemoteConsolidateRequest(input);
+      const grant = this.options.grantStore.getActive(request.grantId, this.now());
+      if (!grant || grant.identity !== this.options.identity) throw new Error("projection grant is unavailable");
+      if (request.stateHash !== grant.stateHash) throw new Error("remote consolidate stateHash is stale");
+      if (!grant.writeScopes.includes("episode")) {
+        throw new Error("remote consolidate summary scope is not granted by lease");
+      }
+      if (!this.options.consolidate) throw new Error("remote consolidate is unavailable");
+      surfaceId = grant.surfaceId;
+    } catch (error) {
+      throw new ConsolidateRejectedError(error instanceof Error ? error.message : "remote consolidate rejected");
+    }
+    return this.options.consolidate(request, { surfaceId });
   }
 
   async readRoom(input: RemoteRoomReadRequest): Promise<SharedRoomReadResult> {

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_MAX_HANDOFF_DEPTH, WorkOrderQueue, orderUniqueKey } from "../../src/work/order-queue";
+import { DEFAULT_MAX_HANDOFF_DEPTH, DROP_REASON_HANDOFF_DEPTH_CAP, REVIEW_RETRY_MAX_ROUND, WorkOrderQueue, orderUniqueKey } from "../../src/work/order-queue";
 import { parseWorkOrdersArgs, runWorkOrdersCommand } from "../../src/work/order-cli";
 import { loadWorkConfig } from "../../src/work/config";
 import { WorkStore } from "../../src/work/store";
@@ -57,7 +57,13 @@ describe("WorkOrderQueue (#917)", () => {
     const rev2 = queue.enqueue({ kind: "resolve-review", repo: "org/repo", prNumber: 12, prHead: HEAD1, reviewRound: 2, assignee: "finn" });
     expect(rev1.created).toBe(true);
     expect(rev1Dup.created).toBe(false);
-    expect(rev2.created).toBe(true);
+    // One active check order per pull request (#1135), whatever the round.
+    expect(rev2.created).toBe(false);
+    expect(rev2.order.orderId).toBe(rev1.order.orderId);
+    expect(queue.claim(rev1.order.orderId, "finn").ok).toBe(true);
+    expect(queue.complete(rev1.order.orderId, "finn").ok).toBe(true);
+    const rev2Next = queue.enqueue({ kind: "resolve-review", repo: "org/repo", prNumber: 12, prHead: HEAD1, reviewRound: 2, assignee: "finn" });
+    expect(rev2Next.created).toBe(true);
   });
 
   test("pullAndClaim pulls unassigned orders and prefers orders explicitly assigned to the agent", () => {
@@ -249,6 +255,7 @@ describe("WorkOrderQueue (#917)", () => {
       expect(capped.reason).toBe("depth-cap-reached");
       expect(capped.order?.state).toBe("dropped");
       expect(capped.order?.handoffNote).toContain("depth cap");
+      expect(capped.order?.dropReason).toBe(DROP_REASON_HANDOFF_DEPTH_CAP);
     }
     expect(queue.pullAndClaim("finn")).toBeNull();
 
@@ -415,5 +422,226 @@ describe("claims left by an earlier lane process", () => {
     clock += 120_000;
 
     expect(queue.releaseOrphanedLaneClaims("lane:now", 90_000)).toBe(0);
+  });
+});
+
+describe("review retry exhaustion", () => {
+  test("marks a reviewer exhausted on a head only after a retry drop at the retry cap", () => {
+    const target = { repo: "org/repo", prNumber: 90, prHead: HEAD1 };
+    expect([...queue.reviewRetriesExhaustedByAgent(target)]).toEqual([]);
+
+    const low = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 90, prHead: HEAD1, reviewRound: 0, assignee: "miriam" }).order;
+    queue.drop(low.orderId, "dropped: retry after rate limit");
+    expect([...queue.reviewRetriesExhaustedByAgent(target)]).toEqual([]);
+
+    const capped = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 90, prHead: HEAD1, reviewRound: REVIEW_RETRY_MAX_ROUND, assignee: "samus" }).order;
+    queue.drop(capped.orderId, "dropped: retry after gateway timeout");
+    expect([...queue.reviewRetriesExhaustedByAgent(target)]).toEqual(["samus"]);
+
+    const otherDrop = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 90, prHead: HEAD1, reviewRound: REVIEW_RETRY_MAX_ROUND, assignee: "carin" }).order;
+    queue.drop(otherDrop.orderId, "dropped: pull request head changed");
+    expect([...queue.reviewRetriesExhaustedByAgent(target)]).toEqual(["samus"]);
+
+    // Other heads and other pull requests do not inherit the exhaustion.
+    expect([...queue.reviewRetriesExhaustedByAgent({ ...target, prHead: HEAD2 })]).toEqual([]);
+    expect([...queue.reviewRetriesExhaustedByAgent({ ...target, prNumber: 91 })]).toEqual([]);
+  });
+});
+
+describe("structured drop_reason for handoff depth cap (#1106)", () => {
+  test("counts resolve-review rounds by drop_reason rather than handoff_note wording", () => {
+    const db = new Database(":memory:");
+    const q = WorkOrderQueue.fromDatabase(db, { now: () => ++clock });
+    const target = { repo: "org/repo", prNumber: 1106, prHead: HEAD1 };
+
+    // Depth-capped resolve-review order sets dropReason; ordinary handoff child starts with null.
+    const root = q.enqueue({
+      kind: "resolve-review",
+      repo: "org/repo",
+      prNumber: 1106,
+      prHead: HEAD1,
+      assignee: "finn",
+    }).order;
+    q.claim(root.orderId, "finn");
+    const first = q.handoff(root.orderId, "finn", "part 1", { maxDepth: 1 });
+    expect(first.ok).toBe(true);
+    if (!first.ok) throw new Error("expected handoff ok");
+    expect(q.get(root.orderId)!.dropReason).toBeNull();
+    expect(first.next.dropReason).toBeNull();
+
+    q.claim(first.next.orderId, "finn");
+    const capped = q.handoff(first.next.orderId, "finn", "still blocked", { maxDepth: 1 });
+    expect(capped.ok).toBe(false);
+    if (capped.ok) throw new Error("expected depth cap");
+    expect(capped.reason).toBe("depth-cap-reached");
+    expect(capped.order!.dropReason).toBe(DROP_REASON_HANDOFF_DEPTH_CAP);
+
+    // Rewording handoff_note must not break round counting or droppedOnHead.
+    db.run("UPDATE work_orders SET handoff_note = ? WHERE order_id = ?", ["reworded cap note", capped.order!.orderId]);
+    expect(q.resolveReviewRounds(target)).toMatchObject({ count: 1, droppedOnHead: true });
+    expect(q.resolveReviewRoundsByAgent(target)).toEqual({ finn: 1 });
+
+    // A normal drop or stale-claim drop with forged handoff_note wording and null drop_reason must not count.
+    const forgedTarget = { repo: "org/repo", prNumber: 1107, prHead: HEAD2 };
+    const forged = q.enqueue({
+      kind: "resolve-review",
+      repo: "org/repo",
+      prNumber: 1107,
+      prHead: HEAD2,
+      assignee: "miriam",
+    }).order;
+    q.drop(forged.orderId, "dropped: handoff depth cap (5) reached: forged");
+    expect(q.get(forged.orderId)!.dropReason).toBeNull();
+
+    const stale = q.enqueue({
+      kind: "resolve-review",
+      repo: "org/repo",
+      prNumber: 1107,
+      prHead: HEAD2,
+      assignee: "samus",
+    }).order;
+    q.claim(stale.orderId, "samus");
+    expect(q.releaseStaleClaim(stale.orderId, "handoff depth cap (5) reached: stale").ok).toBe(true);
+    q.claim(stale.orderId, "samus");
+    const staleDropped = q.releaseStaleClaim(stale.orderId, "handoff depth cap (5) reached: stale again");
+    expect(staleDropped.ok).toBe(true);
+    if (!staleDropped.ok) throw new Error("expected stale drop ok");
+    expect(staleDropped.action).toBe("dropped");
+    expect(staleDropped.order.dropReason).toBeNull();
+
+    expect(q.resolveReviewRounds(forgedTarget)).toEqual({ count: 0, latestAt: null, droppedOnHead: false });
+    expect(q.resolveReviewRoundsByAgent(forgedTarget)).toEqual({});
+    db.close();
+  });
+
+  test("backfills drop_reason when upgrading a legacy work_orders table", () => {
+    const legacyDb = new Database(":memory:");
+    legacyDb.run(`
+      CREATE TABLE work_orders (
+        order_id TEXT PRIMARY KEY,
+        unique_key TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        issue INTEGER,
+        pr_number INTEGER,
+        pr_head TEXT,
+        review_round INTEGER NOT NULL DEFAULT 0,
+        assignee TEXT,
+        priority INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL,
+        handoff_note TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    const ts = "2026-01-01T00:00:00.000Z";
+    legacyDb.run(
+      `INSERT INTO work_orders (order_id, unique_key, kind, repo, pr_number, pr_head, review_round, assignee, priority, state, handoff_note, created_at, updated_at)
+       VALUES (?, ?, 'resolve-review', 'org/repo', 200, ?, 5, 'finn', 0, 'dropped', 'dropped: handoff depth cap (5) reached: timeout', ?, ?)`,
+      ["ord_legacy_capped", "legacy-1", HEAD1, ts, ts],
+    );
+    legacyDb.run(
+      `INSERT INTO work_orders (order_id, unique_key, kind, repo, pr_number, pr_head, review_round, assignee, priority, state, handoff_note, created_at, updated_at)
+       VALUES (?, ?, 'resolve-review', 'org/repo', 200, ?, 1, 'miriam', 0, 'dropped', 'dropped: PR closed', ?, ?)`,
+      ["ord_legacy_other", "legacy-2", HEAD1, ts, ts],
+    );
+    legacyDb.run(
+      `INSERT INTO work_orders (order_id, unique_key, kind, repo, pr_number, pr_head, review_round, assignee, priority, state, handoff_note, created_at, updated_at)
+       VALUES (?, ?, 'resolve-review', 'org/repo', 200, ?, 2, 'samus', 0, 'open', 'dropped: handoff depth cap (5) reached: ignored', ?, ?)`,
+      ["ord_legacy_open", "legacy-3", HEAD1, ts, ts],
+    );
+
+    const upgraded = WorkOrderQueue.fromDatabase(legacyDb);
+    expect(upgraded.get("ord_legacy_capped")!.dropReason).toBe(DROP_REASON_HANDOFF_DEPTH_CAP);
+    expect(upgraded.get("ord_legacy_other")!.dropReason).toBeNull();
+    expect(upgraded.get("ord_legacy_open")!.dropReason).toBeNull();
+    expect(upgraded.resolveReviewRounds({ repo: "org/repo", prNumber: 200, prHead: HEAD1 })).toEqual({
+      count: 1,
+      latestAt: ts,
+      droppedOnHead: true,
+    });
+    expect(upgraded.resolveReviewRoundsByAgent({ repo: "org/repo", prNumber: 200 })).toEqual({ finn: 1 });
+
+    // Re-opening after clearing drop_reason must not re-backfill once the column already exists.
+    legacyDb.run("UPDATE work_orders SET drop_reason = NULL WHERE order_id = 'ord_legacy_capped'");
+    const reopened = WorkOrderQueue.fromDatabase(legacyDb);
+    expect(reopened.get("ord_legacy_capped")!.dropReason).toBeNull();
+    legacyDb.close();
+  });
+});
+
+describe("JSON excluded_agents storage (#1098)", () => {
+  test("rejects commas at the write/claim boundary while storing valid excluded agents as JSON", () => {
+    expect(() =>
+      queue.enqueue({ kind: "implement", repo: "org/repo", issue: 1098, excludedAgents: ["a,b"] }),
+    ).toThrow(RangeError);
+    expect(() => queue.pullAndClaim("a,b")).toThrow(RangeError);
+
+    const db = new Database(":memory:");
+    const q = WorkOrderQueue.fromDatabase(db, { now: () => ++clock });
+    const ord = q.enqueue({ kind: "implement", repo: "org/repo", issue: 1098, excludedAgents: ["Finn", "miriam"] }).order;
+    expect(() => q.setExcludedAgents(ord.orderId, ["a,b"])).toThrow(RangeError);
+
+    const stored = db.query("SELECT excluded_agents FROM work_orders WHERE order_id = ?").get(ord.orderId) as { excluded_agents: string | null };
+    expect(stored.excluded_agents).toBe('["finn","miriam"]');
+    expect(q.get(ord.orderId)!.excludedAgents).toEqual(["finn", "miriam"]);
+
+    const cleared = q.setExcludedAgents(ord.orderId, []);
+    expect(cleared?.excludedAgents).toEqual([]);
+    const clearedRow = db.query("SELECT excluded_agents FROM work_orders WHERE order_id = ?").get(ord.orderId) as { excluded_agents: string | null };
+    expect(clearedRow.excluded_agents).toBeNull();
+    db.close();
+  });
+
+  test("round-trips comma-bearing JSON entries across get/handoff and avoids false exclusion in pullAndClaim", () => {
+    const db = new Database(":memory:");
+    const q = WorkOrderQueue.fromDatabase(db, { now: () => ++clock });
+
+    const o1 = q.enqueue({ kind: "implement", repo: "org/repo", issue: 1099 }).order;
+    const o2 = q.enqueue({ kind: "implement", repo: "org/repo", issue: 1100 }).order;
+    db.run("UPDATE work_orders SET excluded_agents = ? WHERE order_id IN (?, ?)", ['[" a,b "," c "]', o1.orderId, o2.orderId]);
+
+    expect(q.get(o1.orderId)!.excludedAgents).toEqual(["a,b", "c"]);
+
+    // Trimmed JSON match blocks padded " c " in both pullAndClaim and claim, even with different casing.
+    expect(q.pullAndClaim("C")).toBeNull();
+    const blockedClaim = q.claim(o1.orderId, "c");
+    expect(blockedClaim.ok).toBe(false);
+    if (!blockedClaim.ok) expect(blockedClaim.reason).toBe("excluded-author");
+
+    // Substrings of "a,b" are not falsely excluded.
+    const claimedA = q.pullAndClaim("a");
+    expect(claimedA?.orderId).toBe(o1.orderId);
+    const claimedB = q.pullAndClaim("b");
+    expect(claimedB?.orderId).toBe(o2.orderId);
+
+    // handoff carries existing.excludedAgents through serializeExcludedAgents without splitting commas.
+    const handed = q.handoff(o1.orderId, "a", "preserving excluded_agents");
+    expect(handed.ok).toBe(true);
+    if (!handed.ok) throw new Error("expected handoff ok");
+    expect(handed.next.excludedAgents).toEqual(["a,b", "c"]);
+    const childRow = db.query("SELECT excluded_agents FROM work_orders WHERE order_id = ?").get(handed.next.orderId) as { excluded_agents: string | null };
+    expect(childRow.excluded_agents).toBe('["a,b","c"]');
+    db.close();
+  });
+
+  test("handles legacy comma-delimited rows and malformed JSON strings without SQLite JSON errors", () => {
+    const db = new Database(":memory:");
+    const q = WorkOrderQueue.fromDatabase(db, { now: () => ++clock });
+
+    const legacy = q.enqueue({ kind: "implement", repo: "org/repo", issue: 1101 }).order;
+    db.run("UPDATE work_orders SET excluded_agents = ? WHERE order_id = ?", [",finn,miriam,", legacy.orderId]);
+    expect(q.get(legacy.orderId)!.excludedAgents).toEqual(["finn", "miriam"]);
+    expect(q.pullAndClaim("finn")).toBeNull();
+    const legacyClaim = q.claim(legacy.orderId, "miriam");
+    expect(legacyClaim.ok).toBe(false);
+    if (!legacyClaim.ok) expect(legacyClaim.reason).toBe("excluded-author");
+    expect(q.pullAndClaim("samus")?.orderId).toBe(legacy.orderId);
+
+    const malformed = q.enqueue({ kind: "implement", repo: "org/repo", issue: 1102 }).order;
+    db.run("UPDATE work_orders SET excluded_agents = ? WHERE order_id = ?", ["[not-json", malformed.orderId]);
+    expect(q.get(malformed.orderId)!.excludedAgents).toEqual([]);
+    expect(q.pullAndClaim("finn")?.orderId).toBe(malformed.orderId);
+    db.close();
   });
 });

@@ -14,14 +14,17 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { hasLegacyAllowance, loadWorkConfig, parseStoredCaps, type BudgetConfig, type WorkCaps, type WorkConfig } from "./config";
+import { hasLegacyAllowance, loadWorkConfig, parseStoredCaps, profileFor, type BudgetConfig, type WorkCaps, type WorkConfig } from "./config";
 import { isCleanStopStatus } from "./generated-excludes";
+import { laneOf, type LaneKind } from "./lane";
+import { HANDOFF_MAX_CHARS } from "./work-order";
 import type { QuarantinedFile } from "./quarantine";
 import { rereviewNoticeKey } from "./rereview";
 import { verifiedMeshSender } from "../mesh-a2a/inbox-envelope";
 import type { A2AInboxRequest } from "../continuity/mesh-ingress";
 import { BudgetDecisionRejected, parseBudgetDecision, type BudgetDecisionPolicy } from "./budget-mesh";
 import { ensureWorkOrdersSchema } from "./order-queue";
+import type { ReviewClaimCounts, ReviewClaimReservation } from "../mesh-jobs/review-limits";
 
 export type WorkState = "queued" | "running" | "checkpointed" | "in-review" | "revising" | "accepted" | "blocked";
 
@@ -29,10 +32,14 @@ export interface WorkRecord {
   workId: string;
   repo: string;
   issue: number;
+  /** Which lane kind carries the work (anima #741); a record without a value is an `anima` work. */
+  lane: LaneKind;
   approvedDigest: string;
   author: string;
   provider: string;
   model: string;
+  /** The provider profile the work is pinned to (issue #740); null for a work created before profiles existed. */
+  profile: string | null;
   /** Optional stronger exploration model pinned for prewalk (#276). */
   walkerProvider?: string;
   walkerModel?: string;
@@ -79,6 +86,10 @@ export interface SessionRecord {
   claimId: string;
   generation: number;
   deadlineMs: number;
+  /** The profile the session actually ran on; the counter of running sessions per profile is derived from it. */
+  profile: string | null;
+  /** The provider plan the session ran on; the counter of running sessions per provider is derived from it. */
+  provider: string | null;
   /** Extra time past the deadline for the handoff task (0 when the adapter has none). */
   graceMs: number;
   /** Execution time held from the agent's budget when this session was admitted. */
@@ -89,6 +100,10 @@ export interface SessionRecord {
   iterations: number;
   execMs: number;
   endedUnknown: boolean;
+  /** A provided session's last checkpoint note (anima #741); null for an in-process session. */
+  handoffNote: string | null;
+  /** `start-work` for the first pass, `revise` when a review asked for changes (rfcclub/anima#715). */
+  kind: "start-work" | "revise";
 }
 
 /** What the host knows about a session's end (rfcclub/anima#238 AC-8): each tree field is a value or a marker. */
@@ -108,6 +123,68 @@ export interface StopRecord {
   /** Written by recovery after a host crash, not observed. */
   interrupted: boolean;
   recordedAt: string;
+}
+
+/** One checkpoint of a provided session (anima #741): the pushed head and the note that came with it. */
+export interface WorkCheckpoint {
+  workId: string;
+  sessionId: string;
+  seq: number;
+  head: string;
+  note: string;
+  at: string;
+}
+
+/**
+ * One local telemetry record per ended session (rfcclub/anima#715). Counts and enumerated facts only: no prompt
+ * text, model output, file contents or secrets. A field the host could not observe is null, never a guess.
+ */
+export interface SessionTelemetry {
+  sessionId: string;
+  workId: string;
+  no: number;
+  author: string;
+  adapter: string;
+  model: string;
+  kind: "start-work" | "revise";
+  at: string;
+  /** From the session's start to its recorded end. */
+  wallMs: number;
+  /** Summed provider latency of the calls linked to this session. */
+  modelMs: number | null;
+  modelCalls: number | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens: number | null;
+  cacheWriteTokens: number | null;
+  costUsd: number | null;
+  iterations: number;
+  stopCause: string;
+  /** Commits on the work branch from the recorded base to the session's head. */
+  commits: number | null;
+  /** Number of paths in that range; names are never stored. */
+  filesChanged: number | null;
+  /** Not measured (#817): always null; null means "not measured", never zero. */
+  testsRun: number | null;
+  /** Not measured (#817): always null; null means "not measured", never zero. */
+  testsPassed: number | null;
+  openedPr: boolean;
+  updatedPr: boolean;
+}
+
+/** One local record per ended work (rfcclub/anima#715): accepted, blocked or closed, with its totals. */
+export interface WorkOutcomeTelemetry {
+  workId: string;
+  author: string;
+  state: "accepted" | "blocked" | "closed";
+  reason: string | null;
+  at: string;
+  sessions: number;
+  wallMs: number;
+  costUsd: number | null;
+  approvalToPrMs: number | null;
+  approvalToMergeMs: number | null;
+  reviewRounds: number;
 }
 
 export interface WorkEvent {
@@ -130,14 +207,56 @@ export interface StepRecord {
   outcome: StepOutcome;
 }
 
+export type DomainItemStatus = "not_started" | "in_progress" | "completed" | "failed";
+export type DomainJson = null | boolean | number | string | DomainJson[] | { [key: string]: DomainJson };
+export type DomainEvidence = { type: "note" | "reference"; value: string };
+export type DomainResult =
+  | { type: "text"; value: string }
+  | { type: "number"; value: number }
+  | { type: "boolean"; value: boolean }
+  | { type: "json"; value: DomainJson };
+
+/** The signal must be the host-owned signal for this session, not one supplied by a worker. */
+export interface DomainProgressOwner {
+  workId: string;
+  sessionId: string;
+  leaseId: string;
+  generation: number;
+  signal: AbortSignal;
+}
+
+export interface DomainProgressItem {
+  workId: string;
+  id: string;
+  owner: { sessionId: string; leaseId: string; generation: number };
+  status: DomainItemStatus;
+  evidence: DomainEvidence[];
+  result: DomainResult | null;
+  revision: number;
+}
+
+export interface DomainProgressUpdate {
+  /** The revision read before this update; an immediate identical retry is idempotent. */
+  expectedRevision: number;
+  status: DomainItemStatus;
+  evidence: DomainEvidence[];
+  result: DomainResult | null;
+}
+
 export interface CreateWorkInput {
   repo: string;
   issue: number;
   /** Content digest of the approved issue (hex), carried in the job's work reference. */
   approvedDigest: string;
   config: WorkConfig;
+  /** The profile named by the approved issue's label; absent means the configured default profile. */
+  profile?: string | null;
   /** The id from the job's work reference; generated when absent. */
   workId?: string;
+  /** A final block known before the row exists (a deleted issue): the row is inserted blocked, never visible as queued. */
+  blockedReason?: string;
+  /** Which lane kind carries the work; omitted is `anima`, as for every record that predates the lane. */
+  lane?: LaneKind;
 }
 
 export interface CreateWorkResult {
@@ -149,7 +268,7 @@ export interface CreateWorkResult {
 
 export type ReserveResult =
   | { ok: true; session: SessionRecord; maxIterations: number; deadlineMs: number }
-  | { ok: false; reason: "no-work" | "state" | "stalled" | "budget" };
+  | { ok: false; reason: "no-work" | "state" | "stalled" | "budget" | "profile" | "provider" | "sessions" };
 
 export type BudgetRequestStatus = "pending" | "granted" | "refused";
 
@@ -207,6 +326,17 @@ export interface StoreOptions {
   rootBase?: string;
   now?: () => number;
   /**
+   * Reads one session's cost from the cost ledger, by `(workId, sessionNo)`. It is the fallback for a session whose
+   * telemetry record is missing or carries no cost, so a failed telemetry write cannot shrink a work's outcome.
+   * Absent, an unrecorded session contributes no cost, exactly as an unobserved fact.
+   */
+  readSessionCost?: (workId: string, sessionNo: number) => { costUsd: number | null } | null;
+  /**
+   * Where a telemetry write failure is reported. Telemetry never fails a transition or a session, so a write that
+   * does not land would otherwise be invisible: the caller's result is unchanged and only this log records the loss.
+   */
+  log?: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
+  /**
    * The deployment's budget rules (rfcclub/anima#776): the grant a new agent starts with, the automatic ceiling and
    * its limits. Absent, an agent starts with the approved defaults.
    */
@@ -218,6 +348,7 @@ const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const DIGEST = /^[0-9a-f]{12,64}$/i;
 const WORK_ID = /^[A-Za-z0-9_.-]{1,64}$/;
 const SECRET_KEY = /token|secret|password|authorization|capability|transcript|credential|api[-_]?key/i;
+const DOMAIN_ITEM_ID = /^[^\u0000-\u001f\u007f]{1,128}$/u;
 
 /** `ANIMA_WORK_DB` wins; under `NODE_ENV=test` the default is memory, never the live file. */
 export function resolveWorkDbPath(env: Record<string, string | undefined> = process.env): string {
@@ -236,21 +367,121 @@ function redact(value: unknown): unknown {
   return value;
 }
 
+/**
+ * Whether a store call lost the write lock to another connection within `busy_timeout` (rfcclub/anima#823 review).
+ * SQLite reports `SQLITE_BUSY` for a lock it could not take; that is a reason to offer the work again, never a fault
+ * of the call itself, so the caller can hand the claim back instead of failing it.
+ */
+function isSqliteBusy(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^SQLITE_BUSY(?:_|$)/.test(code);
+}
+
 const id = (prefix: string) => prefix + randomBytes(5).toString("hex");
 /** Generates an opaque non-credential correlation ID reusing the store's ID helper. */
 export const createWorkOpaqueId = (prefix: string): string => id(prefix);
 
 type Row = Record<string, unknown>;
 
+function canonicalDomainJson(value: unknown, ancestors = new Set<object>(), depth = 0): DomainJson {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value !== "object" || depth >= 50 || ancestors.has(value)) throw new TypeError("invalid domain JSON value");
+  const proto = Object.getPrototypeOf(value);
+  if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) throw new TypeError("invalid domain JSON object");
+  if (Object.getOwnPropertySymbols(value).length) throw new TypeError("invalid domain JSON object");
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      if (Object.keys(value).length !== value.length) throw new TypeError("invalid domain JSON array");
+      return Array.from({ length: value.length }, (_, i) => {
+        const descriptor = Object.getOwnPropertyDescriptor(value, String(i));
+        if (!descriptor || !("value" in descriptor)) throw new TypeError("invalid domain JSON array");
+        return canonicalDomainJson(descriptor.value, ancestors, depth + 1);
+      });
+    }
+    const result: Record<string, DomainJson> = Object.create(null);
+    for (const key of Object.keys(value).sort()) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (!descriptor || !("value" in descriptor)) throw new TypeError("invalid domain JSON property");
+      result[key] = canonicalDomainJson(descriptor.value, ancestors, depth + 1);
+    }
+    return result;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+function domainPair(value: unknown): value is { type: unknown; value: unknown } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  const keys = Reflect.ownKeys(value);
+  return keys.length === 2 && keys.includes("type") && keys.includes("value") &&
+    ["type", "value"].every((key) => {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      return descriptor !== undefined && "value" in descriptor && descriptor.enumerable;
+    });
+}
+
+function validateDomainUpdate(input: DomainProgressUpdate): { status: DomainItemStatus; evidence: string; result: string | null } {
+  if (!input || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0) {
+    throw new TypeError("invalid domain item revision");
+  }
+  if (!input || !["not_started", "in_progress", "completed", "failed"].includes(input.status)) {
+    throw new TypeError("invalid domain item status");
+  }
+  if (!Array.isArray(input.evidence) || input.evidence.length > 65_536 ||
+      Reflect.ownKeys(input.evidence).length !== input.evidence.length + 1) {
+    throw new TypeError("invalid domain evidence");
+  }
+  const entries = Array.from({ length: input.evidence.length }, (_, index) => {
+    const property = Object.getOwnPropertyDescriptor(input.evidence, String(index));
+    const entry: unknown = property && "value" in property && property.enumerable ? property.value : null;
+    if (!domainPair(entry) || (entry.type !== "note" && entry.type !== "reference") || typeof entry.value !== "string") {
+      throw new TypeError("invalid domain evidence");
+    }
+    return { type: entry.type, value: entry.value };
+  });
+  const evidence = JSON.stringify(entries);
+  let result: string | null = null;
+  if (input.result !== null) {
+    const value: unknown = input.result;
+    if (!domainPair(value)) throw new TypeError("invalid domain result");
+    if (value.type === "text" && typeof value.value === "string") result = JSON.stringify({ type: value.type, value: value.value });
+    else if (value.type === "number" && typeof value.value === "number" && Number.isFinite(value.value)) result = JSON.stringify({ type: value.type, value: value.value });
+    else if (value.type === "boolean" && typeof value.value === "boolean") result = JSON.stringify({ type: value.type, value: value.value });
+    else if (value.type === "json") result = JSON.stringify({ type: value.type, value: canonicalDomainJson(value.value) });
+    else throw new TypeError("invalid domain result");
+  }
+  if (input.status === "completed" && result === null) throw new TypeError("completed domain item requires a result");
+  if (Buffer.byteLength(evidence) + Buffer.byteLength(result ?? "") > 65_536) throw new RangeError("domain item data is too large");
+  return { status: input.status, evidence, result };
+}
+
+function toDomainItem(r: Row): DomainProgressItem {
+  return {
+    workId: r.work_id as string,
+    id: r.item_id as string,
+    owner: { sessionId: r.session_id as string, leaseId: r.lease_id as string, generation: r.generation as number },
+    status: r.status as DomainItemStatus,
+    evidence: JSON.parse(r.evidence_json as string) as DomainEvidence[],
+    result: r.result_json === null ? null : JSON.parse(r.result_json as string) as DomainResult,
+    revision: r.revision as number,
+  };
+}
+
 function toWork(r: Row): WorkRecord {
   return {
     workId: r.work_id as string,
     repo: r.repo as string,
     issue: r.issue as number,
+    lane: laneOf(r.lane),
     approvedDigest: r.approved_digest as string,
     author: r.author as string,
     provider: r.provider as string,
     model: r.model as string,
+    profile: (r.profile as string | null) ?? null,
     ...(r.walker_provider && r.walker_model
       ? { walkerProvider: r.walker_provider as string, walkerModel: r.walker_model as string }
       : {}),
@@ -294,6 +525,8 @@ function toSession(r: Row): SessionRecord {
     claimId: r.claim_id as string,
     generation: r.generation as number,
     deadlineMs: r.deadline_ms as number,
+    profile: (r.profile as string | null) ?? null,
+    provider: (r.provider as string | null) ?? null,
     graceMs: (r.grace_ms as number | null) ?? 0,
     heldMs: (r.held_ms as number | null) ?? 0,
     startedAt: r.started_at as string,
@@ -302,7 +535,31 @@ function toSession(r: Row): SessionRecord {
     iterations: r.iterations as number,
     execMs: r.exec_ms as number,
     endedUnknown: (r.ended_unknown as number) === 1,
+    handoffNote: (r.handoff_note as string | null) ?? null,
+    kind: (r.kind as string | null) === "revise" ? "revise" : "start-work",
   };
+}
+
+function toCheckpoint(r: Row): WorkCheckpoint {
+  return {
+    workId: r.work_id as string,
+    sessionId: r.session_id as string,
+    seq: r.seq as number,
+    head: r.head as string,
+    note: r.note as string,
+    at: r.at as string,
+  };
+}
+
+/**
+ * A session's wall time from the session ledger alone: its start to its recorded end, or its charged execution time
+ * when it never recorded an end. It is the same quantity the telemetry recorder stores, so an outcome sums the same
+ * wall time whether or not a session's telemetry write landed.
+ */
+function sessionWallMs(session: SessionRecord): number {
+  if (!session.endedAt) return Math.max(0, session.execMs);
+  const ms = Date.parse(session.endedAt) - Date.parse(session.startedAt);
+  return Number.isFinite(ms) && ms >= 0 ? ms : Math.max(0, session.execMs);
 }
 
 function toStop(r: Row): StopRecord {
@@ -370,10 +627,104 @@ function toOutbox(r: Row): OutboxEntry {
   };
 }
 
+/**
+ * The fixed set of reason codes a blocked or closed outcome may carry. Each pattern matches only the lane's own
+ * leading wording; the stored value is the code, never the caller's text, so raw error text, model output and
+ * identifiers cannot reach a telemetry record (rfcclub/anima#715).
+ */
+const OUTCOME_REASON_CODES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^approval changed\b/, "approval changed"],
+  [/^session executor failed\b/, "session executor failed"],
+  [/^no verified pull request\b/, "no verified pull request"],
+  [/^publish fallback produced no verified pull request\b/, "publish fallback produced no verified pull request"],
+  [/^pull request (#\d+ )?closed without merge\b/, "pull request closed without merge"],
+  [/^dirty tree at done\b/, "dirty tree at done"],
+  [/^limit checkpoint refused\b/, "limit checkpoint refused"],
+  [/^limit checkpoint adoption unrecorded\b/, "limit checkpoint adoption unrecorded"],
+  [/^revise job stalled\b/, "revise job stalled"],
+  [/^revision job .* ended without a session\b/, "revision job ended without a session"],
+  [/^external adapter is disabled\b/, "external adapter is disabled"],
+  [/^continuation check unavailable\b/, "continuation check unavailable"],
+  [/^stop record could not be written\b/, "stop record could not be written"],
+  [/^pinned model unavailable\b/, "pinned model unavailable"],
+  [/^worker tools returned empty results\b/, "worker tools returned empty results"],
+  [/^worker reported blocked\b/, "worker reported blocked"],
+  [/^sessions exhausted\b/, "sessions exhausted"],
+];
+
+/** A safe reason code for a blocked or closed outcome: a member of the fixed set above, or null. */
+export function boundedReason(reason: string | null): string | null {
+  if (!reason) return null;
+  const text = reason.trim().toLowerCase();
+  for (const [pattern, code] of OUTCOME_REASON_CODES) if (pattern.test(text)) return code;
+  return null;
+}
+
+/** A nullable numeric column, read as a number or as absent. Nothing else is coerced to a number. */
+function numOrNull(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+function toSessionTelemetry(r: Row): SessionTelemetry {
+  const num = numOrNull;
+  return {
+    sessionId: r.session_id as string,
+    workId: r.work_id as string,
+    no: r.no as number,
+    author: r.author as string,
+    adapter: r.adapter as string,
+    model: r.model as string,
+    kind: r.kind as SessionTelemetry["kind"],
+    at: r.at as string,
+    wallMs: r.wall_ms as number,
+    modelMs: num(r.model_ms),
+    modelCalls: num(r.model_calls),
+    inputTokens: num(r.input_tokens),
+    outputTokens: num(r.output_tokens),
+    cacheReadTokens: num(r.cache_read_tokens),
+    cacheWriteTokens: num(r.cache_write_tokens),
+    costUsd: num(r.cost_usd),
+    iterations: r.iterations as number,
+    stopCause: r.stop_cause as string,
+    commits: num(r.commits),
+    filesChanged: num(r.files_changed),
+    testsRun: num(r.tests_run),
+    testsPassed: num(r.tests_passed),
+    openedPr: (r.opened_pr as number) === 1,
+    updatedPr: (r.updated_pr as number) === 1,
+  };
+}
+
+function toOutcomeTelemetry(r: Row): WorkOutcomeTelemetry {
+  const num = numOrNull;
+  return {
+    workId: r.work_id as string,
+    author: r.author as string,
+    state: r.state as WorkOutcomeTelemetry["state"],
+    reason: (r.reason as string | null) ?? null,
+    at: r.at as string,
+    sessions: r.sessions as number,
+    wallMs: r.wall_ms as number,
+    costUsd: num(r.cost_usd),
+    approvalToPrMs: num(r.approval_to_pr_ms),
+    approvalToMergeMs: num(r.approval_to_merge_ms),
+    reviewRounds: r.review_rounds as number,
+  };
+}
+
 const RESERVABLE: ReadonlySet<WorkState> = new Set(["queued", "checkpointed", "revising"]);
 
 /** The tool names the store accepts from a provider: anything else is recorded as `unknown`. */
-const KNOWN_TOOLS: ReadonlySet<string> = new Set(["bash", "read", "write", "edit", "publish", "record_plan"]);
+const KNOWN_TOOLS: ReadonlySet<string> = new Set(["bash", "read", "write", "edit", "publish", "record_plan", "exec"]);
+
+/**
+ * How long an *unposted* review-claim row may stay untouched before it can no longer describe a live claim
+ * (rfcclub/anima#823 review). A claim that was posted (`done`) is never pruned by age: it stops counting only when its
+ * pull request is known to be closed or merged, so a long review of a pull request that is still open can never hand
+ * its slot to somebody else. A lease the worker lost is dropped by the claim path itself; this bound only clears a
+ * `claimed` row a crash left behind.
+ */
+const REVIEW_CLAIM_LEASE_MS = 24 * 3_600_000;
 
 /**
  * A block written when a work reached a lane limit; only such a block may be continued.
@@ -464,13 +815,19 @@ export function noProgressReason(maxStalledRounds: number): string {
 export class WorkStore {
   private readonly now: () => number;
   private readonly rootBase: string;
+  private readonly readSessionCost: ((workId: string, sessionNo: number) => { costUsd: number | null } | null) | null;
+  private readonly log: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
   private readonly budgetDecisionPolicy?: BudgetDecisionPolicy;
   /** The deployment's grant and automatic-rule bounds; never attached to a work (rfcclub/anima#776). */
   readonly budget: BudgetConfig;
+  private readonly domainSessions = new WeakMap<AbortSignal, string>();
+  private readonly revokedDomainSessions = new Set<string>();
 
   private constructor(private readonly db: Database, options: StoreOptions) {
     this.now = options.now ?? Date.now;
     this.rootBase = options.rootBase ?? process.env.ANIMA_WORK_ROOT ?? join(homedir(), ".anima", "work");
+    this.readSessionCost = options.readSessionCost ?? null;
+    this.log = options.log ?? (() => {});
     this.budgetDecisionPolicy = options.budgetDecisionPolicy;
     this.budget = loadWorkConfig({ budget: options.budget ?? {} }).budget;
     this.migrate();
@@ -480,6 +837,9 @@ export class WorkStore {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     const db = new Database(path);
     db.run("PRAGMA busy_timeout = 500");
+    // The telemetry tables and the work log declare their parents by `REFERENCES`; enforce them so a record can
+    // never point at a session or work that does not exist (rfcclub/anima#715).
+    db.run("PRAGMA foreign_keys = ON");
     if (path !== ":memory:") db.run("PRAGMA journal_mode = WAL");
     return new WorkStore(db, options);
   }
@@ -530,6 +890,7 @@ export class WorkStore {
         iterations INTEGER NOT NULL DEFAULT 0,
         exec_ms INTEGER NOT NULL DEFAULT 0,
         ended_unknown INTEGER NOT NULL DEFAULT 0,
+        kind TEXT NOT NULL DEFAULT 'start-work',
         UNIQUE (work_id, no)
       )
     `);
@@ -545,7 +906,7 @@ export class WorkStore {
     this.db.run("CREATE INDEX IF NOT EXISTS idx_work_events_work ON work_events(work_id, seq)");
     // Columns added after the first schema: nullable, added on open when missing.
     const workColumns = (this.db.query("PRAGMA table_info(works)").all() as Array<{ name: string }>).map((c) => c.name);
-    for (const column of ["pr_number INTEGER", "pr_head TEXT", "pr_url TEXT", "start_job_id TEXT", "walker_provider TEXT", "walker_model TEXT"]) {
+    for (const column of ["pr_number INTEGER", "pr_head TEXT", "pr_url TEXT", "start_job_id TEXT", "profile TEXT", "walker_provider TEXT", "walker_model TEXT", "lane TEXT"]) {
       if (!workColumns.includes(column.split(" ")[0]!)) this.db.run(`ALTER TABLE works ADD COLUMN ${column}`);
     }
     // Operations that reach outside (enqueue a review, enqueue a revise, confirm a job). The key makes each one
@@ -579,6 +940,27 @@ export class WorkStore {
       )
     `);
     this.db.run("CREATE INDEX IF NOT EXISTS idx_work_steps_work ON work_steps(work_id, outcome, started_at)");
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS work_domain_items (
+        work_id TEXT NOT NULL REFERENCES works(work_id),
+        item_id TEXT NOT NULL,
+        session_id TEXT NOT NULL REFERENCES work_sessions(session_id),
+        lease_id TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('not_started', 'in_progress', 'completed', 'failed')),
+        evidence_json TEXT NOT NULL,
+        result_json TEXT,
+        revision INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (work_id, item_id)
+      )
+    `);
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS work_domain_revoked_leases (
+        session_id TEXT PRIMARY KEY REFERENCES work_sessions(session_id),
+        lease_id TEXT NOT NULL,
+        generation INTEGER NOT NULL
+      )
+    `);
     // One stop record per session end (rfcclub/anima#238 AC-8): each tree field a value or unknown/unavailable/untrusted.
     this.db.run(`
       CREATE TABLE IF NOT EXISTS work_stops (
@@ -596,6 +978,53 @@ export class WorkStore {
         recorded_at TEXT NOT NULL
       )
     `);
+    // Telemetry (rfcclub/anima#715): one local record per ended session and one per ended work. Additive, numeric and
+    // enumerated only — never prompt text, model output, file contents or secrets. A write failure never fails a session.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS work_session_telemetry (
+        session_id TEXT PRIMARY KEY REFERENCES work_sessions(session_id),
+        work_id TEXT NOT NULL REFERENCES works(work_id),
+        no INTEGER NOT NULL,
+        author TEXT NOT NULL,
+        adapter TEXT NOT NULL,
+        model TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        at TEXT NOT NULL,
+        wall_ms INTEGER NOT NULL,
+        model_ms INTEGER,
+        model_calls INTEGER,
+        input_tokens INTEGER,
+        output_tokens INTEGER,
+        cache_read_tokens INTEGER,
+        cache_write_tokens INTEGER,
+        cost_usd REAL,
+        iterations INTEGER NOT NULL,
+        stop_cause TEXT NOT NULL,
+        commits INTEGER,
+        files_changed INTEGER,
+        tests_run INTEGER,
+        tests_passed INTEGER,
+        opened_pr INTEGER NOT NULL DEFAULT 0,
+        updated_pr INTEGER NOT NULL DEFAULT 0
+      )
+    `);
+    this.db.run("CREATE INDEX IF NOT EXISTS idx_session_telemetry_work ON work_session_telemetry(work_id, at)");
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS work_outcomes (
+        work_id TEXT PRIMARY KEY REFERENCES works(work_id),
+        author TEXT NOT NULL,
+        state TEXT NOT NULL,
+        reason TEXT,
+        at TEXT NOT NULL,
+        sessions INTEGER NOT NULL,
+        wall_ms INTEGER NOT NULL,
+        cost_usd REAL,
+        approval_to_pr_ms INTEGER,
+        approval_to_merge_ms INTEGER,
+        review_rounds INTEGER NOT NULL
+      )
+    `);
+    this.db.run("CREATE INDEX IF NOT EXISTS idx_work_outcomes_at ON work_outcomes(at)");
     // Re-review notices (rfcclub/anima#730). One row per notice and head: the primary key makes a second observation
     // of the same head a no-op, so a restart never notifies twice. It is keyed by repository and number rather than a
     // work, because pull requests outside the work lane are notified too.
@@ -677,6 +1106,46 @@ export class WorkStore {
     if (!jobColumns.includes("no_alternate")) this.db.run("ALTER TABLE rereview_jobs ADD COLUMN no_alternate INTEGER NOT NULL DEFAULT 0");
     if (!jobColumns.includes("author_mesh_id")) this.db.run("ALTER TABLE rereview_jobs ADD COLUMN author_mesh_id TEXT");
     if (!jobColumns.includes("author_login")) this.db.run("ALTER TABLE rereview_jobs ADD COLUMN author_login TEXT");
+    // Review load (rfcclub/anima#823): one row per review one pool reviewer holds on a pull request, so the claim
+    // path can count a reviewer's open pull requests and the reviewers on one head from data the store already keeps,
+    // without a GitHub call. A row is written when the review job is claimed, kept after the review is posted (the
+    // reviewer holds that pull request until it closes or merges) and removed when the claim ends without a review.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS review_claims (
+        claim_id TEXT PRIMARY KEY,
+        reviewer_mesh_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        head TEXT NOT NULL,
+        state TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT,
+        lease_expires_at INTEGER
+      )
+    `);
+    const claimColumns = (this.db.query("PRAGMA table_info(review_claims)").all() as Array<{ name: string }>).map((c) => c.name);
+    if (!claimColumns.includes("lease_expires_at")) this.db.run("ALTER TABLE review_claims ADD COLUMN lease_expires_at INTEGER");
+    this.db.run("CREATE INDEX IF NOT EXISTS idx_review_claims_reviewer ON review_claims(reviewer_mesh_id)");
+    this.db.run("CREATE INDEX IF NOT EXISTS idx_review_claims_pr ON review_claims(repo, number, head)");
+    // Where the bounded per-claim state read of an assignee-mode poll stopped (rfcclub/anima#1029): the next poll
+    // starts after the last number read and wraps, so every claim is read on some poll instead of the same first
+    // few being read on every poll.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS review_claim_read_cursors (
+        repo TEXT PRIMARY KEY,
+        last_number INTEGER NOT NULL
+      )
+    `);
+    // The claim numbers whose state read failed on the latest assignee-mode poll of each repository
+    // (rfcclub/anima#1029 review): the next poll reads them first, so a transient read failure costs one poll instead
+    // of a whole cycle of the bounded window. Rewritten per poll, so a claim read successfully is forgotten.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS review_claim_read_failures (
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        PRIMARY KEY (repo, number)
+      )
+    `);
     // Budget is granted to an agent, not to a work (rfcclub/anima#776).
     this.db.run(`
       CREATE TABLE IF NOT EXISTS agent_budgets (
@@ -728,6 +1197,30 @@ export class WorkStore {
     if (!sessionColumns.includes("adapter")) this.db.run("ALTER TABLE work_sessions ADD COLUMN adapter TEXT");
     // Extra time past the deadline the executor may use for the handoff task; charged in full if the host crashes.
     if (!sessionColumns.includes("grace_ms")) this.db.run("ALTER TABLE work_sessions ADD COLUMN grace_ms INTEGER NOT NULL DEFAULT 0");
+    // The profile a session ran on (issue #740); read back to count the running sessions of a profile.
+    if (!sessionColumns.includes("profile")) this.db.run("ALTER TABLE work_sessions ADD COLUMN profile TEXT");
+    // The provider plan a session ran on (issue #740): two profiles on one plan share its concurrency pool.
+    if (!sessionColumns.includes("provider")) this.db.run("ALTER TABLE work_sessions ADD COLUMN provider TEXT");
+    // Sessions open before this migration carry NULL profile/provider; take them from their work so the caps count them.
+    this.db.run(
+      "UPDATE work_sessions SET profile = COALESCE(profile, (SELECT w.profile FROM works w WHERE w.work_id = work_sessions.work_id)), provider = COALESCE(provider, (SELECT w.provider FROM works w WHERE w.work_id = work_sessions.work_id)) WHERE ended_at IS NULL AND (profile IS NULL OR provider IS NULL)",
+    );
+    // A provided session's own handoff note (anima #741); in-process sessions keep theirs in the work tree.
+    if (!sessionColumns.includes("handoff_note")) this.db.run("ALTER TABLE work_sessions ADD COLUMN handoff_note TEXT");
+    // Checkpoints of a provided session (anima #741): each pushed head with the note that came with it.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS work_checkpoints (
+        work_id TEXT NOT NULL REFERENCES works(work_id),
+        session_id TEXT NOT NULL REFERENCES work_sessions(session_id),
+        seq INTEGER NOT NULL,
+        head TEXT NOT NULL,
+        note TEXT NOT NULL,
+        at TEXT NOT NULL,
+        PRIMARY KEY (work_id, session_id, seq)
+      )
+    `);
+    // What the session was for: its kind must survive a restart, so recovery records it as what it was (#715).
+    if (!sessionColumns.includes("kind")) this.db.run("ALTER TABLE work_sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'start-work'");
     // The budget this session holds from the agent's balance while it runs (rfcclub/anima#776 review). An open
     // session's hold is what a second work of the same agent cannot reserve against.
     if (!sessionColumns.includes("held_ms")) this.db.run("ALTER TABLE work_sessions ADD COLUMN held_ms INTEGER NOT NULL DEFAULT 0");
@@ -794,19 +1287,41 @@ export class WorkStore {
       if (this.db.query("SELECT 1 FROM works WHERE work_id = ?").get(workId)) {
         throw new RangeError(`work id ${workId} already exists`);
       }
+      // The profile decides the pinned pair and the caps (issue #740). An unknown label is refused here, before a row
+      // exists, so a mistaken label can never quietly fall back to the default.
+      // A work created already blocked for an unknown label keeps the requested name unresolved: it records the
+      // label instead of pinning the default pair, and writes no profile-pinned event, so it can never read as
+      // having been pinned to the default.
+      let profile: ReturnType<typeof profileFor>;
+      let unresolvedLabel: string | null = null;
+      try {
+        profile = profileFor(input.config, input.profile ?? null);
+      } catch (error) {
+        if (!input.blockedReason || input.profile == null || !(error instanceof RangeError) || !/^unknown work profile /.test(error.message)) throw error;
+        profile = profileFor(input.config, null);
+        unresolvedLabel = input.profile;
+      }
       const at = this.stamp();
       this.db.run(
-        `INSERT INTO works (work_id, repo, issue, approved_digest, author, provider, model, walker_provider, walker_model, state, branch, root, caps_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`,
+        `INSERT INTO works (work_id, repo, issue, approved_digest, author, provider, model, profile, walker_provider, walker_model, state, blocked_reason, branch, root, caps_json, lane, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           workId, input.repo, input.issue, input.approvedDigest.toLowerCase(),
-          input.config.author, input.config.provider, input.config.model,
+          // The stored profile name is NULL unless a profiles map is configured: `profileFor` calls the host-wide pair
+          // "default", but that placeholder is not a configured profile name and is never stored. A legacy work is
+          // therefore resolved through `profileFor(config, null)`, exactly like a work pinned to the default profile.
+          input.config.author, profile.provider, profile.model, unresolvedLabel ?? (input.config.profiles ? profile.name : null),
           input.config.walker?.provider ?? null, input.config.walker?.model ?? null,
+          input.blockedReason ? "blocked" : "queued", input.blockedReason ?? null,
           `work/${input.issue}-${workId}`, join(this.rootBase, input.repo, workId),
-          JSON.stringify(input.config.caps), at, at,
+          JSON.stringify(profile.caps), laneOf(input.lane), at, at,
         ],
       );
-      this.writeEvent(workId, "created", { repo: input.repo, issue: input.issue, author: input.config.author });
+      this.writeEvent(workId, "created", { repo: input.repo, issue: input.issue, author: input.config.author, lane: laneOf(input.lane) });
+      if (input.config.profiles && unresolvedLabel === null) {
+        this.writeEvent(workId, "profile-pinned", { profile: profile.name, provider: profile.provider, model: profile.model,
+          ...(input.profile ? { source: "issue-label" } : { source: "default" }) });
+      }
       return { created: true, work: this.mustGet(workId) };
     })();
   }
@@ -828,8 +1343,142 @@ export class WorkStore {
 
   setState(workId: string, state: WorkState, blockedReason?: string): void {
     const reason = state === "blocked" ? (blockedReason ?? "blocked") : null;
-    this.db.run("UPDATE works SET state = ?, blocked_reason = ?, updated_at = ? WHERE work_id = ?", [state, reason, this.stamp(), workId]);
+    const at = this.stamp();
+    this.db.run("UPDATE works SET state = ?, blocked_reason = ?, updated_at = ? WHERE work_id = ?", [state, reason, at, workId]);
     this.writeEvent(workId, "state", { state, reason });
+    // Telemetry (rfcclub/anima#715) rides along the one transition choke point. It is additive and never affects the
+    // transition: a failure is logged and the caller's result is unchanged, and a later transition replaces the row.
+    try {
+      this.recordOutcomeIfTerminal(workId, state, reason, at);
+    } catch (error) {
+      this.logTelemetryFailure("work outcome telemetry could not be written", workId, error);
+    }
+  }
+
+  /**
+   * The outcome of a work that has ended, or nothing while it runs. A terminal state writes the current row; a
+   * transition back to a nonterminal state (a recovery) removes an earlier terminal row, so a work that runs again
+   * is never reported as ended. Only `running`/`checkpointed`/`in-review`/`revising`/`queued` clear it: an accepted
+   * work has ended for good and keeps its record.
+   *
+   * `closed` is not a work state, so it never arrives here: the closed outcome is written by `recordClosedOutcome`
+   * when the reconciler sees the pull request closed without merge, keeping the work's own `blocked` state.
+   */
+  private recordOutcomeIfTerminal(workId: string, state: WorkState, reason: string | null, at?: string): void {
+    if (state !== "accepted" && state !== "blocked") {
+      this.clearOutcome(workId);
+      return;
+    }
+    if (!this.recordEndedOutcome(workId, state, reason, at)) {
+      this.logTelemetryFailure("work outcome telemetry could not be written", workId, null);
+    }
+  }
+
+  /**
+   * Removes the outcome row of a work that is running again. A stale `blocked` snapshot and a `closed` row
+   * (its pull request closed without merge) are both cleared by a recovery; an `accepted` row is never touched. Never throws.
+   */
+  private clearOutcome(workId: string): void {
+    try {
+      this.db.run("DELETE FROM work_outcomes WHERE work_id = ? AND state IN ('blocked', 'closed')", [workId]);
+    } catch (error) {
+      this.logTelemetryFailure("work outcome telemetry could not be cleared", workId, error);
+    }
+  }
+
+  /** Reports a telemetry write that did not land. Never throws: a log is all a failed record can leave behind. */
+  private logTelemetryFailure(message: string, workId: string, error: unknown): void {
+    try {
+      this.log("error", message, {
+        workId, ...(error === null ? {} : { error: error instanceof Error ? error.message : String(error) }),
+      });
+    } catch {
+      /* a logger that throws must not fail the transition either */
+    }
+  }
+
+  /**
+   * Writes the outcome of a work the lane has finished with, marked closed rather than recoverable. Nothing else
+   * happens: the work's own state is left as the caller set it, so scheduling and recovery keep their rules.
+   * Returns false when there is no such work or the write failed, never throwing into the ending.
+   */
+  recordClosedOutcome(workId: string, reason: string | null): boolean {
+    try {
+      if (this.recordEndedOutcome(workId, "closed", reason)) return true;
+      this.logTelemetryFailure("work outcome telemetry could not be written", workId, null);
+      return false;
+    } catch (error) {
+      this.logTelemetryFailure("work outcome telemetry could not be written", workId, error);
+      return false;
+    }
+  }
+
+  /** One outcome row from what the store already knows: sessions, wall time, cost, review rounds and the two waits. */
+  private recordEndedOutcome(
+    workId: string, state: WorkOutcomeTelemetry["state"], reason: string | null, acceptedAt?: string,
+  ): boolean {
+    const work = this.getWork(workId);
+    if (!work) return false;
+    const sessions = this.listSessionTelemetry({ workId });
+    const events = this.listEvents(workId);
+    const at = (kind: string): string | null => {
+      const event = events.find((e) => e.kind === kind);
+      return event ? event.at : null;
+    };
+    const created = at("created");
+    const pr = at("pull-request");
+    // The wait ends at the acceptance itself: the latest `accepted` event, or the instant of the transition that
+    // accepted the work. Never "whatever event happens to be last", which is only right by statement order.
+    const merge = state === "accepted"
+      ? ([...events].reverse().find((event) => event.kind === "accepted")?.at ?? acceptedAt ?? null)
+      : null;
+    const elapsed = (from: string | null, to: string | null): number | null => {
+      if (!from || !to) return null;
+      const ms = Date.parse(to) - Date.parse(from);
+      return Number.isFinite(ms) && ms >= 0 ? ms : null;
+    };
+    // The session ledger is the count and the wall time: it exists whether or not a session's telemetry write landed,
+    // so a failed telemetry record can never shrink the work's totals. Cost prefers the telemetry row and falls back
+    // to the cost ledger rows for that session.
+    const ledger = this.listSessions(workId);
+    const bySession = new Map(sessions.map((row) => [row.sessionId, row]));
+    let wallMs = 0;
+    const costs: number[] = [];
+    let costUnknown = false;
+    for (const session of ledger) {
+      wallMs += sessionWallMs(session);
+      const cost = bySession.get(session.sessionId)?.costUsd ?? this.readCost(session);
+      // A session whose usage the ledger could not state leaves the work's total unknown: the sum of the others would
+      // be a subtotal passed off as the work's cost (rfcclub/anima#715).
+      if (cost === null) costUnknown = true;
+      else costs.push(cost);
+    }
+    return this.recordOutcomeTelemetry({
+      workId,
+      author: work.author,
+      state,
+      reason: state === "accepted" ? null : boundedReason(reason),
+      at: merge ?? this.stamp(),
+      sessions: ledger.length,
+      wallMs,
+      costUsd: costs.length === 0 || costUnknown ? null : Math.round(costs.reduce((sum, v) => sum + v, 0) * 10000) / 10000,
+      approvalToPrMs: elapsed(created, pr),
+      approvalToMergeMs: merge ? elapsed(created, merge) : null,
+      reviewRounds: events.filter((event) => event.kind === "changes-requested").length,
+    });
+  }
+
+  /**
+   * One session's cost from the cost ledger, used when its telemetry record is missing or carries no cost. A read that
+   * throws or finds nothing is null: an unobserved fact, never a guess, and never a failed outcome.
+   */
+  private readCost(session: SessionRecord): number | null {
+    if (!this.readSessionCost) return null;
+    try {
+      return this.readSessionCost(session.workId, session.no)?.costUsd ?? null;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -908,21 +1557,109 @@ export class WorkStore {
    * One session is still bounded in time by `sessionWallMs`, and a work with an open pull request is bounded by
    * progress: consecutive revise rounds that end without a new head (`maxStalledRounds`).
    */
+  /**
+   * Open sessions on a profile, derived from the session rows (issue #740): a crash can leave a row open but can
+   * never leave a separate counter that disagrees with them.
+   */
+  openSessionsOnProfile(profile: string, profiles?: WorkConfig["profiles"]): number {
+    // A session with no profile belongs to a legacy work, which was never pinned to a profile. It counts on the
+    // DEFAULT profile only, and only when it ran on that profile's provider (the rule reserveSession applies to a
+    // legacy work). The default is read from `profiles` here rather than passed by the caller, so a legacy session
+    // can never be counted against a profile it did not run on.
+    const legacyProvider = profiles !== undefined && profile === profiles.defaultProfile
+      ? profiles.profiles[profiles.defaultProfile]?.provider : undefined;
+    const row = (legacyProvider !== undefined
+      ? this.db
+        .query("SELECT COUNT(*) AS n FROM work_sessions WHERE ended_at IS NULL AND (profile = ? OR (profile IS NULL AND provider = ?))")
+        .get(profile, legacyProvider)
+      : this.db
+        .query("SELECT COUNT(*) AS n FROM work_sessions WHERE ended_at IS NULL AND profile = ?")
+        .get(profile)) as { n: number };
+    return row.n;
+  }
+
+  /** Open sessions on a provider plan, whatever profile they belong to (issue #740). */
+  openSessionsOnProvider(provider: string): number {
+    const row = this.db
+      .query("SELECT COUNT(*) AS n FROM work_sessions WHERE provider = ? AND ended_at IS NULL")
+      .get(provider) as { n: number };
+    return row.n;
+  }
+
+  /** Sessions at the end of the work's ledger that ended with `stopCause`, counted back from the latest. */
+  trailingStopCause(workId: string, stopCause: string): number {
+    let n = 0;
+    for (const session of [...this.listSessions(workId)].reverse()) {
+      if (session.endedAt === null || session.stopCause !== stopCause) break;
+      n += 1;
+    }
+    return n;
+  }
+
   reserveSession(
     workId: string,
-    claim: { jobId: string; claimId: string; estimateMs?: number; evidence?: BudgetEvidence; head?: string | null },
+    claim: { domainSignal?: AbortSignal; jobId: string; claimId: string; estimateMs?: number; evidence?: BudgetEvidence; head?: string | null },
     adapter?: string, graceMs = 0,
     kind: "start-work" | "revise" = "start-work",
+    admission: {
+      switchTo?: { profile: string; provider: string; model: string; reason: string; caps: WorkCaps; maxConcurrentSessions?: number };
+      profiles?: WorkConfig["profiles"];
+      providerCaps?: WorkConfig["providerCaps"];
+      /** The pair and caps of the profile now configured under the work's label (see the unresolved-label repin below). */
+      repin?: { provider: string; model: string; caps: WorkCaps };
+    } = {},
   ): ReserveResult {
-    return this.db.transaction((): ReserveResult => {
+    const domainSignal = claim.domainSignal;
+    const reservation = this.db.transaction((): ReserveResult => {
       const w = this.getWork(workId);
       if (!w) return { ok: false, reason: "no-work" };
       if (!RESERVABLE.has(w.state)) return { ok: false, reason: "state" };
+      let switchTo = admission.switchTo;
+      // A work created blocked for an unknown label holds the default pair beside that label and has no
+      // profile-pinned event. Once the label is configured, the first session pins it: the stored pair, caps and the
+      // session row then match the profile the summary shows.
+      let pinnedNow: { provider: string; model: string; caps: WorkCaps } | undefined;
+      if (admission.repin && !switchTo && w.profile !== null && admission.profiles
+        && Object.hasOwn(admission.profiles.profiles, w.profile)
+        && !this.db.query("SELECT 1 AS one FROM work_events WHERE work_id = ? AND kind IN ('profile-pinned','profile-switch') LIMIT 1").get(workId)) {
+        pinnedNow = admission.repin;
+        this.db.run("UPDATE works SET provider = ?, model = ?, caps_json = ?, updated_at = ? WHERE work_id = ?",
+          [pinnedNow.provider, pinnedNow.model, JSON.stringify(pinnedNow.caps), this.stamp(), workId]);
+        this.writeEvent(workId, "profile-pinned", { profile: w.profile, provider: pinnedNow.provider, model: pinnedNow.model, source: "issue-label" });
+      }
+      // The caller decides the switch outside this transaction; two claims can both read "no switch yet" and
+      // both pass one here. The switch is once per work, so it is re-checked where the write happens: a work
+      // that already switched keeps the pair it moved to, whatever this caller computed.
+      if (switchTo && this.db
+        .query("SELECT 1 AS one FROM work_events WHERE work_id = ? AND kind = 'profile-switch' LIMIT 1")
+        .get(workId)) {
+        switchTo = undefined;
+      }
+      // A legacy work (no profile) counts against the default profile only when it runs on that profile's provider.
+      const dp = admission.profiles?.defaultProfile;
+      const workProvider = pinnedNow?.provider ?? w.provider;
+      const legacyDefault = dp !== undefined && admission.profiles?.profiles[dp]?.provider === workProvider ? dp : null;
+      const profile = switchTo?.profile ?? w.profile ?? legacyDefault;
+      const profiles = admission.profiles?.profiles;
+      const profileCap = switchTo?.maxConcurrentSessions
+        ?? (profile !== null && profiles && Object.hasOwn(profiles, profile)
+          ? profiles[profile]?.maxConcurrentSessions : undefined);
+      if (profileCap !== undefined && profile !== null && this.openSessionsOnProfile(profile, admission.profiles) >= profileCap) {
+        return { ok: false, reason: "profile" };
+      }
+      const provider = switchTo?.provider ?? workProvider;
+      const providerCap = admission.providerCaps && Object.hasOwn(admission.providerCaps, provider)
+        ? admission.providerCaps[provider]?.maxConcurrentSessions : undefined;
+      if (providerCap !== undefined && this.openSessionsOnProvider(provider) >= providerCap) {
+        return { ok: false, reason: "provider" };
+      }
+      // Capacity checks do not spend budget. A switch takes the alternate's session bounds, not a new grant.
+      const caps = switchTo?.caps ?? pinnedNow?.caps ?? w.caps;
       const revise = kind === "revise" || w.prNumber !== null;
       if (revise) {
         const stalled = this.countEventsSince(workId, "revise-round-stalled", "pull-request");
-        if (stalled >= w.caps.maxStalledRounds) {
-          this.blockIfOpen(workId, noProgressReason(w.caps.maxStalledRounds));
+        if (stalled >= caps.maxStalledRounds) {
+          this.blockIfOpen(workId, noProgressReason(caps.maxStalledRounds));
           return { ok: false, reason: "stalled" };
         }
       }
@@ -942,21 +1679,36 @@ export class WorkStore {
       // both, the grace shrinks to what is left: a session is never admitted with a hard stop longer than its hold, or
       // it could run past the agent's grant (rfcclub/anima#776 review).
       const requestedGrace = Math.max(0, Math.floor(graceMs));
-      const deadlineMs = Math.min(w.caps.sessionWallMs, budget.remainingMs);
+      const deadlineMs = Math.min(caps.sessionWallMs, budget.remainingMs);
       const grace = Math.min(requestedGrace, Math.max(0, budget.remainingMs - deadlineMs));
       const heldMs = deadlineMs + grace;
       this.holdBudget(w.author, heldMs);
       const no = w.sessionsUsed + 1;
       const sessionId = id("s");
+      // The switch is recorded with the reservation, so a crash can never leave the work moved to the alternate
+      // without the event (or the event without the move).
+      if (switchTo) {
+        this.db.run(
+          "UPDATE works SET profile = ?, provider = ?, model = ?, caps_json = ?, updated_at = ? WHERE work_id = ?",
+          [switchTo.profile, switchTo.provider, switchTo.model, JSON.stringify(caps), this.stamp(), workId],
+        );
+        this.writeEvent(workId, "profile-switch", {
+          from: w.profile, to: switchTo.profile, provider: switchTo.provider, model: switchTo.model, reason: switchTo.reason,
+        });
+      }
+      const sessionProfile = profile;
       this.db.run(
-        `INSERT INTO work_sessions (session_id, work_id, no, job_id, claim_id, generation, deadline_ms, started_at, adapter, grace_ms, held_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [sessionId, workId, no, claim.jobId, claim.claimId, w.generation + 1, deadlineMs, this.stamp(), adapter ?? null, grace, heldMs],
+        `INSERT INTO work_sessions (session_id, work_id, no, job_id, claim_id, generation, deadline_ms, started_at, adapter, grace_ms, held_ms, kind, profile, provider)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [sessionId, workId, no, claim.jobId, claim.claimId, w.generation + 1, deadlineMs, this.stamp(), adapter ?? null,
+          grace, heldMs, kind, sessionProfile, provider],
       );
       this.db.run(
         "UPDATE works SET sessions_used = ?, generation = ?, state = 'running', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
         [no, w.generation + 1, this.stamp(), workId],
       );
+      // A work that starts a session is running again: a blocked outcome left by an earlier attempt is stale.
+      this.clearOutcome(workId);
       // `head` is the work's recorded pull request head, which the revise round compares against. `startHead` is the
       // tree's own HEAD when the session started: the only honest baseline for a work without a pull request, and the
       // one an automatic budget grant is proven against (rfcclub/anima#776 review).
@@ -966,10 +1718,17 @@ export class WorkStore {
       const grantSeq = this.latestGrantSeq(w.author);
       this.writeEvent(workId, "session-reserved", {
         no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs, head: w.prHead, startHead: claim.head ?? null,
-        grantSeq, agent: w.author,
+        grantSeq, agent: w.author, ...(sessionProfile ? { profile: sessionProfile } : {}),
       });
-      return { ok: true, session: this.mustSession(sessionId), maxIterations: w.caps.maxIterationsPerSession, deadlineMs };
-    })();
+      // `.immediate()` runs this callback under BEGIN IMMEDIATE and returns what it returns: the profile and provider
+      // counts read above and the writes below are one locked transaction, so two claims can never both take the same
+      // last slot (rfcclub/anima#740 review).
+      return { ok: true, session: this.mustSession(sessionId), maxIterations: caps.maxIterationsPerSession, deadlineMs };
+    }).immediate();
+    if (reservation.ok && domainSignal instanceof AbortSignal) {
+      this.domainSessions.set(domainSignal, reservation.session.sessionId);
+    }
+    return reservation;
   }
 
   closeSession(sessionId: string, result: { iterations: number; execMs: number; stopCause: string }): void {
@@ -1031,17 +1790,29 @@ export class WorkStore {
       const open = (this.db.query("SELECT * FROM work_sessions WHERE ended_at IS NULL ORDER BY started_at").all() as Row[]).map(toSession);
       for (const s of open) {
         const w = this.mustGet(s.workId);
+        // A provided session never spends the in-process allowance (anima #741): a crash ends it at its last accepted
+        // checkpoint, hands the work back with that note, and charges nothing to the work's session or wall counters.
+        const provided = this.sessionAdapter(s.sessionId) === "provided";
         // The handoff grace runs only after the working deadline, so a session that crashed before it is charged the deadline alone.
         const elapsedMs = this.now() - Date.parse(s.startedAt);
-        const chargedMs = s.deadlineMs + (elapsedMs > s.deadlineMs ? s.graceMs : 0);
+        const chargedMs = provided ? 0 : s.deadlineMs + (elapsedMs > s.deadlineMs ? s.graceMs : 0);
+        const iterations = provided ? 0 : w.caps.maxIterationsPerSession;
         this.db.run(
-          "UPDATE work_sessions SET ended_at = ?, stop_cause = 'unknown', iterations = ?, exec_ms = ?, ended_unknown = 1 WHERE session_id = ?",
-          [this.stamp(), w.caps.maxIterationsPerSession, chargedMs, s.sessionId],
+          "UPDATE work_sessions SET ended_at = ?, stop_cause = ?, iterations = ?, exec_ms = ?, ended_unknown = 1 WHERE session_id = ?",
+          [this.stamp(), provided ? "interrupted" : "unknown", iterations, chargedMs, s.sessionId],
         );
-        this.charge(s.workId, w.caps.maxIterationsPerSession, chargedMs);
-        this.settleBudget(w.author, s.heldMs, chargedMs);
+        this.charge(s.workId, iterations, chargedMs);
+        // A provided session holds no agent budget (anima #741): it never spends the in-process allowance, so it
+        // has no held time to settle either.
+        if (!provided) this.settleBudget(w.author, s.heldMs, chargedMs);
         this.demoteRunning(s.workId);
-        this.writeEvent(s.workId, "session-recovered", { no: s.no, chargedMs, outcome: "unknown" });
+        if (provided) {
+          const last = this.lastCheckpoint(s.workId);
+          this.writeEvent(s.workId, "provided-handoff", {
+            sessionId: s.sessionId, cause: "silent", ...(last ? { head: last.head, note: last.note, seq: last.seq } : {}),
+          });
+        }
+        this.writeEvent(s.workId, "session-recovered", { no: s.no, chargedMs, outcome: "unknown", ...(provided ? { lane: "provided" } : {}) });
       }
       return open.map((s) => this.mustSession(s.sessionId));
     })();
@@ -1579,6 +2350,24 @@ export class WorkStore {
     return r ? toStop(r) : null;
   }
 
+  /**
+   * The commit a session started from (rfcclub/anima#715): the trusted stop head of the session just before it, so a
+   * session's commits and files are its own and not every earlier session's again. The first session has no earlier
+   * stop, so the caller supplies the work's recorded base. `null` when the boundary cannot be established: an earlier
+   * session with no trusted checkpoint means the session's own start is unknown, and unknown is reported, not a guess.
+   */
+  sessionStartSha(workId: string, sessionNo: number): { ok: true; sha: string | null } | { ok: false } {
+    if (sessionNo <= 1) return { ok: true, sha: null };
+    const previous = this.db
+      .query("SELECT session_id FROM work_sessions WHERE work_id = ? AND no = ?")
+      .get(workId, sessionNo - 1) as { session_id: string } | null;
+    if (!previous) return { ok: false };
+    const stop = this.getStop(previous.session_id);
+    // A stop that is untrusted, interrupted or carries no commit id leaves no usable boundary.
+    if (!stop || !stop.trusted || stop.interrupted || !/^[0-9a-f]{40}$/i.test(stop.head)) return { ok: false };
+    return { ok: true, sha: stop.head.toLowerCase() };
+  }
+
   /** The work's latest ended session, whether or not it has a stop record. */
   latestEndedSession(workId: string): SessionRecord | null {
     const r = this.db.query("SELECT * FROM work_sessions WHERE work_id = ? AND ended_at IS NOT NULL ORDER BY no DESC LIMIT 1").get(workId) as Row | null;
@@ -1647,6 +2436,8 @@ export class WorkStore {
       const { work, latest } = decision;
       this.db.run("UPDATE works SET state = 'checkpointed', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
         [this.stamp(), work.workId]);
+      // The work runs again, so its earlier blocked outcome is stale: clear it on this direct transition too.
+      this.clearOutcome(work.workId);
       this.writeEvent(work.workId, "limit-continuation", { stopCause: latest.stopCause, sessionId: latest.sessionId,
         previousReason: work.blockedReason });
       return this.mustGet(work.workId);
@@ -1774,6 +2565,8 @@ export class WorkStore {
         "UPDATE works SET state = 'checkpointed', blocked_reason = NULL, caps_json = ?, updated_at = ? WHERE work_id = ?",
         [JSON.stringify(caps), this.stamp(), work.workId],
       );
+      // Operator recovery puts the work back to runnable: its blocked outcome no longer describes it.
+      this.clearOutcome(work.workId);
       this.writeEvent(work.workId, "operator-recovery", {
         previousReason: work.blockedReason, previousCaps: work.caps, caps, base: input.base,
         removedGenerated, quarantine: quarantined, quarantineDir: quarantined.length ? quarantineDest : null,
@@ -1970,34 +2763,92 @@ export class WorkStore {
     return retired;
   }
 
-  /** Settle terminal PR evidence without replacing a newer work decision. */
+  /**
+   * Close every review and revise operation still pending for a work that has ended: accepted, or its pull request
+   * closed without merge. There is no head left to review and no author left to revise, so neither may be retried.
+   * Confirm, contact and owner-notice rows are never touched: acceptance itself queues a confirmation that still has
+   * to run. Returns the keys that were closed; the rows stay in the table as audit and nothing is deleted.
+   */
+  supersedeTerminalOutbox(workId: string): string[] {
+    const retired: string[] = [];
+    for (const entry of this.listOutbox(workId)) {
+      if (entry.status !== "pending" || (entry.purpose !== "review" && entry.purpose !== "revise")) continue;
+      this.supersedeOutbox(entry.key);
+      retired.push(entry.key);
+    }
+    return retired;
+  }
+
+  /** Retire a terminal work's pending review/revise operations and record the closed keys once. */
+  private retireTerminalOutbox(workId: string, state: "accepted" | "closed"): void {
+    const retired = this.supersedeTerminalOutbox(workId);
+    if (retired.length > 0) this.writeEvent(workId, "terminal-jobs-retired", { state, keys: retired });
+  }
+
+
+  /**
+   * Settle terminal PR evidence without replacing a newer work decision.
+   *
+   * The acceptance event is appended *before* the state transition: the transition is where the outcome record is
+   * written, and its approval-to-merge wait is measured to the acceptance event. Writing the transition first would
+   * stamp the outcome with whatever event came before it (often `merge-requested`) and could file the work in the
+   * wrong report window.
+   *
+   * A pull request the reconciler saw closed without merge is how a work ends unfinished: the outcome is the final
+   * `closed` row, not the recoverable `blocked` snapshot the transition stores — the work's own state stays
+   * `blocked`, so scheduling and recovery keep their rules.
+   *
+   * Either terminal end retires the review and revise operations still pending for the work: an accepted work or a
+   * closed pull request has no head left to review and nobody left to revise.
+   */
   settleObservedWork(input: {
-    expected: WorkRecord; eventSeq: number; pr: { number: number; head: string };
+    expected: WorkRecord; eventSeq: number; pr: { number: number; head: string; state?: string; merged?: boolean };
     decision: { kind: "blocked"; reason: string } | { kind: "accepted"; approvals: number[] };
   }): boolean {
     return this.db.transaction(() => {
       const { expected, eventSeq, pr, decision } = input;
       if (!this.matchesObservation(expected, eventSeq, pr.number)) return false;
       if (decision.kind === "blocked") {
-        if (expected.state === "blocked" && expected.blockedReason === decision.reason) return true;
+        if (expected.state === "blocked" && expected.blockedReason === decision.reason) {
+          // The same block is written once per tick, but a work already closed stays closed.
+          if (pr.state === "closed" && !pr.merged && this.getOutcomeTelemetry(expected.workId)?.state !== "closed") {
+            this.recordClosedOutcome(expected.workId, decision.reason);
+          }
+          if (pr.state === "closed" && !pr.merged) this.retireTerminalOutbox(expected.workId, "closed");
+          return true;
+        }
         this.setState(expected.workId, "blocked", decision.reason);
         this.writeEvent(expected.workId, "not-accepted", { reason: decision.reason, number: pr.number });
+        if (pr.state === "closed" && !pr.merged) {
+          this.recordClosedOutcome(expected.workId, decision.reason);
+          this.retireTerminalOutbox(expected.workId, "closed");
+        }
       } else {
-        this.setState(expected.workId, "accepted");
         this.writeEvent(expected.workId, "accepted", { number: pr.number, head: pr.head, approvals: decision.approvals });
+        this.setState(expected.workId, "accepted");
         const jobIds = this.listEvents(expected.workId)
           .filter((event) => event.kind === "job-reported")
           .map((event) => (event.detail as { jobId?: string }).jobId)
           .filter((id): id is string => typeof id === "string");
         this.enqueueOutbox({ key: `confirm:${expected.workId}`, workId: expected.workId, purpose: "confirm", payload: { jobIds: [...new Set(jobIds)] } });
+        this.retireTerminalOutbox(expected.workId, "accepted");
       }
       return true;
     }).immediate();
   }
 
   recordPullRequest(workId: string, pr: { number: number; head: string; url: string }): void {
+    const hadPullRequest = this.getWork(workId)?.prNumber === pr.number;
     this.db.run("UPDATE works SET pr_number = ?, pr_head = ?, pr_url = ?, updated_at = ? WHERE work_id = ?", [pr.number, pr.head, pr.url, this.stamp(), workId]);
     this.writeEvent(workId, "pull-request", { number: pr.number, head: pr.head });
+    // The session that just ended published this pull request: its telemetry record says so. A missing record is not
+    // an error — telemetry never affects a work transition.
+    try {
+      const latest = this.latestEndedSession(workId);
+      if (latest) this.markSessionPullRequest(latest.sessionId, hadPullRequest ? "updated" : "opened");
+    } catch {
+      /* telemetry never fails a transition */
+    }
   }
 
   setStartJob(workId: string, jobId: string): void {
@@ -2239,6 +3090,109 @@ export class WorkStore {
     this.db.run("UPDATE work_outbox SET attempts = attempts + 1, retry_at = ?, last_error = ? WHERE key = ? AND status = 'pending'", [retryAtMs, error.slice(0, 300), key]);
   }
 
+  // ---- domain progress ---------------------------------------------------------
+
+  /** The host calls this before aborting a session whose lease is lost or uncertain. */
+  revokeDomainLease(sessionId: string, leaseId: string, generation: number): void {
+    const session = this.getSession(sessionId);
+    if (!session || session.claimId !== leaseId || session.generation !== generation) {
+      throw new Error("domain progress lease does not match its session");
+    }
+    // Keep the validated session fenced on this connection even if the database write fails.
+    this.revokedDomainSessions.add(sessionId);
+    this.db.run(
+      "INSERT OR IGNORE INTO work_domain_revoked_leases (session_id, lease_id, generation) VALUES (?, ?, ?)",
+      [sessionId, leaseId, generation],
+    );
+  }
+
+  private domainWrite<T>(owner: DomainProgressOwner, write: () => T): T {
+    return this.db.transaction(() => {
+      if (!(owner.signal instanceof AbortSignal) || owner.signal.aborted) throw new Error("domain progress lease is not held");
+      if (this.revokedDomainSessions.has(owner.sessionId) ||
+          this.db.query("SELECT 1 FROM work_domain_revoked_leases WHERE session_id = ?").get(owner.sessionId)) {
+        throw new Error("domain progress lease is revoked");
+      }
+      if (this.domainSessions.get(owner.signal) !== owner.sessionId) {
+        throw new Error("domain progress lease is not bound to this store and signal");
+      }
+      const work = this.getWork(owner.workId);
+      const session = this.getSession(owner.sessionId);
+      if (!work || work.state !== "running" || work.generation !== owner.generation ||
+          !session || session.workId !== owner.workId || session.endedAt !== null ||
+          session.claimId !== owner.leaseId || session.generation !== owner.generation) {
+        throw new Error("domain progress owner is stale");
+      }
+      return write();
+    }).immediate();
+  }
+
+  createDomainItem(owner: DomainProgressOwner, itemId: string): DomainProgressItem {
+    if (typeof itemId !== "string" || !DOMAIN_ITEM_ID.test(itemId)) throw new TypeError("invalid domain item id");
+    return this.domainWrite(owner, () => {
+      const existing = this.getDomainItem(owner.workId, itemId);
+      if (existing) {
+        if (existing.owner.sessionId !== owner.sessionId || existing.owner.leaseId !== owner.leaseId ||
+            existing.owner.generation !== owner.generation) throw new Error("domain item is claimed by another session");
+        return existing;
+      }
+      this.db.run(
+        `INSERT INTO work_domain_items (work_id, item_id, session_id, lease_id, generation, status, evidence_json, result_json)
+         VALUES (?, ?, ?, ?, ?, 'not_started', '[]', NULL)`,
+        [owner.workId, itemId, owner.sessionId, owner.leaseId, owner.generation],
+      );
+      return this.getDomainItem(owner.workId, itemId)!;
+    });
+  }
+
+  claimDomainItem(owner: DomainProgressOwner, itemId: string): DomainProgressItem {
+    return this.domainWrite(owner, () => {
+      const item = this.getDomainItem(owner.workId, itemId);
+      if (!item) throw new Error("domain item does not exist");
+      if (item.owner.sessionId !== owner.sessionId || item.owner.leaseId !== owner.leaseId ||
+          item.owner.generation !== owner.generation) {
+        this.db.run(
+          "UPDATE work_domain_items SET session_id = ?, lease_id = ?, generation = ?, revision = revision + 1 WHERE work_id = ? AND item_id = ?",
+          [owner.sessionId, owner.leaseId, owner.generation, owner.workId, itemId],
+        );
+      }
+      return this.getDomainItem(owner.workId, itemId)!;
+    });
+  }
+
+  updateDomainItem(owner: DomainProgressOwner, itemId: string, update: DomainProgressUpdate): DomainProgressItem {
+    return this.domainWrite(owner, () => {
+      const item = this.getDomainItem(owner.workId, itemId);
+      if (!item) throw new Error("domain item does not exist");
+      if (item.owner.sessionId !== owner.sessionId || item.owner.leaseId !== owner.leaseId ||
+          item.owner.generation !== owner.generation) throw new Error("domain item is claimed by another session");
+      const valid = validateDomainUpdate(update);
+      const same = item.status === valid.status && JSON.stringify(item.evidence) === valid.evidence &&
+        (item.result === null ? null : JSON.stringify(item.result)) === valid.result;
+      if (update.expectedRevision !== item.revision &&
+          !(same && update.expectedRevision === item.revision - 1)) {
+        throw new Error("domain item revision does not match");
+      }
+      if (!same) {
+        this.db.run(
+          `UPDATE work_domain_items SET status = ?, evidence_json = ?, result_json = ?, revision = revision + 1
+           WHERE work_id = ? AND item_id = ?`,
+          [valid.status, valid.evidence, valid.result, owner.workId, itemId],
+        );
+      }
+      return this.getDomainItem(owner.workId, itemId)!;
+    });
+  }
+
+  getDomainItem(workId: string, itemId: string): DomainProgressItem | null {
+    const row = this.db.query("SELECT * FROM work_domain_items WHERE work_id = ? AND item_id = ?").get(workId, itemId) as Row | null;
+    return row ? toDomainItem(row) : null;
+  }
+
+  listDomainItems(workId: string): DomainProgressItem[] {
+    return (this.db.query("SELECT * FROM work_domain_items WHERE work_id = ? ORDER BY item_id").all(workId) as Row[]).map(toDomainItem);
+  }
+
   // ---- step markers ------------------------------------------------------------
 
   beginStep(step: {
@@ -2305,6 +3259,115 @@ export class WorkStore {
     for (const stepId of stepIds) {
       this.db.run("UPDATE work_steps SET outcome = 'verified', ended_at = COALESCE(ended_at, ?) WHERE step_id = ? AND outcome IN ('in-progress', 'unknown')", [this.stamp(), stepId]);
     }
+  }
+
+  // ---- provided lane (anima #741) -----------------------------------------------
+
+  /** How many provided sessions a work has had. Provided sessions never spend the in-process counters. */
+  providedSessionsUsed(workId: string): number {
+    const row = this.db.query(
+      "SELECT COUNT(*) AS n FROM work_sessions WHERE work_id = ? AND adapter = 'provided'",
+    ).get(workId) as { n: number };
+    return row.n;
+  }
+
+  /**
+   * Whether the work has a provided session that is still open (anima #741). A checkpoint returns the work to
+   * `checkpointed`, which is reservable, so the state alone does not say the work is free: this does.
+   */
+  openProvidedSession(workId: string): boolean {
+    const row = this.db.query(
+      "SELECT COUNT(*) AS n FROM work_sessions WHERE work_id = ? AND adapter = 'provided' AND ended_at IS NULL",
+    ).get(workId) as { n: number };
+    return row.n > 0;
+  }
+
+  /**
+   * Reserves a provided session: it is fenced by the claim and the work's current generation, counted against the
+   * provided caps only (`maxSessionsPerWork`), and never against the work's session or wall allowance. A work
+   * without a lane value is an `anima` work and refuses a provided session.
+   */
+  reserveProvidedSession(
+    workId: string, claim: { jobId: string; claimId: string },
+    caps: { maxSessionsPerWork: number; maxSilentMs: number },
+  ): ReserveResult {
+    return this.db.transaction((): ReserveResult => {
+      const w = this.getWork(workId);
+      if (!w) return { ok: false, reason: "no-work" };
+      if (w.lane !== "provided") return { ok: false, reason: "state" };
+      if (!RESERVABLE.has(w.state)) return { ok: false, reason: "state" };
+      // A provided session that is still open owns the work. A checkpoint returns the work to `checkpointed`, which is
+      // reservable, so the state alone would let a second claimer start a parallel provided session on the same work;
+      // recovery closes the row it ended, and this check fences any open one either way (anima #741).
+      if (this.openProvidedSession(workId)) return { ok: false, reason: "state" };
+      const used = this.providedSessionsUsed(workId);
+      if (used >= caps.maxSessionsPerWork) {
+        this.blockIfOpen(workId, `provided sessions exhausted (${used} of ${caps.maxSessionsPerWork} used)`);
+        return { ok: false, reason: "sessions" };
+      }
+      const no = used + 1;
+      const sessionId = id("s");
+      this.db.run(
+        `INSERT INTO work_sessions (session_id, work_id, no, job_id, claim_id, generation, deadline_ms, started_at, adapter, grace_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'provided', 0)`,
+        [sessionId, workId, no, claim.jobId, claim.claimId, w.generation + 1, caps.maxSilentMs, this.stamp()],
+      );
+      this.db.run(
+        "UPDATE works SET generation = ?, state = 'running', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
+        [w.generation + 1, this.stamp(), workId],
+      );
+      this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, lane: "provided", maxSilentMs: caps.maxSilentMs });
+      return { ok: true, session: this.mustSession(sessionId), maxIterations: w.caps.maxIterationsPerSession, deadlineMs: caps.maxSilentMs };
+    })();
+  }
+
+  /**
+   * Records one checkpoint of a provided session (anima #741): the pushed head and the handoff note, as an event
+   * and as the session's latest checkpoint. It is fenced by the session's claim generation, so a session that lost
+   * the work cannot record one. Returns the stored checkpoint, or null when the fence refused it.
+   */
+  recordCheckpoint(input: { workId: string; sessionId: string; generation: number; head: string; note: string }): WorkCheckpoint | null {
+    return this.db.transaction((): WorkCheckpoint | null => {
+      const work = this.getWork(input.workId);
+      const session = this.getSession(input.sessionId);
+      if (!work || !session || session.workId !== work.workId || session.endedAt !== null) return null;
+      if (work.generation !== input.generation || session.generation !== input.generation) return null;
+      if (!/^[0-9a-f]{40,64}$/i.test(input.head)) return null;
+      const note = input.note.trim();
+      if (note.length === 0 || note.length > HANDOFF_MAX_CHARS) return null;
+      const seq = (this.db.query(
+        "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM work_checkpoints WHERE work_id = ? AND session_id = ?",
+      ).get(input.workId, input.sessionId) as { next: number }).next;
+      const at = this.stamp();
+      this.db.run(
+        "INSERT INTO work_checkpoints (work_id, session_id, seq, head, note, at) VALUES (?, ?, ?, ?, ?, ?)",
+        [input.workId, input.sessionId, seq, input.head.toLowerCase(), note, at],
+      );
+      this.db.run("UPDATE work_sessions SET handoff_note = ? WHERE session_id = ?", [note, input.sessionId]);
+      this.db.run("UPDATE works SET state = 'checkpointed', updated_at = ? WHERE work_id = ?", [at, input.workId]);
+      this.writeEvent(input.workId, "provided-checkpoint", { sessionId: input.sessionId, seq, head: input.head.toLowerCase(), note });
+      return { workId: input.workId, sessionId: input.sessionId, seq, head: input.head.toLowerCase(), note, at };
+    })();
+  }
+
+  /**
+   * The work's newest checkpoint, whichever session recorded it (anima #741). `seq` counts within one session (the
+   * primary key is work, session, seq), so ordering by it alone compares a later session's first checkpoint against
+   * an earlier session's second one and returns the stale head and note. The work-wide order is the row's insertion
+   * order (`rowid`): rows are never deleted, only an open session may record, and a session is closed before the next
+   * one is reserved, so it orders every checkpoint of the work as it was taken and cannot be skewed by the clock.
+   */
+  lastCheckpoint(workId: string): WorkCheckpoint | null {
+    const r = this.db.query(
+      "SELECT * FROM work_checkpoints WHERE work_id = ? ORDER BY rowid DESC LIMIT 1",
+    ).get(workId) as Row | null;
+    return r ? toCheckpoint(r) : null;
+  }
+
+  /** Every checkpoint of the work in the order its sessions recorded them (the same work-wide order as the last one). */
+  listCheckpoints(workId: string): WorkCheckpoint[] {
+    return (this.db.query("SELECT * FROM work_checkpoints WHERE work_id = ? ORDER BY rowid").all(workId) as Row[])
+      .map(toCheckpoint);
   }
 
   // ---- events ------------------------------------------------------------------
@@ -2525,4 +3588,329 @@ export class WorkStore {
       detail: JSON.parse(r.detail_json as string),
     }));
   }
+
+  // ---- telemetry (rfcclub/anima#715) --------------------------------------------
+
+  /**
+   * Writes a session's telemetry once; a repeat is ignored. Returns false when the write failed: telemetry never
+   * throws into a session, so a caller logs the failure and the session result is unchanged.
+   */
+  recordSessionTelemetry(record: SessionTelemetry): boolean {
+    try {
+      this.db.run(
+        `INSERT OR IGNORE INTO work_session_telemetry
+           (session_id, work_id, no, author, adapter, model, kind, at, wall_ms, model_ms, model_calls,
+            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, iterations, stop_cause,
+            commits, files_changed, tests_run, tests_passed, opened_pr, updated_pr)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          record.sessionId, record.workId, record.no, record.author, record.adapter, record.model, record.kind, record.at,
+          record.wallMs, record.modelMs, record.modelCalls, record.inputTokens, record.outputTokens,
+          record.cacheReadTokens, record.cacheWriteTokens, record.costUsd, record.iterations, record.stopCause,
+          record.commits, record.filesChanged, record.testsRun, record.testsPassed,
+          record.openedPr ? 1 : 0, record.updatedPr ? 1 : 0,
+        ],
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  getSessionTelemetry(sessionId: string): SessionTelemetry | null {
+    const r = this.db.query("SELECT * FROM work_session_telemetry WHERE session_id = ?").get(sessionId) as Row | null;
+    return r ? toSessionTelemetry(r) : null;
+  }
+
+  /** Session telemetry records whose end falls in `[since, until)`; either bound may be omitted. */
+  listSessionTelemetry(range: { since?: string; until?: string; workId?: string } = {}): SessionTelemetry[] {
+    const conds: string[] = [];
+    const params: string[] = [];
+    if (range.since) { conds.push("at >= ?"); params.push(range.since); }
+    if (range.until) { conds.push("at < ?"); params.push(range.until); }
+    if (range.workId) { conds.push("work_id = ?"); params.push(range.workId); }
+    const where = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
+    return (this.db.query(`SELECT * FROM work_session_telemetry ${where} ORDER BY at, session_id`).all(...params) as Row[])
+      .map(toSessionTelemetry);
+  }
+
+  /**
+   * Marks the ended session that opened (or updated) the work's pull request. A flag is only ever raised, never
+   * cleared: the session that published is the one the work's PR event followed.
+   */
+  markSessionPullRequest(sessionId: string, kind: "opened" | "updated"): boolean {
+    try {
+      // One column per kind, so opening a pull request never also marks the session as having updated one.
+      this.db.run(
+        kind === "opened"
+          ? "UPDATE work_session_telemetry SET opened_pr = 1 WHERE session_id = ?"
+          : "UPDATE work_session_telemetry SET updated_pr = 1 WHERE session_id = ?",
+        [sessionId],
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // ---- review claims (rfcclub/anima#823) ------------------------------------
+  // One row per review one pool reviewer holds on a pull request, so the claim path can count load from data the
+  // service already has, never from a GitHub call. A claim row is written when the review job is claimed and kept
+  // after the review is posted (state `done`): the reviewer holds that review until its pull request closes or
+  // merges, which is what frees the slot. A row dropped without a review (a released claim) frees the slot at once.
+
+  /**
+   * Counts the load the other claims hold and records this claim in one transaction (rfcclub/anima#823 review). The
+   * caller decides inside `admit` from those counts: true admits the claim and records it, false refuses it and writes
+   * nothing, so a refused claim never leaves a row behind and the decision can never disagree with the reservation.
+   * The claimed pull request and the claiming reviewer are excluded from both counts, so a re-review is never refused by
+   * a cap it is not adding to. The two pieces of holding evidence are reported separately, because each cap is exempt
+   * on its own scope: holding the pull request exempts the open-review cap, while the head cap is exempted only by
+   * holding the claimed head itself — a reviewer returning from an earlier head is a new reviewer on this one and does
+   * add to it (rfcclub/anima#1028).
+   *
+   * The transaction is taken with `BEGIN IMMEDIATE`, so the write lock is held before the counts are read: two claims
+   * on separate connections cannot both read an available slot and then both insert (rfcclub/anima#823 review). The
+   * result is typed, so a caller can tell a refusal from a reservation that failed to be written and never runs a
+   * review without a recorded row.
+   *
+   * A lock this connection could not take within `busy_timeout` is reported as `busy`, not thrown: another writer
+   * holding the store is a reason to offer the job again, never a failed review (rfcclub/anima#823 review).
+   */
+  reserveReviewClaim(input: {
+    claimId: string; reviewerMeshId: string; repo: string; number: number; head: string;
+    /** The queue's own lease expiry for the claim, in epoch ms: the evidence that keeps an unposted row alive. */
+    leaseExpiresAt?: number;
+    admit: (counts: ReviewClaimCounts) => boolean;
+  }): ReviewClaimReservation {
+    const reviewer = input.reviewerMeshId.toLowerCase();
+    const repo = input.repo.toLowerCase();
+    const head = input.head.toLowerCase();
+    try {
+      return this.db.transaction((): ReviewClaimReservation => {
+        this.pruneReviewClaims();
+        // An existing row for this claim is the same reservation: idempotent, and it must not be counted against itself.
+        const existing = this.db.query(
+          "SELECT reviewer_mesh_id, repo, number FROM review_claims WHERE claim_id = ?",
+        ).get(input.claimId) as { reviewer_mesh_id: string; repo: string; number: number } | null;
+        if (existing) {
+          if (existing.reviewer_mesh_id !== reviewer || existing.repo !== repo || existing.number !== input.number) {
+            return { kind: "conflict" };
+          }
+          // The same claim being reserved again is the same live reservation, and this call is itself fresh evidence:
+          // its lease is pushed forward so a retried claim is never pruned from under the worker running it.
+          if (input.leaseExpiresAt !== undefined) {
+            this.db.run(
+              "UPDATE review_claims SET lease_expires_at = ?, updated_at = ? WHERE claim_id = ? AND state = 'claimed'",
+              [input.leaseExpiresAt, this.stamp(), input.claimId],
+            );
+          }
+          return { kind: "existing" };
+        }
+        const otherOpenReviews = (this.db.query(
+          "SELECT COUNT(DISTINCT repo || '#' || number) AS n FROM review_claims WHERE reviewer_mesh_id = ? AND NOT (repo = ? AND number = ?)",
+        ).get(reviewer, repo, input.number) as { n: number }).n;
+        const otherReviewersOnHead = (this.db.query(
+          "SELECT COUNT(DISTINCT reviewer_mesh_id) AS n FROM review_claims WHERE repo = ? AND number = ? AND head = ? AND reviewer_mesh_id <> ?",
+        ).get(repo, input.number, head, reviewer) as { n: number }).n;
+        // Whether this reviewer already holds this very pull request: then this claim adds no open pull request, so the
+        // open cap never refuses it — not even one the reviewer is already above (rfcclub/anima#823 review).
+        const holdsTarget = (this.db.query(
+          "SELECT EXISTS(SELECT 1 FROM review_claims WHERE reviewer_mesh_id = ? AND repo = ? AND number = ?) AS held",
+        ).get(reviewer, repo, input.number) as { held: number }).held === 1;
+        // The head cap is per head, so its exemption needs head evidence: a reviewer returning from an earlier head is
+        // a new reviewer on this one and does add to it (rfcclub/anima#1028).
+        const holdsHeadTarget = (this.db.query(
+          "SELECT EXISTS(SELECT 1 FROM review_claims WHERE reviewer_mesh_id = ? AND repo = ? AND number = ? AND head = ?) AS held",
+        ).get(reviewer, repo, input.number, head) as { held: number }).held === 1;
+        if (!input.admit({ otherOpenReviews, otherReviewersOnHead, holdsTarget, holdsHeadTarget })) return { kind: "refused" };
+        const written = this.db.run(
+          "INSERT OR IGNORE INTO review_claims (claim_id, reviewer_mesh_id, repo, number, head, state, created_at, updated_at, lease_expires_at) VALUES (?, ?, ?, ?, ?, 'claimed', ?, ?, ?)",
+          [input.claimId, reviewer, repo, input.number, head, this.stamp(), this.stamp(), input.leaseExpiresAt ?? null],
+        );
+        // A row for this claim_id is what the review runs under: without one, the caller must not start the review.
+        return written.changes > 0 ? { kind: "reserved" } : { kind: "conflict" };
+      }).immediate();
+    } catch (error) {
+      // Only a lock this connection could not take within `busy_timeout` is `busy`: nothing was decided or written, so
+      // the caller hands the claim back instead of failing the review. Any other error is a store fault and thrown.
+      if (!isSqliteBusy(error)) throw error;
+      return { kind: "busy" };
+    }
+  }
+
+  /**
+   * Writes a work's current outcome, replacing an earlier one.
+   *
+   * The row is the work's **current terminal outcome**, never a history of terminal transitions: `blocked` is
+   * recoverable and `clearOutcome` deletes it as soon as the work is runnable again (a transition back, a new session,
+   * a limit continuation, an operator recovery), while `accepted` and `closed` are final and a later row may only
+   * replace them with the true current result. Reporting therefore reads this row, not the transition log, so a work
+   * that recovered from a block is never reported blocked while it runs again.
+   *
+   * Reasons are bounded codes produced by `boundedReason` (the clause before the first colon, lowercased, 60 characters
+   * at most), so raw error text or anything a model wrote can never be persisted here.
+   *
+   * Returns false when the write failed, never throwing into the transition that produced it.
+   */
+  recordOutcomeTelemetry(record: WorkOutcomeTelemetry): boolean {
+    try {
+      this.db.run(
+        `INSERT INTO work_outcomes
+           (work_id, author, state, reason, at, sessions, wall_ms, cost_usd, approval_to_pr_ms, approval_to_merge_ms, review_rounds)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(work_id) DO UPDATE SET
+           author = excluded.author, state = excluded.state, reason = excluded.reason, at = excluded.at,
+           sessions = excluded.sessions, wall_ms = excluded.wall_ms, cost_usd = excluded.cost_usd,
+           approval_to_pr_ms = excluded.approval_to_pr_ms, approval_to_merge_ms = excluded.approval_to_merge_ms,
+           review_rounds = excluded.review_rounds`,
+        [
+          record.workId, record.author, record.state, record.reason, record.at, record.sessions, record.wallMs,
+          record.costUsd, record.approvalToPrMs, record.approvalToMergeMs, record.reviewRounds,
+        ],
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  getOutcomeTelemetry(workId: string): WorkOutcomeTelemetry | null {
+    const r = this.db.query("SELECT * FROM work_outcomes WHERE work_id = ?").get(workId) as Row | null;
+    return r ? toOutcomeTelemetry(r) : null;
+  }
+
+  /** Outcome records whose end falls in `[since, until)`; either bound may be omitted. */
+  listOutcomeTelemetry(range: { since?: string; until?: string } = {}): WorkOutcomeTelemetry[] {
+    const conds: string[] = [];
+    const params: string[] = [];
+    if (range.since) { conds.push("at >= ?"); params.push(range.since); }
+    if (range.until) { conds.push("at < ?"); params.push(range.until); }
+    const where = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
+    return (this.db.query(`SELECT * FROM work_outcomes ${where} ORDER BY at, work_id`).all(...params) as Row[])
+      .map(toOutcomeTelemetry);
+  }
+
+  /**
+   * Records fresh lease evidence for a claim the queue has just confirmed still live (rfcclub/anima#823 review): the
+   * row's `lease_expires_at` is pushed forward, so an unposted claim is expired only once its lease really stopped
+   * being renewed — never by the wall clock alone.
+   */
+  renewReviewClaim(input: { claimId: string; leaseExpiresAt: number }): void {
+    this.db.run(
+      "UPDATE review_claims SET lease_expires_at = ?, updated_at = ? WHERE claim_id = ? AND state = 'claimed'",
+      [input.leaseExpiresAt, this.stamp(), input.claimId],
+    );
+  }
+
+  /** The review was posted: the pull request stays counted as one the reviewer holds until it closes or merges. */
+  completeReviewClaim(claimId: string): void {
+    this.db.run("UPDATE review_claims SET state = 'done', updated_at = ? WHERE claim_id = ?", [this.stamp(), claimId]);
+  }
+
+  /** The claim ended without a review (released, lost, failed): it never counted and is removed. */
+  dropReviewClaim(claimId: string): void {
+    this.db.run("DELETE FROM review_claims WHERE claim_id = ?", [claimId]);
+  }
+
+  /** A pull request closed or merged: nobody holds a review on it any more, so every slot it held is freed. */
+  finishReviewClaims(input: { repo: string; number: number }): void {
+    this.db.run("DELETE FROM review_claims WHERE repo = ? AND number = ?", [input.repo.toLowerCase(), input.number]);
+  }
+
+  /** Open pull requests one reviewer holds a review or a live claim on right now. */
+  openReviewCountForReviewer(reviewerMeshId: string): number {
+    const row = this.db.query(
+      "SELECT COUNT(DISTINCT repo || '#' || number) AS n FROM review_claims WHERE reviewer_mesh_id = ?",
+    ).get(reviewerMeshId.toLowerCase()) as { n: number };
+    return row.n;
+  }
+
+  /** Reviewers already on one pull request head: a review written on it, or a live claim for it. */
+  reviewersOnHead(input: { repo: string; number: number; head: string }): number {
+    const row = this.db.query(
+      "SELECT COUNT(DISTINCT reviewer_mesh_id) AS n FROM review_claims WHERE repo = ? AND number = ? AND head = ?",
+    ).get(input.repo.toLowerCase(), input.number, input.head.toLowerCase()) as { n: number };
+    return row.n;
+  }
+
+  /** The pull requests of one repository that carry a review-claim row right now. */
+  reviewClaimNumbers(repo: string): number[] {
+    return (this.db.query(
+      "SELECT DISTINCT number FROM review_claims WHERE repo = ? ORDER BY number",
+    ).all(repo.toLowerCase()) as Array<{ number: number }>).map((row) => row.number);
+  }
+
+  /**
+   * The last pull request number an assignee-mode poll read for its state in one repository, or null when no poll has
+   * read one yet (rfcclub/anima#1029). The next poll starts after it and wraps, so the bounded per-poll read advances
+   * instead of re-reading the same first numbers forever.
+   */
+  reviewClaimReadCursor(repo: string): number | null {
+    const row = this.db.query(
+      "SELECT last_number FROM review_claim_read_cursors WHERE repo = ?",
+    ).get(repo.toLowerCase()) as { last_number: number } | null;
+    return row ? row.last_number : null;
+  }
+
+  /**
+   * Records where the bounded per-claim state read of an assignee-mode poll stopped, so the next poll of that
+   * repository starts after it (rfcclub/anima#1029). One row per repository: a poll that read nothing leaves the
+   * cursor where it was.
+   */
+  recordReviewClaimRead(input: { repo: string; number: number }): void {
+    this.db.run(
+      "INSERT INTO review_claim_read_cursors (repo, last_number) VALUES (?, ?) ON CONFLICT(repo) DO UPDATE SET last_number = excluded.last_number",
+      [input.repo.toLowerCase(), input.number],
+    );
+  }
+
+  /**
+   * Replaces the set of claim numbers whose state read failed on the latest assignee-mode poll of one repository
+   * (rfcclub/anima#1029 review): the next poll reads them first, so a failed read is retried on a later poll instead
+   * of being skipped for a whole cycle of the window. The whole set is rewritten, so a claim whose read succeeded (or
+   * which left the store) is forgotten.
+   */
+  recordReviewClaimReadFailures(input: { repo: string; numbers: number[] }): void {
+    const repo = input.repo.toLowerCase();
+    this.db.transaction(() => {
+      this.db.run("DELETE FROM review_claim_read_failures WHERE repo = ?", [repo]);
+      for (const number of input.numbers) {
+        this.db.run(
+          "INSERT INTO review_claim_read_failures (repo, number) VALUES (?, ?) ON CONFLICT(repo, number) DO NOTHING",
+          [repo, number],
+        );
+      }
+    })();
+  }
+
+  /**
+   * The claim numbers whose state read failed on the latest assignee-mode poll of one repository, ascending; empty
+   * when that poll read every claim it attempted (rfcclub/anima#1029 review).
+   */
+  reviewClaimReadFailures(repo: string): number[] {
+    return (this.db.query(
+      "SELECT number FROM review_claim_read_failures WHERE repo = ? ORDER BY number",
+    ).all(repo.toLowerCase()) as Array<{ number: number }>).map((row) => row.number);
+  }
+
+  /**
+   * Clears only an *unposted* claim whose lease evidence says it is dead (rfcclub/anima#823 review). A `done` row — a
+   * review that was posted — is never pruned here: it stops counting only when its pull request is known closed or
+   * merged, so a long but live review can never have its slot handed to somebody else.
+   *
+   * A `claimed` row is expired on the lease the queue itself confirmed for it: every heartbeat renews
+   * `lease_expires_at`, so a row whose lease has run out is one nobody is holding any more. A row with no lease
+   * evidence at all (written before this evidence existed) falls back to the untouched-for-a-day bound, so a crash
+   * cannot block its reviewer forever. The prune runs inside the reservation transaction, before the counts are read,
+   * so a reviewer whose own stale row is what fills its cap still reaches it.
+   */
+  private pruneReviewClaims(): void {
+    const now = this.now();
+    this.db.run(
+      "DELETE FROM review_claims WHERE state = 'claimed' AND ((lease_expires_at IS NOT NULL AND lease_expires_at < ?) OR (lease_expires_at IS NULL AND updated_at IS NOT NULL AND updated_at < ?))",
+      [now, new Date(now - REVIEW_CLAIM_LEASE_MS).toISOString()],
+    );
+  }
+
 }

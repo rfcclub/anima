@@ -6,6 +6,8 @@ import { join } from "node:path";
 import * as pipeline from "../../src/mesh-jobs/pipeline";
 import { issueDigest, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
+import { intentRevision, ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
+import { DEFAULT_PROVIDED_CAPS } from "../../src/work/lane";
 
 let dir: string;
 let path: string;
@@ -36,6 +38,8 @@ const WORK: MeshJobsWorkConfig = {
   releaseBackoffMs: 30_000,
   reconcileIntervalMs: 60_000,
   perToolCallMs: 120_000,
+  providedClaimers: [],
+  providedCaps: DEFAULT_PROVIDED_CAPS,
   cloneUrl: "/work/{repo}",
 };
 
@@ -49,8 +53,11 @@ function issue(number: number, labels: string[]) {
   return { number, title: `issue ${number}`, body: "body", createdAt: "2026-11-01T00:00:00Z", labels: labels.map((name) => ({ name })) };
 }
 
+/** One issue as the `gh issue list` poll returns it. */
+type ListedIssue = { number: number; title: string; body: string; labels: Array<{ name: string }> };
+
 /** Run one dispatch poll against the given gh listing; returns the issue numbers that were enqueued and the gh calls. */
-async function poll(config: PipelineConfig, listed: unknown[]) {
+async function poll(config: PipelineConfig, listed: ListedIssue[]) {
   const enqueued: Array<Record<string, unknown>> = [];
   const calls: string[][] = [];
   await pipeline.dispatchApprovedIssues({
@@ -63,6 +70,16 @@ async function poll(config: PipelineConfig, listed: unknown[]) {
       if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) {
         const number = Number(args[1]!.split("/").pop());
         return JSON.stringify((listed.find((entry) => entry.number === number)?.labels ?? []).map((label) => label.name));
+      }
+      // The approval label names no text, so it is evidence only with the workflow's per-revision record; the
+      // installed workflow records the owner's own hand label as that grant (#780).
+      if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+        const number = Number(/\/issues\/(\d+)\//.exec(args[1] ?? "")?.[1]);
+        const found = listed.find((entry) => entry.number === number);
+        return found ? JSON.stringify({
+          id: 900 + number, user: { login: "github-actions[bot]" }, html_url: "u",
+          body: `By hand.\n\n${ownerGrantLabelMarker(intentRevision(found.title, found.body))}`,
+        }) : "";
       }
       return JSON.stringify(listed);
     },
@@ -99,9 +116,11 @@ describe("dispatchApprovedIssues with laneLabel", () => {
   test("unset: an issue with only the approval label is dispatched and the listing is unchanged", async () => {
     const { numbers, calls } = await poll(CONFIG, [issue(7, ["orca:approved"])]);
     expect(numbers).toEqual([7]);
+    // The listing also reads the title and the author: the approval decision is bound to the exact revision
+    // (title+body) and excludes the intent's author (rfcclub/anima#780).
     expect(calls[0]).toEqual([
       "issue", "list", "--repo", "rfcclub/anima", "--state", "open", "--label", "orca:approved",
-      "--json", "number,body,labels,createdAt", "--limit", "100",
+      "--json", "number,title,body,author,labels,createdAt", "--limit", "100",
     ]);
   });
 

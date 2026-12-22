@@ -116,6 +116,11 @@ export interface ReconcilerDeps {
    * revise round of its own. A pull request has one writer (rfcclub/anima#983).
    */
   orderLaneRevises?: boolean;
+  /**
+   * True when the review-order lane is active (`work.reviewOrderMode === "active"`): review orders assign reviewers
+   * to open pull requests, so the legacy review-slot backfill for a dead claim is disabled.
+   */
+  reviewOrderLane?: boolean;
   now?: () => number;
   /** Mesh IDs the system records as busy right now (active claims, open sessions). Never self-reported; absent means nobody is busy. */
   busyReviewers?: () => Iterable<string> | Promise<Iterable<string>>;
@@ -929,6 +934,9 @@ export class Reconciler {
    */
   private async settle(work: WorkRecord, pr: PullRequestInfo, eventSeq: number): Promise<void> {
     const { store, github, config, issueClaims } = this.deps;
+    // A closed or merged pull request frees every review slot its reviewers held (rfcclub/anima#823): the load
+    // counted by the claim path drops at once, so a reviewer at the cap is eligible again on the next poll.
+    store.finishReviewClaims({ repo: work.repo, number: pr.number });
     const reviews = pr.merged ? await github.reviews(work.repo, work.prNumber!) : [];
     const authorActor = this.requireAuthorActor(work);
     const reviewerLogins = config.reviewers.map((r) => r.login);
@@ -950,10 +958,11 @@ export class Reconciler {
       : decided;
     const alreadySameBlock = decision.kind === "blocked" && work.state === "blocked" && work.blockedReason === decision.reason;
     let settled = false;
+    const observed = { number: pr.number, head: pr.headSha, state: pr.state, merged: pr.merged };
     if (decision.kind === "blocked") {
-      settled = store.settleObservedWork({ expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha }, decision });
+      settled = store.settleObservedWork({ expected: work, eventSeq, pr: observed, decision });
     } else if (decision.kind === "accepted") {
-      settled = store.settleObservedWork({ expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha },
+      settled = store.settleObservedWork({ expected: work, eventSeq, pr: observed,
         decision: { kind: "accepted", approvals: decision.approvals.map((r) => r.id) } });
     }
     if (settled && !alreadySameBlock && issueClaims) {
@@ -1256,6 +1265,15 @@ export class Reconciler {
   private async runOutbox(): Promise<void> {
     const { store } = this.deps;
     for (const entry of store.dueOutbox(this.now())) {
+      if (entry.purpose === "review" || entry.purpose === "revise") {
+        const state = this.terminalWorkState(entry.workId);
+        if (state) {
+          // The work has ended: retire whatever review or revise operation is still pending instead of retrying it.
+          const retired = store.supersedeTerminalOutbox(entry.workId);
+          if (retired.length > 0) store.appendEvent(entry.workId, "terminal-jobs-retired", { state, keys: retired });
+          continue;
+        }
+      }
       try {
         await this.execute(entry);
         store.completeOutbox(entry.key);
@@ -1264,6 +1282,19 @@ export class Reconciler {
         this.log("error", "outbox operation failed; will retry", { key: entry.key, error: errorText(error) });
       }
     }
+  }
+
+  /**
+   * How a work has ended, or null while it still has a pull request to watch: `accepted`, or `closed` for a pull
+   * request closed without merge. Only a terminal work's pending review and revise rows are retired by the outbox.
+   */
+  private terminalWorkState(workId: string): "accepted" | "closed" | null {
+    const { store } = this.deps;
+    const work = store.getWork(workId);
+    if (!work) return null;
+    if (work.state === "accepted") return "accepted";
+    if (store.getOutcomeTelemetry(workId)?.state === "closed") return "closed";
+    return null;
   }
 
   private async execute(entry: OutboxEntry): Promise<void> {
@@ -1806,6 +1837,8 @@ export class Reconciler {
    */
   private async backfillReview(work: WorkRecord): Promise<void> {
     const { store, mesh } = this.deps;
+    // The review-order lane assigns reviewers to open pull requests itself; the legacy review-slot backfill is off.
+    if (this.deps.reviewOrderLane) return;
     // Read after observe: a pull request that this same slide merged or closed is no longer under review, so a dead
     // claim on its job needs no replacement (rfcclub/anima#737 review).
     if (work.state !== "in-review" && work.state !== "revising") return;

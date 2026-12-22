@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { homedir } from "node:os";
+import { animaPaths } from "../core/paths";
 import { promises as dns } from "node:dns";
 import type { ProviderToolCall } from "../providers/interface";
 import { runMeshTool } from "../mesh-a2a/agent-tools";
@@ -18,13 +18,14 @@ import {
 import type { ContextEngine } from "@anima/context-engine";
 import { DEFAULT_POLICY_ENFORCE, type ToolPolicy } from "../config/types";
 import { activateSkill, ACTIVATE_TOOL, type SkillCatalog } from "../skills/activation";
-import { checkBroadScan, checkPolicy, checkSecretsPath, type PolicyRule } from "./policy-enforcer";
+import { checkBroadScan, checkKillByName, checkPolicy, checkSecretsPath, type PolicyRule } from "./policy-enforcer";
 import { handleWebChatTool } from "../web-chat/tool";
 import type { WebChatClient } from "../web-chat/client";
 import { currentToolBoundary, sandboxToolCommand, sandboxToolEnvironment } from "../web-chat/tool-boundary";
 import { handleGithubTool } from "./github-app";
 import { redactSecrets } from "../work/publish-secrets";
 import { codeModeCall } from "./code-mode";
+import { prepareBashSandbox } from "./bash-sandbox";
 
 const MAX_OUTPUT_CHARS = 110_000;
 /** Default limit for a bash or grep tool call; `ANIMA_TOOL_COMMAND_TIMEOUT_MS` overrides it. */
@@ -54,6 +55,24 @@ export interface ToolCommandRecord {
 
 const MAX_LOGGED_COMMAND_CHARS = 500;
 
+export interface BashProcessHandle {
+  promise: Promise<{ output: string; timedOut: boolean; failed: boolean }>;
+  kill: () => Promise<void>;
+}
+
+export interface BackgroundJobHooks {
+  /** Run a bash command under chat background supervision; invokes onBackgroundStarted once if promoted. */
+  runBash(input: {
+    command: string;
+    start: () => BashProcessHandle | { error: string };
+    onBackgroundStarted?: () => void;
+  }): Promise<string>;
+  /** List active background jobs for this chat. */
+  list(): string;
+  /** Cancel a running background job by ID for this chat. */
+  cancel(jobId: string): Promise<string>;
+}
+
 export interface ExecuteToolOptions {
   cwd?: string;
   sessionId?: string;
@@ -74,6 +93,10 @@ export interface ExecuteToolOptions {
   commandTimeoutMs?: number;
   /** The skills this turn served as catalog lines; only these can be activated. */
   skillCatalog?: SkillCatalog;
+  /** Host-gated background job hooks; omitted when the surface keeps bash strictly foreground. */
+  backgroundJobs?: BackgroundJobHooks;
+  /** Invoked once when a bash call outlives the background threshold and yields the turn. */
+  onBackgroundStarted?: () => void;
 }
 
 /** Option, then `ANIMA_TOOL_COMMAND_TIMEOUT_MS`, then the default; only a finite positive value counts. */
@@ -150,6 +173,14 @@ export function bashCommandRecord(agent: string | undefined, cwd: string | undef
   return { event: "tool_command", agent, tool: "bash", cwd, command: redactCommand(command).slice(0, MAX_LOGGED_COMMAND_CHARS) };
 }
 
+/** Redact secret-shaped values from tool output before returning it to the model, preserving hex commit IDs. */
+export function redactToolOutput(text: string): string {
+  const masked = text
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1[redacted]@")
+    .replace(/\b(Bearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[redacted]");
+  return redactSecrets(masked, { allowHexIds: true, allowFilePaths: true });
+}
+
 /** Execute a single tool call and return its string result. */
 export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptions): Promise<string> {
   const { cwd, agentName, memoryStore, contextEngine, policy } = opts;
@@ -158,7 +189,7 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
   try {
     args = JSON.parse(call.arguments);
   } catch {
-    return `Error: could not parse tool arguments: ${call.arguments}`;
+    return redactToolOutput(`Error: could not parse tool arguments: ${call.arguments}`);
   }
 
   const boundary = currentToolBoundary();
@@ -173,10 +204,11 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
     (opts.logCommand ?? defaultLogCommand)(bashCommandRecord(agentName, cwd, String(args.command ?? "")));
   }
 
-  // Hard rules: agent tools never reach the GitHub App keys and never scan the whole home directory,
-  // whatever the room's enforce mode.
+  // Hard rules: agent tools never reach the GitHub App keys, never scan the whole home directory and never
+  // stop processes by name, whatever the room's enforce mode.
   const secretsDecision = checkSecretsPath({ tool: call.name, args, cwd });
-  const secrets = secretsDecision.allowed ? checkBroadScan({ tool: call.name, args, cwd }) : secretsDecision;
+  const scanDecision = secretsDecision.allowed ? checkBroadScan({ tool: call.name, args, cwd }) : secretsDecision;
+  const secrets = scanDecision.allowed ? checkKillByName({ tool: call.name, args }) : scanDecision;
   if (!secrets.allowed) {
     (opts.logViolation ?? defaultLogViolation)({
       event: "policy_violation",
@@ -208,7 +240,8 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
   }
 
   try {
-    switch (call.name) {
+    const result = await (async (): Promise<string> => {
+      switch (call.name) {
       case ACTIVATE_TOOL:
         return await activateSkill(opts.skillCatalog, args);
       case "anima_web_chat":
@@ -216,8 +249,23 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
       case "anima_exec":
         // Code Mode (rfcclub/anima#70): one bounded program, every step through this same executor.
         return await codeModeCall(call, opts);
-      case "bash":
-        return await runBash(String(args.command ?? ""), timeoutMs, cwd);
+      case "bash": {
+        const command = String(args.command ?? "");
+        if (opts.backgroundJobs?.runBash) {
+          return await opts.backgroundJobs.runBash({
+            command,
+            start: () => spawnBashProcess(command, timeoutMs, cwd, policy),
+            onBackgroundStarted: opts.onBackgroundStarted,
+          });
+        }
+        return await runBash(command, timeoutMs, cwd, policy);
+      }
+      case "background_jobs_list":
+        if (!opts.backgroundJobs) return `Error: unknown tool: ${call.name}`;
+        return opts.backgroundJobs.list();
+      case "background_jobs_cancel":
+        if (!opts.backgroundJobs) return `Error: unknown tool: ${call.name}`;
+        return await opts.backgroundJobs.cancel(String(args.job_id ?? ""));
       case "read":
         return await runRead(String(args.path ?? ""), args.offset as number | undefined, args.limit as number | undefined, cwd);
       case "grep":
@@ -279,44 +327,135 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
 
       default:
         return `Error: unknown tool: ${call.name}`;
-    }
+      }
+    })();
+    return redactToolOutput(result);
   } catch (err) {
-    return `Error: ${err instanceof Error ? err.message : String(err)}`;
+    return redactToolOutput(`Error: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
+interface RawCommandResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  timedOut: boolean;
+  note: string;
+}
+
 /**
- * Runs a command in its own process group. At the limit the whole group gets SIGTERM, then SIGKILL,
+ * Spawns a command in its own process group. At the limit the whole group gets SIGTERM, then SIGKILL,
  * and the output so far is returned with a note, so one slow command cannot hold the agent's turn.
  */
-async function runCommand(argv: string[], timeoutMs: number, cwd?: string): Promise<{ stdout: string; stderr: string; note: string }> {
-  const proc = Bun.spawn(sandboxToolCommand(argv, cwd), { cwd: cwd ?? process.cwd(), env: sandboxToolEnvironment(), stdout: "pipe", stderr: "pipe", detached: true });
+function spawnCommandProcess(
+  argv: string[],
+  timeoutMs: number,
+  cwd?: string,
+  wrap?: (argv: string[]) => string[],
+  tmpDir?: string,
+  dispose?: () => void,
+): { promise: Promise<RawCommandResult>; kill: () => Promise<void> } {
+  const env = sandboxToolEnvironment();
+  if (tmpDir) env.TMPDIR = tmpDir;
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn(wrap ? wrap(argv) : sandboxToolCommand(argv, cwd), { cwd: cwd ?? process.cwd(), env, stdout: "pipe", stderr: "pipe", detached: true });
+  } catch (err) {
+    dispose?.();
+    throw err;
+  }
   const signalGroup = (signal: NodeJS.Signals) => { try { process.kill(-proc.pid, signal); } catch { /* already gone */ } };
   let timedOut = false;
+  let done = false;
+  let killGraceTimer: ReturnType<typeof setTimeout> | undefined;
+  let killPromise: Promise<void> | undefined;
   const limitTimer = setTimeout(() => {
     timedOut = true;
     signalGroup("SIGTERM");
     setTimeout(() => signalGroup("SIGKILL"), KILL_GRACE_MS);
   }, timeoutMs);
-  try {
-    const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-    await proc.exited;
-    return { stdout, stderr, note: timedOut ? `[stopped: timed out after ${timeoutMs / 1000} s]` : "" };
-  } finally {
-    // Once stopped, the SIGKILL still fires: a child that ignores SIGTERM can outlive the leader and the pipes.
-    clearTimeout(limitTimer);
-  }
+  const promise = (async (): Promise<RawCommandResult> => {
+    try {
+      const [stdout, stderr] = await Promise.all([new Response(proc.stdout as ReadableStream<Uint8Array>).text(), new Response(proc.stderr as ReadableStream<Uint8Array>).text()]);
+      const exitCode = await proc.exited;
+      return { stdout, stderr, exitCode, timedOut, note: timedOut ? `[stopped: timed out after ${timeoutMs / 1000} s]` : "" };
+    } finally {
+      done = true;
+      // Once stopped, the limit-triggered SIGKILL still fires: a child that ignores SIGTERM can outlive the leader and the pipes.
+      clearTimeout(limitTimer);
+      if (killGraceTimer !== undefined) clearTimeout(killGraceTimer);
+      dispose?.();
+    }
+  })();
+  const kill = (): Promise<void> => {
+    if (done) return promise.then(() => undefined, () => undefined);
+    if (killPromise) return killPromise;
+    killPromise = (async () => {
+      clearTimeout(limitTimer);
+      signalGroup("SIGTERM");
+      killGraceTimer = setTimeout(() => signalGroup("SIGKILL"), KILL_GRACE_MS);
+      await promise.catch(() => undefined);
+    })();
+    return killPromise;
+  };
+  return { promise, kill };
+}
+
+async function runCommand(
+  argv: string[],
+  timeoutMs: number,
+  cwd?: string,
+  wrap?: (argv: string[]) => string[],
+  tmpDir?: string,
+): Promise<{ stdout: string; stderr: string; note: string }> {
+  const { stdout, stderr, note } = await spawnCommandProcess(argv, timeoutMs, cwd, wrap, tmpDir).promise;
+  return { stdout, stderr, note };
 }
 
 function withNote(text: string, note: string): string {
   return [text, note].filter(Boolean).join("\n");
 }
 
-async function runBash(command: string, timeoutMs: number, cwd?: string): Promise<string> {
-  const { stdout, stderr, note } = await runCommand(["bash", "-c", command], timeoutMs, cwd);
-  const combined = [stdout, stderr].filter(Boolean).join("\n");
-  // The note goes after the length cut, so a long output cannot push it out.
-  return withNote(truncate(combined || (note ? "" : "(no output)")), note);
+/**
+ * Spawns bash under the exact same sandbox and timeout supervision as foreground bash.
+ * Returns `{ error }` when `prepareBashSandbox` refuses to establish a sandbox.
+ */
+export function spawnBashProcess(
+  command: string,
+  timeoutMs: number,
+  cwd?: string,
+  policy?: ToolPolicy | null,
+): BashProcessHandle | { error: string } {
+  let spawned: { promise: Promise<RawCommandResult>; kill: () => Promise<void> };
+  // At enforce: block bash runs in a real sandbox, or not at all (#755). A web-chat boundary already is one.
+  if (policy && (policy.enforce ?? DEFAULT_POLICY_ENFORCE) === "block" && !currentToolBoundary()) {
+    const prepared = prepareBashSandbox(policy);
+    if (!prepared.ok) return { error: `Error: bash refused: ${prepared.reason}` };
+    spawned = spawnCommandProcess(
+      ["bash", "-c", command],
+      timeoutMs,
+      cwd,
+      prepared.sandbox.wrap,
+      prepared.sandbox.tmpDir,
+      () => prepared.sandbox.dispose(),
+    );
+  } else {
+    spawned = spawnCommandProcess(["bash", "-c", command], timeoutMs, cwd);
+  }
+  const promise = spawned.promise.then(({ stdout, stderr, exitCode, timedOut, note }) => {
+    const combined = [stdout, stderr].filter(Boolean).join("\n");
+    // The note goes after the length cut, so a long output cannot push it out.
+    const output = withNote(truncate(combined || (note ? "" : "(no output)")), note);
+    return { output, timedOut, failed: !timedOut && exitCode !== 0 };
+  });
+  return { promise, kill: spawned.kill };
+}
+
+async function runBash(command: string, timeoutMs: number, cwd?: string, policy?: ToolPolicy | null): Promise<string> {
+  const spawned = spawnBashProcess(command, timeoutMs, cwd, policy);
+  if ("error" in spawned) return spawned.error;
+  const { output } = await spawned.promise;
+  return output;
 }
 
 async function runRead(path: string, offset?: number, limit?: number, cwd?: string): Promise<string> {
@@ -796,7 +935,27 @@ async function handleAnimaMemoryTool(
       if (!entityStore.exportAll) return JSON.stringify({ status: "error", message: "export not supported" });
       const scopes = Array.isArray(args.scopes) ? args.scopes as string[] : undefined;
       const data = entityStore.exportAll(scopes);
-      return JSON.stringify(data);
+      // An unfiltered dump must be restorable through `anima_import`, which
+      // refuses any snapshot carrying a locked scope (#986). Leave locked
+      // records out of it, and the edges that touch them, so an edge never
+      // points at a record the dump does not hold (#1004). Naming scopes is an
+      // explicit request and is returned as asked.
+      if (scopes && scopes.length > 0) return JSON.stringify(data);
+      const lockedIds = new Set<string>();
+      const neurons = (data.neurons as Array<Record<string, unknown>>).filter((neuron) => {
+        const locked = lockedScopeOf({
+          scope: neuron.scope || neuron.type || "fact",
+          type: neuron.type,
+          metadata: neuron.metadata,
+        });
+        if (locked) lockedIds.add(String(neuron.id));
+        return !locked;
+      });
+      const synapses = (data.synapses as Array<Record<string, unknown>>).filter(
+        (synapse) => !lockedIds.has(String(synapse.source_id)) && !lockedIds.has(String(synapse.target_id)),
+      );
+      // Say what was left out, so a restore never looks complete when it is not.
+      return JSON.stringify({ ...data, neurons, synapses, excluded: { locked_neurons: lockedIds.size, note: "locked scopes (identity, private, heartwood) are omitted; request them with an explicit scopes filter" } });
     }
     case "anima_import": {
       if (!entityStore.importAll) return JSON.stringify({ status: "error", message: "import not supported" });
@@ -948,13 +1107,13 @@ async function handleAnimaMemoryTool(
   }
 }
 
-async function handleLcmTool(
+export async function handleLcmTool(
   toolName: string,
   args: Record<string, unknown>,
   agentName?: string,
 ): Promise<string> {
   if (!agentName) return JSON.stringify({ status: "error", message: "agent name required for lcm tools" });
-  const dbPath = join(homedir(), ".anima", "rooms", agentName, "context.db");
+  const dbPath = animaPaths().contextDb(agentName);
   let db: import("bun:sqlite").Database | null = null;
   try {
     db = new (await import("bun:sqlite")).Database(dbPath, { readonly: true });

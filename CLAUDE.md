@@ -58,6 +58,7 @@ src/
   channels/             # chat channels
   session/              # session management
   config/               # config + themes
+  core/                 # AnimaPaths: the only resolver of rooms, state, substrate and per-agent paths
 packages/
   context-engine/       # context ingestion
   cache-layer/          # caching
@@ -74,6 +75,7 @@ bun run dev:ui       # backend + UI server (port 3000 + 3700)
 bun run start:ui     # UI-enabled server
 bun run test         # full test suite
 bun run typecheck    # tsc --noEmit
+bun run lint         # import-boundary and provider-literal rules (lint/rules.json, lint/baseline.json)
 bun run deploy       # build + sync to the runtime directory (scripts/deploy.sh)
 bun run build        # build server.js + cli.js only
 ```
@@ -81,9 +83,23 @@ bun run build        # build server.js + cli.js only
 ## React UI Conventions
 
 - **SPA entry:** `src/ui/app/main.tsx` -> `App.tsx` -> `routes.tsx` (react-router-dom). Server is `src/ui/app/server.ts` (Bun.serve, port 3000).
-- **Feature folders** (`src/ui/features/<name>/`): React pages and components only. Server route handlers belong in `src/ui/app/` or a dedicated routes module; API client functions belong in `src/ui/services/` or `src/api/`.
+- **Feature folders** (`src/ui/features/<name>/`): React pages and components only. Server route handlers belong in `src/ui/app/`, a dedicated routes module, or `src/ui/features/<name>/api/` (the server-handler location for a feature); API client functions belong in `src/ui/services/` or `src/api/`.
 - **Styling:** Tailwind + CSS, no CSS-in-JS. No hard-coded hex colors: repeated colors are Tailwind v4 `@theme` tokens in `src/ui/styles/tailwind.css`.
 - **Data fetching:** fetch from `/api/*` in service modules or hooks, not inline in render.
+
+## Repository-local generated files
+
+Generated code graphs (`graphify-out/`), runtime `state/`, build metadata (`*.tsbuildinfo`),
+backup files (`*.bak*`), package tarballs (`*.tar.gz`), review output (`.qwen-review-output.json`)
+and `_archive/` copies are ignored and must not be committed; git history retains the old blobs.
+Regenerate the local code graph with `graphify extract . --code-only --no-cluster`, then refresh it
+with `graphify update .`. The optional `graphify-out/GRAPH_REPORT.md` is the only graph file
+that may be committed; everything else under `graphify-out/` stays local.
+
+The four OpenSpec skills live once in `skills/openspec-*`. `bun install` runs `bun run skills:sync`
+to copy them into each agent skill directory; `bun run skills:check` verifies they match.
+Bun is the only package manager: only `bun.lock` files are tracked, never `package-lock.json`,
+`pnpm-lock.yaml` or `yarn.lock`.
 
 ## Sibling projects
 
@@ -112,6 +128,11 @@ This repository is public. Everything committed, and every issue, pull request a
 
 ## Merge standard
 
-Every pull request is judged by [docs/merge-standard.md](docs/merge-standard.md): normal operation and the main flows decide a merge, only a severe finding blocks it, non-severe findings become bugs, and review stops after two rounds. The same document has the review-thread rule: resolve every comment locally before a push; after the push reply on every thread (even an already resolved one) and resolve it.
+Every pull request is judged by [docs/merge-standard.md](docs/merge-standard.md): normal operation and the main flows decide a merge, only a severe finding blocks it, non-severe findings become bugs, and review stops after two rounds. The same document has the review-thread rule: resolve every comment locally before a push; after the push reply on every thread (even an already resolved one) and resolve it. It also has the GitHub review-posting rule: blocking findings go through the review tool as a `REQUEST_CHANGES` review with inline comments (review threads), never as a plain pull-request comment or a `COMMENT` review body, which GitHub does not enforce.
 
 Before working an `orca:approved` issue outside the work lane, follow the `claimed:<agent>` claim workflow in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#claiming-an-approved-issue) (check no `claimed:*` / `orca:assigned` label or open PR exists, apply `claimed:<agent>` + a short claim comment, and remove only your own claim when done or giving up).
+
+## Paths and per-agent config
+
+- Resolve anima paths only through `AnimaPaths` (`src/core/paths.ts`). Do not read `ANIMA_ROOMS_DIR`, `ANIMA_STATE_DIR` or `homedir()` for anima paths elsewhere. Defaults: rooms `~/.anima/rooms`, state `./state`, substrate `~/substrate`, per-agent data `~/.anima/agents/<agent>/`.
+- Do not branch on an agent name in `src/memory`, `src/agents`, `src/server.ts` or `src/tools`. Use `memory.backend` (`abel-mem | bruno-entity | entity-store | module | custom`), `memory.substrateDir` and `continuity.tenant` from the room's `config.yaml`. A new agent is config only.

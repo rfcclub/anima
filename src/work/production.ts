@@ -5,18 +5,23 @@
  */
 
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { headlessAgent } from "../agents/headless";
 import { AgentLoader } from "../agents/loader";
 import { runLoopMode, type LoopHostTools } from "../agents/loop";
 import { resolveSkillSessionFromConfig } from "../agents/skill-tool";
 import { buildHeadlessPromptParts } from "../cartridge/headless-profile";
+import { applySessionProfile } from "../tools/github-actions";
 import type { MeshJobsWorkConfig } from "../mesh-jobs/config";
 import { MeshJobsClient, MeshJobsOfflineError } from "../mesh-jobs/client";
-import type { ConsumerLog } from "../mesh-jobs/consumer";
+import type { ConsumerLog, TurnRunner } from "../mesh-jobs/consumer";
 import { ghReader, spawnGh } from "../mesh-jobs/github";
+import { reviewerMarker } from "../mesh-jobs/pr-review-team";
+import { createReviewerImpact, reviewPoster, reviewTreePreparer } from "../mesh-jobs/review-tree";
+import { reviewVerdictRetainer } from "../mesh-jobs/verdict-retain";
 import type { MeshJobsPresence } from "../mesh-jobs/start";
+import { createReviewOrderWorkerTick, type ReviewOrderWorkerDeps } from "./review-order-worker";
 import { SessionStore } from "../memory/session-store";
 import type { ProviderToolCall, ProviderToolDefinition } from "../providers/interface";
 import { SessionManager } from "../session/manager";
@@ -24,6 +29,7 @@ import { createProviderForType } from "../ui/services/providers";
 import { defaultRoomsDir, defaultStateDir } from "../ui/services/session-store";
 import { baseForRepo, DEFAULT_AUTHOR, DEFAULT_CAPS } from "./config";
 import { createSessionExecutor } from "./executor";
+import { execConfigFromEnv, execOffered } from "../codemode/exec";
 import type { WorkerAdapter, WorkerAdapterInput, WorkerAdapterResult } from "./adapter";
 import { createLowAdapter } from "./adapter-low";
 import { buildLaneView, type LaneView } from "./lane";
@@ -31,13 +37,27 @@ import { workAuthorIdentity } from "./author-identity";
 import { createContainerRunner } from "./container-runner";
 import { laneAgents } from "./lane-agents";
 import { ghOrderScannerGitHub, ghWorkGitHub } from "./gh-adapter";
+import { checksGreen, failingCheckNames } from "./evidence";
 import { createGhIssueClaimPort } from "./issue-claims";
 import {
   buildPullOrderPrompt,
   createOrderDoneVerifier,
+  createSharedLaneBudget,
+  defaultGitRunner,
   createOrderGitCheckpointCommit,
+  DEFAULT_ORDER_CONCURRENCY,
+  orderConcurrencyFromEnv,
+  splitOrderLaneConcurrency,
   startWorkOrderWorkerTick,
+  type SharedLaneBudget,
 } from "./order-production";
+export {
+  createSharedLaneBudget,
+  DEFAULT_ORDER_CONCURRENCY,
+  orderConcurrencyFromEnv,
+  splitOrderLaneConcurrency,
+  type SharedLaneBudget,
+};
 import type { WorkOrderQueue } from "./order-queue";
 import { formatUnresolvedThreads } from "./order-threads";
 import type { OrderSessionOutcome } from "./order-runner";
@@ -48,17 +68,33 @@ import { defaultDenyReadRoots } from "./sandbox";
 import { createHostCheckpoint } from "./publish-checkpoint-host";
 import { createHostTestRunner } from "./publish-test-runner";
 import { spawnRun } from "./publish-tests";
-import { publishCommittedWork, type PublishFallbackInput } from "./publish-fallback";
+import { publishCommittedWork, type PublishFallbackInput, type PublishFallbackResult } from "./publish-fallback";
 import { meshRereviewNotify } from "./rereview-notify";
 import { buildWorkRuntime, reviewFeedback, type WorkRuntime } from "./runtime";
-import { WorkStore } from "./store";
+import { WorkStore, createWorkOpaqueId } from "./store";
+import { sessionCostReader } from "./telemetry";
 import { readRecoveryTreeGit, readTreeGit } from "./workspace";
 import { buildWorkOrder } from "./work-order";
 import { handoffFileName, readHandoffNote } from "./handoff-note";
 import { createProviderErrorLog, defaultProviderErrorLogPath } from "./provider-error-log";
-import { createWorkProvider, providerErrorText } from "./provider-fallback";
-import { LANE_PROVIDERS_ENV, parseLaneProviders, unknownLaneProvider } from "./lane-providers";
-import type { BudgetEvidence, StopRecord, WorkRecord } from "./store";
+import { createWorkProvider, legacyFallback, providerErrorText } from "./provider-fallback";
+import {
+  LANE_PROVIDERS_ENV,
+  filterKnownLaneProviders,
+  parseKiroSlotConfig,
+  parseLaneProviders,
+  unknownLaneProvider,
+  type KiroSlotConfig,
+} from "./lane-providers";
+import { buildKiroOrderPrompt, createKiroAdapter } from "./adapter-kiro";
+import { hostHandleThreads, publisherThreadActions, THREAD_REPLY_FILE } from "./order-thread-host";
+import type { BudgetEvidence, SessionRecord, StopRecord, WorkRecord } from "./store";
+import { createRemoteSuite, formatRemoteSuite, loadRemoteSuiteConfig, spawnRemoteRunner, type RemoteSuite } from "./remote-suite";
+
+/** One remote suite per host process, so runs from all sessions share one queue. */
+let remoteSuite: RemoteSuite | undefined;
+const hostRemoteSuite = (): RemoteSuite =>
+  (remoteSuite ??= createRemoteSuite({ config: loadRemoteSuiteConfig(), runner: spawnRemoteRunner }));
 
 export interface ProductionWorkInput {
   config: MeshJobsWorkConfig;
@@ -70,6 +106,11 @@ export interface ProductionWorkInput {
    * busy set, read lazily because the consumer is built after the runtime. Absent means nobody is busy.
    */
   busyAgents?: () => Iterable<string> | Promise<Iterable<string>>;
+  /**
+   * Set when the dispatcher works in assignee mode: it applies no review gate there, so the work handler's claim-time
+   * approval gate must not apply either (#780 review). Absent keeps the label-mode gate.
+   */
+  skipApprovalGate?: boolean;
   log: ConsumerLog;
 }
 
@@ -96,6 +137,20 @@ export function hostBaseSha(read: (path: string) => string = (path) => readFileS
     try { text = read(`${work.root}.base-sha`).trim(); } catch { throw new Error("no recorded base commit for this work"); }
     if (!/^[0-9a-f]{40}$/.test(text)) throw new Error("recorded base commit is not a commit id");
     return text;
+  };
+}
+
+/**
+ * Wraps the host's base-commit reader so a work without a trusted recorded base (rfcclub/anima#715 tree facts) yields
+ * `null` instead of throwing: the telemetry recorder then records no commits or files rather than a guess.
+ */
+export function optionalBaseSha(read: (work: WorkRecord) => string): (work: WorkRecord) => string | null {
+  return (work) => {
+    try {
+      return read(work);
+    } catch {
+      return null;
+    }
   };
 }
 
@@ -254,7 +309,14 @@ const recordProviderError = createProviderErrorLog(defaultProviderErrorLogPath()
 
 export async function createProductionWorkRuntime(input: ProductionWorkInput): Promise<WorkRuntime> {
   const { config, log } = input;
-  const store = WorkStore.open(undefined, config.budget ? { budget: config.budget } : {});
+  // The outcome totals fall back to the cost ledger for any session whose telemetry row is missing, so a failed
+  // telemetry write never shrinks a work's recorded cost (rfcclub/anima#715).
+  const store = WorkStore.open(undefined, {
+    readSessionCost: sessionCostReader(),
+    // A telemetry write that does not land is reported here and nowhere else: the work's own transition stands.
+    log,
+    ...(config.budget ? { budget: config.budget } : {}),
+  });
   const sessionStore = new SessionStore(join(defaultStateDir(), "sessions.db"));
   const sessionManager = new SessionManager({ store: sessionStore, maxTokens: 200_000 });
   const loader = new AgentLoader({ roomsDir: defaultRoomsDir() });
@@ -275,13 +337,13 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     runner: createContainerRunner(),
     createProvider: async (work) => createWorkProvider({
       work: { provider: work.provider, model: work.model },
-      ...(config.fallback ? { fallback: config.fallback } : {}),
+      ...(legacyFallback(config) ? { fallback: legacyFallback(config)! } : {}),
       create: (cfg) => createProviderForType(cfg as never),
       onFallback: (error) => {
-        log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: config.fallback?.provider, code: error.code });
+        log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: legacyFallback(config)?.provider, code: error.code });
         recordProviderError({ workId: work.workId, provider: work.provider, code: error.code, error: providerErrorText(error) });
       },
-      onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: config.fallback?.provider, error: String(error) }),
+      onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: legacyFallback(config)?.provider, error: String(error) }),
     }),
     treeGit: gitInTree,
     log: (message) => log("info", message),
@@ -303,19 +365,20 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
 
   const executor = createSessionExecutor({
     store, sessionStore, sessionManager, log,
-    // the pinned provider and model; only the configured work fallback answers a turn it cannot (rate limit, quota, server error, timeout)
+    // the pinned provider and model; with no profiles the legacy per-turn fallback may answer a turn it cannot
+    // (rate limit, quota, server error, timeout). In profile mode a turn always runs on the reserved provider's slot.
     createProvider: async (work) => createWorkProvider({
       work: { provider: work.provider, model: work.model },
-      ...(config.fallback ? { fallback: config.fallback } : {}),
+      ...(legacyFallback(config) ? { fallback: legacyFallback(config)! } : {}),
       create: (cfg) => createProviderForType(cfg as never),
       onFallback: (error) => {
-        log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: config.fallback?.provider, code: error.code });
+        log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: legacyFallback(config)?.provider, code: error.code });
         recordProviderError({ workId: work.workId, provider: work.provider, code: error.code, error: providerErrorText(error) });
       },
-      onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: config.fallback?.provider, error: String(error) }),
+      onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: legacyFallback(config)?.provider, error: String(error) }),
     }),
     // A session that follows a classified provider/tool fault runs on the configured fallback (rfcclub/anima#883).
-    ...(config.fallback ? { fallbackProvider: async () => ({
+    ...(config.fallback && legacyFallback(config) ? { fallbackProvider: async () => ({
       provider: await createProviderForType({ type: config.fallback!.provider, model: config.fallback!.model } as never),
       model: config.fallback!.model,
       type: config.fallback!.provider,
@@ -372,6 +435,16 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     presence: input.presence, reviewers: [], ownerMeshId: config.budgetOwnerMeshId, from: config.enqueuer,
   }) : undefined;
 
+  // The provided lane has no transport on this host yet (anima #741): no provided session runner, capability issuer
+  // or checkpoint publisher is wired here, and dispatch never routes a new work to it. A provided work therefore
+  // cannot run in production; the lane is disabled groundwork, and a configured allow-list says so plainly rather
+  // than leaving an operator to wonder why nothing happens.
+  if (config.providedClaimers.length > 0) {
+    log("error", "work.providedClaimers is configured but this host has no provided lane transport; provided works will not run", {
+      claimers: config.providedClaimers.length,
+    });
+  }
+
   log("info", "work loop enabled", { author: config.author, base: config.base, orderMode: config.orderMode ?? "shadow", ...(config.repoBases ? { repoBases: config.repoBases } : {}), reviewers: config.reviewers.map((r) => r.agent) });
   return buildWorkRuntime(config, {
     store, executor, github, workGithub, enqueuer, heartbeatMs: input.heartbeatMs, log,
@@ -380,9 +453,14 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     // The evidence a refused session's budget request carries: the handoff note and the head its agent stopped on.
     budgetEvidence: (work) => budgetEvidenceFromHandoff(store, work),
     ...(input.busyAgents ? { busyAgents: input.busyAgents } : {}),
+    // The claim applies the same review gate the dispatcher did; assignee mode has none on either side (#780 review).
+    ...(input.skipApprovalGate ? { skipApprovalGate: true } : {}),
     publishFallback, treeRead: gitInTree, checkpointCommit,
     ...(notify ? { notify } : {}),
     ...(budgetNotify && config.budgetOwnerMeshId ? { budgetNotice: { target: config.budgetOwnerMeshId, notify: budgetNotify } } : {}),
+    // The commits and files each session added are measured from the host's recorded base commit; a work without one
+    // records no tree facts rather than a guess. The reader is built once, not per session.
+    baseSha: optionalBaseSha(hostBaseSha()),
     onTrustedStop: (work, stop) => captureLimitHandoff(store, work, stop),
     // The work loop's own inbox, which the operator reads; without it the owner is never told and nothing is waived.
     // Read at each notice, not once at startup: the presence may register the loop's inbox after the runtime is built
@@ -440,12 +518,43 @@ const ORDER_PUBLISH_DEFINITION: ProviderToolDefinition = {
   },
 };
 
-/** The model plan allows four sessions at once (owner, 2026-12-13); the order worker used to run exactly one. */
-export const DEFAULT_ORDER_CONCURRENCY = 4;
+export function kiroOrderPublishBase(
+  repoBases: Record<string, string> | undefined,
+  fallbackBase: string,
+  repo: string,
+): string {
+  const base = baseForRepo(repoBases, fallbackBase, repo);
+  return base.startsWith("origin/") ? base : `origin/${base}`;
+}
 
-export function orderConcurrencyFromEnv(env: Record<string, string | undefined> = process.env): number {
-  const n = Number(env.ANIMA_WORK_ORDER_CONCURRENCY);
-  return Number.isSafeInteger(n) && n >= 1 ? n : DEFAULT_ORDER_CONCURRENCY;
+export async function publishKiroOrderWork(
+  deps: {
+    work: WorkRecord;
+    kind: "start-work" | "revise";
+    repoBases?: Record<string, string>;
+    base: string;
+    publish: Publisher;
+    findPullRequest: (repo: string, branch: string) => Promise<{ number: number } | null>;
+    issue: (repo: string, number: number) => Promise<{ title: string; body: string }>;
+    git: (cwd: string, args: string[]) => string;
+  },
+  publishFallback: typeof publishCommittedWork = publishCommittedWork,
+): Promise<PublishFallbackResult> {
+  return publishFallback(
+    {
+      publish: deps.publish,
+      findPullRequest: deps.findPullRequest,
+      issue: deps.issue,
+      // Order workspaces only carry remote-tracking refs (refs/remotes/origin/*), not a local base branch.
+      base: kiroOrderPublishBase(deps.repoBases, deps.base, deps.work.repo),
+      git: deps.git,
+    },
+    {
+      work: deps.work,
+      kind: deps.kind,
+      stopCause: "done",
+    },
+  );
 }
 
 /**
@@ -461,6 +570,8 @@ export async function createProductionOrderWorker(input: {
   maxHandoffDepth?: number;
   /** Agents that may run an order at once; default `ANIMA_WORK_ORDER_CONCURRENCY` or 4. */
   concurrency?: number;
+  /** Optional shared concurrency budget across work and review order workers (#1103). */
+  sharedBudget?: SharedLaneBudget;
 }): Promise<() => Promise<void>> {
   const { config, queue, log } = input;
   const sessionStore = new SessionStore(join(defaultStateDir(), "sessions.db"));
@@ -489,15 +600,47 @@ export async function createProductionOrderWorker(input: {
     log("error", "order lane providers ignored; using the work config provider", { env: LANE_PROVIDERS_ENV, error: parsedLanes.error });
   }
   let lanes = parsedLanes && "lanes" in parsedLanes ? parsedLanes.lanes : undefined;
-  const unknown = lanes ? await unknownLaneProvider(lanes, (cfg) => createProviderForType(cfg as never)) : null;
-  if (unknown) {
-    log("error", "order lane providers ignored; using the work config provider", { env: LANE_PROVIDERS_ENV, error: `unknown provider "${unknown}"` });
-    lanes = undefined;
+  if (lanes) {
+    const filtered = await filterKnownLaneProviders(lanes, (cfg) => createProviderForType(cfg as never));
+    if (filtered.unknown.length > 0) {
+      log("error", "order lane skipped unknown provider entries; keeping valid slots", {
+        env: LANE_PROVIDERS_ENV,
+        unknown: filtered.unknown.join(","),
+      });
+    }
+    lanes = filtered.lanes.length > 0 ? filtered.lanes : undefined;
+  }
+  let kiroConfig: KiroSlotConfig | undefined;
+  if (lanes?.some((l) => l.kind === "kiro")) {
+    const kiroCfg = parseKiroSlotConfig(process.env);
+    if ("error" in kiroCfg) {
+      log("error", "kiro lane slots disabled; invalid kiro slot config", { error: kiroCfg.error });
+      const remaining = lanes.filter((l) => l.kind !== "kiro");
+      lanes = remaining.length > 0 ? remaining : undefined;
+    } else {
+      kiroConfig = kiroCfg.config;
+      const publicRepos: string[] = [];
+      for (const repo of kiroConfig.repos) {
+        const visibility = (await github.repositoryVisibility?.(repo)) ?? "unknown";
+        if (visibility === "public") {
+          publicRepos.push(repo);
+        } else {
+          log("info", "kiro repo excluded; repository is not public", { repo, visibility });
+        }
+      }
+      lanes = lanes.map((lane) => (lane.kind === "kiro" ? { ...lane, repos: publicRepos } : lane));
+      log("info", "order lane kiro configured", {
+        repos: publicRepos.join(","),
+        ...(kiroConfig.budget !== undefined ? { budget: kiroConfig.budget } : {}),
+      });
+    }
   }
   if (lanes) log("info", "order lane providers", { slots: lanes.map((l) => `${l.provider}/${l.model}=${l.slots}`).join(",") });
   const readOrderFeedback = reviewFeedback(workGithub, config, undefined, actors);
   log("info", "order lane agents", { agents: agents.join(",") });
 
+  // Threads the host left open for the reviewer after a declined reply, per order; the verifier does not count them.
+  const leftOpenThreads = new Map<string, number>();
   const stopTick = startWorkOrderWorkerTick({
     queue,
     agents,
@@ -507,11 +650,45 @@ export async function createProductionOrderWorker(input: {
     ...(input.intervalMs !== undefined ? { intervalMs: input.intervalMs } : {}),
     ...(input.maxHandoffDepth !== undefined ? { maxHandoffDepth: input.maxHandoffDepth } : {}),
     concurrency: input.concurrency ?? orderConcurrencyFromEnv(),
+    ...(input.sharedBudget ? { sharedBudget: input.sharedBudget } : {}),
     ...(lanes ? { lanes } : {}),
     verifyDone: createOrderDoneVerifier({
       listOpenPrs: scannerGh.listOpenPrs,
       readPrFeedback: scannerGh.readPrFeedback,
+      readPrReviews: scannerGh.readPrReviews,
       authorActorByAgent: actors,
+      git: defaultGitRunner,
+      leftOpenThreads: (orderId) => leftOpenThreads.get(orderId) ?? 0,
+      // Everything on the head must be green before the merge: pending checks and a failed check read are not green.
+      checksGreen: async (repo, number) => {
+        try {
+          const checks = workGithub.checks ? await workGithub.checks(repo, number) : [];
+          return checksGreen(checks);
+        } catch {
+          return false;
+        }
+      },
+      // A pull request the owner held ends the loop without a merge and without a next check order.
+      isPullRequestHeld: async (repo, number) => {
+        try {
+          const prs = await scannerGh.listOpenPrs(repo);
+          const pr = prs.find((p) => p.number === number);
+          // Fail closed: a pull request the list does not show (or a failed read) is treated as held, never merged.
+          if (!pr) return true;
+          return (pr.labels ?? []).some((label) => label.toLowerCase() === "hold");
+        } catch {
+          return true;
+        }
+      },
+      // Merge under the merge rule (#1135): the verifier only calls this once the head is approved, clean and green.
+      mergePullRequest: async (repo, number, headSha) => {
+        try {
+          await gh(["pr", "merge", String(number), "--repo", repo, "--squash", "--match-head-commit", headSha]);
+          return { merged: true };
+        } catch (error) {
+          return { merged: false, reason: error instanceof Error ? error.message : String(error) };
+        }
+      },
     }),
     checkpointCommit: createOrderGitCheckpointCommit(),
     log,
@@ -543,17 +720,202 @@ export async function createProductionOrderWorker(input: {
           });
         }
         const feedback = [standing, threadText].filter((part) => part.trim()).join("\n\n");
-        // Only a hint for the prompt: a failed read must not fail the order.
-        const conflicting = await workGithub.pullRequest(order.repo, order.prNumber)
-          .then((open) => open.mergeable === false, () => false);
-        return { ...(branch ? { branch } : {}), head: pr.headSha, feedback, base, ...(conflicting ? { conflicting } : {}) };
+        // Only hints for the prompt: a failed read must not fail the order.
+        const [conflicting, failingChecks] = await Promise.all([
+          workGithub.pullRequest(order.repo, order.prNumber).then((open) => open.mergeable === false, () => false),
+          workGithub.checks
+            ? workGithub.checks(order.repo, order.prNumber).then(failingCheckNames, () => [] as string[])
+            : Promise.resolve([] as string[]),
+        ]);
+        return {
+          ...(branch ? { branch } : {}),
+          head: pr.headSha,
+          feedback,
+          base,
+          ...(conflicting ? { conflicting } : {}),
+          ...(failingChecks.length > 0 ? { failingChecks } : {}),
+        };
       }
       return { base };
     },
-    runSession: async ({ order, workspace, context, lane }): Promise<OrderSessionOutcome> => {
+    runSession: async ({ order, workspace, context, lane, signal }): Promise<OrderSessionOutcome> => {
       const agentName = order.assignee ?? config.author;
       const use = { provider: lane?.provider ?? providerName, model: lane?.model ?? modelName };
       log("info", "work order session", { orderId: order.orderId, agent: agentName, ...use });
+      if (lane?.kind === "kiro") {
+        if (!kiroConfig) {
+          return { status: "error", reason: "kiro slot is not configured", credits: "unreported" };
+        }
+        const kiroEnvelope: WorkRecord = {
+          workId: order.orderId,
+          repo: order.repo,
+          issue: order.issue ?? 0,
+          lane: "anima",
+          approvedDigest: "0".repeat(12),
+          author: agentName,
+          provider: lane.provider,
+          model: lane.model,
+          // An order session has no work store row and is never pinned to a provider profile; the lane names its pair.
+          profile: null,
+          state: "running",
+          generation: 1,
+          branch: workspace.branch,
+          root: workspace.root,
+          caps: { maxStalledRounds: DEFAULT_CAPS.maxStalledRounds, maxIterationsPerSession: maxIterations, sessionWallMs: wallMs },
+          sessionsUsed: 0,
+          iterationsUsed: 0,
+          execMsUsed: 0,
+          prNumber: order.prNumber,
+          prHead: order.prHead,
+          prUrl: null,
+          blockedReason: null,
+          startJobId: null,
+          createdAt: order.createdAt,
+          updatedAt: order.updatedAt,
+        };
+        const kiroSession: SessionRecord = {
+          sessionId: createWorkOpaqueId("ses_"),
+          workId: order.orderId,
+          no: 1,
+          jobId: order.orderId,
+          claimId: order.orderId,
+          generation: 1,
+          // A kiro order session is not pinned to a profile; its provider plan is the lane's slot (issue #740).
+          profile: null,
+          provider: lane.provider,
+          deadlineMs: wallMs,
+          graceMs: 0,
+          heldMs: 0,
+          startedAt: new Date().toISOString(),
+          endedAt: null,
+          stopCause: null,
+          iterations: 0,
+          execMs: 0,
+          endedUnknown: false,
+          handoffNote: null,
+          kind: order.kind === "resolve-review" ? "revise" : "start-work",
+        };
+        const adapter = createKiroAdapter({
+          buildTask: () =>
+            buildKiroOrderPrompt({
+              repo: order.repo,
+              branch: workspace.branch,
+              kind: order.kind === "resolve-review" ? "resolve-review" : "implement",
+              issue: order.issue,
+              prNumber: order.prNumber,
+              prHead: order.prHead,
+              title: context.title,
+              body: context.body,
+              feedback: context.feedback,
+              conflicting: context.conflicting,
+              failingChecks: context.failingChecks,
+              base: context.base,
+              handoffNote: order.handoffNote,
+              threadReplyFile: join(workspace.tmp, THREAD_REPLY_FILE),
+            }),
+          allowedRepos: lane.repos ?? [],
+          binary: kiroConfig.binary,
+          trust: lane.trust || kiroConfig.trust,
+          ...(kiroConfig.budget !== undefined ? { budget: kiroConfig.budget } : {}),
+          treeGit: gitInTree,
+          author: () => workAuthorIdentity(agentName),
+          log: (message) => log("info", message, { orderId: order.orderId }),
+        });
+        const res = await adapter.run({
+          work: kiroEnvelope,
+          session: kiroSession,
+          claim: { id: order.orderId, jobId: order.orderId },
+          kind: order.kind === "resolve-review" ? "revise" : "start-work",
+          maxIterations: 1,
+          deadlineMs: wallMs,
+          signal,
+          workspace: {
+            root: workspace.root,
+            tree: workspace.tree,
+            gitDir: join(workspace.root, "git"),
+            tmp: workspace.tmp,
+            home: workspace.home,
+            branch: workspace.branch,
+            created: true,
+          },
+        });
+        const credits = res.credits ?? "unreported";
+        if (res.stopCause === "interrupted") {
+          return { status: "error", reason: "order cancelled", cancelled: true, credits };
+        }
+        if (res.cessation !== "proven") {
+          return { status: "error", reason: res.cessationCheck ?? "kiro child process tree cessation unproven", credits };
+        }
+        if (res.stopCause === "done") {
+          let prHead: string | undefined;
+          try {
+            const fallback = await publishKiroOrderWork({
+              work: kiroEnvelope,
+              kind: order.kind === "resolve-review" ? "revise" : "start-work",
+              ...(config.repoBases ? { repoBases: config.repoBases } : {}),
+              base: config.base,
+              publish: publisher,
+              findPullRequest: (repo, branch) => workGithub.findPullRequest(repo, branch),
+              issue: (repo, number) => github.issue(repo, number),
+              git: gitInTree,
+            });
+            if (fallback.published && fallback.pushedSha) prHead = fallback.pushedSha;
+          } catch (error) {
+            log("error", "kiro publish fallback failed", {
+              orderId: order.orderId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+          // The worker cannot answer review threads; the host does, as the pull request author (#1130).
+          // A check that answered threads without changing code (an existing fix or a declined finding) still gets its
+          // replies posted and threads resolved (#1137).
+          if (order.kind === "resolve-review" && order.prNumber !== null) {
+            const pushedHead = prHead && prHead.toLowerCase() !== (order.prHead ?? "").toLowerCase() ? prHead : undefined;
+            const replyPath = join(workspace.tmp, THREAD_REPLY_FILE);
+            let replyFileText: string | undefined;
+            if (existsSync(replyPath)) {
+              if (statSync(replyPath).size > 256 * 1024) return { status: "error", reason: "the thread reply file is too large", credits };
+              replyFileText = readFileSync(replyPath, "utf8");
+            }
+            if (pushedHead || replyFileText !== undefined) {
+              try {
+                const fb = await scannerGh.readPrFeedback(order.repo, order.prNumber);
+                const actor = Object.entries(actors).find(([agent]) => agent.toLowerCase() === agentName.toLowerCase())?.[1];
+                if (!actor || fb.authorLogin.toLowerCase() !== actor.toLowerCase()) {
+                  return { status: "error", reason: `host will not answer review threads on PR #${order.prNumber} as anyone but its author "${fb.authorLogin}"`, credits };
+                }
+                const handled = await hostHandleThreads({
+                  actions: publisherThreadActions((args) => publisher(kiroEnvelope, args)),
+                  newHead: pushedHead ?? fb.headSha,
+                  replyFileText,
+                  autoResolveOutdated: pushedHead !== undefined,
+                });
+                if (!handled.ok) return { status: "error", reason: handled.reason, credits };
+                if (handled.declined.length > 0) leftOpenThreads.set(order.orderId, handled.declined.length);
+              } catch (error) {
+                return { status: "error", reason: `host could not answer review threads: ${error instanceof Error ? error.message : String(error)}`, credits };
+              }
+            }
+          }
+          return { status: "done", ...(prHead ? { prHead } : {}), credits };
+        }
+        if (res.stopCause === "deadline" || res.stopCause === "max_reached") {
+          return {
+            status: "limit",
+            reason: res.stopCause,
+            ...(res.blockedReason ? { agentNote: res.blockedReason } : {}),
+            credits,
+          };
+        }
+        if (res.stopCause === "question") {
+          return {
+            status: "error",
+            reason: res.blockedReason ? `needs a person: ${res.blockedReason}` : "needs a person (exit code 3)",
+            credits,
+          };
+        }
+        return { status: "error", reason: res.blockedReason ?? res.stopCause, credits };
+      }
       const identity = await loader.loadIdentity(agentName);
       const provider = await createWorkProvider({
         work: use,
@@ -565,6 +927,8 @@ export async function createProductionOrderWorker(input: {
         },
         onUnavailable: (error) => log("error", "order fallback provider unavailable", { orderId: order.orderId, error: String(error) }),
       });
+      // Read once: the tool list and the agent's policy must agree on whether `exec` exists.
+      const execConfig = execConfigFromEnv(process.env);
       const workTools = createWorkTools({
         root: workspace.root,
         tree: workspace.tree,
@@ -575,15 +939,25 @@ export async function createProductionOrderWorker(input: {
         parentEnv: process.env,
         agent: agentName,
         ...(config.codeMap ? { codeMap: config.codeMap } : {}),
+        ...(execConfig ? { exec: execConfig } : {}),
+        // An order session has no work store: each nested call is one structured log line naming its parent script.
+        execStep: (record) => log("info", "order exec call", {
+          orderId: order.orderId, index: record.index, tool: record.tool, ok: record.ok, chars: record.chars,
+        }),
+        logLine: (line) => log("info", line, { orderId: order.orderId }),
+        // The host runs the remote step; the session sees only the outcome text.
+        fullSuite: async (commit, signal) => formatRemoteSuite(await hostRemoteSuite().run(commit, signal)),
       });
       const workEnvelope: WorkRecord = {
         workId: order.orderId,
         repo: order.repo,
         issue: order.issue ?? 0,
+        lane: "anima",
         approvedDigest: "0".repeat(12),
         author: agentName,
         provider: use.provider,
         model: use.model,
+        profile: null,
         state: "running",
         generation: 1,
         branch: workspace.branch,
@@ -617,7 +991,11 @@ export async function createProductionOrderWorker(input: {
       const agent = headlessAgent(identity, {
         identity,
         provider: { type: use.provider, model: use.model },
-        policy: { allowedRoots: [workspace.root], readOnlyRoots: [], allowedTools: ["bash", "read", "write", "edit", "publish"] },
+        // A work session publishes through the `publish` tool and never gets `anima_github` (#280).
+        policy: applySessionProfile(
+          { allowedRoots: [workspace.root], readOnlyRoots: [], allowedTools: ["bash", "read", "write", "edit", "publish", ...(execOffered(execConfig) ? ["exec"] : [])] },
+          order.kind === "resolve-review" ? "revise" : "work",
+        ),
         session: { defaultMode: "auto", autoModeOptIn: true, compactThreshold: 60_000 },
         boot: { gene: "", sessionContext: [] },
       }, workspace.tree);
@@ -681,4 +1059,72 @@ export async function createProductionOrderWorker(input: {
       sessionStore.close();
     }
   };
+}
+
+export interface ProductionReviewOrderWorkerInput {
+  config: MeshJobsWorkConfig;
+  workers?: ReadonlyArray<{ agent: string; provider?: string; model?: string }>;
+  queue: WorkOrderQueue;
+  workRootBase: string;
+  roomsDir?: string;
+  turnTimeoutMs?: number;
+  intervalMs?: number;
+  concurrency?: number;
+  sharedBudget?: SharedLaneBudget;
+  runOnStart?: boolean;
+  log: ConsumerLog;
+  runTurn: TurnRunner;
+}
+
+/**
+ * Starts the pull-based `review`-lane consumer tick wired to live GitHub, read-only review checkouts,
+ * turn execution, verdict retention, and fail-closed completion checks (#935 slice 4).
+ */
+export async function createProductionReviewOrderWorker(
+  input: ProductionReviewOrderWorkerInput,
+): Promise<() => Promise<void>> {
+  const { config, queue, log } = input;
+  const gh = spawnGh();
+  const github = ghReader(gh);
+  const scannerGh = ghOrderScannerGitHub(gh, {
+    reviewerLogins: [...config.reviewers.map((r) => r.login), ...config.externalReviewers],
+  });
+  const denyReadRoots = defaultDenyReadRoots();
+  const deps: ReviewOrderWorkerDeps = {
+    config,
+    ...(input.workers ? { workers: input.workers } : {}),
+    queue,
+    workRootBase: input.workRootBase,
+    ...(input.turnTimeoutMs !== undefined ? { turnTimeoutMs: input.turnTimeoutMs } : {}),
+    ...(input.intervalMs !== undefined ? { intervalMs: input.intervalMs } : {}),
+    ...(input.concurrency !== undefined ? { concurrency: input.concurrency } : {}),
+    ...(input.sharedBudget ? { sharedBudget: input.sharedBudget } : {}),
+    ...(input.runOnStart !== undefined ? { runOnStart: input.runOnStart } : {}),
+    log,
+    runTurn: input.runTurn,
+    github,
+    listOpenPrs: scannerGh.listOpenPrs,
+    readPrFeedback: scannerGh.readPrFeedback,
+    readPrReviews: scannerGh.readPrReviews!,
+    prepareReviewTree: reviewTreePreparer((repo) => config.cloneUrl.replace("{repo}", repo.replace(/\.git$/i, ""))),
+    ...(config.codeMap?.enabled
+      ? {
+          reviewImpact: createReviewerImpact(config.codeMap, {
+            defaultBase: config.base,
+            ...(config.repoBases ? { repoBases: config.repoBases } : {}),
+            denyReadRoots,
+          }),
+        }
+      : {}),
+    postReview: reviewPoster(),
+    markReviewed: reviewerMarker(config.reviewers, gh),
+    ...(input.roomsDir
+      ? {
+          retainReviewVerdict: reviewVerdictRetainer(input.roomsDir, {
+            log: (level, msg, fields) => log(level === "info" ? "info" : "error", msg, fields),
+          }),
+        }
+      : {}),
+  };
+  return createReviewOrderWorkerTick(deps);
 }

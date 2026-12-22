@@ -1,0 +1,13 @@
+{
+  "R2": {
+    "src/cli.ts": 1,
+    "src/shared-knowledge/boundary.ts": 1,
+    "src/continuity/room-scene-dispatcher.ts": 1
+  },
+  "R1": {
+    "src/ui/services/session-store.ts": 1,
+    "src/ui/features/castle/castle-replay.ts": 1,
+    "src/ui/features/castle/castle-feed.ts": 1,
+    "src/ui/features/castle/castle-room-log.ts": 1
+  }
+}

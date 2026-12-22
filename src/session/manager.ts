@@ -188,7 +188,8 @@ export class SessionManager {
 
   checkCompaction(sessionId: string): { needed: boolean; level?: "soft" | "hard" } {
     const turns = this.store.getTurns(sessionId);
-    let total = 0;
+    // The stored summary stays in every prompt, so it counts with the live turns.
+    let total = this.store.getSummary(sessionId)?.summary.length ?? 0;
     for (const t of turns) total += t.content.length;
     const tokens = Math.ceil(total / 4);
     const ratio = tokens / this.maxTokens;

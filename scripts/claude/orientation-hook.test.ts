@@ -124,6 +124,49 @@ describe("orientation delivery", () => {
     expect(later).toMatch(/Live state:/);
   });
 
+  test("repeating the same multi-project prompt skips already-delivered heads before spending budget and delivers deferred ones", async () => {
+    const session_id = "repeat-crowded-session";
+    const dedup = { directory: directory() };
+    const prompt = "compare anima, orca, colony-mesh and garden-hub";
+    const first = text(await runHook({ prompt, session_id }, deps({ dedup })));
+    expect(first).toContain("Orientation: anima");
+    expect(first).toContain("Orientation: orca");
+    expect(first).not.toContain("Orientation: colony-mesh");
+    expect(first).not.toContain("Orientation: garden-hub");
+
+    const second = text(await runHook({ prompt, session_id }, deps({ dedup })));
+    expect(second).not.toContain("Orientation: anima");
+    expect(second).not.toContain("Orientation: orca");
+    expect(second).toContain("Orientation: colony-mesh");
+    expect(second).not.toContain("Orientation: garden-hub");
+    expect(second).toMatch(/Live state:/);
+
+    const third = text(await runHook({ prompt, session_id }, deps({ dedup })));
+    expect(third).not.toContain("Orientation: anima");
+    expect(third).not.toContain("Orientation: orca");
+    expect(third).not.toContain("Orientation: colony-mesh");
+    expect(third).toContain("Orientation: garden-hub");
+    expect(third).toMatch(/Live state:/);
+
+    const fourth = text(await runHook({ prompt, session_id }, deps({ dedup })));
+    expect(fourth).toBe("");
+  });
+
+  test("a custom orientation budget defers over-budget heads and delivers them on a repeat prompt", async () => {
+    const session_id = "custom-budget-repeat";
+    const dedup = { directory: directory() };
+    const orientation = committedOrientation({ budgetChars: 900 });
+    const first = text(await runHook({ prompt: "anima orca", session_id }, deps({ dedup, orientation })));
+    expect(first).toContain("Orientation: anima");
+    expect(first).not.toContain("Orientation: orca");
+
+    const second = text(await runHook({ prompt: "anima orca", session_id }, deps({ dedup, orientation })));
+    expect(second).not.toContain("Orientation: anima");
+    expect(second).toContain("Orientation: orca");
+
+    expect(text(await runHook({ prompt: "anima orca", session_id }, deps({ dedup, orientation })))).toBe("");
+  });
+
   test("the semantic decision layer never drops an orientation head", async () => {
     const dedup = { directory: directory(), decision: async (candidates: string[]) => candidates.map(() => true) };
     // A first turn seeds recent text so the decision layer would run at all.

@@ -11,6 +11,7 @@ import type { SessionLifecycle } from "../session/lifecycle";
 import type { ChannelHandler, ChannelMessage, ChannelResponse } from "./types";
 import { frameIngress, type IngressTrustDecision } from "./ingress-trust";
 import { AgentSessionChannel } from "./agent-session-channel";
+import type { ChatBackgroundJobRegistry } from "./background-jobs";
 import { join } from "node:path";
 
 const MENTION_RE = /^@(\S+?)\s+(.+)/s;
@@ -31,6 +32,10 @@ export interface TelegramChannelOptions {
   onEnd?: (sessionId: string, agent: string) => Promise<void>;
   /** Runtime model override (set by session). */
   modelOverride?: string;
+  /** Opt-in per-chat background bash job registry (off by default). */
+  backgroundJobs?: ChatBackgroundJobRegistry;
+  /** Optional structured logger forwarded to AgentSessionChannel. */
+  log?: (level: "info" | "error", msg: string, fields?: Record<string, unknown>) => void;
 }
 
 export interface TelegramChannelResult {
@@ -66,6 +71,8 @@ export class TelegramChannel implements ChannelHandler {
       lifecycle: options.lifecycle,
       onEnd: options.onEnd,
       modelOverride: options.modelOverride,
+      backgroundJobs: options.backgroundJobs,
+      log: options.log,
     });
   }
 
@@ -73,6 +80,26 @@ export class TelegramChannel implements ChannelHandler {
     this.agentSessionChannel.modelOverride = this.modelOverride;
     this.agentSessionChannel.providerTypeOverride = this.providerTypeOverride;
     return this.agentSessionChannel.handleMessage(msg);
+  }
+
+  /** Deliver completed background job output to the originating agent outside role:'user'. */
+  async handleBackgroundJobResult(
+    chatId: string,
+    agentName: string,
+    backgroundJobOutput: string,
+  ): Promise<TelegramChannelResult> {
+    this.agentSessionChannel.modelOverride = this.modelOverride;
+    this.agentSessionChannel.providerTypeOverride = this.providerTypeOverride;
+    const result = await this.agentSessionChannel.handleBackgroundJobResult({
+      agentName,
+      channelId: chatId,
+      backgroundJobOutput,
+    });
+    return {
+      text: `*${agentName}*:\n${result.text}`,
+      agentNames: [agentName],
+      isObservation: false,
+    };
   }
 
   async handleInbound(

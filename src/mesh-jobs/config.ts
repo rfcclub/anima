@@ -1,8 +1,9 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { checkSkillsConfig, loadWorkConfig, type BudgetConfig, type WorkCaps } from "../work/config";
+import { checkSkillsConfig, loadWorkConfig, type BudgetConfig, type WorkCaps, type WorkProfiles, type WorkProviderCaps } from "../work/config";
 import type { SkillsConfig } from "../skills/types";
 import { normalizeSafeRelativePath, type FoveaConfig } from "../work/fovea";
+import { DEFAULT_PROVIDED_CAPS, parseProvidedCaps, type ProvidedCaps } from "../work/lane";
 
 /** One ANIMA agent. It works as its mesh ID, with the credential of its current enrollment (rfcclub/anima#103). */
 export interface MeshJobsWorker {
@@ -28,7 +29,7 @@ export interface WorkReviewer {
  * An agent that may also carry works, besides `author`. It works as its own mesh ID, and its pull requests and
  * reviews carry its own GitHub actor (`actor`), not the primary `authorActor`.
  */
-export interface WorkExtraAuthor { agent: string; meshId: string; actor?: string }
+export interface WorkExtraAuthor { agent: string; meshId: string; actor?: string; adapter?: "off" | "low" }
 
 /** The castle work loop (anima #135). Absent unless `work.enabled` is true. */
 export interface MeshJobsWorkConfig {
@@ -47,6 +48,12 @@ export interface MeshJobsWorkConfig {
    */
   orderMode?: "shadow" | "active";
   /**
+   * Pull-based review order lane cutover mode (#935).
+   * - `shadow` (default): scanner writes review orders beside legacy `dispatchPrReviews`.
+   * - `active`: starts the production review-lane worker and disables `dispatchPrReviews`.
+   */
+  reviewOrderMode?: "shadow" | "active";
+  /**
    * When true, a work that ends at its time or session limit with an uncommitted tree is judged, committed and opened
    * as a draft pull request by the host (rfcclub/anima#305). Off unless the operator sets it.
    */
@@ -59,6 +66,14 @@ export interface MeshJobsWorkConfig {
   skills?: SkillsConfig;
   /** Optional limits for new works; omitted limits use the work defaults. */
   caps?: Partial<WorkCaps>;
+  /**
+   * Named provider profiles (issue #740) and the name of the default one. Absent: the single configured pair is the
+   * default and every work behaves as before. A profile carries no key, token or endpoint.
+   */
+  profiles?: WorkProfiles;
+  defaultProfile?: string;
+  /** Per-provider session capacity, shared by every profile that names the provider (issue #740). */
+  providerCaps?: Record<string, WorkProviderCaps>;
   /** The budget granted to each agent (rfcclub/anima#776); omitted values use the work defaults. */
   budget?: Partial<BudgetConfig>;
   /** The GitHub login the author's pull requests and reviews carry. */
@@ -97,6 +112,9 @@ export interface MeshJobsWorkConfig {
   /**
    * The mesh ID told once when a lane review job stays unclaimed past both re-review deadlines (rfcclub/anima#730).
    * Absent: the reconciler logs one error instead and nobody is told.
+   * Also where the lane sends its scheduled telemetry report (rfcclub/anima#715). The report is local work telemetry,
+   * so delivery stays on this machine: a recipient on any other machine is refused at the send and the report is
+   * written to the lane log instead. Absent, it goes to the lane log, never over Mesh.
    */
   ownerMeshId?: string;
   /** Dedicated, independently controlled Mesh installations authorized for manual budget decisions. */
@@ -120,6 +138,14 @@ export interface MeshJobsWorkConfig {
   releaseBackoffMs: number;
   reconcileIntervalMs: number;
   perToolCallMs: number;
+  /**
+   * Listed workers that may carry a `provided` work (anima #741): they run their own session with their own tokens
+   * and get only the broker capability, never a GitHub credential. Never the author or a reviewer. Absent or empty:
+   * no provided claimer, and every work is an `anima` work, as before.
+   */
+  providedClaimers: string[];
+  /** Caps of provided sessions; separate from the in-process caps. */
+  providedCaps: ProvidedCaps;
   /**
    * Where a work clones from; `{repo}` is replaced by owner/name. Either an https URL or an absolute path on this
    * machine (a checkout kept up to date by the operator), which needs no network and no credential.
@@ -193,12 +219,19 @@ function parseMs(value: unknown, field: string, fallback: number, min: number): 
   return value;
 }
 
+/**
+ * A worker's logical agent name. It is the identity every agent-shaped field is written in and the one a claim
+ * carries (`worker.agent`), which is why the provided allow-list uses it too: an entry written in any other shape
+ * (a mesh ID, a login) could never match a claimant. Defined once so the worker list and the allow-list cannot drift.
+ */
+const AGENT_NAME = /^[a-z0-9][a-z0-9_-]*$/;
+
 function parseWorker(value: unknown, index: number): MeshJobsWorker {
   const worker = (value ?? {}) as Record<string, unknown>;
   const fail = (field: string): never => {
     throw new Error(`mesh jobs worker ${index}: invalid ${field}`);
   };
-  const agent = typeof worker.agent === "string" && /^[a-z0-9][a-z0-9_-]*$/.test(worker.agent) ? worker.agent : fail("agent");
+  const agent = typeof worker.agent === "string" && AGENT_NAME.test(worker.agent) ? worker.agent : fail("agent");
   for (const field of ["address", "capability"]) {
     if (field in worker) throw new Error(`mesh jobs worker ${index}: remove ${field}; the worker uses the agent's mesh ID and enrollment`);
   }
@@ -209,7 +242,7 @@ function parseWorker(value: unknown, index: number): MeshJobsWorker {
 }
 
 const MESH_ID = /^[a-z0-9][a-z0-9_.-]*@[a-z0-9][a-z0-9_.-]*$/;
-const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "walker", "caps", "budget", "externalAdapter", "orderMode", "hostPublish", "silentToolRepairs", "codeMap", "skills", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "reviewerLoadCap", "reviewersPerPullRequestCap", "externalReviewers", "staleChangeRequestMs", "reviseStallMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs"]);
+const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "walker", "caps", "budget", "profiles", "defaultProfile", "providerCaps", "externalAdapter", "orderMode", "reviewOrderMode", "hostPublish", "silentToolRepairs", "codeMap", "skills", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "reviewerLoadCap", "reviewersPerPullRequestCap", "externalReviewers", "staleChangeRequestMs", "reviseStallMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs", "providedClaimers", "providedCaps"]);
 
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BASE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -271,11 +304,12 @@ function parseExtraAuthors(
   const out: WorkExtraAuthor[] = [];
   for (const entry of value as unknown[]) {
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return fail();
-    const { agent, meshId, actor, ...rest } = entry as Record<string, unknown>;
+    const { agent, meshId, actor, adapter, ...rest } = entry as Record<string, unknown>;
     if (Object.keys(rest).length > 0) return fail();
-    if (typeof agent !== "string" || !/^[a-z0-9][a-z0-9_-]*$/.test(agent)) return fail();
+    if (typeof agent !== "string" || !AGENT_NAME.test(agent)) return fail();
     if (typeof meshId !== "string" || !MESH_ID.test(meshId)) return fail();
     if (actor !== undefined && (typeof actor !== "string" || !LOGIN.test(actor))) return fail();
+    if (adapter !== undefined && adapter !== "off" && adapter !== "low") return fail();
     if (!workers.some((worker) => worker.agent === agent)) return fail();
     if (agents.has(agent) || meshIds.has(meshId.toLowerCase())) return fail();
     if (reviewerList.some((r) => r?.agent === agent || (typeof r?.meshId === "string" && r.meshId.toLowerCase() === meshId.toLowerCase()))) return fail();
@@ -285,7 +319,29 @@ function parseExtraAuthors(
     }
     agents.add(agent);
     meshIds.add(meshId.toLowerCase());
-    out.push({ agent, meshId, ...(typeof actor === "string" ? { actor } : {}) });
+    out.push({ agent, meshId, ...(typeof actor === "string" ? { actor } : {}), ...(adapter !== undefined ? { adapter } : {}) });
+  }
+  return out;
+}
+
+/**
+ * `work.providedClaimers`: listed workers that may carry a `provided` work (anima #741). An entry names a worker by its
+ * logical agent name — the same identity `workers[].agent` and a claim's `worker` field use, validated by the same
+ * `AGENT_NAME` — so any accepted entry is one the claim check can actually match. A mesh ID or a GitHub login is not
+ * that identity and is refused rather than stored as an allow-list entry that could never match a claimant.
+ * Each must be a listed worker and may not be an author or a reviewer, since one agent has one lane kind. No repeats.
+ * Absent or empty: no provided claimer. Never names the offending value, only the field.
+ */
+function parseProvidedClaimers(value: unknown, workers: MeshJobsWorker[], animaLane: Set<string>): string[] {
+  const fail = (): never => { throw new Error("mesh jobs config: invalid work.providedClaimers"); };
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 20) return fail();
+  const out: string[] = [];
+  for (const agent of value as unknown[]) {
+    if (typeof agent !== "string" || !AGENT_NAME.test(agent)) return fail();
+    if (!workers.some((worker) => worker.agent === agent)) return fail();
+    if (animaLane.has(agent) || out.includes(agent)) return fail();
+    out.push(agent);
   }
   return out;
 }
@@ -300,7 +356,7 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
 
   const fail = (field: string): never => { throw new Error(`mesh jobs config: invalid work.${field}`); };
   const text = (field: string): string => (typeof raw[field] === "string" && (raw[field] as string).trim() !== "" ? (raw[field] as string) : fail(field));
-  const name = (field: string): string => { const v = text(field); return /^[a-z0-9][a-z0-9_-]*$/.test(v) ? v : fail(field); };
+  const name = (field: string): string => { const v = text(field); return AGENT_NAME.test(v) ? v : fail(field); };
   const meshId = (field: string): string => { const v = text(field); return MESH_ID.test(v) ? v : fail(field); };
   const ms = (field: string, fallback: number, min: number, max = 3_600_000): number => {
     if (raw[field] === undefined) return fallback;
@@ -313,6 +369,8 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   if (externalAdapter !== "off" && externalAdapter !== "low") fail("externalAdapter");
   const orderMode = raw.orderMode;
   if (orderMode !== undefined && orderMode !== "shadow" && orderMode !== "active") fail("orderMode");
+  const reviewOrderMode = raw.reviewOrderMode;
+  if (reviewOrderMode !== undefined && reviewOrderMode !== "shadow" && reviewOrderMode !== "active") fail("reviewOrderMode");
   const hostPublish = raw.hostPublish === undefined ? false : raw.hostPublish;
   if (typeof hostPublish !== "boolean") fail("hostPublish");
   if (!workers.some((worker) => worker.agent === author)) fail("author");
@@ -330,6 +388,28 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
       loadWorkConfig({ caps });
     } catch {
       fail("caps");
+    }
+  }
+  // Named profiles (issue #740): the same validation the work config uses, so a bad profile is refused here.
+  let profiles: WorkProfiles | undefined;
+  let providerCaps: Record<string, WorkProviderCaps> | undefined;
+  // Each map is validated on its own, so a bad profile is reported as `profiles` and a bad pool as `providerCaps`
+  // even when both are present (issue #740).
+  if (raw.profiles !== undefined || raw.defaultProfile !== undefined) {
+    try {
+      profiles = loadWorkConfig({
+        ...(caps !== undefined ? { caps } : {}),
+        profiles: { defaultProfile: raw.defaultProfile, profiles: raw.profiles } as unknown as WorkProfiles,
+      }).profiles;
+    } catch {
+      fail("profiles");
+    }
+  }
+  if (raw.providerCaps !== undefined) {
+    try {
+      providerCaps = loadWorkConfig({ providerCaps: raw.providerCaps as Record<string, WorkProviderCaps> }).providerCaps;
+    } catch {
+      fail("providerCaps");
     }
   }
   let budget: Partial<BudgetConfig> | undefined;
@@ -368,7 +448,7 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   if (!Array.isArray(raw.reviewers) || raw.reviewers.length === 0) fail("reviewers");
   const reviewers: WorkReviewer[] = (raw.reviewers as unknown[]).map((entry) => {
     const r = (entry ?? {}) as Record<string, unknown>;
-    const ok = typeof r.agent === "string" && /^[a-z0-9][a-z0-9_-]*$/.test(r.agent)
+    const ok = typeof r.agent === "string" && AGENT_NAME.test(r.agent)
       && typeof r.meshId === "string" && MESH_ID.test(r.meshId)
       && typeof r.login === "string" && r.login.trim() !== ""
       && (r.pool === undefined || typeof r.pool === "boolean");
@@ -402,9 +482,24 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
     }
   }
 
+  // A provided claimer is never an in-process author or a reviewer: one agent has one lane kind.
+  const providedClaimers = parseProvidedClaimers(raw.providedClaimers, workers, new Set([
+    author, ...extraAuthors.map((extra) => extra.agent), ...reviewers.map((r) => r.agent),
+  ]));
+  let providedCaps: ProvidedCaps = DEFAULT_PROVIDED_CAPS as ProvidedCaps;
+  if (raw.providedCaps !== undefined) {
+    try {
+      providedCaps = parseProvidedCaps(raw.providedCaps as Partial<ProvidedCaps>);
+    } catch {
+      fail("providedCaps");
+    }
+  }
+
   const cloneUrl = raw.cloneUrl === undefined ? "https://github.com/{repo}.git" : text("cloneUrl");
   const localPath = cloneUrl.startsWith("/") && !cloneUrl.split("/").includes("..") && !/["\\\n\r\0]/.test(cloneUrl);
   if (!(cloneUrl.startsWith("https://") || localPath) || !cloneUrl.includes("{repo}")) fail("cloneUrl");
+
+  const ownerMeshId = raw.ownerMeshId === undefined ? undefined : meshId("ownerMeshId");
 
   const decisionPrincipal = (field: "budgetOwnerMeshId" | "budgetOrchestratorMeshId") => {
     if (raw[field] === undefined) return undefined;
@@ -431,15 +526,15 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   const staleChangeRequestMs = ms("staleChangeRequestMs", 7_200_000, 60_000, 7 * 24 * 3_600_000);
   const reviseStallMs = ms("reviseStallMs", 7_200_000, 60_000, 7 * 24 * 3_600_000);
   return {
-    author, ...(provider && model ? { provider, model } : {}), ...(walker ? { walker } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), externalAdapter: externalAdapter as "off" | "low", ...(orderMode ? { orderMode: orderMode as "shadow" | "active" } : {}), hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}), ...(codeMap ? { codeMap } : {}), ...(skills ? { skills } : {}),
+    author, ...(ownerMeshId !== undefined ? { ownerMeshId } : {}), ...(provider && model ? { provider, model } : {}), ...(walker ? { walker } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), ...(profiles ? { profiles, defaultProfile: profiles.defaultProfile } : {}), ...(providerCaps ? { providerCaps } : {}), externalAdapter: externalAdapter as "off" | "low", ...(orderMode ? { orderMode: orderMode as "shadow" | "active" } : {}), ...(reviewOrderMode ? { reviewOrderMode: reviewOrderMode as "shadow" | "active" } : {}), hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}), ...(codeMap ? { codeMap } : {}), ...(skills ? { skills } : {}),
     authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, ...(reviewerLoadCap !== undefined ? { reviewerLoadCap } : {}),
     ...(reviewersPerPullRequestCap !== undefined ? { reviewersPerPullRequestCap } : {}),
     externalReviewers, cloneUrl, staleChangeRequestMs, reviseStallMs,
-    ...(raw.ownerMeshId === undefined ? {} : { ownerMeshId: meshId("ownerMeshId") }),
     ...(budgetOwnerMeshId ? { budgetOwnerMeshId } : {}),
     ...(budgetOrchestratorMeshId ? { budgetOrchestratorMeshId } : {}),
     rereviewFirstDeadlineMs: ms("rereviewFirstDeadlineMs", 15 * 60_000, 60_000),
     rereviewSecondDeadlineMs: ms("rereviewSecondDeadlineMs", 45 * 60_000, 120_000),
+    providedClaimers, providedCaps,
     releaseBackoffMs: ms("releaseBackoffMs", 30_000, 5_000),
     reconcileIntervalMs: ms("reconcileIntervalMs", 60_000, 10_000),
     perToolCallMs: ms("perToolCallMs", 120_000, 1_000, 600_000),

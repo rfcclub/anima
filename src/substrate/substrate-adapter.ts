@@ -1,6 +1,7 @@
+import type { TrustLevel } from "../identity-runtime/contract/types";
 import type { MemoryScope } from "../memory/contract";
 
-export type TrustLevel = "low" | "medium" | "high";
+export type { TrustLevel };
 
 /** A source backed by files under the map root. */
 export interface PathsSubstrateSource {

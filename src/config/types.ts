@@ -68,6 +68,9 @@ export interface ToolPolicy {
   allowedRoots: string[];
   readOnlyRoots?: string[];
   allowedTools?: string[];
+  /** The `anima_github` actions this session may call (#280). Absent: no session allowlist applies, which is a
+   *  host-side path (publisher, review poster) whose actions the host chooses and no model does. */
+  allowedGithubActions?: string[];
   deniedPatterns?: string[];
   /** Rollout flag for path/pattern enforcement. Default `warn` (#751): log violations, change nothing. */
   enforce?: PolicyEnforceMode;
@@ -81,8 +84,14 @@ export const DEFAULT_POLICY_ENFORCE: PolicyEnforceMode = "warn";
 export interface SessionConfig {
   defaultMode: PermissionMode;
   autoModeOptIn: boolean;
+  /** Token threshold for castle compaction; the loader's default (60,000) applies when config.yaml omits it. */
   compactThreshold: number;
+  /** True only when config.yaml named `session.compactThreshold`; absent, `compactThreshold` is the default. */
+  compactThresholdExplicit?: boolean;
+  /** Max response tokens — the provider's reply cap, not the context window. */
   maxTokens?: number;
+  /** The model's context window when the room names one; the talk path derives its compaction trigger T from it. */
+  contextWindow?: number;
   /** Token budget for the substrate section of the compiled prompt (default 2000). */
   substrateViewMaxTokens?: number;
   /** End this agent's idle conversational sessions after the nightly consolidation. Default true. */
@@ -117,7 +126,13 @@ export interface ExtraAction {
 
 export type RecallMode = "normal" | "semantic" | "neural";
 
+/** Which memory store serves an agent. Registries key on this, never on the agent name. */
+export const MEMORY_BACKENDS = ["abel-mem", "bruno-entity", "entity-store", "module", "custom"] as const;
+export type MemoryBackend = (typeof MEMORY_BACKENDS)[number];
+
 export interface MemoryConfig {
+  /** Memory backend. Default: derived from `type` and `crossSessionBootstrap` (unchanged behaviour). */
+  backend?: MemoryBackend;
   type?: "module" | "custom" | "shared";
   adapterModule?: string;
   substrateDir?: string;
@@ -223,6 +238,8 @@ export interface ContinuityConfig {
   incarnationPort?: boolean;
   /** Phase 1: use an injected IdentityRuntime only after exact prompt parity passes. */
   identityRuntime?: boolean;
+  /** Selects the continuity service config (a tenant id) instead of a class per agent. */
+  tenant?: string;
 }
 
 export interface ReflectionConfig {
@@ -272,6 +289,7 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
   const sessionContext = requireSessionContextArray(boot, "boot.sessionContext");
 
   const autoModeOptIn = readBoolean(session, "session.autoModeOptIn", false);
+  const configThreshold = readNumber(session, "session.compactThreshold");
   const allowedTools = readStringArray(policy, "policy.allowedTools");
   if (autoModeOptIn && allowedTools === undefined) {
     throw new ConfigValidationError("allowedTools required when autoModeOptIn is true");
@@ -296,8 +314,12 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
     session: {
       defaultMode,
       autoModeOptIn,
-      compactThreshold: readNumber(session, "session.compactThreshold") ?? 60000,
+      compactThreshold: configThreshold ?? 60000,
+      // Only a positive value the room actually named counts as an override of the talk path's window-derived T; the
+      // 60,000 default above is not one, so an explicit 60000 stays distinguishable from an absent key.
+      ...(configThreshold === undefined || !(configThreshold > 0) ? {} : { compactThresholdExplicit: true }),
       maxTokens: readNumber(session, "session.maxTokens"),
+      contextWindow: readNumber(session, "session.contextWindow"),
       substrateViewMaxTokens: readNumber(session, "session.substrateViewMaxTokens"),
       resetAfterDream: readOptionalBoolean(session, "session.resetAfterDream"),
       resetIdleMs: readNumber(session, "session.resetIdleMs"),
@@ -315,6 +337,7 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
     gate: isRecord(gate) ? readGateConfig(gate, "gate") : undefined,
     memory: isRecord(memory)
       ? {
+          backend: readMemoryBackend(memory, "memory.backend"),
           type: readString(memory, "memory.type") as any,
           adapterModule: readString(memory, "memory.adapterModule"),
           substrateDir: readString(memory, "memory.substrateDir"),
@@ -349,6 +372,7 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
       ? {
           incarnationPort: readOptionalBoolean(parsed.continuity as Record<string, unknown>, "continuity.incarnationPort"),
           identityRuntime: readOptionalBoolean(parsed.continuity as Record<string, unknown>, "continuity.identityRuntime"),
+          tenant: readString(parsed.continuity as Record<string, unknown>, "continuity.tenant"),
         }
       : undefined,
     cartridges: readCartridgesConfig(parsed.cartridges, "cartridges"),
@@ -691,6 +715,17 @@ function readDedicatedStore(parent: Record<string, unknown>, path: string): Dedi
     throw new ConfigValidationError(`missing required field: ${path}.dbPath`);
   }
   return { agent, dbPath };
+}
+
+function readMemoryBackend(parent: Record<string, unknown>, path: string): MemoryBackend | undefined {
+  const value = readString(parent, path);
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!(MEMORY_BACKENDS as readonly string[]).includes(value)) {
+    throw new ConfigValidationError(`invalid field: ${path}`);
+  }
+  return value as MemoryBackend;
 }
 
 function readRecallScope(parent: Record<string, unknown>, path: string): "full" | "pin" | "none" | undefined {

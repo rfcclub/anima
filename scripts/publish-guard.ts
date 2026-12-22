@@ -43,6 +43,15 @@ const NOREPLY = /^(\d+\+)?[A-Za-z0-9-]+@users\.noreply\.github\.com$|^noreply@gi
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
 /** The work lane's identity for an agent without a bot id (and its default): a reserved .invalid address no account can claim. Only accepted in a commit's author and committer fields. */
 const WORK_INVALID = /^[a-z0-9-]+@anima\.invalid$/;
+/** Colony-local addresses are still rejected, with an actionable noreply setup and commit re-author remedy. */
+const COLONY_LOCAL = /^[A-Za-z0-9._%+-]+@anima\.local$/i;
+const COLONY_LOCAL_REMEDIES = {
+  identity: "; set a noreply identity per repository (git config user.email '<id>+<login>@users.noreply.github.com') and re-author every unpushed commit before the first push (git rebase --root --exec 'git commit --amend --reset-author --no-edit', or use the branch's merge base instead of --root; a plain rebase keeps the author, and --amend --reset-author alone fixes only the tip)",
+  message: " in commit message body; reword the commit message before pushing",
+  tagger: " in tagger identity; re-create the tag with a GitHub noreply identity before pushing",
+  "tag-message": " in tag message; re-create the tag with an updated message before pushing",
+} as const;
+type ColonyLocalField = keyof typeof COLONY_LOCAL_REMEDIES;
 const HOME_PATH = "/(Users|home)/[A-Za-z0-9._-]+";
 const PLACEHOLDER_USER = /^(user|username|runner|you|name|me|your-name|yourname|home)$/i;
 const INTERNAL_FILE = [
@@ -183,7 +192,9 @@ export function runGuard(opts: GuardOptions): Finding[] {
   };
   const add = (level: Level, rule: string, where: string, detail: string): void => { findings.push({ level, rule, where: safe(where), detail }); };
 
-  // 1. identities and messages: every author, committer and tagger address, and every address inside a message, must be a noreply address
+  // 1. identities and messages: every author, committer and tagger address, and every address inside a message, must be a noreply address.
+  // There is no exception for generic examples in prose: an indented continuation line of a folded Git trailer is part of the trailer
+  // value, not prose, and the physical line alone cannot tell them apart, so the rule fails closed (#812).
   // NUL cannot occur in a commit message or an address, so it is the only safe field separator (a control byte can)
   const records = (out: string, fields: number): string[][] => {
     const parts = out.split("\0");
@@ -195,12 +206,16 @@ export function runGuard(opts: GuardOptions): Finding[] {
   };
   const log = records(git(repo, ["log", ...range, "--format=%h%x00%ae%x00%ce%x00%B%x00"]).out, 4);
   const seenEmail = new Set<string>();
-  const checkText = (where: string, text: string, alsoOk?: RegExp): void => {
+  const checkText = (where: string, text: string, options: { alsoOk?: RegExp; emailField?: ColonyLocalField } = {}): void => {
     for (const m of text.matchAll(EMAIL)) {
       const e = m[0];
-      if (NOREPLY.test(e) || alsoOk?.test(e) || seenEmail.has(e)) continue;
-      seenEmail.add(e);
-      add("error", "email", where, "address " + e.replace(/^(.).*@/, "$1***@") + " is not a GitHub noreply address");
+      if (NOREPLY.test(e) || options.alsoOk?.test(e)) continue;
+      const field = COLONY_LOCAL.test(e) ? options.emailField : undefined;
+      const seenKey = `${e}\0${field ?? ""}`;
+      if (seenEmail.has(seenKey)) continue;
+      seenEmail.add(seenKey);
+      const suffix = field ? COLONY_LOCAL_REMEDIES[field] : "";
+      add("error", "email", where, "address " + e.replace(/^(.).*@/, "$1***@") + " is not a GitHub noreply address" + suffix);
     }
     for (const m of text.matchAll(new RegExp(HOME_PATH, "g"))) {
       const user = m[0].split("/")[2]!;
@@ -211,12 +226,17 @@ export function runGuard(opts: GuardOptions): Finding[] {
     if (opts.publicMode && [...text].some((c) => c.codePointAt(0)! > 127 && /\p{L}/u.test(c))) add("error", "non-english", where, "public repositories are English only");
   };
   for (const [sha, ae, ce, body] of log) {
-    checkText("commit " + sha, [ae, ce].join("\n"), WORK_INVALID);
-    checkText("commit " + sha, body ?? "");
+    checkText("commit " + sha, [ae, ce].join("\n"), { alsoOk: WORK_INVALID, emailField: "identity" });
+    checkText("commit " + sha, body ?? "", { emailField: "message" });
   }
-  const tags = records(git(repo, ["for-each-ref", "refs/tags", "--format=%(refname:short)%00%(taggeremail)%00%(contents)%00"]).out, 3);
-  for (const [name, email, body] of tags) {
-    checkText("tag " + name, [email, body].join("\n"));
+  const tags = records(git(repo, ["for-each-ref", "refs/tags", "--format=%(refname:short)%00%(objecttype)%00%(taggeremail)%00%(contents)%00"]).out, 4);
+  for (const [name, objectType, email, body] of tags) {
+    if (objectType === "tag") {
+      checkText("tag " + name, email ?? "", { emailField: "tagger" });
+      checkText("tag " + name, body ?? "", { emailField: "tag-message" });
+    } else {
+      checkText("tag " + name, body ?? "", { emailField: "message" });
+    }
     // a tag on a blob or tree publishes content the commit scans never reach
     const type = git(repo, ["cat-file", "-t", "refs/tags/" + name + "^{}"], { okCodes: [0, 128] }).out.trim();
     if (type !== "commit") add("error", "tag-target", "tag " + name, "points to a " + (type || "missing") + ", not a commit: it cannot be checked, delete the tag");

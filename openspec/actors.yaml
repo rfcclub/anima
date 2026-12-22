@@ -1,0 +1,25 @@
+# Who holds the reviewer role in this project. Read from the DEFAULT branch by the
+# orca workflow, so changing it needs a reviewed PR. Empty = nobody can approve.
+reviewers:
+  - login: rfcclub
+    kind: human
+  - login: cleo-gotako[bot]
+    kind: agent
+  - login: pia-gotako[bot]
+    kind: agent
+# Agent accounts that author work but hold no reviewer role:
+agents:
+  - abel-gotako[bot]
+  - bruno-gotako[bot]
+  - dana-gotako[bot]
+  - eli-agora-bot[bot]
+  - finn-gotako[bot]
+  - gus-gotako[bot]
+  - hana-gotako[bot]
+  - ivan-gotako[bot]
+  - kai-gotako[bot]
+  - lena-gotako[bot]
+  - milo-gotako[bot]
+  - nora-gotako[bot]
+  - rhea-gotako[bot]
+  - sam-gotako[bot]

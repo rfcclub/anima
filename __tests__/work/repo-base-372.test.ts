@@ -116,8 +116,8 @@ describe("baseForRepo", () => {
 
 function work(over: Partial<WorkRecord> = {}): WorkRecord {
   return {
-    workId: "w372", repo: GARDEN, issue: 11, approvedDigest: "abcdef123456", author: "finn",
-    provider: "agnes", model: "agnes-3.0-flash", state: "running", generation: 1,
+    workId: "w372", repo: GARDEN, issue: 11, lane: "anima", approvedDigest: "abcdef123456", author: "finn",
+    provider: "agnes", model: "agnes-3.0-flash", profile: null, state: "running", generation: 1,
     branch: "work/11-w372", root: "/w/garden/w372", caps: {} as WorkRecord["caps"],
     sessionsUsed: 0, iterationsUsed: 0, execMsUsed: 0, blockedReason: null,
     prNumber: null, prHead: null, prUrl: null, startJobId: null,
