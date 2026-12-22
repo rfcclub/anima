@@ -14,6 +14,8 @@ import { startCoreIdentityWatcher } from "./core-identity-watcher";
 import { AnimaContinuityService, type AnimaContinuityServiceOptions } from "./continuity-service";
 import { combineDirectRecall, storeDirectRecall } from "./direct-recall";
 import { idempotentRemember } from "./idempotent-remember";
+import { proposalInboxForContinuity, remoteConsolidate } from "./remote-consolidation";
+import type { ProposalInbox } from "../memory/proposal-inbox";
 import { ProjectionGrantStore } from "./projection-grant-store";
 
 function coreIdentityPaths(): CoreIdentityPaths {
@@ -27,6 +29,8 @@ export interface CreateEliContinuityServiceOptions {
   roomsDir: string;
   projectRoot?: string;
   continuityDbPath?: string;
+  proposalInboxDbPath?: string;
+  proposalInbox?: ProposalInbox;
   readRoom?: AnimaContinuityServiceOptions["readRoom"];
   commitRoom?: AnimaContinuityServiceOptions["commitRoom"];
 }
@@ -46,6 +50,7 @@ export async function createEliContinuityService(
   const dbPath = options.continuityDbPath ?? defaultContinuityDbPath(agent.name);
   const grantStore = new ProjectionGrantStore(dbPath);
   const events = new RuntimeEventStore(dbPath);
+  const proposalInbox = proposalInboxForContinuity(agent.name, options);
   const compiler = createAnimaProjectionCompiler({
     agent,
     cartridgeRegistry: new CartridgeRegistry({ projectRoot: options.projectRoot ?? resolve(options.roomsDir, "..") }),
@@ -82,6 +87,7 @@ export async function createEliContinuityService(
       storeDirectRecall(rawStore, "eli_memory"),
       sharedKnowledgeReaderForContinuityRecipient(),
     ),
+    consolidate: remoteConsolidate({ agentId: agent.name, store: rawStore, inbox: proposalInbox }),
   });
 }
 
