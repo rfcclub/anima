@@ -626,9 +626,11 @@ function killByNameProgram(command: string): string | undefined {
     lookup: boolean;
     /** This frame is a substitution inside the arguments of kill. */
     feedsKill: boolean;
+    /** Whether anything appeared inside this frame before its closing delimiter. */
+    hasContent: boolean;
     open: string;
   }
-  const frame = (open: string, feedsKill: boolean): Frame => ({ program: undefined, continues: false, lookup: false, feedsKill, open });
+  const frame = (open: string, feedsKill: boolean): Frame => ({ program: undefined, continues: false, lookup: false, feedsKill, hasContent: false, open });
   const stack: Frame[] = [frame("", false)];
   let words: string[] = [];
 
@@ -637,7 +639,10 @@ function killByNameProgram(command: string): string | undefined {
     words = [];
     const f = stack[stack.length - 1]!;
     if (segment.length === 0 || f.continues) return undefined;
-    const run = commandProgram(segment);
+    let start = 0;
+    while (start < segment.length && (SHELL_KEYWORDS.has(segment[start]!) || CONDITION_KEYWORDS.has(segment[start]!))) start++;
+    const effective = segment[start] === "function" && segment[start + 2] === "{" ? segment.slice(start + 2) : segment;
+    const run = commandProgram(effective);
     f.program = run?.name;
     if (!run) return undefined;
     if (KILL_BY_NAME.has(run.name)) return run.name;
@@ -657,22 +662,38 @@ function killByNameProgram(command: string): string | undefined {
     if (stack.length === 1) return;
     const inner = stack.pop()!;
     const outer = stack[stack.length - 1]!;
+    // empty () is a function-definition header, not a subshell whose result continues the preceding word
+    if (inner.open === "(" && !inner.hasContent) {
+      outer.continues = false;
+      outer.program = undefined;
+      return;
+    }
     outer.continues = true;
     if (inner.open === "(" && inner.lookup) outer.lookup = true;
   };
 
   for (const token of shellTokens(command)) {
-    if (token.kind === "word") { words.push(token.text); continue; }
+    if (token.kind === "word") {
+      words.push(token.text);
+      stack[stack.length - 1]!.hasContent = true;
+      continue;
+    }
     const empty = words.length === 0;
     const found = checkSegment();
     if (found) return found;
     const f = stack[stack.length - 1]!;
-    if (token.text === "$(" || token.text === "(") stack.push(frame(token.text, token.text === "$(" && f.program === "kill"));
-    else if (token.text === ")") close();
+    if (token.text === "$(" || token.text === "(") {
+      f.hasContent = true;
+      stack.push(frame(token.text, token.text === "$(" && f.program === "kill"));
+    } else if (token.text === ")") close();
     else if (token.text === "`") {
       if (f.open === "`") close();
-      else stack.push(frame("`", f.program === "kill"));
+      else {
+        f.hasContent = true;
+        stack.push(frame("`", f.program === "kill"));
+      }
     } else {
+      f.hasContent = true;
       // a line break right after a pipe continues the pipeline
       if (token.text !== "|" && !(token.text === "\n" && empty && !f.continues)) f.lookup = false;
       f.program = undefined;

@@ -56,6 +56,15 @@ describe("checkKillByName", () => {
     "command -v pkill && pkill node",
     "command -v pkill; killall bun",
     'bash -c "command -v pkill; pkill node"',
+    "f() { pkill node; }; f",
+    "f () { killall node; }",
+    "f(){ pkill node; }",
+    "f() (pkill node)",
+    "function f { pkill node; }",
+    "function f() { pkill node; }",
+    "f() { kill $(pgrep bun); }",
+    "{ pkill node; }",
+    "f() { echo hi; }; f; pkill node",
   ];
   for (const command of refused) {
     test(`refuses: ${JSON.stringify(command)}`, () => {
@@ -96,6 +105,10 @@ describe("checkKillByName", () => {
     "command -v killall pgrep",
     "command -V pkill; echo ok",
     'bash -c "command -v pkill"',
+    "f() { echo hi; }; f",
+    "f() { echo $(date) pkill; }",
+    "function f { echo pkill; }",
+    'echo "()" pkill',
     "",
   ];
   for (const command of allowed) {
