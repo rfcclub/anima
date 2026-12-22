@@ -262,7 +262,7 @@ const TOOL_DEFS: Record<string, ProviderToolDefinition> = {
       type: "object",
       properties: {
         format: { type: "string", description: "Export format (currently: json)" },
-        scopes: { type: "array", items: { type: "string" }, description: "Filter by scopes (empty = all)" },
+        scopes: { type: "array", items: { type: "string" }, description: "Filter by scopes (empty = every writable scope; locked scopes are left out so the dump can be restored)" },
       },
       required: [],
     },
