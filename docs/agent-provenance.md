@@ -86,8 +86,12 @@ state until step 2 is done for that agent.
 ## Rejections
 
 `provenance` reports one line per failing commit with its full SHA and a reason:
-`unsigned`, `bad_signature`, `foreign_key`, `agent_trailer_missing`,
+`unsigned`, `bad_signature`, `foreign_key`, `foreign_commit`, `agent_trailer_missing`,
 `agent_trailer_mismatch` or `key_unregistered`.
+
+- `foreign_commit` means a commit reached this branch through a merge and was not signed
+  by the branch owner's key with that agent's single `Agent:` trailer (do not attribute it
+  to the branch owner).
 
 `review` reports `approval_missing` (no qualifying approval), `changes_requested` (a reviewer's latest non-comment verdict on this exact head is CHANGES_REQUESTED) and
 `human_approval_missing` (a protected path needs a maintainer approval).
