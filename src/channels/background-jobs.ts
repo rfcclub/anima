@@ -91,7 +91,12 @@ export class ChatBackgroundJobRegistry {
   private nextId = 0;
   private closed = false;
   private readonly activeJobs = new Map<string, ActiveJobEntry>();
-  private readonly inFlightSpawns = new Set<{ chatId: string; aborted: boolean; kill: () => Promise<void> }>();
+  private readonly inFlightSpawns = new Set<{
+    chatId: string;
+    normalizedCommand: string;
+    aborted: boolean;
+    kill: () => Promise<void>;
+  }>();
   private readonly pendingBatches = new Map<string, {
     chatId: string;
     agent: string;
@@ -142,22 +147,42 @@ export class ChatBackgroundJobRegistry {
     if (existing) {
       return `Error: a matching command is already running in the background for this chat (job ${existing.record.id}). Use background_jobs_list or background_jobs_cancel to manage it.`;
     }
-    const running = this.activeCount(input.chatId);
+    if (this.hasInFlightDuplicate(input.chatId, normalized)) {
+      return "Error: a matching command is already running or starting in this chat. Wait for it to finish before starting a duplicate.";
+    }
+    const running = this.activeCount(input.chatId) + this.inFlightCount(input.chatId);
     if (running >= this.maxJobsPerChat) {
       return `Error: maximum background jobs (${this.maxJobsPerChat}) already running for this chat. Wait for them to finish or cancel one with background_jobs_cancel.`;
     }
 
     const startedAt = this.now();
-    const spawned = input.start();
-    if ("error" in spawned) return spawned.error;
-
-    const inFlight = { chatId: input.chatId, aborted: false, kill: spawned.kill };
+    const inFlight = {
+      chatId: input.chatId,
+      normalizedCommand: normalized,
+      aborted: false,
+      kill: async () => {},
+    };
     this.inFlightSpawns.add(inFlight);
+
+    let spawned: BashProcessHandle | { error: string };
+    try {
+      spawned = input.start();
+    } catch (error) {
+      this.inFlightSpawns.delete(inFlight);
+      throw error;
+    }
+    if ("error" in spawned) {
+      this.inFlightSpawns.delete(inFlight);
+      return spawned.error;
+    }
+
+    inFlight.kill = spawned.kill;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let race:
       | { kind: "done"; result: { output: string; timedOut: boolean; failed: boolean } }
       | { kind: "error"; error: unknown }
-      | { kind: "background" };
+      | { kind: "background" }
+      | undefined;
     try {
       race = await Promise.race([
         spawned.promise.then(
@@ -168,45 +193,46 @@ export class ChatBackgroundJobRegistry {
           timer = setTimeout(() => resolve({ kind: "background" }), this.thresholdMs);
         }),
       ]);
+
+      if (inFlight.aborted || this.closed) {
+        await spawned.kill();
+        return "Cancelled background job before promotion.";
+      }
+      if (race.kind === "done") return this.redact(race.result.output);
+      if (race.kind === "error") throw race.error;
+
+      const id = `bg_${++this.nextId}`;
+      const displayCommand = redactCommand(input.command).slice(0, MAX_DISPLAY_COMMAND_CHARS);
+      const record: BackgroundJobRecord = {
+        id,
+        chatId: input.chatId,
+        agent: input.agent,
+        command: displayCommand,
+        startedAt,
+        status: "running",
+      };
+      const entry: ActiveJobEntry = { record, normalizedCommand: normalized, kill: spawned.kill };
+      this.activeJobs.set(id, entry);
+      this.inFlightSpawns.delete(inFlight);
+
+      input.onBackgroundStarted?.();
+
+      spawned.promise.then(
+        (result) => this.finishJob(entry, result.timedOut ? "timed_out" : result.failed ? "failed" : "completed", result.output),
+        (error) => this.finishJob(entry, "failed", `Error: ${error instanceof Error ? error.message : String(error)}`),
+      );
+
+      const thresholdLabel = this.thresholdMs >= 1000
+        ? `${Math.round(this.thresholdMs / 1000)}s`
+        : `${this.thresholdMs}ms`;
+      return [
+        `[background job ${id} started — still running after ${thresholdLabel}]`,
+        "The command is continuing in the background. You will receive its output automatically when it finishes. Briefly inform the user that it is still running.",
+      ].join("\n");
     } finally {
       if (timer !== undefined) clearTimeout(timer);
       this.inFlightSpawns.delete(inFlight);
     }
-
-    if (inFlight.aborted || this.closed) {
-      await spawned.kill();
-      return "Cancelled background job before promotion.";
-    }
-    if (race.kind === "done") return this.redact(race.result.output);
-    if (race.kind === "error") throw race.error;
-
-    const id = `bg_${++this.nextId}`;
-    const displayCommand = redactCommand(input.command).slice(0, MAX_DISPLAY_COMMAND_CHARS);
-    const record: BackgroundJobRecord = {
-      id,
-      chatId: input.chatId,
-      agent: input.agent,
-      command: displayCommand,
-      startedAt,
-      status: "running",
-    };
-    const entry: ActiveJobEntry = { record, normalizedCommand: normalized, kill: spawned.kill };
-    this.activeJobs.set(id, entry);
-
-    input.onBackgroundStarted?.();
-
-    spawned.promise.then(
-      (result) => this.finishJob(entry, result.timedOut ? "timed_out" : result.failed ? "failed" : "completed", result.output),
-      (error) => this.finishJob(entry, "failed", `Error: ${error instanceof Error ? error.message : String(error)}`),
-    );
-
-    const thresholdLabel = this.thresholdMs >= 1000
-      ? `${Math.round(this.thresholdMs / 1000)}s`
-      : `${this.thresholdMs}ms`;
-    return [
-      `[background job ${id} started — still running after ${thresholdLabel}]`,
-      "The command is continuing in the background. You will receive its output automatically when it finishes. Briefly inform the user that it is still running.",
-    ].join("\n");
   }
 
   listForChat(chatId: string): string {
@@ -294,6 +320,24 @@ export class ChatBackgroundJobRegistry {
       }
     }
     return undefined;
+  }
+
+  private hasInFlightDuplicate(chatId: string, normalizedCommand: string): boolean {
+    if (!normalizedCommand) return false;
+    for (const entry of this.inFlightSpawns) {
+      if (!entry.aborted && entry.chatId === chatId && entry.normalizedCommand === normalizedCommand) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private inFlightCount(chatId: string): number {
+    let count = 0;
+    for (const entry of this.inFlightSpawns) {
+      if (!entry.aborted && entry.chatId === chatId) count++;
+    }
+    return count;
   }
 
   private finishJob(entry: ActiveJobEntry, status: "completed" | "failed" | "timed_out", rawOutput: string): void {

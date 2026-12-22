@@ -362,6 +362,59 @@ describe("ChatBackgroundJobRegistry behavior", () => {
     await waitFor(() => !isAlive(pid), "duplicate test pid killed");
   });
 
+  test("in-flight spawns within thresholdMs block duplicates and enforce maxJobsPerChat", async () => {
+    const pidFile = join(tempDir, "race.pid");
+    const registry = new ChatBackgroundJobRegistry({
+      thresholdMs: 120,
+      maxJobsPerChat: 1,
+      batchWindowMs: 20,
+      onBatchComplete: () => {},
+    });
+    const cmd = `echo $$ > "${pidFile}"; exec sleep 30`;
+    let extraSpawns = 0;
+
+    const firstPromise = registry.runBash({
+      chatId: "chat-race",
+      agent: "bruno",
+      command: cmd,
+      start: () => spawnBashProcess(cmd, 10_000, tempDir, null),
+    });
+
+    // Issue both duplicate and distinct commands before thresholdMs expires.
+    await Bun.sleep(20);
+    const dupDuringWindow = await registry.runBash({
+      chatId: "chat-race",
+      agent: "bruno",
+      command: `  ${cmd}  `,
+      start: () => {
+        extraSpawns++;
+        return spawnBashProcess("echo dup", 5_000, tempDir, null);
+      },
+    });
+    expect(dupDuringWindow).toContain("already running or starting");
+    expect(extraSpawns).toBe(0);
+
+    const overCapDuringWindow = await registry.runBash({
+      chatId: "chat-race",
+      agent: "bruno",
+      command: "echo other-command",
+      start: () => {
+        extraSpawns++;
+        return spawnBashProcess("echo other-command", 5_000, tempDir, null);
+      },
+    });
+    expect(overCapDuringWindow).toContain("maximum background jobs (1)");
+    expect(extraSpawns).toBe(0);
+
+    const first = await firstPromise;
+    expect(first).toContain("bg_1");
+    const pid = Number(await waitForFile(pidFile));
+    pidsToKill.push(pid);
+
+    await registry.cancel("chat-race", "bg_1");
+    await waitFor(() => !isAlive(pid), "race test pid killed");
+  });
+
   test("simultaneous completions coalesce into one batch per chat/agent", async () => {
     const batches: BackgroundJobBatch[] = [];
     const gateFile = join(tempDir, "release");
