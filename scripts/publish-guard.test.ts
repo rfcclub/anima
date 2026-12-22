@@ -127,6 +127,19 @@ describe("publish guard", () => {
     expect(tagBodyEmails[0]!.detail).not.toContain("git commit --amend --reset-author");
   });
 
+  test("a folded trailer continuation line gets no local-example exception, and a folded trailer without an address passes (#812)", () => {
+    const commitWith = (message: string): string => {
+      const dir = repo({ "a.txt": "x\n" });
+      git(dir, "-c", "user.name=t", "-c", "user.email=noreply@github.com", "commit", "--allow-empty", "-q", "-m", message);
+      return dir;
+    };
+    for (const message of [
+      "Change\n\nSigned-off-by: Example\n  user@host.local",
+      "Change\n\nSigned-off-by: Example\n  other@host.local",
+    ]) expect(rules(commitWith(message), { publicMode: true, history: true })).toContain("email");
+    expect(rules(commitWith("Change\n\nSigned-off-by: Example\n  Person"), { publicMode: true, history: true })).not.toContain("email");
+  });
+
   test("a lightweight tag pointing to a commit reports the commit message remedy (#1083)", () => {
     const dir = repo({ "a.txt": "x\n" });
     git(dir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "ask zorblax@anima.local");
