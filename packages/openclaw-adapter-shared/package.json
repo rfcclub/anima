@@ -1,8 +1,8 @@
 {
-  "name": "@anima/openclaw-adapter-bruno",
+  "name": "@anima/openclaw-adapter-shared",
   "version": "0.1.0",
   "private": true,
-  "description": "OpenClaw adapter that connects directly to an bruno-entity shared memory DB",
+  "description": "OpenClaw adapter that connects directly to a shared memory database",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

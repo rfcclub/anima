@@ -1,4 +1,21 @@
 {
+  "runtimeCapabilities": {
+    "sharedPlugin": {
+      "agentId": "bruno",
+      "dbEnv": "ANIMA_BRUNO_MEMORY_DB",
+      "dbPath": [
+        "work",
+        "bruno-entity",
+        "data",
+        "bruno.db"
+      ],
+      "pluginId": "@anima/openclaw-adapter-bruno",
+      "pluginName": "Bruno's Anima Adapter",
+      "engineId": "anima-bruno",
+      "engineName": "Bruno Anima Context Engine",
+      "logName": "bruno-anima"
+    }
+  },
   "_meta": {
     "version": "2.0",
     "description": "Company-structured colony roster: core agents (leadership, direction, quality gates) plus disposable execution workers.",

@@ -36,7 +36,7 @@
     "node_modules",
     "packages/anima-desktop",
     "packages/anima-win-electron",
-    "packages/openclaw-adapter-bruno",
+    "packages/openclaw-adapter-shared",
     "scripts/migrate-a2a.ts",
     "**/target/**",
     "**/dist/**"

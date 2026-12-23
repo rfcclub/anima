@@ -341,7 +341,7 @@
       ]
     },
     {
-      "id": "uuid-packages-openclaw-adapter-bruno-src-index-ts",
+      "id": "uuid-packages-openclaw-adapter-shared-src-index-ts",
       "category": "random-correlation",
       "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
       "purpose": "A message id",
@@ -355,7 +355,7 @@
       "impact": "low",
       "urgency": "P3",
       "unknowns": [],
-      "file": "packages/openclaw-adapter-bruno/src/index.ts",
+      "file": "packages/openclaw-adapter-shared/src/index.ts",
       "symbols": [
         "mapMessage"
       ],
