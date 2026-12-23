@@ -195,10 +195,10 @@ bun "$PROJECT_DIR/scripts/prepare-runtime-manifest.ts" \
   "$PROJECT_DIR/package.json" "$ANIMA_HOME/package.json"
 echo "  ✓ package.json"
 
-# 3. Install deps (production only)
+# 3. Install deps (the runtime manifest has no devDependencies)
 echo "[3/4] Installing dependencies..."
 cd "$ANIMA_HOME"
-bun install --production 2>&1 | tail -1
+bun install 2>&1 | tail -1
 
 # 4. Create state dirs + seed env + stamp
 echo "[4/8] Creating runtime directories..."
