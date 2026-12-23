@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyMapping, decideRoster, formatLogEntry, parseMapping, stage } from "./deploy-overlay.ts";
+import { applyMapping, decideRoster, formatLogEntry, installStage, parseMapping, stage } from "./deploy-overlay.ts";
 
 const PLACEHOLDER = JSON.stringify({ agents: ["agent-a"] });
 const REAL = JSON.stringify({ agents: ["real-a"] });
@@ -56,3 +56,22 @@ test("log entry has every field", () => {
   const e = formatLogEntry({ time: "t", commit: "c", version: "v", why: "w", evidence: "e", undo: "u" });
   for (const k of ["time", "commit", "version", "why", "evidence", "undo"]) expect(e).toContain(`- ${k}:`);
 });
+
+test("a staged copy of a workspace can be built, because its packages are installed in the copy", async () => {
+  const root = mkdtempSync(join(tmpdir(), "overlay-ws-"));
+  const src = join(root, "src");
+  const dest = join(root, "dest");
+  const ov = join(root, "ov");
+  mkdirSync(join(src, "packages", "p"), { recursive: true });
+  mkdirSync(ov);
+  writeFileSync(join(src, "package.json"), JSON.stringify({ name: "r", workspaces: ["packages/*"], dependencies: { "@t/p": "workspace:*" } }));
+  writeFileSync(join(src, "packages", "p", "package.json"), JSON.stringify({ name: "@t/p", version: "1.0.0", module: "index.ts" }));
+  writeFileSync(join(src, "packages", "p", "index.ts"), "export const n = 1;");
+  writeFileSync(join(src, "entry.ts"), 'import { n } from "@t/p"; console.log(n);');
+  writeFileSync(join(ov, "colony.json"), REAL);
+  writeFileSync(join(ov, "mapping.json"), "{}");
+  stage(src, dest, ov);
+  installStage(dest);
+  const built = await Bun.build({ entrypoints: [join(dest, "entry.ts")], target: "bun" });
+  expect(built.success).toBe(true);
+}, 60000);

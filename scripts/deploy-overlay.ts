@@ -130,6 +130,15 @@ export function stage(src: string, dest: string, overlayDir: string): number {
   return changed;
 }
 
+/**
+ * The staged copy has no node_modules, so workspace packages do not resolve from it. Installing inside the copy
+ * also makes the workspace links point at the copy (with the mapping applied), not at the original source.
+ */
+export function installStage(dest: string): void {
+  const p = Bun.spawnSync([process.execPath, "install"], { cwd: dest, stdout: "pipe", stderr: "pipe" });
+  if (p.exitCode !== 0) throw new Error(`bun install failed in the staged copy: ${p.stderr.toString().trim().slice(-400)}`);
+}
+
 export function formatLogEntry(f: Record<string, string>): string {
   const order = ["time", "commit", "version", "why", "evidence", "undo"];
   return `## ${f.time ?? ""}\n${order.map((k) => `- ${k}: ${f[k] ?? ""}`).join("\n")}\n\n`;
@@ -150,6 +159,7 @@ if (import.meta.main) {
   try {
     if (cmd === "stage") {
       const n = stage(a[0]!, a[1]!, a[2] ?? Bun.env.ANIMA_OVERLAY_DIR ?? "");
+      installStage(a[1]!);
       console.log(`  ✓ overlay applied to a copy (${n} file(s) rewritten)`);
     } else if (cmd === "check-roster") {
       const [build, live] = a as [string, string];
