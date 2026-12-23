@@ -1,6 +1,6 @@
 # Agent banks: reflections and review verdicts in Hindsight
 
-Agents reflect (the weekly lucid dream sweep) and review proposals, but those outcomes only reached
+Agents reflect (the lucid dream sweep) and review proposals, but those outcomes only reached
 each agent's own memory database. Hindsight is the colony's long-term knowledge service, and its
 banks are keyed by git repository: harness sessions (Claude Code, Codex) land in
 `coding-agent::<repo>`, while the ANIMA agents' own conclusions landed nowhere.

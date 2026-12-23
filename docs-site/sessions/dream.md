@@ -6,8 +6,8 @@
 |-------|-------|------|--------|
 | Light nap | `LightNap` (`src/dream/light-nap.ts`) | When a session closes | `<room>/staging/beams/<date>.md` |
 | Deep dream | `DeepDream` (`src/dream/deep-dream.ts`) | Daily, 23:00 | `<rooms>/staging/dreams/<date>.md` |
-| Lucid dream | `LucidDream` (`src/dream/lucid-dream.ts`) | `POST /dream`, or the weekly sweep | `<room>/staging/dreams/lucid-<timestamp>.md` |
-| Lucid dream sweep | `LucidDreamSweep` (`src/dream/lucid-dream-sweep.ts`) | Weekly, Sunday 01:00 | One lucid dream per agent |
+| Lucid dream | `LucidDream` (`src/dream/lucid-dream.ts`) | `POST /dream`, or the lucid dream sweep | `<room>/staging/dreams/lucid-<timestamp>.md` |
+| Lucid dream sweep | `LucidDreamSweep` (`src/dream/lucid-dream-sweep.ts`) | Every 3 days, 03:00 | One lucid dream per agent |
 
 `<rooms>` is the rooms directory and `<room>` is one agent's room. Schedules use the server's local time. See [Scheduling](./scheduling.md).
 
@@ -55,7 +55,7 @@ curl -X POST http://127.0.0.1:3700/dream \
 
 ### Lucid dream sweep
 
-Every Sunday at 01:00, `LucidDreamSweep` runs a lucid dream for each agent with a fixed review prompt. Progress is saved to `<rooms>/staging/.lucid-sweep-state.json`. If one agent fails, the sweep stops and continues from that agent next time.
+Every 3 days at 03:00, `LucidDreamSweep` runs a lucid dream for each agent with a fixed review prompt. Progress is saved to `<rooms>/staging/.lucid-sweep-state.json`. If one agent fails, the sweep stops and continues from that agent next time.
 
 ## Cross-agent reflections
 

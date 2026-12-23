@@ -20,8 +20,8 @@ export interface LucidDreamSweepState {
 }
 
 /**
- * An unfinished run older than this is dropped instead of resumed. It must be clearly shorter than the weekly
- * schedule period: the next scheduled slot fires about a week after an interrupted run, and that slot must always
+ * An unfinished run older than this is dropped instead of resumed. It must be clearly shorter than the sweep
+ * schedule period: the next scheduled slot fires about three days after an interrupted run, and that slot must always
  * start fresh and retry every agent, not resume or skip depending on a few minutes of timer jitter. Resuming is only
  * meant for a prompt manual re-run on the same day.
  */

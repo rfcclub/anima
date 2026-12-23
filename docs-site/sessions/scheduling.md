@@ -8,13 +8,13 @@ When `bun run src/server.ts` starts, the server sets up a few background jobs. T
 | Town noon beam flush | Daily, 12:00 | `src/server.ts` |
 | Send agents home | Daily, 22:00 | `src/server.ts` |
 | Deep dream | Daily, 23:00 | `DeepDream`, `src/dream/deep-dream.ts` |
-| Lucid dream sweep | Weekly, Sunday 01:00 | `LucidDreamSweep`, `src/dream/lucid-dream-sweep.ts` |
+| Lucid dream sweep | Every 3 days, 03:00 | `LucidDreamSweep`, `src/dream/lucid-dream-sweep.ts` |
 
 ## Wall-clock jobs
 
-The daily and weekly jobs don't use a 24-hour `setInterval`. A timer checks every 5 minutes, and `fireDailyIfDue()` / `fireWeeklyIfDue()` (`src/continuity/wall-clock-schedule.ts`) decide whether to run:
+The daily and interval jobs don't use a 24-hour `setInterval`. A timer checks every 5 minutes, and `fireDailyIfDue()` / `fireEveryNDaysIfDue()` (`src/continuity/wall-clock-schedule.ts`) decide whether to run:
 
-- A job fires when the local hour equals its target hour (and, for weekly jobs, the weekday matches), and it hasn't fired yet that day.
+- A daily job fires when the local hour equals its target hour and it hasn't fired yet that day. An interval job fires when the local hour equals its target hour and at least its interval of calendar days has passed since the stored firing date; with no marker yet, the first target hour fires.
 - The last run is stored in a marker file under `<rooms>/staging/`, so a restart doesn't make a job run twice:
   - `.deep-dream-schedule.json`
   - `.lucid-sweep-schedule.json`
@@ -27,7 +27,7 @@ What each job does:
 - **Town noon flush (12:00):** writes a beam from each agent's open Web UI ("Town"/"Castle") session so far, without ending the session.
 - **Send agents home (22:00):** closes each agent's open `ui` session. Closing runs the session-end handler (cross-session memory summary and light nap), so the next day starts a fresh session.
 - **Deep dream (23:00):** see [Dream System](./dream.md#deep-dream).
-- **Lucid dream sweep (Sunday 01:00):** see [Dream System](./dream.md#lucid-dream-sweep).
+- **Lucid dream sweep (every 3 days, 03:00):** see [Dream System](./dream.md#lucid-dream-sweep).
 
 ## Reflection loop
 
