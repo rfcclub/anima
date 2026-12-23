@@ -78,6 +78,7 @@
   "src/providers/interface.ts",
   "src/server.ts",
   "src/services/abel-mem.ts",
+  "src/services/memory-token.ts",
   "src/session/attach-client.ts",
   "src/session/cross-session-memory.ts",
   "src/shared-knowledge/recall-source.ts",
