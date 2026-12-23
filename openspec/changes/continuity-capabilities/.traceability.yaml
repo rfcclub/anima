@@ -1,0 +1,13 @@
+scenarios:
+  - scenario: continuity-routing-platform-precedence
+    test: packages/identity-runtime/tests/continuity-profiles.test.ts
+    assertion: Platform precedence
+    status: passing
+  - scenario: continuity-routing-tenant-lookup
+    test: packages/identity-runtime/tests/continuity-profiles.test.ts
+    assertion: Tenant lookup
+    status: passing
+  - scenario: continuity-routing-configured-profiles
+    test: packages/identity-runtime/tests/continuity-profiles.test.ts
+    assertion: Profiles are resolved from the supplied roster without embedded names
+    status: passing

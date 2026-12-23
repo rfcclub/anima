@@ -4,10 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_WRITE_SCOPES } from "../memory/scoped-store";
 import {
-  compileBrunoCoreIdentity,
-  readBrunoCoreIdentityProjection,
-  type BrunoCoreIdentityPaths,
-} from "./bruno-core-identity-compiler";
+  compileStaticCoreIdentity,
+  readStaticCoreIdentityProjection,
+  type StaticCoreIdentityPaths,
+} from "./static-core-identity-compiler";
 
 // Mirrors ~/substrate/substrate.map.yaml's real scope declarations (the fixture
 // version keeps the paths the compiler actually exercises; current_state
@@ -91,10 +91,10 @@ async function makeFixtureSubstrate(options: { withCurrentState?: boolean } = {}
   return root;
 }
 
-describe("compileBrunoCoreIdentity", () => {
+describe("compileStaticCoreIdentity", () => {
   let substrateRoot: string;
   let identityRuntimeRoot: string;
-  let paths: BrunoCoreIdentityPaths;
+  let paths: StaticCoreIdentityPaths;
 
   beforeEach(async () => {
     substrateRoot = await makeFixtureSubstrate();
@@ -106,14 +106,14 @@ describe("compileBrunoCoreIdentity", () => {
     // If this resolved via a hardcoded list, moving axioms.md would break it
     // silently. Resolving via the real map means the compiler follows
     // whatever the map declares.
-    await compileBrunoCoreIdentity(paths);
+    await compileStaticCoreIdentity(paths);
     const outPath = join(identityRuntimeRoot, "bruno", "CORE_IDENTITY.md");
     const content = await readFile(outPath, "utf-8");
     expect(content).toContain("I. Test axiom.");
   });
 
   test("curated output includes axioms.md (full), self.md (distilled), and owner.md (distilled, private section full)", async () => {
-    await compileBrunoCoreIdentity(paths);
+    await compileStaticCoreIdentity(paths);
     const content = await readFile(join(identityRuntimeRoot, "bruno", "CORE_IDENTITY.md"), "utf-8");
     expect(content).toContain("I. Test axiom.");
     expect(content).toContain("I am a test identity.");
@@ -122,14 +122,14 @@ describe("compileBrunoCoreIdentity", () => {
   });
 
   test("distillation drops later paragraphs of self.md and owner.md sections, except the private section", async () => {
-    await compileBrunoCoreIdentity(paths);
+    await compileStaticCoreIdentity(paths);
     const content = await readFile(join(identityRuntimeRoot, "bruno", "CORE_IDENTITY.md"), "utf-8");
     expect(content).toContain("Lead paragraph survives distillation.");
     expect(content).not.toContain("Second paragraph should be dropped by distillation.");
   });
 
   test("a section is kept in full because the source document marks it, not because of a built-in name", async () => {
-    await compileBrunoCoreIdentity(paths);
+    await compileStaticCoreIdentity(paths);
     const content = await readFile(join(identityRuntimeRoot, "bruno", "CORE_IDENTITY.md"), "utf-8");
     expect(content).toContain("A second private paragraph that must survive because the private section stays full.");
     expect(content).toContain("Second paragraph should be dropped by distillation.".slice(0, 0) + "Lead paragraph about him survives.");
@@ -140,13 +140,13 @@ describe("compileBrunoCoreIdentity", () => {
     // File-granularity exclusion: growth.md is a whole *file* the
     // identity_core scope resolves that the curated selection excludes
     // entirely (distinct from owner.md's section-level distillation above).
-    await compileBrunoCoreIdentity(paths);
+    await compileStaticCoreIdentity(paths);
     const content = await readFile(join(identityRuntimeRoot, "bruno", "CORE_IDENTITY.md"), "utf-8");
     expect(content).not.toContain("should not appear in compiled output");
   });
 
   test("documents the recall HTTP access point", async () => {
-    await compileBrunoCoreIdentity(paths);
+    await compileStaticCoreIdentity(paths);
     const content = await readFile(join(identityRuntimeRoot, "bruno", "CORE_IDENTITY.md"), "utf-8");
     expect(content).toContain("/v1/continuity/recall");
     expect(content).toContain("hive");
@@ -155,18 +155,18 @@ describe("compileBrunoCoreIdentity", () => {
   test("does not touch substrate/CORE_IDENTITY.md at all", async () => {
     const staleFile = join(substrateRoot, "CORE_IDENTITY.md");
     await writeFile(staleFile, "hand-maintained, do not touch");
-    await compileBrunoCoreIdentity(paths);
+    await compileStaticCoreIdentity(paths);
     const stillThere = await readFile(staleFile, "utf-8");
     expect(stillThere).toBe("hand-maintained, do not touch");
   });
 
   test("a second compile with no source changes does not rewrite the output", async () => {
-    await compileBrunoCoreIdentity(paths);
+    await compileStaticCoreIdentity(paths);
     const outPath = join(identityRuntimeRoot, "bruno", "CORE_IDENTITY.md");
     const firstContent = await readFile(outPath, "utf-8");
     const firstMtime = (await stat(outPath)).mtimeMs;
     await new Promise((r) => setTimeout(r, 20));
-    await compileBrunoCoreIdentity(paths);
+    await compileStaticCoreIdentity(paths);
     const secondMtime = (await stat(outPath)).mtimeMs;
     expect(secondMtime).toBe(firstMtime);
     const secondContent = await readFile(outPath, "utf-8");
@@ -174,9 +174,9 @@ describe("compileBrunoCoreIdentity", () => {
   });
 
   test("a changed source triggers a real recompile", async () => {
-    await compileBrunoCoreIdentity(paths);
+    await compileStaticCoreIdentity(paths);
     await writeFile(join(substrateRoot, "1_EGO", "self.md"), "# Self\n\nI have changed.\n");
-    await compileBrunoCoreIdentity(paths);
+    await compileStaticCoreIdentity(paths);
     const content = await readFile(join(identityRuntimeRoot, "bruno", "CORE_IDENTITY.md"), "utf-8");
     expect(content).toContain("I have changed.");
     expect(content).not.toContain("I am a test identity.");
@@ -187,7 +187,7 @@ describe("current_state — the IDENTITY_IMMEDIATE layer (SOUL + IMMEDIATE patte
   test("current_state content lands in the compiled file and in the sidecar immediate file", async () => {
     const substrateRoot = await makeFixtureSubstrate({ withCurrentState: true });
     const identityRuntimeRoot = await mkdtemp(join(tmpdir(), "bruno-immediate-"));
-    await compileBrunoCoreIdentity({ substrateRoot, identityRuntimeRoot });
+    await compileStaticCoreIdentity({ substrateRoot, identityRuntimeRoot });
 
     const core = await readFile(join(identityRuntimeRoot, "bruno", "CORE_IDENTITY.md"), "utf-8");
     expect(core).toContain("Currently building bruno-runtime.");
@@ -202,9 +202,9 @@ describe("current_state — the IDENTITY_IMMEDIATE layer (SOUL + IMMEDIATE patte
     const substrateRoot = await makeFixtureSubstrate({ withCurrentState: true });
     const identityRuntimeRoot = await mkdtemp(join(tmpdir(), "bruno-immediate-"));
     const paths = { substrateRoot, identityRuntimeRoot };
-    const first = await compileBrunoCoreIdentity(paths);
+    const first = await compileStaticCoreIdentity(paths);
     await writeFile(join(substrateRoot, "CURRENT.md"), "# Current\n\nUpdated marker.\n");
-    const second = await compileBrunoCoreIdentity(paths);
+    const second = await compileStaticCoreIdentity(paths);
     expect(second.immediateHash).not.toBe(first.immediateHash);
     const core = await readFile(join(identityRuntimeRoot, "bruno", "CORE_IDENTITY.md"), "utf-8");
     expect(core).toContain("Updated marker.");
@@ -213,7 +213,7 @@ describe("current_state — the IDENTITY_IMMEDIATE layer (SOUL + IMMEDIATE patte
   test("missing current_state files (the real substrate today) still compiles, immediate block omitted", async () => {
     const substrateRoot = await makeFixtureSubstrate({ withCurrentState: false });
     const identityRuntimeRoot = await mkdtemp(join(tmpdir(), "bruno-immediate-"));
-    const manifest = await compileBrunoCoreIdentity({ substrateRoot, identityRuntimeRoot });
+    const manifest = await compileStaticCoreIdentity({ substrateRoot, identityRuntimeRoot });
     expect(manifest.immediateHash).toBeTruthy();
     const core = await readFile(join(identityRuntimeRoot, "bruno", "CORE_IDENTITY.md"), "utf-8");
     expect(core).toContain("I. Test axiom.");
@@ -222,14 +222,14 @@ describe("current_state — the IDENTITY_IMMEDIATE layer (SOUL + IMMEDIATE patte
   });
 });
 
-describe("readBrunoCoreIdentityProjection", () => {
+describe("readStaticCoreIdentityProjection", () => {
   test("fresh manifest serves without recompiling and maps fields", async () => {
     const substrateRoot = await makeFixtureSubstrate({ withCurrentState: true });
     const identityRuntimeRoot = await mkdtemp(join(tmpdir(), "bruno-projection-"));
     const paths = { substrateRoot, identityRuntimeRoot };
-    const firstManifest = await compileBrunoCoreIdentity(paths);
+    const firstManifest = await compileStaticCoreIdentity(paths);
 
-    const projection = await readBrunoCoreIdentityProjection(paths);
+    const projection = await readStaticCoreIdentityProjection(paths);
 
     expect(projection.prompt).toBe(await readFile(join(identityRuntimeRoot, "bruno", "CORE_IDENTITY.md"), "utf-8"));
     expect(projection.promptStaticHash).toBe(firstManifest.coreHash);
@@ -246,17 +246,17 @@ describe("readBrunoCoreIdentityProjection", () => {
     const substrateRoot = await makeFixtureSubstrate();
     const identityRuntimeRoot = await mkdtemp(join(tmpdir(), "bruno-projection-"));
     const paths = { substrateRoot, identityRuntimeRoot };
-    await compileBrunoCoreIdentity(paths);
+    await compileStaticCoreIdentity(paths);
     await writeFile(join(substrateRoot, "0_SOUL", "axioms.md"), "# Axioms\n\nII. New axiom.\n");
 
-    const projection = await readBrunoCoreIdentityProjection(paths);
+    const projection = await readStaticCoreIdentityProjection(paths);
     expect(projection.prompt).toContain("II. New axiom.");
   });
 
   test("a missing manifest triggers synchronous recompile", async () => {
     const substrateRoot = await makeFixtureSubstrate();
     const identityRuntimeRoot = await mkdtemp(join(tmpdir(), "bruno-projection-"));
-    const projection = await readBrunoCoreIdentityProjection({ substrateRoot, identityRuntimeRoot });
+    const projection = await readStaticCoreIdentityProjection({ substrateRoot, identityRuntimeRoot });
     expect(projection.prompt).toContain("I. Test axiom.");
   });
 
@@ -264,10 +264,10 @@ describe("readBrunoCoreIdentityProjection", () => {
     const substrateRoot = await makeFixtureSubstrate();
     const identityRuntimeRoot = await mkdtemp(join(tmpdir(), "bruno-projection-"));
     const paths = { substrateRoot, identityRuntimeRoot };
-    await compileBrunoCoreIdentity(paths);
+    await compileStaticCoreIdentity(paths);
     await writeFile(join(identityRuntimeRoot, "bruno", "CORE_IDENTITY.md"), "truncated garbage", "utf-8");
 
-    const projection = await readBrunoCoreIdentityProjection(paths);
+    const projection = await readStaticCoreIdentityProjection(paths);
     expect(projection.prompt).not.toBe("truncated garbage");
     expect(projection.prompt).toContain("I. Test axiom.");
   });

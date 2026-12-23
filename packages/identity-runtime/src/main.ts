@@ -1,3 +1,4 @@
+import { profiles, platformFor } from "./continuity-profiles";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,7 +13,7 @@ import { defaultListenerHost, listenerScheme, resolveListenerTls } from "./liste
 import { parseServicePrincipals, servicePrincipalTenantSecurity } from "./tenant-security.ts";
 import { TenantIdentityRuntime } from "./tenant-runtime.ts";
 
-// Bruno's recall classifier (Jev via TypeSafe) needs this key; a service manager
+// The direct recall classifier (Jev via TypeSafe) needs this key; a service manager
 // may give the process no environment. Load just that one key from the env file — names only in the log.
 const loadedKeys = loadEnvKeys(
   Bun.env.IDENTITY_RUNTIME_ENV_FILE ?? join(homedir(), ".anima", "anima.env"),
@@ -26,7 +27,7 @@ mkdirSync(dirname(dbPath), { recursive: true });
 
 const colonyPath = resolveColonyPath({ explicit: Bun.env.IDENTITY_RUNTIME_COLONY_JSON });
 const rosterAgentIds = colonyPath ? readRosterAgentIds(colonyPath) : [];
-console.log(`identity-runtime roster: ${rosterAgentIds.length} agents from ${colonyPath ?? "(no colony.json found; only eli, bruno, abel)"}`);
+console.log(`identity-runtime roster: ${rosterAgentIds.length} agents from ${colonyPath ?? "(no colony.json found; using configured profiles)"}`);
 
 /**
  * Non-model service tenants as a JSON array of explicit admissions:
@@ -57,8 +58,8 @@ const runtime = new TenantIdentityRuntime({
     // Only needed when the core listener was started with ANIMA_API_TOKEN.
     animaApiToken: Bun.env.ANIMA_API_TOKEN,
     mesh,
-    eliPlatform: Bun.env.IDENTITY_RUNTIME_ELI_PLATFORM ?? Bun.env.ELI_RUNTIME_PLATFORM ?? "macos",
-    brunoPlatform: Bun.env.IDENTITY_RUNTIME_BRUNO_PLATFORM ?? Bun.env.BRUNO_RUNTIME_PLATFORM ?? "macos",
+    watchedPlatform: platformFor(profiles.watched, Bun.env),
+    staticPlatform: platformFor(profiles.static, Bun.env),
     agentIds: rosterAgentIds,
     agentPlatform: Bun.env.IDENTITY_RUNTIME_AGENT_PLATFORM ?? "macos",
     serviceTenants,

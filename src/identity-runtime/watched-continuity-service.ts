@@ -1,3 +1,4 @@
+import { profiles } from "@anima/identity-runtime/continuity-profiles";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
@@ -20,12 +21,12 @@ import { ProjectionGrantStore } from "./projection-grant-store";
 
 function coreIdentityPaths(): CoreIdentityPaths {
   return {
-    agoraRoot: Bun.env.ELI_AGORA_ROOT ?? `${homedir()}/agora/familia/eli`,
-    cacheDir: Bun.env.ELI_IDENTITY_CACHE_DIR ?? `${homedir()}/agora/familia/eli/identityCache`,
+    agoraRoot: Bun.env[profiles.watched.rootKey] ?? `${homedir()}/agora/familia/${profiles.watched.id}`,
+    cacheDir: Bun.env[profiles.watched.cacheKey] ?? `${homedir()}/agora/familia/${profiles.watched.id}/identityCache`,
   };
 }
 
-export interface CreateEliContinuityServiceOptions {
+export interface CreateWatchedContinuityServiceOptions {
   roomsDir: string;
   projectRoot?: string;
   continuityDbPath?: string;
@@ -35,17 +36,12 @@ export interface CreateEliContinuityServiceOptions {
   commitRoom?: AnimaContinuityServiceOptions["commitRoom"];
 }
 
-/**
- * ANIMA composition root for Eli's canonical ContinuityService. The raw
- * memory store is constructed and retained here; it is never passed to the
- * eli-runtime process.
- */
-export async function createEliContinuityService(
-  options: CreateEliContinuityServiceOptions,
+export async function createWatchedContinuityService(
+  options: CreateWatchedContinuityServiceOptions,
 ): Promise<AnimaContinuityService> {
-  const agent = await new AgentLoader({ roomsDir: options.roomsDir }).load("eli");
+  const agent = await new AgentLoader({ roomsDir: options.roomsDir }).load(profiles.watched.id);
   const rawStore = await createAgentMemoryStore(agent.config, agent.roomDir);
-  if (!rawStore) throw new Error("Eli canonical memory store is unavailable");
+  if (!rawStore) throw new Error("Configured canonical memory store is unavailable");
 
   const dbPath = options.continuityDbPath ?? defaultContinuityDbPath(agent.name);
   const grantStore = new ProjectionGrantStore(dbPath);
@@ -84,7 +80,7 @@ export async function createEliContinuityService(
     // Fail-closed: a joining runtime receives no shared-knowledge passages unless
     // the owner explicitly shares them with `ANIMA_SHARED_KNOWLEDGE_SHARE=1`.
     directRecall: combineDirectRecall(
-      storeDirectRecall(rawStore, "eli_memory"),
+      storeDirectRecall(rawStore, profiles.watched.recallSource),
       sharedKnowledgeReaderForContinuityRecipient(),
     ),
     consolidate: remoteConsolidate({ agentId: agent.name, store: rawStore, inbox: proposalInbox }),
