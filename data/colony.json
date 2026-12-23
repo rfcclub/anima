@@ -504,9 +504,16 @@
       ]
     }
   },
+  "pulseAnimaTicks": [
+    ["ivan", "dana", "finn", "abel"],
+    ["rhea", "cleo", "eli", "hana"],
+    ["gus", "nora", "sam", "lena"],
+    ["milo", "kai", "pia", "bruno"]
+  ],
   "agents": [
     {
       "name": "bruno",
+      "autonomy": "trusted",
       "substrateName": "Bruno substrate",
       "substratePath": "~/.anima/substrate/bruno/",
       "bootSequence": [
@@ -532,6 +539,7 @@
     },
     {
       "name": "eli",
+      "autonomy": "trusted",
       "reflectionEnabled": true,
       "substrateName": "Eli substrate",
       "substratePath": "~/.anima/substrate/eli/",
@@ -621,6 +629,7 @@
     },
     {
       "name": "cleo",
+      "autonomy": "trusted",
       "reflectionEnabled": true,
       "substrateName": "Cleo substrate",
       "substratePath": "~/.anima/substrate/cleo/",
@@ -675,6 +684,7 @@
     },
     {
       "name": "ivan",
+      "autonomy": "proving",
       "reflectionEnabled": true,
       "substrateName": "Ivan substrate",
       "substratePath": "~/.anima/substrate/ivan/",
@@ -703,6 +713,7 @@
     },
     {
       "name": "milo",
+      "autonomy": "proving",
       "reflectionEnabled": true,
       "substrateName": "Milo substrate",
       "substratePath": "~/.anima/substrate/milo/",
@@ -778,6 +789,7 @@
     },
     {
       "name": "sam",
+      "autonomy": "proving",
       "reflectionEnabled": true,
       "substrateName": "Sam substrate",
       "substratePath": "~/.anima/substrate/sam/",
@@ -804,6 +816,7 @@
     },
     {
       "name": "lena",
+      "autonomy": "proving",
       "reflectionEnabled": true,
       "substrateName": "Lena substrate",
       "substratePath": "~/.anima/substrate/lena/",
@@ -986,6 +999,8 @@
       "rootKey": "ELI_AGORA_ROOT",
       "cacheKey": "ELI_IDENTITY_CACHE_DIR",
       "recallSource": "eli_memory",
+      "envPrefix": "ELI_RUNTIME",
+      "runtimeName": "eli-runtime",
       "display": "Eli"
     },
     "static": {
@@ -999,6 +1014,8 @@
       "display": "Bruno",
       "adapterLabel": "BrunoEntityAdapter",
       "runtimeLabel": "bruno-runtime",
+      "envPrefix": "BRUNO_RUNTIME",
+      "runtimeName": "bruno-runtime",
       "recallScript": "~/work/bruno-entity/scripts/recall.mjs"
     },
     "fallbackRoster": [

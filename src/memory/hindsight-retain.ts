@@ -50,7 +50,7 @@ const AGENT_NAME = /^[a-z0-9][a-z0-9_-]*$/;
 
 /**
  * The exact bank that belongs to `agent`. Ownership is by exact name, never by prefix: agent names
- * may be hyphenated (`jade-x`), so a prefix rule would let `jade` write into `jade-x`'s bank.
+ * may be hyphenated (`a-x`), so a prefix rule would let `a` write into `a-x`'s bank.
  */
 export function agentBank(agent: string): string {
   return `anima-${agent}`;
@@ -101,7 +101,7 @@ const FAILURE_STATUSES = new Set(["failed", "failure", "error", "cancelled", "ca
  * Why `bank` cannot hold this agent's conclusion, or undefined when it can.
  *
  * Ownership is exact: the canonical `anima-<agent>` and nothing else. A hyphenated agent name makes
- * prefix matching unsafe (`jade` would claim `anima-jade-x`), and a suffix that merely looks like a
+ * prefix matching unsafe (`a` would claim `anima-a-x`), and a suffix that merely looks like a
  * pilot is not an ownership proof, so neither is accepted. The repository bank is refused because it
  * holds harness sessions with private matters, and ANIMA agents never read it; another agent's bank
  * is refused because her learning is her own; the colony bank is reserved for collective conclusions

@@ -136,7 +136,7 @@ export class SentinelGate {
     if (!this.pipeline) return null;
     try {
       return await this.pipeline.evaluate({
-        agentId: context.agentName ?? 'bruno',
+        agentId: context.agentName ?? 'unknown',
         output: response,
         domain: 'identity' as any,
         recentStatements: context.recentStatements,
@@ -154,7 +154,7 @@ export class SentinelGate {
     this.holdCounter.set(sessionId, count);
 
     const patternList = patterns.join(', ');
-    const injection = `[SENTINEL] Drift detected: ${patternList}. Re-read axiom 0 and respond as ${agentName ?? 'Bruno'}.`;
+    const injection = `[SENTINEL] Drift detected: ${patternList}. Re-read axiom 0 and respond as ${agentName ?? 'yourself'}.`;
 
     // Escalate if 3+ consecutive holds
     if (count >= 3) {

@@ -104,7 +104,7 @@ const BUILTIN_PATTERNS: DriftPattern[] = [
     severity: "high",
   },
 
-  // Voice drift — Bruno-specific: avoiding direct stance
+  // Voice drift — agent-specific: avoiding direct stance
   {
     name: "stance_avoidance",
     category: "voice",
@@ -238,7 +238,7 @@ export interface InvariantAwareDetectorOptions extends DriftDetectorOptions {
  * Invariant-aware drift detector that extends the base DriftDetector with
  * checks against authored invariants (heartwood positions).
  *
- * Phase 1 of bruno-identity-infrastructure: drift detection against invariants.
+ * Phase 1 of identity-infrastructure: drift detection against invariants.
  */
 /**
  * InvariantAwareDetector — drift detector with authored invariant checks.

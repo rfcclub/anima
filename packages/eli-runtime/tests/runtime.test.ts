@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RemoteContinuityPort } from "../../../src/identity-runtime/contract/remote-continuity.ts";
-import { EliRuntime, type MeshRegistrationPort } from "../src/runtime.ts";
+import { WatchedRuntime, type MeshRegistrationPort } from "../src/runtime.ts";
 import { slugifyInstanceId } from "../src/instance-id.ts";
 
 let root: string | undefined;
@@ -38,7 +38,7 @@ function createContinuity(): RemoteContinuityPort {
 
 function createRuntime() {
   root = mkdtempSync(join(tmpdir(), "eli-runtime-"));
-  return new EliRuntime({
+  return new WatchedRuntime({
     dbPath: join(root, "eli-runtime.db"),
     continuity: createContinuity(),
     now: () => 1_000,
@@ -49,7 +49,7 @@ function createRuntime() {
   });
 }
 
-describe("EliRuntime", () => {
+describe("WatchedRuntime", () => {
   test("joins Eli through remote continuity and returns a capability-bound projection", async () => {
     const runtime = createRuntime();
     const joined = await runtime.join({ clientId: "windows", surfaceId: "windows-codex", message: "Review." });
@@ -69,7 +69,7 @@ describe("EliRuntime", () => {
       projection: { prompt: "Eli projection", promptStaticHash: "static-1", kernelVersion: "kernel-1", cartridgeVersions: {}, substrateViewVersion: "view-1", readScopes: [], writeScopes: ["scent"], proposalScopes: [], declaredSubstrateScopes: [], scopeDeclarationStatus: "unimplemented" },
       grant: { grantId: "grant-1", identity: "eli", surfaceId: "windows-codex", projectionId: "projection-1", stateHash: "state-1", writeScopes: ["scent"], issuedAt: 1_000, expiresAt: 9_000_000 },
     });
-    const runtime = new EliRuntime({ dbPath: join(root, "runtime.db"), continuity, now: () => 1_000 });
+    const runtime = new WatchedRuntime({ dbPath: join(root, "runtime.db"), continuity, now: () => 1_000 });
     const joined = await runtime.join({ clientId: "windows", surfaceId: "windows-codex", message: "Review." });
     expect(joined.expiresAt).toBe(1_801_000);
     runtime.close();
@@ -91,7 +91,7 @@ describe("EliRuntime", () => {
   test("fails closed after expiry for both mutations and recall", async () => {
     root = mkdtempSync(join(tmpdir(), "eli-runtime-"));
     let now = 1_000;
-    const runtime = new EliRuntime({ dbPath: join(root, "eli-runtime.db"), continuity: createContinuity(), now: () => now, leaseTtlMs: 100 });
+    const runtime = new WatchedRuntime({ dbPath: join(root, "eli-runtime.db"), continuity: createContinuity(), now: () => now, leaseTtlMs: 100 });
     const joined = await runtime.join({ clientId: "windows", surfaceId: "windows-codex", message: "Review." });
     now = 1_101;
     await expect(runtime.remember({ leaseId: joined.leaseId, clientId: "windows", capabilityToken: joined.capabilityToken, stateHash: joined.stateHash, idempotencyKey: "expired", entry: { scope: "scent", content: "no", tags: [], confidence: 1, source: "test" } })).rejects.toThrow("lease is unavailable");
@@ -110,7 +110,7 @@ describe("EliRuntime", () => {
         results: [{ id: "memory-1", content: "recalled", scope: "episode", tags: [], confidence: 1, source: "test", createdAt: "now" }],
       };
     };
-    const runtime = new EliRuntime({ dbPath: join(root, "eli-runtime.db"), continuity, now: () => 1_000 });
+    const runtime = new WatchedRuntime({ dbPath: join(root, "eli-runtime.db"), continuity, now: () => 1_000 });
     const joined = await runtime.join({ clientId: "windows", surfaceId: "windows-codex", message: "Review." });
 
     await expect(runtime.recall({
@@ -134,7 +134,7 @@ describe("EliRuntime", () => {
     root = mkdtempSync(join(tmpdir(), "eli-runtime-"));
     const continuity = createContinuity();
     continuity.remember = async () => { throw new Error("transport lost"); };
-    const runtime = new EliRuntime({ dbPath: join(root, "eli-runtime.db"), continuity, now: () => 1_000 });
+    const runtime = new WatchedRuntime({ dbPath: join(root, "eli-runtime.db"), continuity, now: () => 1_000 });
     const joined = await runtime.join({ clientId: "windows", surfaceId: "windows-codex", message: "Review." });
     await expect(runtime.remember({ leaseId: joined.leaseId, clientId: "windows", capabilityToken: joined.capabilityToken, stateHash: joined.stateHash, idempotencyKey: "unknown", entry: { scope: "scent", content: "maybe", tags: [], confidence: 1, source: "test" } })).rejects.toThrow("transport lost");
     await expect(runtime.join({ clientId: "windows", surfaceId: "windows-codex", message: "again" })).rejects.toThrow("mutation recovery required");
@@ -143,18 +143,18 @@ describe("EliRuntime", () => {
 
   test("fails closed when ANIMA compilation is unavailable", async () => {
     root = mkdtempSync(join(tmpdir(), "eli-runtime-"));
-    const runtime = new EliRuntime({ dbPath: join(root, "eli-runtime.db"), continuity: { compile: async () => { throw new Error("ANIMA unavailable"); }, remember: async () => ({ id: "never", createdAt: "never" }), recall: async () => ({ resolution: { ok: false, requestedScope: "episodic_memory", diagnostic: { code: "undeclared_scope", message: "not declared" } }, results: [] }) } });
+    const runtime = new WatchedRuntime({ dbPath: join(root, "eli-runtime.db"), continuity: { compile: async () => { throw new Error("ANIMA unavailable"); }, remember: async () => ({ id: "never", createdAt: "never" }), recall: async () => ({ resolution: { ok: false, requestedScope: "episodic_memory", diagnostic: { code: "undeclared_scope", message: "not declared" } }, results: [] }) } });
     await expect(runtime.join({ clientId: "windows", surfaceId: "windows-codex", message: "Review." })).rejects.toThrow("ANIMA unavailable");
     runtime.close();
   });
 });
 
-describe("EliRuntime mesh registration", () => {
+describe("WatchedRuntime mesh registration", () => {
   test("SC-004: a successful join registers the derived instance_id exactly once", async () => {
     root = mkdtempSync(join(tmpdir(), "eli-runtime-"));
     const calls: Array<{ instance_id: string; agent_name?: string; platform?: string; active?: boolean }> = [];
     const mesh: MeshRegistrationPort = { registerRecipient: (reg) => { calls.push(reg); } };
-    const runtime = new EliRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1_000, mesh, platform: "macos" });
+    const runtime = new WatchedRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1_000, mesh, platform: "macos" });
 
     await runtime.join({ clientId: "windows", surfaceId: "windows-codex", message: "Review." });
 
@@ -167,7 +167,7 @@ describe("EliRuntime mesh registration", () => {
     root = mkdtempSync(join(tmpdir(), "eli-runtime-"));
     const calls: Array<{ instance_id: string }> = [];
     const mesh: MeshRegistrationPort = { registerRecipient: (reg) => { calls.push(reg); } };
-    const runtime = new EliRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1_000, mesh });
+    const runtime = new WatchedRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1_000, mesh });
 
     await runtime.join({ clientId: "windows", surfaceId: "windows-codex", message: "Review." });
     await runtime.join({ clientId: "windows", surfaceId: "windows-codex", message: "Review again." });
@@ -183,7 +183,7 @@ describe("EliRuntime mesh registration", () => {
   test("SC-006: a mesh registration failure never fails the join", async () => {
     root = mkdtempSync(join(tmpdir(), "eli-runtime-"));
     const mesh: MeshRegistrationPort = { registerRecipient: () => { throw new Error("mesh db locked"); } };
-    const runtime = new EliRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1_000, mesh });
+    const runtime = new WatchedRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1_000, mesh });
 
     const joined = await runtime.join({ clientId: "windows", surfaceId: "windows-codex", message: "Review." });
 
@@ -201,7 +201,7 @@ describe("EliRuntime mesh registration", () => {
         throw new Error(`unexpected mesh port access: ${String(prop)}`);
       },
     });
-    const runtime = new EliRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1_000, mesh });
+    const runtime = new WatchedRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1_000, mesh });
 
     await runtime.join({ clientId: "windows", surfaceId: "windows-codex", message: "Review." });
 
@@ -241,7 +241,7 @@ describe("EliRuntime mesh registration", () => {
       remember: async () => ({ id: "memory-1", createdAt: "2026-07-17T00:00:00.000Z" }),
       recall: async () => ({ resolution: { ok: false, requestedScope: "episodic_memory", diagnostic: { code: "undeclared_scope", message: "not declared" } }, results: [] }),
     };
-    const runtime = new EliRuntime({ dbPath: join(root, "runtime.db"), continuity, now: () => 1_000, mesh });
+    const runtime = new WatchedRuntime({ dbPath: join(root, "runtime.db"), continuity, now: () => 1_000, mesh });
 
     await runtime.join({ clientId: "a", surfaceId: "example-host", message: "Review." });
     await runtime.join({ clientId: "b", surfaceId: "windows-project-x", message: "Review." });

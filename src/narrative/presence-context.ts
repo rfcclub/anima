@@ -31,20 +31,20 @@ export function occupantsOf(memoryDbPath: string, ownerId: string): string[] {
 }
 
 /** Resolve the single addressee of a message from the occupants.
- *  Matches only a LEADING vocative — "Lena, ..." (comma) or "Lena \u01a1i, ..."
+ *  Matches only a LEADING vocative — "<name>, ..." (comma) or "<name> \u01a1i, ..."
  *  (Vietnamese vocative particle "\u01a1i", optional hyphen) — never a substring
  *  elsewhere in the message. Returns the agent id only when EXACTLY ONE
  *  name matches; otherwise null (→ the caller's default rule: owner if
  *  present, else primaryVisitor).
  *
  *  Replaces the old substring `includes` match: merely
- *  mentioning a present agent ("I just finished talking with lena") no longer
+ *  mentioning a present agent ("I just finished talking with <name>") no longer
  *  reroutes the whole message to that agent. See SC-308..311. */
 export function resolveAddressee(message: string, occupants: string[]): string | null {
   const lower = message.toLowerCase().trimStart();
   const matched = occupants.filter((a) => {
     const name = a.toLowerCase();
-    return lower.startsWith(name + ",") || lower.startsWith(name + " \u01a1i") || lower.startsWith(name + "-\u01a1i"); // "\u01a1i" = Vietnamese vocative particle (matches "Lena \u01a1i" / "Lena-\u01a1i")
+    return lower.startsWith(name + ",") || lower.startsWith(name + " \u01a1i") || lower.startsWith(name + "-\u01a1i"); // "\u01a1i" = Vietnamese vocative particle
   });
   return matched.length === 1 ? matched[0] : null;
 }
@@ -73,9 +73,9 @@ export function primaryVisitor(
  *  agents to over-act). The line is appended to lifecycle context.
  *
  *  - Owner alone: "" (a person alone in their room needs no note)
- *  - Owner, with visitor: "(Lena is also here in your chamber.)"
- *  - Visitor, owner present: "(You are visiting Bruno's chamber; Bruno is here.)"
- *  - Visitor, owner away: "(You are visiting Bruno's chamber; Bruno is away right now.)" */
+ *  - Owner, with visitor: "(<visitor> is also here in your chamber.)"
+ *  - Visitor, owner present: "(You are visiting <owner>'s chamber; <owner> is here.)"
+ *  - Visitor, owner away: "(You are visiting <owner>'s chamber; <owner> is away right now.)" */
 export function buildPresenceLine(args: {
   ownerId: string;
   speakerId: string;

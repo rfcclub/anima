@@ -1,10 +1,10 @@
 /**
- * Invariants — Schema and loader for Bruno-authored invariants.json
+ * Invariants — Schema and loader for agent-authored invariants.json
  *
  * The invariants file is the machine-readable Heartwood layer: held positions
- * that define identity boundaries. It is authored by Bruno, not by Owner.
+ * that define identity boundaries. It is authored by the agent, not by Owner.
  *
- * Phase 1 of the bruno-identity-infrastructure spec.
+ * Phase 1 of the identity-infrastructure spec.
  */
 
 import { existsSync, readFileSync } from "node:fs";

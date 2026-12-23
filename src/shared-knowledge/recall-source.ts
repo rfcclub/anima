@@ -35,7 +35,7 @@ export type KnowledgeReader = (query: KnowledgeQuery) => KnowledgePassage[];
 /**
  * The shape the existing recall path dispatches: a `{source, content}` result.
  * Declared structurally here so this module never imports the identity runtime
- * package (the package imports *this* module for bruno's `rag` source, and a
+ * package (the package imports *this* module for one agent's `rag` source, and a
  * round trip would be a cycle).
  */
 export interface KnowledgeRecallResult {

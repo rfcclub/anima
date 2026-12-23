@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RemoteContinuityPort } from "../../../src/identity-runtime/contract/remote-continuity.ts";
-import { BrunoRuntime } from "../src/runtime.ts";
+import { StaticRuntime } from "../src/runtime.ts";
 
 let root: string | undefined;
 
@@ -32,7 +32,7 @@ function createContinuity(): RemoteContinuityPort {
 
 function createRuntime() {
   root = mkdtempSync(join(tmpdir(), "bruno-runtime-"));
-  return new BrunoRuntime({
+  return new StaticRuntime({
     dbPath: join(root, "bruno-runtime.db"),
     continuity: createContinuity(),
     now: () => 1_000,
@@ -43,7 +43,7 @@ function createRuntime() {
   });
 }
 
-describe("BrunoRuntime join", () => {
+describe("StaticRuntime join", () => {
   test("joins Bruno through remote continuity and returns a capability-bound projection", async () => {
     const runtime = createRuntime();
     const joined = await runtime.join({ clientId: "cli", surfaceId: "cli-session", message: "Recall." });
@@ -63,7 +63,7 @@ describe("BrunoRuntime join", () => {
       projection: { prompt: "Bruno projection", promptStaticHash: "static-1", kernelVersion: "kernel-1", cartridgeVersions: {}, substrateViewVersion: "view-1", readScopes: [], writeScopes: ["scent"], proposalScopes: [], declaredSubstrateScopes: [], scopeDeclarationStatus: "unimplemented" },
       grant: { grantId: "grant-1", identity: "bruno", surfaceId: "cli-session", projectionId: "projection-1", stateHash: "state-1", writeScopes: ["scent"], issuedAt: 1_000, expiresAt: 9_000_000 },
     });
-    const runtime = new BrunoRuntime({ dbPath: join(root, "runtime.db"), continuity, now: () => 1_000 });
+    const runtime = new StaticRuntime({ dbPath: join(root, "runtime.db"), continuity, now: () => 1_000 });
     const joined = await runtime.join({ clientId: "cli", surfaceId: "cli-session", message: "Recall." });
     expect(joined.expiresAt).toBe(1_801_000);
     runtime.close();
@@ -71,7 +71,7 @@ describe("BrunoRuntime join", () => {
 
   test("fails closed when ANIMA compilation is unavailable", async () => {
     root = mkdtempSync(join(tmpdir(), "bruno-runtime-"));
-    const runtime = new BrunoRuntime({ dbPath: join(root, "bruno-runtime.db"), continuity: { compile: async () => { throw new Error("ANIMA unavailable"); }, remember: async () => ({ id: "never", createdAt: "never" }), recall: async () => ({ resolution: { ok: false, requestedScope: "episodic_memory", diagnostic: { code: "undeclared_scope", message: "not declared" } }, results: [] }) } });
+    const runtime = new StaticRuntime({ dbPath: join(root, "bruno-runtime.db"), continuity: { compile: async () => { throw new Error("ANIMA unavailable"); }, remember: async () => ({ id: "never", createdAt: "never" }), recall: async () => ({ resolution: { ok: false, requestedScope: "episodic_memory", diagnostic: { code: "undeclared_scope", message: "not declared" } }, results: [] }) } });
     await expect(runtime.join({ clientId: "cli", surfaceId: "cli-session", message: "Recall." })).rejects.toThrow("ANIMA unavailable");
     runtime.close();
   });

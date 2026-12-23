@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RemoteContinuityPort } from "../../../src/identity-runtime/contract/remote-continuity.ts";
-import { startEliRuntimeHttp } from "../src/http.ts";
-import { EliRuntime } from "../src/runtime.ts";
+import { startWatchedRuntimeHttp } from "../src/http.ts";
+import { WatchedRuntime } from "../src/runtime.ts";
 import { uuidBearerSecurity } from "../src/security.ts";
 
 let root: string | undefined;
@@ -22,8 +22,8 @@ test("serves a health proof and joins through the public incarnation boundary", 
     remember: async () => ({ id: "memory", createdAt: "now" }),
     recall: async () => ({ resolution: { ok: false, requestedScope: "episodic_memory", diagnostic: { code: "undeclared_scope", message: "not declared" } }, results: [] }),
   };
-  const runtime = new EliRuntime({ dbPath: join(root, "runtime.db"), continuity, now: () => 1 });
-  server = startEliRuntimeHttp(runtime, "127.0.0.1", 0);
+  const runtime = new WatchedRuntime({ dbPath: join(root, "runtime.db"), continuity, now: () => 1 });
+  server = startWatchedRuntimeHttp(runtime, "127.0.0.1", 0);
   const base = `http://${server.hostname}:${server.port}`;
 
   expect(await (await fetch(`${base}/health`)).json()).toEqual({ ok: true, identity: "eli" });
@@ -47,8 +47,8 @@ test("serves an authorized recall through the public incarnation boundary", asyn
       results: [{ id: "memory", content: request.query, scope: "episode", tags: [], confidence: 1, source: "test", createdAt: "now" }],
     }),
   };
-  const runtime = new EliRuntime({ dbPath: join(root, "runtime.db"), continuity, now: () => 1 });
-  server = startEliRuntimeHttp(runtime, "127.0.0.1", 0);
+  const runtime = new WatchedRuntime({ dbPath: join(root, "runtime.db"), continuity, now: () => 1 });
+  server = startWatchedRuntimeHttp(runtime, "127.0.0.1", 0);
   const base = `http://${server.hostname}:${server.port}`;
   const joined = await (await fetch(`${base}/v1/join`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ clientId: "windows", surfaceId: "surface", message: "hello" }) })).json() as Record<string, string>;
 
@@ -68,21 +68,21 @@ test("serves an authorized recall through the public incarnation boundary", asyn
 
 test("a bearer security provider refuses a plaintext routable bind before serving", () => {
   root = mkdtempSync(join(tmpdir(), "eli-runtime-http-"));
-  const runtime = new EliRuntime({
+  const runtime = new WatchedRuntime({
     dbPath: join(root, "runtime.db"),
     continuity: { compile: async () => { throw new Error("must not compile"); }, remember: async () => ({ id: "never", createdAt: "never" }), recall: async () => ({ resolution: { ok: false, requestedScope: "episodic_memory", diagnostic: { code: "undeclared_scope", message: "not declared" } }, results: [] }) },
   });
   // A bearer credential is the identity: the wrapper must refuse to put it on a plaintext
   // network, exactly like the shared identity-runtime listener it re-exports the policy from.
-  expect(() => startEliRuntimeHttp(runtime, "0.0.0.0", 0, uuidBearerSecurity("pilot-token")))
+  expect(() => startWatchedRuntimeHttp(runtime, "0.0.0.0", 0, uuidBearerSecurity("pilot-token")))
     .toThrow("service admission requires a confidential transport");
   runtime.close();
 });
 
 test("optional UUID bearer wrapper rejects admission before join payload handling", async () => {
   root = mkdtempSync(join(tmpdir(), "eli-runtime-http-"));
-  const runtime = new EliRuntime({ dbPath: join(root, "runtime.db"), continuity: { compile: async () => { throw new Error("must not compile"); }, remember: async () => ({ id: "never", createdAt: "never" }), recall: async () => ({ resolution: { ok: false, requestedScope: "episodic_memory", diagnostic: { code: "undeclared_scope", message: "not declared" } }, results: [] }) } });
-  server = startEliRuntimeHttp(runtime, "127.0.0.1", 0, uuidBearerSecurity("pilot-token"));
+  const runtime = new WatchedRuntime({ dbPath: join(root, "runtime.db"), continuity: { compile: async () => { throw new Error("must not compile"); }, remember: async () => ({ id: "never", createdAt: "never" }), recall: async () => ({ resolution: { ok: false, requestedScope: "episodic_memory", diagnostic: { code: "undeclared_scope", message: "not declared" } }, results: [] }) } });
+  server = startWatchedRuntimeHttp(runtime, "127.0.0.1", 0, uuidBearerSecurity("pilot-token"));
   const response = await fetch(`http://${server.hostname}:${server.port}/v1/join`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
   expect(response.status).toBe(401);
   runtime.close();

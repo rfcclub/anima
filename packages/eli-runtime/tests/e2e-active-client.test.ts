@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleEliContinuityRequest } from "../../../src/api/identity-runtime/handlers.ts";
 import { HttpAnimaContinuityClient } from "../src/anima-continuity-client.ts";
-import { startEliRuntimeHttp } from "../src/http.ts";
-import { EliRuntime } from "../src/runtime.ts";
+import { startWatchedRuntimeHttp } from "../src/http.ts";
+import { WatchedRuntime } from "../src/runtime.ts";
 
 let root: string | undefined;
 let anima: ReturnType<typeof Bun.serve> | undefined;
@@ -24,8 +24,8 @@ test("active client joins through HTTP ContinuityService then writes through its
     }),
   };
   anima = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => handleEliContinuityRequest(request, service) });
-  const runtime = new EliRuntime({ dbPath: join(root, "runtime.db"), continuity: new HttpAnimaContinuityClient(`http://${anima.hostname}:${anima.port}`), now: () => 1 });
-  incarnation = startEliRuntimeHttp(runtime, "127.0.0.1", 0);
+  const runtime = new WatchedRuntime({ dbPath: join(root, "runtime.db"), continuity: new HttpAnimaContinuityClient(`http://${anima.hostname}:${anima.port}`), now: () => 1 });
+  incarnation = startWatchedRuntimeHttp(runtime, "127.0.0.1", 0);
   const base = `http://${incarnation.hostname}:${incarnation.port}`;
   const joined = await (await fetch(`${base}/v1/join`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ clientId: "windows", surfaceId: "surface", message: "hello" }) })).json() as Record<string, unknown>;
   expect(joined.projection).toBe("Eli canonical projection");

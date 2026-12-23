@@ -1,3 +1,4 @@
+import { profiles } from "../../identity-runtime/src/continuity-profiles.ts";
 import {
   HttpAnimaTenantContinuityClient,
   type ActiveJoinIntent,
@@ -12,8 +13,8 @@ import {
 
 export type Fetcher = AnimaContinuityFetcher;
 
-/** Compatibility facade for Bruno's fixed tenant continuity client. */
-export class HttpBrunoContinuityClient implements RemoteContinuityPort {
+/** Compatibility facade for the configured tenant's fixed tenant continuity client. */
+export class HttpStaticContinuityClient implements RemoteContinuityPort {
   private readonly client: HttpAnimaTenantContinuityClient;
 
   /**
@@ -21,7 +22,7 @@ export class HttpBrunoContinuityClient implements RemoteContinuityPort {
    * Omitted for a loopback server without a token.
    */
   constructor(origin: string, fetcher: Fetcher = fetch, apiToken?: string) {
-    this.client = new HttpAnimaTenantContinuityClient(origin, "bruno", fetcher, apiToken);
+    this.client = new HttpAnimaTenantContinuityClient(origin, profiles.static.id, fetcher, apiToken);
   }
 
   compile(input: ActiveJoinIntent): Promise<RemoteCompileResult> {
