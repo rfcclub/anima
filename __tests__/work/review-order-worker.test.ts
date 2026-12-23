@@ -12,11 +12,11 @@ import { createReviewOrderWorkerTick, isTransientReviewFailure } from "../../src
 const HEAD1 = "1".repeat(40);
 const HEAD2 = "2".repeat(40);
 
-function makeRepo(root: string): string {
-  const repoDir = join(root, "repo");
+function makeRepo(root: string, defaultBranch = "master", name = "repo"): string {
+  const repoDir = join(root, name);
   mkdirSync(repoDir, { recursive: true });
   const run = (args: string[]) => Bun.spawnSync({ cmd: ["git", "-C", repoDir, ...args], stdout: "pipe", stderr: "pipe" });
-  run(["init", "-q", "-b", "master"]);
+  run(["init", "-q", "-b", defaultBranch]);
   writeFileSync(join(repoDir, "README.md"), "hello\n");
   run(["add", "-A"]);
   run(["-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "init"]);
@@ -152,6 +152,49 @@ describe("createReviewOrderWorkerTick (#935 slice 4)", () => {
     expect(marked).toEqual([{ repo: "org/repo", pr: 42, agent: "carin" }]);
     expect(retained).toHaveLength(1);
     expect(retained[0]).toMatchObject({ agent: "carin", repo: "org/repo", number: 42, kind: "change", verdict: "APPROVE" });
+  });
+
+  test("prepares the review tree from the pull request's own base branch when it differs from the configured base", async () => {
+    const mainRepo = makeRepo(dir, "main", "main-repo");
+    const rev = queue.enqueue({ kind: "review", repo: "org/main-repo", prNumber: 51, prHead: HEAD1 }).order;
+    let reviewsOnPr: PullRequestReview[] = [];
+    let scannerReviews: ReviewInfo[] = [];
+
+    const stop = await createReviewOrderWorkerTick({
+      config: makeConfig(mainRepo),
+      queue,
+      workRootBase: join(dir, "work-root"),
+      intervalMs: 60_000,
+      runOnStart: true,
+      log: () => {},
+      github: {
+        pullRequest: async () => ({ headSha: HEAD1, baseRef: "main", state: "open", merged: false, title: "On main", body: "", author: "finn-bot" }),
+        diff: async () => "diff --git a/a.ts b/a.ts\n+export const x = 1;\n",
+        issue: async () => ({ title: "", body: "", labels: [] }),
+        reviews: async () => reviewsOnPr,
+        repositoryVisibility: async () => "public",
+      },
+      listOpenPrs: async () => [{ repo: "org/main-repo", number: 51, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false }],
+      readPrFeedback: async () => ({
+        headSha: HEAD1, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0,
+      }),
+      readPrReviews: async () => scannerReviews,
+      prepareReviewTree: async () => null,
+      postReview: async ({ agent, body }) => {
+        const now = new Date(Date.now() + 1000).toISOString();
+        reviewsOnPr = [{ commitId: HEAD1, body, submittedAt: now, url: "https://github.com/org/main-repo/pull/51#review-1", authorType: "Bot" }];
+        scannerReviews = [{ id: 1, state: "APPROVED", commitId: HEAD1, authorLogin: `${agent}-bot`, authorType: "Bot", url: "", submittedAt: now, body }];
+      },
+      markReviewed: async () => {},
+      runTurn: async ({ agent }) => ({ finalText: `Reviewer: ${agent}\nAPPROVE\n\nLooks clean.` }),
+    });
+
+    for (let i = 0; i < 80 && !["done", "dropped"].includes(queue.get(rev.orderId)?.state ?? ""); i++) {
+      await Bun.sleep(15);
+    }
+    await stop();
+
+    expect(queue.get(rev.orderId)?.state).toBe("done");
   });
 
   test("accepts tool-submitted review without duplicate host postReview", async () => {
