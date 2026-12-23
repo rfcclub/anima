@@ -1,0 +1,9 @@
+scenarios:
+  - scenario: configured-runtime-settings-runtime-prefixes
+    test: packages/identity-runtime/tests/continuity-profiles.test.ts
+    assertion: "Regression: runtime environment uses configured prefixes"
+    status: passing
+  - scenario: configured-runtime-settings-existing-admission
+    test: packages/eli-runtime/tests/http.test.ts
+    assertion: serves a health proof and joins through the public incarnation boundary
+    status: passing

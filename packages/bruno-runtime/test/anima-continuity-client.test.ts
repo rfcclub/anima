@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { ActiveJoinIntent, RemoteRememberRequest } from "../../identity-runtime/src/index.js";
 import type { RuntimeProjection } from "../../../src/identity-runtime/contract/runtime-projection.ts";
 import type { ProjectionGrant } from "../../../src/identity-runtime/contract/projection-grant.js";
-import { HttpBrunoContinuityClient, type Fetcher } from "../src/anima-continuity-client";
+import { HttpStaticContinuityClient, type Fetcher } from "../src/anima-continuity-client";
 
 function recordingFetch(respondWith: (url: string, init: RequestInit) => Response) {
   const calls: Array<{ url: string; init: RequestInit }> = [];
@@ -19,12 +19,12 @@ const REMEMBER: RemoteRememberRequest = {
   entry: { scope: "observation", content: "memory", tags: [], confidence: 1, source: "test" },
 };
 
-describe("HttpBrunoContinuityClient", () => {
+describe("HttpStaticContinuityClient", () => {
   test("compile posts the join intent to ANIMA's bruno continuity endpoint", async () => {
     const projection: RuntimeProjection = { prompt: "Bruno projection", promptStaticHash: "static", kernelVersion: "kernel", cartridgeVersions: {}, substrateViewVersion: "view", readScopes: [], writeScopes: ["scent"], proposalScopes: [], declaredSubstrateScopes: [], scopeDeclarationStatus: "unimplemented" };
     const grant: ProjectionGrant = { grantId: "grant", identity: "bruno", surfaceId: "surface", projectionId: "projection", stateHash: "state", writeScopes: ["scent"], issuedAt: 1, expiresAt: 2 };
     const { fetcher, calls } = recordingFetch(() => Response.json({ projection, grant }));
-    const client = new HttpBrunoContinuityClient("http://127.0.0.1:3700/", fetcher);
+    const client = new HttpStaticContinuityClient("http://127.0.0.1:3700/", fetcher);
 
     const result = await client.compile(INTENT);
 
@@ -38,7 +38,7 @@ describe("HttpBrunoContinuityClient", () => {
 
   test("remember posts to ANIMA's bruno continuity endpoint", async () => {
     const { fetcher, calls } = recordingFetch(() => Response.json({ id: "memory-1", createdAt: "now" }));
-    const client = new HttpBrunoContinuityClient("http://127.0.0.1:3700", fetcher);
+    const client = new HttpStaticContinuityClient("http://127.0.0.1:3700", fetcher);
 
     const result = await client.remember(REMEMBER);
 
@@ -49,7 +49,7 @@ describe("HttpBrunoContinuityClient", () => {
 
   test("a non-ok response surfaces ANIMA's error payload", async () => {
     const { fetcher } = recordingFetch(() => Response.json({ error: "projection grant is unavailable" }, { status: 409 }));
-    const client = new HttpBrunoContinuityClient("http://127.0.0.1:3700", fetcher);
+    const client = new HttpStaticContinuityClient("http://127.0.0.1:3700", fetcher);
 
     await expect(client.remember(REMEMBER)).rejects.toThrow("projection grant is unavailable");
   });

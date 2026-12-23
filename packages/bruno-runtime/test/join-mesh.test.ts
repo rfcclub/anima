@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RemoteContinuityPort } from "../../../src/identity-runtime/contract/remote-continuity.ts";
-import { BrunoRuntime, type MeshRegistrationPort } from "../src/runtime.ts";
+import { StaticRuntime, type MeshRegistrationPort } from "../src/runtime.ts";
 import { slugifyInstanceId } from "../../eli-runtime/src/instance-id.ts";
 
 let root: string | undefined;
@@ -31,12 +31,12 @@ function createContinuity(): RemoteContinuityPort {
   };
 }
 
-describe("BrunoRuntime mesh registration", () => {
+describe("StaticRuntime mesh registration", () => {
   test("SC-004: a successful join registers the derived instance_id exactly once", async () => {
     root = mkdtempSync(join(tmpdir(), "bruno-runtime-"));
     const calls: Array<{ instance_id: string; agent_name?: string; platform?: string; active?: boolean }> = [];
     const mesh: MeshRegistrationPort = { registerRecipient: (reg) => { calls.push(reg); } };
-    const runtime = new BrunoRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1_000, mesh, platform: "macos" });
+    const runtime = new StaticRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1_000, mesh, platform: "macos" });
 
     await runtime.join({ clientId: "cli", surfaceId: "cli-session", message: "Recall." });
 
@@ -49,7 +49,7 @@ describe("BrunoRuntime mesh registration", () => {
     root = mkdtempSync(join(tmpdir(), "bruno-runtime-"));
     const calls: Array<{ instance_id: string }> = [];
     const mesh: MeshRegistrationPort = { registerRecipient: (reg) => { calls.push(reg); } };
-    const runtime = new BrunoRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1_000, mesh });
+    const runtime = new StaticRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1_000, mesh });
 
     await runtime.join({ clientId: "cli", surfaceId: "cli-session", message: "Recall." });
     await runtime.join({ clientId: "cli", surfaceId: "cli-session", message: "Recall again." });
@@ -62,7 +62,7 @@ describe("BrunoRuntime mesh registration", () => {
   test("SC-006: a mesh registration failure never fails the join", async () => {
     root = mkdtempSync(join(tmpdir(), "bruno-runtime-"));
     const mesh: MeshRegistrationPort = { registerRecipient: () => { throw new Error("mesh db locked"); } };
-    const runtime = new BrunoRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1_000, mesh });
+    const runtime = new StaticRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1_000, mesh });
 
     const joined = await runtime.join({ clientId: "cli", surfaceId: "cli-session", message: "Recall." });
 
@@ -80,7 +80,7 @@ describe("BrunoRuntime mesh registration", () => {
         throw new Error(`unexpected mesh port access: ${String(prop)}`);
       },
     });
-    const runtime = new BrunoRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1_000, mesh });
+    const runtime = new StaticRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1_000, mesh });
 
     await runtime.join({ clientId: "cli", surfaceId: "cli-session", message: "Recall." });
 
@@ -117,7 +117,7 @@ describe("BrunoRuntime mesh registration", () => {
       remember: async () => ({ id: "memory-1", createdAt: "2026-08-14T00:00:00.000Z" }),
       recall: async () => ({ resolution: { ok: false, requestedScope: "episodic_memory", diagnostic: { code: "undeclared_scope", message: "not declared" } }, results: [] }),
     };
-    const runtime = new BrunoRuntime({ dbPath: join(root, "runtime.db"), continuity, now: () => 1_000, mesh });
+    const runtime = new StaticRuntime({ dbPath: join(root, "runtime.db"), continuity, now: () => 1_000, mesh });
 
     await runtime.join({ clientId: "a", surfaceId: "example-heartbeat", message: "Recall." });
     await runtime.join({ clientId: "b", surfaceId: "cli-session", message: "Recall." });

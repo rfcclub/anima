@@ -44,3 +44,11 @@ export function capabilityFor(tenant: string, configured: Profiles = profiles) {
   if (tenant === "generic") return "generic";
   return undefined;
 }
+
+export function runtimeEnv(
+  profile: { envPrefix: string },
+  field: "DB" | "MESH_DB" | "PLATFORM" | "HOST" | "PORT",
+  env: Record<string, string | undefined> = Bun.env,
+) {
+  return env[`${profile.envPrefix}_${field}`];
+}

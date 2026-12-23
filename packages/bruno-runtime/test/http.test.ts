@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RemoteContinuityPort } from "../../../src/identity-runtime/contract/remote-continuity.ts";
-import { startBrunoRuntimeHttp } from "../src/http.ts";
-import { BrunoRuntime } from "../src/runtime.ts";
+import { startStaticRuntimeHttp } from "../src/http.ts";
+import { StaticRuntime } from "../src/runtime.ts";
 import { uuidBearerSecurity } from "../../eli-runtime/src/security.ts";
 import type { QueryClassifier, RecallSource } from "../src/recall-dispatcher.ts";
 
@@ -33,8 +33,8 @@ function createContinuity(): RemoteContinuityPort {
 
 test("serves a health proof and joins through the public incarnation boundary", async () => {
   root = mkdtempSync(join(tmpdir(), "bruno-runtime-http-"));
-  const runtime = new BrunoRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1 });
-  server = startBrunoRuntimeHttp(runtime, "127.0.0.1", 0);
+  const runtime = new StaticRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1 });
+  server = startStaticRuntimeHttp(runtime, "127.0.0.1", 0);
   const base = `http://${server.hostname}:${server.port}`;
 
   expect(await (await fetch(`${base}/health`)).json()).toEqual({ ok: true, identity: "bruno" });
@@ -47,8 +47,8 @@ test("serves a health proof and joins through the public incarnation boundary", 
 
 test("optional UUID bearer wrapper rejects admission before join payload handling", async () => {
   root = mkdtempSync(join(tmpdir(), "bruno-runtime-http-"));
-  const runtime = new BrunoRuntime({ dbPath: join(root, "runtime.db"), continuity: { compile: async () => { throw new Error("must not compile"); }, remember: async () => ({ id: "never", createdAt: "never" }), recall: async () => ({ resolution: { ok: false, requestedScope: "episodic_memory", diagnostic: { code: "undeclared_scope", message: "not declared" } }, results: [] }) } });
-  server = startBrunoRuntimeHttp(runtime, "127.0.0.1", 0, uuidBearerSecurity("pilot-token"));
+  const runtime = new StaticRuntime({ dbPath: join(root, "runtime.db"), continuity: { compile: async () => { throw new Error("must not compile"); }, remember: async () => ({ id: "never", createdAt: "never" }), recall: async () => ({ resolution: { ok: false, requestedScope: "episodic_memory", diagnostic: { code: "undeclared_scope", message: "not declared" } }, results: [] }) } });
+  server = startStaticRuntimeHttp(runtime, "127.0.0.1", 0, uuidBearerSecurity("pilot-token"));
   const response = await fetch(`http://${server.hostname}:${server.port}/v1/join`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
   expect(response.status).toBe(401);
   runtime.close();
@@ -57,8 +57,8 @@ test("optional UUID bearer wrapper rejects admission before join payload handlin
 describe("POST /v1/continuity/recall", () => {
   test("dispatches through the real recall-dispatcher, not a 409 stub", async () => {
     root = mkdtempSync(join(tmpdir(), "bruno-runtime-http-"));
-    const runtime = new BrunoRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1 });
-    server = startBrunoRuntimeHttp(runtime, "127.0.0.1", 0, undefined, { classifier: new FakeClassifier(["bruno_entity"]) });
+    const runtime = new StaticRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1 });
+    server = startStaticRuntimeHttp(runtime, "127.0.0.1", 0, undefined, { classifier: new FakeClassifier(["bruno_entity"]) });
     const response = await fetch(`http://${server.hostname}:${server.port}/v1/continuity/recall`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query: "test" }),
     });
@@ -71,8 +71,8 @@ describe("POST /v1/continuity/recall", () => {
 
   test("rejects a request with no query", async () => {
     root = mkdtempSync(join(tmpdir(), "bruno-runtime-http-"));
-    const runtime = new BrunoRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1 });
-    server = startBrunoRuntimeHttp(runtime, "127.0.0.1", 0);
+    const runtime = new StaticRuntime({ dbPath: join(root, "runtime.db"), continuity: createContinuity(), now: () => 1 });
+    server = startStaticRuntimeHttp(runtime, "127.0.0.1", 0);
     const response = await fetch(`http://${server.hostname}:${server.port}/v1/continuity/recall`, {
       method: "POST", headers: { "content-type": "application/json" }, body: "{}",
     });
