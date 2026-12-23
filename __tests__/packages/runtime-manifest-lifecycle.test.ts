@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "../..");
 const owned: string[] = [];
@@ -47,3 +47,27 @@ test("RL-4: manifest without scripts remains without scripts", () => {
   writeFileSync(join(checkout, "package.json"), '{"name":"no-scripts-fixture","private":true}');
   expect(prepare(join(checkout, "package.json"), runtime).scripts).toBeUndefined();
 });
+
+test("RL-5 regression: an upgrade over an older runtime lockfile installs the new dependencies", () => {
+  const checkout = directory(), runtime = directory(), packages = directory();
+  const dep = (name: string) => {
+    mkdirSync(join(packages, name));
+    writeFileSync(join(packages, name, "package.json"), JSON.stringify({ name, version: "1.0.0" }));
+    return `file:${join(packages, name)}`;
+  };
+  const kept = dep("kept-fixture"), added = dep("added-fixture"), devOnly = dep("dev-fixture");
+  const run = (command: string[]) => {
+    const p = Bun.spawnSync(command, { cwd: runtime, env: { ...env, PATH: `${dirname(process.execPath)}:${env.PATH}` }, timeout: 20_000 });
+    return { exit: p.exitCode, output: p.stdout.toString() + p.stderr.toString() };
+  };
+  writeFileSync(join(runtime, "package.json"), JSON.stringify({ name: "older-runtime", private: true, dependencies: { "kept-fixture": kept } }));
+  expect(run([process.execPath, "install"])).toMatchObject({ exit: 0 });
+  writeFileSync(join(checkout, "package.json"), JSON.stringify({ name: "newer-checkout", private: true,
+    dependencies: { "kept-fixture": kept, "added-fixture": added }, devDependencies: { "dev-fixture": devOnly } }));
+  prepare(join(checkout, "package.json"), runtime);
+  const step = readFileSync(join(root, "scripts/deploy.sh"), "utf8").split("# 3. Install deps")[1]!.split("# 4.")[0]!;
+  const install = step.split("\n").find((line) => line.startsWith("bun install"))!;
+  expect(run(["bash", "-c", `set -o pipefail; ${install}`])).toMatchObject({ exit: 0 });
+  expect(existsSync(join(runtime, "node_modules", "added-fixture"))).toBe(true);
+  expect(existsSync(join(runtime, "node_modules", "dev-fixture"))).toBe(false);
+}, 60_000);
