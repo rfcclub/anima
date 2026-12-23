@@ -1,0 +1,28 @@
+scenarios:
+  - scenario: one-slot-one-session-every-concurrently-reserved-session-receives-a-distinct-slot
+    test: __tests__/work/worker-pool.test.ts
+    assertion: "worker pool: one slot, one session (SC-1) > every concurrently reserved session receives a distinct slot"
+  - scenario: one-slot-one-session-reserving-the-same-session-twice-spends-one-slot
+    test: __tests__/work/worker-pool.test.ts
+    assertion: "worker pool: one slot, one session (SC-1) > reserving the same session twice returns the same slot and never spends a second one"
+  - scenario: one-slot-one-session-a-full-pool-refuses-without-side-effects
+    test: __tests__/work/worker-pool.test.ts
+    assertion: "worker pool: a full pool refuses without side effects (SC-1) > a refusal consumes no session and leaves the waiting work's reservation state untouched"
+  - scenario: no-slot-reused-without-proven-cessation-an-unproven-stop-quarantines-the-slot
+    test: __tests__/work/worker-pool.test.ts
+    assertion: "worker pool: no slot reused without proven cessation (SC-2) > an unproven stop quarantines the slot, so a full pool keeps refusing"
+  - scenario: no-slot-reused-without-proven-cessation-a-slot-is-reused-only-after-positive-cessation-proof
+    test: __tests__/work/worker-pool.test.ts
+    assertion: "worker pool: no slot reused without proven cessation (SC-2) > a slot is reused only after positive cessation proof"
+  - scenario: no-slot-reused-without-proven-cessation-a-restart-quarantines-every-occupied-slot
+    test: __tests__/work/worker-pool.test.ts
+    assertion: "worker pool: restart (SC-2) > a restored pool quarantines every slot that was occupied when the host died"
+  - scenario: no-slot-reused-without-proven-cessation-a-real-host-process-snapshot-still-refuses-the-dead-slot
+    test: __tests__/work/worker-pool.test.ts
+    assertion: "worker pool: restart (SC-2) > a real bun process writes the snapshot; the restored pool still refuses the dead session's slot"
+  - scenario: fresh-per-session-home-a-resumed-session-gets-a-new-home-with-no-marker-or-credential
+    test: __tests__/work/worker-pool.test.ts
+    assertion: "fresh per-session home (SC-3) > a resumed session gets a new HOME and inherits no readiness marker or credential"
+  - scenario: inputs-are-checked-invalid-capacity-session-ids-and-snapshots-are-refused
+    test: __tests__/work/worker-pool.test.ts
+    assertion: "worker pool: inputs are checked (fail closed) > invalid capacity, session ids and snapshots are refused"
