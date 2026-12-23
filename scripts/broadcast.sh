@@ -37,6 +37,10 @@ ALL_AGENTS=()
 while IFS= read -r agent_name; do
   [[ -n "$agent_name" ]] && ALL_AGENTS+=("$agent_name")
 done <<< "$roster_out"
+if [[ "${#ALL_AGENTS[@]}" -eq 0 ]]; then
+  echo "broadcast.sh: failed to read any agents from $COLONY_JSON" >&2
+  exit 1
+fi
 
 # Parse args
 AGENTS=("${ALL_AGENTS[@]}")

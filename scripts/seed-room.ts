@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import yaml from "js-yaml";
 import { loadRoomConfig, type BootConfig, type ProviderType } from "../src/config/types";
 import { MaturationLedger } from "../src/continuity/maturation";
@@ -24,14 +24,46 @@ function defaultsFor(label: string, boot: BootConfig): AgentDefaults {
   return { label, provider: DEFAULT_PROVIDER, model: DEFAULT_MODEL, boot, allowedTools: [...DEFAULT_TOOLS] };
 }
 
-function loadRosterNames(): string[] {
-  const colonyPath = join(import.meta.dir, "..", "data", "colony.json");
-  if (!existsSync(colonyPath)) return [];
-  const data = JSON.parse(readFileSync(colonyPath, "utf8")) as { agents?: Array<{ name?: string }> };
-  return (data.agents ?? []).map((a) => a.name).filter((n): n is string => Boolean(n));
+export interface RosterEntry {
+  name?: string;
+  bootSequence?: string[];
+  bootFiles?: {
+    soul?: string;
+    additional?: string[];
+  };
 }
 
-const ROSTER_NAMES = loadRosterNames();
+function loadRosterEntries(): RosterEntry[] {
+  const colonyPath = join(import.meta.dir, "..", "data", "colony.json");
+  if (!existsSync(colonyPath)) return [];
+  const data = JSON.parse(readFileSync(colonyPath, "utf8")) as { agents?: RosterEntry[] };
+  return Array.isArray(data.agents) ? data.agents : [];
+}
+
+/** Resolve default boot files from an optional `data/colony.json` roster entry. */
+export function resolveRosterBoot(entry?: RosterEntry): BootConfig {
+  const explicitSoul = entry?.bootFiles?.soul?.trim();
+  if (explicitSoul) {
+    const additional = (entry?.bootFiles?.additional ?? [])
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return { soul: explicitSoul, additional };
+  }
+
+  if (Array.isArray(entry?.bootSequence)) {
+    const seq = entry.bootSequence.map((s) => s.trim()).filter(Boolean);
+    if (seq.length > 0) {
+      const norm = (s: string) => (basename(s).includes(".") ? s : `${s}.md`);
+      const normalized = seq.map(norm);
+      return { soul: normalized[0], additional: normalized.slice(1) };
+    }
+  }
+
+  return { soul: "SOUL.md", additional: [] };
+}
+
+const ROSTER_ENTRIES = loadRosterEntries();
+const ROSTER_NAMES = ROSTER_ENTRIES.map((a) => a.name).filter((n): n is string => Boolean(n));
 
 function usage(): never {
   console.error([
@@ -88,7 +120,8 @@ async function main(): Promise<void> {
     throw new Error(`substrate path does not exist: ${substratePath}`);
   }
 
-  const defaults = defaultsFor(cap(agent), { soul: "SOUL.md", additional: [] });
+  const rosterEntry = ROSTER_ENTRIES.find((a) => a.name === agent);
+  const defaults = defaultsFor(cap(agent), resolveRosterBoot(rosterEntry));
   const projectRoot = process.cwd();
   const roomDir = join(projectRoot, "rooms", agent);
   const stagingDir = join(roomDir, "staging");

@@ -26,6 +26,10 @@ AGENTS=()
 while IFS= read -r agent_name; do
   [[ -n "$agent_name" ]] && AGENTS+=("$agent_name")
 done <<< "$roster_out"
+if [[ "${#AGENTS[@]}" -eq 0 ]]; then
+  echo "verify-memory-access.sh: failed to read any agents from $COLONY_JSON" >&2
+  exit 1
+fi
 TIMEOUT=90
 PASS=0
 FAIL=0

@@ -244,12 +244,32 @@ export class FileNoteGate implements NoteGate {
   }
 }
 
+/** Gate local entity fallback on LOCAL_ENTITY_DIR and an explicit case-insensitive LOCAL_ENTITY_TENANT match (fail closed). */
+export function shouldEnableLocalRecall(
+  env: Record<string, string | undefined>,
+  tenant: string,
+): boolean {
+  const dir = env.LOCAL_ENTITY_DIR?.trim();
+  const configuredTenant = env.LOCAL_ENTITY_TENANT?.trim();
+  const normalizedTenant = tenant.trim();
+  return Boolean(dir && configuredTenant && normalizedTenant && configuredTenant.toLowerCase() === normalizedTenant.toLowerCase());
+}
+
+/** Resolve the local entity SQLite DB path: LOCAL_ENTITY_DB override wins, else `<entityDir>/data/<tenant>.db`. */
+export function resolveLocalEntityDbPath(entityDir: string, tenant: string, override?: string): string {
+  const trimmed = override?.trim();
+  return trimmed || join(entityDir, "data", `${tenant}.db`);
+}
+
 /** Local entity recall for hosts that have it (checkout directory in LOCAL_ENTITY_DIR, optional DB path in LOCAL_ENTITY_DB); "" when unset, the files are absent or nothing matches. */
-export async function localEntityRecall(query: string, timeoutMs = DEFAULT_DEADLINE_MS): Promise<string> {
-  const entityDir = Bun.env.LOCAL_ENTITY_DIR;
+export async function localEntityRecall(query: string, timeoutMs = DEFAULT_DEADLINE_MS, tenant?: string): Promise<string> {
+  const entityDir = Bun.env.LOCAL_ENTITY_DIR?.trim();
   if (!entityDir) return "";
+  const override = Bun.env.LOCAL_ENTITY_DB?.trim();
+  const effectiveTenant = tenant?.trim() || Bun.env.LOCAL_ENTITY_TENANT?.trim();
+  if (!override && !effectiveTenant) return "";
   const script = join(entityDir, "scripts", "recall.mjs");
-  const db = Bun.env.LOCAL_ENTITY_DB ?? join(entityDir, "data", "entity.db");
+  const db = resolveLocalEntityDbPath(entityDir, effectiveTenant ?? "", override);
   if (!existsSync(script) || !existsSync(db)) return "";
   const proc = Bun.spawn(["node", script, "--db", db, "--query", query, "--topK", "3", "--session", `cc-uprompt-${Date.now()}`], {
     stdout: "pipe",
@@ -331,7 +351,9 @@ async function main(args: string[]): Promise<void> {
       const project = projectName(directory);
       const out = await runHook(input, {
         recall: (q) => session.directRecall(q),
-        localRecall: Bun.env.LOCAL_ENTITY_DIR ? (q) => localEntityRecall(q) : undefined,
+        localRecall: shouldEnableLocalRecall(Bun.env, tenant)
+          ? (q) => localEntityRecall(q, DEFAULT_DEADLINE_MS, tenant)
+          : undefined,
         hindsight: hindsightSource(project),
         relevance: Bun.env.IDENTITY_HOOK_JEV === "0" || !Bun.env.OPENROUTER_API_KEY ? undefined : jevRelevance({ apiKey: Bun.env.OPENROUTER_API_KEY }),
         dedup: {
