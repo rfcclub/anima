@@ -1,0 +1,220 @@
+/**
+ * rfcclub/anima#1261: a recorded pull request number that GitHub answers 404 for is a final answer.
+ *
+ * Observed: every blocked work with a recorded number was read on every tick; the number was a "Placeholder for pull
+ * request #N" issue, so `GET /pulls/N` answered 404 for ever and the tick logged one error per work per minute. A
+ * 404 is only a final answer when the repository itself is still readable: the same 404 comes from a token that lost
+ * access to the repository, and a transient failure must keep its retry behaviour.
+ */
+
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { loadWorkConfig } from "../../src/work/config";
+import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
+import { WorkStore } from "../../src/work/store";
+import type { CheckInfo, PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
+
+const HEAD1 = "a".repeat(40);
+const url = "https://github.com/rfcclub/anima/pull/12";
+
+let store: WorkStore;
+let clock: number;
+let workId: string;
+
+const config: ReconcilerConfig = {
+  base: "master",
+  authorActorByAgent: { finn: "finn-gotako[bot]" },
+  authorMeshIds: ["finn@anima"],
+  reviewers: [
+    { agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" },
+    { agent: "pia", meshId: "pia@anima", login: "pia-gotako[bot]" },
+  ],
+  retryBackoffMs: 60_000,
+};
+
+beforeEach(() => {
+  store = WorkStore.open(":memory:", { rootBase: "/w" });
+  clock = 1_000_000;
+  workId = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({}) }).work.workId;
+  store.setState(workId, "running");
+});
+afterEach(() => store.close());
+
+function pr(over: Partial<PullRequestInfo> = {}): PullRequestInfo {
+  return {
+    repo: "rfcclub/anima", number: 12, url, state: "open", merged: false,
+    headSha: HEAD1, headRef: `work/7-${workId}`, baseRef: "master", body: "Closes #7", authorLogin: "finn-gotako[bot]",
+    mergeable: true, ...over,
+  };
+}
+
+class FakeGitHub implements WorkGitHub {
+  current: PullRequestInfo = pr();
+  reviewList: ReviewInfo[] = [];
+  checksList: CheckInfo[] = [];
+  pullRequestCalls = 0;
+  pullRequestError: Error | null = null;
+  /** Whether the repository itself is readable; null means the port cannot answer (the method is absent). */
+  repositoryReadableResult: boolean | Error = true;
+  repositoryReadableCalls = 0;
+  withRepositoryReadable = true;
+  async findPullRequest() { return this.current; }
+  async pullRequest() {
+    this.pullRequestCalls += 1;
+    if (this.pullRequestError) throw this.pullRequestError;
+    return this.current;
+  }
+  async reviews() { return this.reviewList; }
+  async checks() { return this.checksList; }
+  async unresolvedThreads() { return 0; }
+}
+
+class FakeMesh implements MeshEnqueuer {
+  byKey = new Map<string, { id: string; input: Record<string, any> }>();
+  async enqueue(input: Record<string, any>) {
+    let job = this.byKey.get(input.idempotencyKey);
+    if (!job) { job = { id: `job-${this.byKey.size + 1}`, input }; this.byKey.set(input.idempotencyKey, job); }
+    return { id: job.id };
+  }
+  async confirm() {}
+  jobs(type: string) { return [...this.byKey.values()].filter((job) => job.input.type === type); }
+}
+
+function make() {
+  const github = new FakeGitHub();
+  const mesh = new FakeMesh();
+  const logged: Array<{ level: string; message: string; fields?: Record<string, unknown> }> = [];
+  const build = () => new Reconciler({
+    store, github, mesh, config, now: () => clock,
+    log: (level, message, fields) => logged.push({ level, message, ...(fields ? { fields } : {}) }),
+  });
+  return { github, mesh, logged, reconciler: build(), restart: build };
+}
+
+/** The record of the incident: a blocked work whose recorded number is not a pull request. */
+function blockedWithRecordedNumber(state: "blocked" | "in-review" | "revising" = "blocked"): void {
+  store.recordPullRequest(workId, { number: 12, head: HEAD1, url });
+  store.setState(workId, state, state === "blocked" ? "no progress in 3 revise rounds" : undefined);
+}
+
+const notFound = () => new Error("gh api repos/rfcclub/anima/pulls/12 exited 1: gh: Not Found (HTTP 404)");
+
+describe("a recorded pull request number GitHub answers 404 for", () => {
+  test("is recorded once on the work and never read again", async () => {
+    blockedWithRecordedNumber();
+    const { github, logged, reconciler } = make();
+    github.pullRequestError = notFound();
+
+    await reconciler.tick();
+    await reconciler.tick();
+    await reconciler.tick();
+
+    expect(github.pullRequestCalls).toBe(1);
+    expect(github.repositoryReadableCalls).toBe(1);
+    const recorded = store.listEvents(workId).filter((event) => event.kind === "pull-request-missing");
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]!.detail).toMatchObject({ number: 12 });
+    // One record on the work, not one error log line per tick.
+    expect(logged.filter((entry) => entry.level === "error")).toEqual([]);
+    expect(logged.filter((entry) => entry.message === "recorded pull request as missing; no longer observed")).toHaveLength(1);
+  });
+
+  test("a restarted process reads the record from the work and stays quiet", async () => {
+    blockedWithRecordedNumber();
+    const { github, reconciler, restart } = make();
+    github.pullRequestError = notFound();
+    await reconciler.tick();
+    expect(github.pullRequestCalls).toBe(1);
+
+    await restart().tick();
+    await restart().tick();
+
+    expect(github.pullRequestCalls).toBe(1);
+    expect(store.listEvents(workId).filter((event) => event.kind === "pull-request-missing")).toHaveLength(1);
+  });
+
+  test.each(["in-review", "revising"] as const)("a %s work is retired the same way", async (state) => {
+    blockedWithRecordedNumber(state);
+    const { github, reconciler } = make();
+    github.pullRequestError = notFound();
+
+    await reconciler.tick();
+    await reconciler.tick();
+
+    expect(github.pullRequestCalls).toBe(1);
+    expect(store.listEvents(workId).filter((event) => event.kind === "pull-request-missing")).toHaveLength(1);
+  });
+
+  test("recording the pull request again re-opens observation", async () => {
+    blockedWithRecordedNumber();
+    const { github, reconciler } = make();
+    github.pullRequestError = notFound();
+    await reconciler.tick();
+
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url });
+    github.pullRequestError = null;
+    await reconciler.tick();
+
+    expect(github.pullRequestCalls).toBe(2);
+    expect(store.listEvents(workId).filter((event) => event.kind === "pull-request-missing")).toHaveLength(1);
+  });
+});
+
+describe("a 404 that is not proof the pull request is gone", () => {
+  test("a token that lost access to the repository keeps the retry behaviour", async () => {
+    blockedWithRecordedNumber();
+    const { github, logged, reconciler } = make();
+    github.pullRequestError = notFound();
+    github.repositoryReadableResult = false;
+
+    await reconciler.tick();
+    await reconciler.tick();
+
+    expect(github.pullRequestCalls).toBe(2);
+    expect(store.listEvents(workId).some((event) => event.kind === "pull-request-missing")).toBe(false);
+    expect(logged.filter((entry) => entry.level === "error" && entry.message === "work observation failed")).toHaveLength(2);
+  });
+
+  test("a port that cannot confirm the repository never retires the number", async () => {
+    blockedWithRecordedNumber();
+    const { github, reconciler } = make();
+    github.pullRequestError = notFound();
+    delete (github as Partial<WorkGitHub>).repositoryReadable;
+
+    await reconciler.tick();
+    await reconciler.tick();
+
+    expect(github.pullRequestCalls).toBe(2);
+    expect(store.listEvents(workId).some((event) => event.kind === "pull-request-missing")).toBe(false);
+  });
+
+  test("a failed repository check is retried, never read as an answer", async () => {
+    blockedWithRecordedNumber();
+    const { github, reconciler } = make();
+    github.pullRequestError = notFound();
+    github.repositoryReadableResult = new Error("gh api repos/rfcclub/anima exited 1: gh: Server Error (HTTP 502)");
+
+    await reconciler.tick();
+    await reconciler.tick();
+
+    expect(github.pullRequestCalls).toBe(2);
+    expect(store.listEvents(workId).some((event) => event.kind === "pull-request-missing")).toBe(false);
+  });
+
+  test.each([
+    ["a 5xx server error", "gh api repos/rfcclub/anima/pulls/12 exited 1: gh: Server Error (HTTP 502)"],
+    ["a rate limit", "gh api repos/rfcclub/anima/pulls/12 exited 1: API rate limit exceeded"],
+    ["a network failure", "gh api repos/rfcclub/anima/pulls/12 exited 1: error connecting to api.github.com"],
+    ["a vague not found", "gh api repos/rfcclub/anima/pulls/12 exited 1: gh: Not Found"],
+  ])("%s is still retried on every tick", async (_name, message) => {
+    blockedWithRecordedNumber();
+    const { github, reconciler } = make();
+    github.pullRequestError = new Error(message);
+
+    await reconciler.tick();
+    await reconciler.tick();
+
+    expect(github.pullRequestCalls).toBe(2);
+    expect(github.repositoryReadableCalls).toBe(0);
+    expect(store.listEvents(workId).some((event) => event.kind === "pull-request-missing")).toBe(false);
+  });
+});

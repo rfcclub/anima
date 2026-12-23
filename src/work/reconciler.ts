@@ -12,7 +12,7 @@ import { existsSync } from "node:fs";
 import { HIGH_PINNED_REVISE_PRIORITY, HIGH_PRIORITY, PINNED_REVISE_PRIORITY, hasHighPriority } from "./priority";
 import { baseForRepo } from "./config";
 import { DEFAULT_REREVIEW_FIRST_DEADLINE_MS, DEFAULT_REREVIEW_SECOND_DEADLINE_MS, buildExhaustedNotice, buildOfferNotice, isNotifiablePullRequest, notifyStandingReviewers, pickResendReviewer, rereviewMessageId, rereviewNoticeKey, type RereviewNotify } from "./rereview";
-import { anyCurrentChangeRequest, authorActorFor, fallbackHeadNotVisible, fallbackPushedHead, isActorMismatchBlock, isFallbackHeadBlock, checksGreen, decideAcceptance, readReviews, staleChangeRequests, standingChangeRequestLogins, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { anyCurrentChangeRequest, authorActorFor, fallbackHeadNotVisible, fallbackPushedHead, isActorMismatchBlock, isFallbackHeadBlock, isPullRequestNotFound, checksGreen, decideAcceptance, readReviews, staleChangeRequests, standingChangeRequestLogins, verifyPullRequest, type WorkGitHub } from "./evidence";
 import { chooseReviewers, type ReviewerAssignment, type ReviewerChoice } from "./review-assignees";
 import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
@@ -276,7 +276,10 @@ export class Reconciler {
         } catch (error) {
           this.log("error", "work fallback head re-check failed", { workId: work.workId, error: errorText(error) });
         }
-      } else if ((work.state === "in-review" || work.state === "revising" || work.state === "blocked") && work.prNumber !== null) {
+      } else if ((work.state === "in-review" || work.state === "revising" || work.state === "blocked") &&
+          work.prNumber !== null && !this.deps.store.missingPullRequestRecorded(work.workId, work.prNumber)) {
+        // A number already recorded as not a pull request is a final answer: reading it again can only 404 again
+        // (rfcclub/anima#1261). Recording the pull request again re-opens the work for observation.
         try {
           await this.observe(work);
           await this.backfillReview(this.deps.store.getWork(work.workId) ?? work);
@@ -378,10 +381,35 @@ export class Reconciler {
     }
   }
 
+  /**
+   * Reads a recorded pull request number. A number GitHub answers 404 for is a final answer only when the repository
+   * itself is still readable: the same 404 comes from a token that lost access to the repository, which must keep the
+   * retry behaviour (rfcclub/anima#1261). Returns null when the number is recorded as not a pull request, so the
+   * caller stops without asking again.
+   */
+  private async readPullRequest(workId: string, repo: string, number: number): Promise<PullRequestInfo | null> {
+    const { store, github } = this.deps;
+    if (store.missingPullRequestRecorded(workId, number)) return null;
+    try {
+      return await github.pullRequest(repo, number);
+    } catch (error) {
+      if (!isPullRequestNotFound(error)) throw error;
+      // The repository check fails closed: without it (or when the repository is not readable either) the 404 is
+      // not proof the pull request is gone, so the error stands and the next tick reads again.
+      if (!github.repositoryReadable) throw error;
+      if (!(await github.repositoryReadable(repo))) throw error;
+      if (store.recordMissingPullRequest(workId, number)) {
+        this.log("info", "recorded pull request as missing; no longer observed", { workId, number });
+      }
+      return null;
+    }
+  }
+
   private async observe(work: WorkRecord): Promise<void> {
     const { store, github } = this.deps;
     const eventSeq = store.latestEventSequence(work.workId);
-    const pr = await github.pullRequest(work.repo, work.prNumber!);
+    const pr = await this.readPullRequest(work.workId, work.repo, work.prNumber!);
+    if (!pr) return;
     if (pr.merged || pr.state !== "open") {
       await this.settle(work, pr, eventSeq);
       return;
@@ -2008,8 +2036,8 @@ export class Reconciler {
     if (!mesh.getJob || !read || work.prHead === null) return;
     // A session of this work owns the tree: nothing is queued behind it.
     if (store.listSessions(work.workId).some((session) => session.endedAt === null)) return;
-    const pr = await github.pullRequest(work.repo, work.prNumber!);
-    if (pr.merged || pr.state !== "open") return;
+    const pr = await this.readPullRequest(work.workId, work.repo, work.prNumber!);
+    if (!pr || pr.merged || pr.state !== "open") return;
     if (pr.headSha.toLowerCase() !== work.prHead.toLowerCase()) return; // a moved head is #647's observation
     const authorActor = this.authorActorFor(work);
     if (!authorActor) return;

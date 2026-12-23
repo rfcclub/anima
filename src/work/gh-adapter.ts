@@ -77,6 +77,20 @@ export function ghWorkGitHub(run: GhRunner): WorkGitHub {
       return toPr(parseJson(await run(["api", `repos/${repo}/pulls/${number}`])), repo);
     },
 
+    async repositoryReadable(repo) {
+      checkRepo(repo);
+      try {
+        await run(["api", `repos/${repo}`, "--jq", ".full_name"]);
+        return true;
+      } catch (error) {
+        // GitHub answers 404 both for a repository that does not exist and for one the token cannot see: neither
+        // proves a missing pull request, so both are "not readable". Any other failure is a transport problem and is
+        // thrown, so the caller retries instead of reading it as an answer.
+        if (/HTTP 404\b/.test(error instanceof Error ? error.message : String(error))) return false;
+        throw error;
+      }
+    },
+
     async reviews(repo, number): Promise<ReviewInfo[]> {
       checkRepo(repo);
       if (!Number.isInteger(number) || number <= 0) throw new RangeError(`not a pull request number: ${number}`);

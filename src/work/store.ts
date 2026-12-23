@@ -2859,6 +2859,33 @@ export class WorkStore {
     }).immediate();
   }
 
+  /**
+   * Records that GitHub answered the work's recorded pull request number does not exist (rfcclub/anima#1261): a final
+   * answer, written once per recorded number so a later tick reads it from the work's own events instead of asking
+   * GitHub again. Returns true when this call wrote the record.
+   */
+  recordMissingPullRequest(workId: string, number: number): boolean {
+    if (this.missingPullRequestRecorded(workId, number)) return false;
+    this.writeEvent(workId, "pull-request-missing", { number });
+    return true;
+  }
+
+  /**
+   * Whether the work's recorded pull request number is already known not to exist (rfcclub/anima#1261). Recording the
+   * number again (`recordPullRequest`) re-opens it: the work has a pull request to watch again.
+   */
+  missingPullRequestRecorded(workId: string, number: number): boolean {
+    const events = this.listEvents(workId);
+    for (let index = events.length - 1; index >= 0; index--) {
+      const event = events[index]!;
+      if (event.kind !== "pull-request" && event.kind !== "pull-request-missing") continue;
+      const detail = event.detail as { number?: unknown } | null;
+      if (detail?.number !== number) continue;
+      return event.kind === "pull-request-missing";
+    }
+    return false;
+  }
+
   recordPullRequest(workId: string, pr: { number: number; head: string; url: string }): void {
     const hadPullRequest = this.getWork(workId)?.prNumber === pr.number;
     this.db.run("UPDATE works SET pr_number = ?, pr_head = ?, pr_url = ?, updated_at = ? WHERE work_id = ?", [pr.number, pr.head, pr.url, this.stamp(), workId]);
