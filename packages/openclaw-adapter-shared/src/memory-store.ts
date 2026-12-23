@@ -1,12 +1,5 @@
-/**
- * MemoryStoreBruno — AnimaMemoryStore that connects to bruno-entity's shared DB.
- *
- * Schema matches bruno-entity: INTEGER PK, type (scope), metadata JSON,
- * fts_neurons (FTS5). Multi-agent via agent_id column.
- *
- * DB path: <bruno-entity checkout>/data/bruno.db
- */
-
+import type { MemoryScope } from "./types.js";
+import { settings, sharedDbPath } from "./session-routing.js";
 import { DatabaseSync } from "node:sqlite";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -16,9 +9,7 @@ import { homedir } from "node:os";
 /*  Types                                                              */
 /* ------------------------------------------------------------------ */
 
-export type MemoryScope =
-  | "fact" | "preference" | "observation" | "episode"
-  | "decision" | "project" | "identity" | "insight" | "dream";
+export type { MemoryScope } from "@anima/openclaw-adapter/dist/types.js";
 
 export interface AgentMemoryEntry {
   id: number;
@@ -56,17 +47,12 @@ export type EmbeddingFn = (text: string) => Promise<number[]>;
 type Row = Record<string, unknown>;
 
 /* ------------------------------------------------------------------ */
-/*  MemoryStoreBruno                                                    */
+/*  MemoryStoreShared                                                    */
 /* ------------------------------------------------------------------ */
 
-/** Resolve the shared memory DB path for Bruno. */
-export function resolveBrunoMemoryDbPath(): string {
-  const envPath = process.env.ANIMA_BRUNO_MEMORY_DB;
-  if (envPath) return envPath;
-  return join(homedir(), "work", "bruno-entity", "data", "bruno.db");
-}
+export { sharedDbPath as resolveSharedMemoryDbPath };
 
-export class MemoryStoreBruno {
+export class MemoryStoreShared {
   private db!: DatabaseSync;
   private initialized = false;
   private embeddingFn: EmbeddingFn | null = null;
@@ -74,7 +60,7 @@ export class MemoryStoreBruno {
 
   constructor(
     private readonly dbPath: string,
-    private agentId: string = "bruno",
+    private agentId: string = settings.agentId,
   ) {}
 
   setEmbeddingFn(fn: EmbeddingFn, model = "external"): void {
@@ -93,7 +79,7 @@ export class MemoryStoreBruno {
     this.db.exec("PRAGMA foreign_keys = ON");
     this.db.exec("PRAGMA busy_timeout = 5000");
 
-    // bruno-entity creates tables; we only ensure scratchpad + anima_embeddings exist
+    // The graph engine creates tables; we only ensure scratchpad + anima_embeddings exist
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS scratchpad (
         key TEXT PRIMARY KEY,
@@ -323,7 +309,7 @@ export class MemoryStoreBruno {
   }
 
   private ensureInitialized(): void {
-    if (!this.initialized) throw new Error("MemoryStoreBruno not initialized. Call initialize() first.");
+    if (!this.initialized) throw new Error("MemoryStoreShared not initialized. Call initialize() first.");
   }
 }
 

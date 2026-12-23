@@ -1,0 +1,7 @@
+scenarios:
+  - scenario: shared-plugin-session-routing
+    test: packages/openclaw-adapter-shared/test/session-routing.test.ts#Session routing
+    status: passing
+  - scenario: shared-plugin-missing-store
+    test: packages/openclaw-adapter-shared/test/session-routing.test.ts#Missing store
+    status: passing

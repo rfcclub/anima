@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "@anima/openclaw-adapter-bruno",
+      "name": "@anima/openclaw-adapter-shared",
       "dependencies": {
         "@anima/context-engine": "file:../context-engine",
         "@anima/openclaw-adapter": "file:../openclaw-anima-adapter",
