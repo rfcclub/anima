@@ -139,6 +139,22 @@ describe("ghWorkGitHub", () => {
       expect(result.map((item) => "id" in item ? item.id : item.reviewId)).toEqual([1, 2]);
     }
   });
+
+  test("the repository check asks for the repository itself and reports a 404 as not readable", async () => {
+    const calls: string[][] = [];
+    const readable = ghWorkGitHub(async (args) => { calls.push(args); return "rfcclub/anima"; });
+    expect(await readable.repositoryReadable!("rfcclub/anima")).toBe(true);
+    expect(calls[0]).toEqual(["api", "repos/rfcclub/anima", "--jq", ".full_name"]);
+
+    // A token that lost access answers 404 for the repository too: that is "not readable", never a thrown error.
+    const hidden = ghWorkGitHub(async () => { throw new Error("gh api repos/rfcclub/anima exited 1: gh: Not Found (HTTP 404)"); });
+    expect(await hidden.repositoryReadable!("rfcclub/anima")).toBe(false);
+  });
+
+  test("a repository check that fails for another reason is thrown, so the caller retries", async () => {
+    const broken = ghWorkGitHub(async () => { throw new Error("gh api repos/rfcclub/anima exited 1: gh: Server Error (HTTP 502)"); });
+    await expect(broken.repositoryReadable!("rfcclub/anima")).rejects.toThrow(/HTTP 502/);
+  });
 });
 
 describe("MeshJobsClient enqueue and confirm", () => {

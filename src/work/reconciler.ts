@@ -393,16 +393,24 @@ export class Reconciler {
     try {
       return await github.pullRequest(repo, number);
     } catch (error) {
-      if (!isPullRequestNotFound(error)) throw error;
-      // The repository check fails closed: without it (or when the repository is not readable either) the 404 is
-      // not proof the pull request is gone, so the error stands and the next tick reads again.
-      if (!github.repositoryReadable) throw error;
-      if (!(await github.repositoryReadable(repo))) throw error;
+      if (!isPullRequestNotFound(error) || !(await this.pullRequestGone(repo))) throw error;
       if (store.recordMissingPullRequest(workId, number)) {
         this.log("info", "recorded pull request as missing; no longer observed", { workId, number });
       }
       return null;
     }
+  }
+
+  /**
+   * Whether a pull request number GitHub answered 404 for really does not exist: the repository itself must still be
+   * readable, since the same 404 comes from a token that lost access to it (rfcclub/anima#1261). Fails closed: a port
+   * that cannot make the check, or a repository that is not readable either, answers false so the caller keeps its
+   * retry behaviour, and a check that fails throws so the caller retries instead of reading it as an answer.
+   */
+  private async pullRequestGone(repo: string): Promise<boolean> {
+    const { github } = this.deps;
+    if (!github.repositoryReadable) return false;
+    return await github.repositoryReadable(repo);
   }
 
   private async observe(work: WorkRecord): Promise<void> {
@@ -1666,8 +1674,17 @@ export class Reconciler {
         }
         // A pull request that closed, merged or became a draft no longer needs a review; nothing is sent. This is
         // checked before the reported-claim wait: a reported claim on a closed pull request would otherwise keep the
-        // job due and polled on every tick (rfcclub/anima#730).
-        const pr = await github.pullRequest(job.repo, job.number);
+        // job due and polled on every tick (rfcclub/anima#730). A number GitHub answers 404 for, with the repository
+        // itself still readable, is not a pull request at all: the job ends instead of failing on every tick
+        // (rfcclub/anima#1261).
+        let pr: PullRequestInfo;
+        try {
+          pr = await github.pullRequest(job.repo, job.number);
+        } catch (error) {
+          if (!isPullRequestNotFound(error) || !(await this.pullRequestGone(job.repo))) throw error;
+          store.finishRereviewJob(job.jobId);
+          continue;
+        }
         if (pr.merged || pr.state !== "open" || pr.draft === true) {
           store.finishRereviewJob(job.jobId);
           continue;

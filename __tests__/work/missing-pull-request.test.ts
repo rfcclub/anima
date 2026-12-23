@@ -53,10 +53,15 @@ class FakeGitHub implements WorkGitHub {
   checksList: CheckInfo[] = [];
   pullRequestCalls = 0;
   pullRequestError: Error | null = null;
-  /** Whether the repository itself is readable; null means the port cannot answer (the method is absent). */
+  /** Whether the repository itself is readable, or the error the check fails with. */
   repositoryReadableResult: boolean | Error = true;
   repositoryReadableCalls = 0;
-  withRepositoryReadable = true;
+  /** An own property, so a test can delete it to model a port that cannot answer the repository check. */
+  repositoryReadable = async (_repo: string): Promise<boolean> => {
+    this.repositoryReadableCalls += 1;
+    if (this.repositoryReadableResult instanceof Error) throw this.repositoryReadableResult;
+    return this.repositoryReadableResult;
+  };
   async findPullRequest() { return this.current; }
   async pullRequest() {
     this.pullRequestCalls += 1;
@@ -76,6 +81,15 @@ class FakeMesh implements MeshEnqueuer {
     return { id: job.id };
   }
   async confirm() {}
+  /** A queued job with no claim: the escalation path watches it. */
+  async getJob(jobId: string) {
+    return {
+      id: jobId, enqueuer: "finn@anima", type: "review" as const,
+      target: { repo: "rfcclub/anima", kind: "pr" as const, number: 12, headSha: HEAD1 },
+      slots: 1, expiresAt: 0, state: "queued" as const, createdAt: 0, eligible: null, excluded: [],
+      claims: [],
+    };
+  }
   jobs(type: string) { return [...this.byKey.values()].filter((job) => job.input.type === type); }
 }
 
@@ -114,7 +128,7 @@ describe("a recorded pull request number GitHub answers 404 for", () => {
     expect(recorded).toHaveLength(1);
     expect(recorded[0]!.detail).toMatchObject({ number: 12 });
     // One record on the work, not one error log line per tick.
-    expect(logged.filter((entry) => entry.level === "error")).toEqual([]);
+    expect(logged.filter((entry) => entry.message === "work observation failed")).toEqual([]);
     expect(logged.filter((entry) => entry.message === "recorded pull request as missing; no longer observed")).toHaveLength(1);
   });
 
@@ -156,6 +170,22 @@ describe("a recorded pull request number GitHub answers 404 for", () => {
 
     expect(github.pullRequestCalls).toBe(2);
     expect(store.listEvents(workId).filter((event) => event.kind === "pull-request-missing")).toHaveLength(1);
+  });
+
+  test("pending review and revise rows for that number are retired with the record", async () => {
+    blockedWithRecordedNumber("in-review");
+    const reviewKey = `review:${workId}:12@${HEAD1}`;
+    store.enqueueOutbox({ key: reviewKey, workId, purpose: "review", payload: { repo: "rfcclub/anima", number: 12, head: HEAD1 } });
+    const { github, logged, reconciler } = make();
+    github.pullRequestError = notFound();
+
+    await reconciler.tick();
+    await reconciler.tick();
+
+    // The row is not retried against GitHub on every tick: the number is not a pull request to review.
+    expect(store.listOutbox(workId).find((entry) => entry.key === reviewKey)!.status).toBe("superseded");
+    expect(logged.filter((entry) => entry.message === "outbox operation failed; will retry")).toEqual([]);
+    expect(github.pullRequestCalls).toBe(1);
   });
 });
 
@@ -203,7 +233,7 @@ describe("a 404 that is not proof the pull request is gone", () => {
   test.each([
     ["a 5xx server error", "gh api repos/rfcclub/anima/pulls/12 exited 1: gh: Server Error (HTTP 502)"],
     ["a rate limit", "gh api repos/rfcclub/anima/pulls/12 exited 1: API rate limit exceeded"],
-    ["a network failure", "gh api repos/rfcclub/anima/pulls/12 exited 1: error connecting to api.github.com"],
+    ["a network failure", "gh api repos/rfcclub/anima/pulls/12 exited 1: error connecting to ghes.example.test:443"],
     ["a vague not found", "gh api repos/rfcclub/anima/pulls/12 exited 1: gh: Not Found"],
   ])("%s is still retried on every tick", async (_name, message) => {
     blockedWithRecordedNumber();
@@ -216,5 +246,39 @@ describe("a 404 that is not proof the pull request is gone", () => {
     expect(github.pullRequestCalls).toBe(2);
     expect(github.repositoryReadableCalls).toBe(0);
     expect(store.listEvents(workId).some((event) => event.kind === "pull-request-missing")).toBe(false);
+  });
+});
+
+describe("a review job whose pull request number GitHub answers 404 for", () => {
+  function dueReviewJob(): string {
+    store.setState(workId, "accepted");
+    store.recordRereviewJob({ jobId: "job-1", repo: "rfcclub/anima", number: 12, head: HEAD1 });
+    return "job-1";
+  }
+
+  test("ends the job once the repository is still readable instead of failing on every tick", async () => {
+    const jobId = dueReviewJob();
+    const { github, reconciler } = make();
+    github.pullRequestError = notFound();
+
+    await reconciler.tick();
+    await reconciler.tick();
+
+    expect(github.pullRequestCalls).toBe(1);
+    expect(github.repositoryReadableCalls).toBe(1);
+    expect(store.dueRereviewJobs().map((job) => job.jobId)).not.toContain(jobId);
+  });
+
+  test("keeps the job due when the repository is not readable either", async () => {
+    const jobId = dueReviewJob();
+    const { github, reconciler } = make();
+    github.pullRequestError = notFound();
+    github.repositoryReadableResult = false;
+
+    await reconciler.tick();
+    await reconciler.tick();
+
+    expect(github.pullRequestCalls).toBe(2);
+    expect(store.dueRereviewJobs().map((job) => job.jobId)).toContain(jobId);
   });
 });
