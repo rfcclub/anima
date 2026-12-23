@@ -246,12 +246,13 @@ export class FileNoteGate implements NoteGate {
 
 /** Gate local entity fallback on LOCAL_ENTITY_DIR and an explicit case-insensitive LOCAL_ENTITY_TENANT match (fail closed). */
 export function shouldEnableLocalRecall(
-  env: { LOCAL_ENTITY_DIR?: string; LOCAL_ENTITY_TENANT?: string },
+  env: Record<string, string | undefined>,
   tenant: string,
 ): boolean {
   const dir = env.LOCAL_ENTITY_DIR?.trim();
   const configuredTenant = env.LOCAL_ENTITY_TENANT?.trim();
-  return Boolean(dir && configuredTenant && configuredTenant.toLowerCase() === tenant.toLowerCase());
+  const normalizedTenant = tenant.trim();
+  return Boolean(dir && configuredTenant && normalizedTenant && configuredTenant.toLowerCase() === normalizedTenant.toLowerCase());
 }
 
 /** Resolve the local entity SQLite DB path: LOCAL_ENTITY_DB override wins, else `<entityDir>/data/<tenant>.db`. */
