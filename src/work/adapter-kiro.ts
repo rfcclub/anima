@@ -186,6 +186,7 @@ export function buildKiroOrderPrompt(input: {
     "- Make the smallest clean change that satisfies the task, add or update tests, and run the relevant test suite.",
     "- Keep all code, comments, tests, and commit messages in English; omit secrets and local paths.",
     "- Do not push or open pull requests; leave finished commits or tree changes on the branch for the host.",
+    "- A change to a stateful rule (budget, lease, queue, state machine, permission) needs a law proven with gdp-wired and the seal gate, or a commit message line saying why there is none.",
   );
   if (input.body?.trim()) {
     lines.push("", "<issue>", input.body.trim(), "</issue>");
