@@ -11,11 +11,12 @@
  * Existing work is retained: a second call reuses the tree and never resets it.
  */
 
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { sandboxCommand } from "./sandbox";
 import { spawnSession } from "./supervisor";
 import { executableGitConfig } from "./git-config";
+import { ApfsCloneError, cloneDirectoryApfs, isLinkedWorktree, isMacOs, isNormalRepository, separateGitDir } from "./apfs-clone";
 
 export interface WorkspaceInput {
   /** Absolute path of the work root. */
@@ -30,6 +31,10 @@ export interface WorkspaceInput {
   signal?: AbortSignal;
   /** Directories Git on the author's tree may not read (credentials); the same list the session's tools get. */
   denyReadRoots?: string[];
+  /** Override platform detection for testing (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
+  /** Override `cp` binary path for APFS clone testing (defaults to `"cp"`). */
+  cpBinary?: string;
 }
 
 export interface Workspace {
@@ -294,7 +299,7 @@ async function prepareWorkspaceOnce(input: WorkspaceInput): Promise<Workspace> {
   };
   for (const dir of [ws.root, ws.tmp, ws.home]) mkdirSync(dir, { recursive: true, mode: 0o700 });
 
-  const checkout = () => {
+  const assertNoExternalFilter = () => {
     // A checkout can execute worktree-controlled filters, which can outlive Git
     // even inside the sandbox. Do not start one we cannot prove has stopped.
     const config = treeGit(ws.root, ws.home, ["config", "--null", "--list"], deny);
@@ -304,6 +309,10 @@ async function prepareWorkspaceOnce(input: WorkspaceInput): Promise<Workspace> {
       return /^filter\..+\.(?:clean|smudge|process)$/i.test(key);
     });
     if (hasExternalFilter) throw new Error("automatic checkout refused: external Git filter is configured");
+  };
+
+  const checkout = () => {
+    assertNoExternalFilter();
     const exists = treeGit(ws.root, ws.home, ["rev-parse", "--verify", "-q", `refs/heads/${branch}`], deny).ok;
     must(treeGit(ws.root, ws.home, exists ? ["checkout", "-q", branch] : ["checkout", "-q", "-b", branch], deny), "checkout");
   };
@@ -315,37 +324,125 @@ async function prepareWorkspaceOnce(input: WorkspaceInput): Promise<Workspace> {
     let mirrorRoot: string | undefined;
     let preserve = false;
     try {
-      let cloneSource = source;
-      let base = input.base;
-      if (existsSync(source)) {
+      const useMacOs = isMacOs(input.platform);
+      const sourceExists = existsSync(source);
+      if (sourceExists && useMacOs && isLinkedWorktree(source)) {
+        throw new ApfsCloneError("APFS clone requires a normal repository (.git directory), not a linked worktree");
+      }
+
+      if (sourceExists && useMacOs && isNormalRepository(source)) {
+        const physicalSource = realpathSync(source);
+        let base = input.base;
         const upstream = sourceUpstream(source, ws.home, base);
         if (upstream) {
           base = upstream.base;
-          // Keeping the copy under the work root lets the supervisor find processes
-          // that escape Git's process group while still using the temporary repository.
+          // Stage under the work root so unproven stops preserve `.anima-work-source-*`
+          // and never leave a half-prepared `tree/.git` behind.
           mirrorRoot = mkdtempSync(join(ws.root, ".anima-work-source-"));
-          const mirror = join(mirrorRoot, "source.git");
-          await gitAsync(ws.root, ws.root, ws.home, ["clone", "-q", "--bare", "--no-hardlinks", "--", source, mirror], "source copy", 1_800_000, input.signal);
-          await gitAsync(ws.root, mirror, ws.home, ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--",
+          const stageTree = join(mirrorRoot, "tree");
+          const stageGit = join(mirrorRoot, "git");
+          try {
+            await cloneDirectoryApfs(physicalSource, stageTree, {
+              platform: input.platform,
+              cpBinary: input.cpBinary,
+              signal: input.signal,
+              timeoutMs: 1_800_000,
+            });
+          } catch (error) {
+            if (error instanceof ApfsCloneError && error.aborted) {
+              throw new WorkspacePreparationStopped("clone", "proven", Boolean(input.signal?.aborted));
+            }
+            throw error;
+          }
+          separateGitDir(stageTree, stageGit);
+          git(stageGit, ws.home, ["config", "--unset-all", "core.worktree"]);
+          await gitAsync(ws.root, stageGit, ws.home, ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--",
             upstream.url, `+refs/heads/${base}:refs/anima/upstream`], "upstream fetch", 60_000, input.signal);
-          const local = must(git(mirror, ws.home, ["rev-parse", "--verify", `refs/heads/${base}^{commit}`]), "source base");
-          const latest = must(git(mirror, ws.home, ["rev-parse", "--verify", "refs/anima/upstream^{commit}"]), "upstream base");
-          if (!git(mirror, ws.home, ["merge-base", "--is-ancestor", local, latest]).ok) {
+          const local = must(git(stageGit, ws.home, ["rev-parse", "--verify", `refs/heads/${base}^{commit}`]), "source base");
+          const latest = must(git(stageGit, ws.home, ["rev-parse", "--verify", "refs/anima/upstream^{commit}"]), "upstream base");
+          if (!git(stageGit, ws.home, ["merge-base", "--is-ancestor", local, latest]).ok) {
             throw new Error("source base cannot fast-forward to upstream (ahead or divergent)");
           }
-          must(git(mirror, ws.home, ["update-ref", `refs/heads/${base}`, latest, local]), "update temporary base");
-          must(git(mirror, ws.home, ["symbolic-ref", "HEAD", `refs/heads/${base}`]), "select temporary base");
-          cloneSource = mirror;
+          must(git(stageGit, ws.home, ["update-ref", `refs/heads/${base}`, latest, local]), "update temporary base");
+          must(git(stageGit, ws.home, ["symbolic-ref", "HEAD", `refs/heads/${base}`]), "select temporary base");
+          must(git(stageGit, ws.home, ["config", "--replace-all", "remote.origin.url", source]), "restore clone origin");
+          // Later explicit fetches from the stale local source must not rewind the fresh snapshot.
+          must(git(stageGit, ws.home, ["config", "--replace-all", "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/source/*"]), "separate source fetch refs");
+          must(git(stageGit, ws.home, ["update-ref", `refs/remotes/origin/${base}`, latest]), "update origin base ref");
+          renameSync(stageTree, ws.tree);
+          renameSync(stageGit, ws.gitDir);
+          writeFileSync(join(ws.tree, ".git"), `gitdir: ${realpathSync(ws.gitDir)}\n`);
+          assertNoExternalFilter();
+          must(treeGit(ws.root, ws.home, ["checkout", "-q", "-f", base], deny), "checkout");
+          must(treeGit(ws.root, ws.home, ["clean", "-qfd"], deny), "clean");
+        } else {
+          try {
+            await cloneDirectoryApfs(physicalSource, ws.tree, {
+              platform: input.platform,
+              cpBinary: input.cpBinary,
+              signal: input.signal,
+              timeoutMs: 1_800_000,
+            });
+          } catch (error) {
+            if (error instanceof ApfsCloneError && error.aborted) {
+              throw new WorkspacePreparationStopped("clone", "proven", Boolean(input.signal?.aborted));
+            }
+            throw error;
+          }
+          separateGitDir(ws.tree, ws.gitDir);
+          git(ws.gitDir, ws.home, ["config", "--unset-all", "core.worktree"]);
+          must(git(ws.gitDir, ws.home, ["config", "--replace-all", "remote.origin.url", source]), "restore clone origin");
+          must(git(ws.gitDir, ws.home, ["config", "--replace-all", "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*"]), "configure origin fetch refs");
+          const headRef = git(ws.gitDir, ws.home, ["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads"]);
+          if (headRef.ok && headRef.out) {
+            for (const line of headRef.out.split("\n")) {
+              const [refName, sha] = line.split(" ");
+              if (refName && sha && FULL_SHA.test(sha)) {
+                git(ws.gitDir, ws.home, ["update-ref", `refs/remotes/origin/${refName}`, sha]);
+              }
+            }
+          }
+          assertNoExternalFilter();
+          const headBranch = git(ws.gitDir, ws.home, ["symbolic-ref", "--short", "HEAD"]);
+          const target = headBranch.ok && validBranch(headBranch.out) ? headBranch.out : "HEAD";
+          must(treeGit(ws.root, ws.home, ["checkout", "-q", "-f", target], deny), "checkout");
+          must(treeGit(ws.root, ws.home, ["clean", "-qfd"], deny), "clean");
         }
-      }
-      const branchArgs = base ? ["--branch", base] : [];
-      await gitAsync(ws.root, ws.root, ws.home, ["clone", "-q", "--no-hardlinks", ...branchArgs,
-        "--separate-git-dir", ws.gitDir, "--", cloneSource, ws.tree], "clone", 1_800_000, input.signal);
-      if (mirrorRoot) {
-        must(git(ws.tree, ws.home, ["remote", "set-url", "origin", source]), "restore clone origin");
-        // Later explicit fetches from the stale local source must not rewind the fresh snapshot.
-        must(git(ws.tree, ws.home, ["config", "--replace-all", "remote.origin.fetch",
-          "+refs/heads/*:refs/remotes/source/*"]), "separate source fetch refs");
+      } else {
+        let cloneSource = source;
+        let base = input.base;
+        if (sourceExists) {
+          const upstream = sourceUpstream(source, ws.home, base);
+          if (upstream) {
+            base = upstream.base;
+            // Keeping the copy under the work root lets the supervisor find processes
+            // that escape Git's process group while still using the temporary repository.
+            mirrorRoot = mkdtempSync(join(ws.root, ".anima-work-source-"));
+            const mirror = join(mirrorRoot, "source.git");
+            await gitAsync(ws.root, ws.root, ws.home, ["clone", "-q", "--bare", "--no-hardlinks", "--", source, mirror], "source copy", 1_800_000, input.signal);
+            await gitAsync(ws.root, mirror, ws.home, ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--",
+              upstream.url, `+refs/heads/${base}:refs/anima/upstream`], "upstream fetch", 60_000, input.signal);
+            const local = must(git(mirror, ws.home, ["rev-parse", "--verify", `refs/heads/${base}^{commit}`]), "source base");
+            const latest = must(git(mirror, ws.home, ["rev-parse", "--verify", "refs/anima/upstream^{commit}"]), "upstream base");
+            if (!git(mirror, ws.home, ["merge-base", "--is-ancestor", local, latest]).ok) {
+              throw new Error("source base cannot fast-forward to upstream (ahead or divergent)");
+            }
+            must(git(mirror, ws.home, ["update-ref", `refs/heads/${base}`, latest, local]), "update temporary base");
+            must(git(mirror, ws.home, ["symbolic-ref", "HEAD", `refs/heads/${base}`]), "select temporary base");
+            cloneSource = mirror;
+          }
+        }
+        const branchArgs = base ? ["--branch", base] : [];
+        await gitAsync(ws.root, ws.root, ws.home, ["clone", "-q", "--no-hardlinks", ...branchArgs,
+          "--separate-git-dir", ws.gitDir, "--", cloneSource, ws.tree], "clone", 1_800_000, input.signal);
+        if (mirrorRoot) {
+          must(git(ws.tree, ws.home, ["remote", "set-url", "origin", source]), "restore clone origin");
+          // Later explicit fetches from the stale local source must not rewind the fresh snapshot.
+          must(git(ws.tree, ws.home, ["config", "--replace-all", "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/source/*"]), "separate source fetch refs");
+        }
       }
       // If an abort races the completed clone, do not infer cessation from the signal.
       if (input.signal?.aborted) throw new WorkspacePreparationStopped("preparation", "unproven", true);

@@ -21,7 +21,7 @@ function advance(value: string): string {
   git(writer, "push", "-q", "origin", "main");
   return git(writer, "rev-parse", "HEAD");
 }
-const attempt = (name: string, extra: { signal?: AbortSignal } = {}) => Promise.resolve().then(() =>
+const attempt = (name: string, extra: { signal?: AbortSignal; platform?: NodeJS.Platform } = {}) => Promise.resolve().then(() =>
   prepareWorkspace({ root: join(tmp, name), source, branch: `work/254-${name}`, base: "main", ...extra }));
 
 beforeEach(() => {
@@ -353,7 +353,7 @@ exec "${realGit}" "$@"
     chmodSync(join(bin, "git"), 0o755);
     const oldPath = process.env.PATH, abort = new AbortController();
     process.env.PATH = `${bin}:${oldPath ?? ""}`;
-    const first = attempt("partial-clone", { signal: abort.signal }).then(() => null, e => e);
+    const first = attempt("partial-clone", { signal: abort.signal, platform: "linux" }).then(() => null, e => e);
     try {
       const deadline = Date.now() + 2_500;
       while (!existsSync(marker) && Date.now() < deadline) await Bun.sleep(20);

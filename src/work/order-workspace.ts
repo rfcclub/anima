@@ -14,6 +14,7 @@
 
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { ApfsCloneError, assertNormalRepository, cloneDirectoryApfsSync, isMacOs, separateGitDir } from "./apfs-clone";
 import type { WorkOrderQueue } from "./order-queue";
 import { defaultDenyReadRoots, sandboxCommand } from "./sandbox";
 import { treeGit } from "./workspace";
@@ -42,6 +43,12 @@ export interface PrepareOrderWorkspaceInput {
   resumeBranch?: boolean;
   /** Optional existing node_modules directory to symlink into the new worktree. */
   sharedNodeModulesDir?: string;
+  /** Optional host-owned normal repository template to APFS-clone on macOS. */
+  templateDir?: string;
+  /** Override platform detection for testing (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
+  /** Override `cp` binary path for APFS clone testing (defaults to `"cp"`). */
+  cpBinary?: string;
 }
 
 export interface OrderWorkspace {
@@ -217,6 +224,7 @@ function createOrderTree(args: {
   if (!start) throw new Error(`no start commit for ${input.branch} in the shared object store for ${input.repo}`);
 
   const gitDir = join(root, "git");
+  rmSync(tree, { recursive: true, force: true });
   rmSync(gitDir, { recursive: true, force: true });
   const step = (cwd: string, gitArgs: string[]): void => {
     const done = runGit(cwd, home, gitArgs);
@@ -226,6 +234,49 @@ function createOrderTree(args: {
     rmSync(gitDir, { recursive: true, force: true });
     throw new Error(`failed to create worktree for ${input.orderId}: ${done.err || done.out}`);
   };
+  const apfsTemplate = isMacOs(input.platform)
+    ? (input.templateDir ?? (isWorkingClone(input.source) ? input.source : undefined))
+    : undefined;
+  if (apfsTemplate !== undefined) {
+    assertNormalRepository(apfsTemplate);
+    try {
+      cloneDirectoryApfsSync(realpathSync(apfsTemplate), tree, {
+        platform: input.platform,
+        cpBinary: input.cpBinary,
+      });
+    } catch (err) {
+      rmSync(tree, { recursive: true, force: true });
+      rmSync(gitDir, { recursive: true, force: true });
+      throw err instanceof ApfsCloneError ? err : new ApfsCloneError(err instanceof Error ? err.message : String(err), { cause: err });
+    }
+    separateGitDir(tree, gitDir);
+    runGit(gitDir, home, ["config", "--unset-all", "core.worktree"]);
+    step(tree, ["fetch", "-q", "--prune", "--no-tags", sharedObjectStore, "+refs/remotes/origin/*:refs/remotes/origin/*"]);
+    step(tree, ["config", "--replace-all", "remote.origin.url", input.source]);
+    // Without this a fetch by the author would put the working clone's own, stale branches over origin/*.
+    if (isWorkingClone(input.source)) step(tree, ["config", "--replace-all", "remote.origin.fetch", TRACKING_REFSPEC]);
+    if (!runGit(tree, home, ["cat-file", "-e", `${start}^{commit}`]).ok) {
+      step(tree, ["fetch", "-q", "--no-tags", sharedObjectStore, start]);
+    }
+    const cfg = runGit(tree, home, ["config", "--null", "--list"]);
+    if (!cfg.ok) {
+      rmSync(tree, { recursive: true, force: true });
+      rmSync(gitDir, { recursive: true, force: true });
+      throw new Error(`failed to inspect Git configuration for ${input.orderId}`);
+    }
+    const hasExternalFilter = cfg.out.split("\0").some((entry) => {
+      const key = entry.split("\n", 1)[0] ?? "";
+      return /^filter\..+\.(?:clean|smudge|process)$/i.test(key);
+    });
+    if (hasExternalFilter) {
+      rmSync(tree, { recursive: true, force: true });
+      rmSync(gitDir, { recursive: true, force: true });
+      throw new Error("automatic checkout refused: external Git filter is configured");
+    }
+    step(tree, ["checkout", "-q", "-f", "-B", input.branch, start]);
+    step(tree, ["clean", "-qfd"]);
+    return;
+  }
   step(root, ["clone", "-q", "--shared", "--no-checkout", "--separate-git-dir", gitDir, "--", sharedObjectStore, tree]);
   step(tree, ["fetch", "-q", "--prune", "--no-tags", sharedObjectStore, "+refs/remotes/origin/*:refs/remotes/origin/*"]);
   step(tree, ["remote", "set-url", "origin", input.source]);
