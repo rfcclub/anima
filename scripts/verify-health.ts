@@ -13,7 +13,7 @@ export interface VerifyHealthOptions {
 }
 
 export async function verifyHealth(url: string, options: VerifyHealthOptions = {}): Promise<boolean> {
-  const retries = options.retries ?? 5;
+  const retries = options.retries ?? 90;
   const delayMs = options.delayMs ?? 1000;
   const fetcher = options.fetcher ?? fetch;
   const sleep = options.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
