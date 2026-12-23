@@ -22,13 +22,13 @@ if (configJson === "fixture-fail") throw Error("intentional fixture failure befo
 const config = JSON.parse(configJson.replaceAll("__ROOT__", root)) as RoomConfig;
 const { createAgentMemoryStore } = await import("../../src/memory/store-registry");
 const { DedicatedEpisodicStore } = await import("../../src/memory/dedicated-episodic-store");
-const { BrunoEntityAdapter } = await import("../../src/memory/bruno-entity-adapter");
+const { GraphMemoryAdapter } = await import("../../src/memory/graph-memory-adapter");
 const { AnimaEntityStore } = await import("../../src/memory/anima-entity-store");
 const { MemoryHealthRegistry } = await import("../../src/memory/health-registry");
 const store = await createAgentMemoryStore(config, root);
 const type = store === undefined ? "undefined"
   : store instanceof DedicatedEpisodicStore ? "DedicatedEpisodicStore"
-  : store instanceof BrunoEntityAdapter ? "BrunoEntityAdapter"
+  : store instanceof GraphMemoryAdapter ? "GraphMemoryAdapter"
   : store instanceof AnimaEntityStore ? "AnimaEntityStore" : "unexpected";
 const dedicated = config.memory?.dedicatedStore;
 console.log(JSON.stringify({

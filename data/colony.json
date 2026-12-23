@@ -14,6 +14,22 @@
       "engineId": "anima-bruno",
       "engineName": "Bruno Anima Context Engine",
       "logName": "bruno-anima"
+    },
+    "memoryBackends": {
+      "http": {
+        "id": "abel-mem",
+        "agentId": "abel-mem",
+        "source": "abel-mem-adapter",
+        "tokenEnv": "BEARER_2B_TOKEN",
+        "taskTokenEnv": "ANIMA_2B_MEM_TOKEN",
+        "baseUrlEnv": "ANIMA_2B_MEM_BASE_URL"
+      },
+      "graph": {
+        "id": "bruno-entity",
+        "agentId": "bruno",
+        "recallScript": "~/work/bruno-entity/scripts/recall.mjs",
+        "inboxWriterScript": "~/substrate/5_ENGINE/inbox_writer.py"
+      }
     }
   },
   "_meta": {

@@ -1,0 +1,17 @@
+scenarios:
+  - scenario: configured-backend-selection-wire-identifiers
+    test: src/config/memory-backends.test.ts
+    assertion: memory backend capabilities preserve configured wire identifiers and paths
+    status: passing
+  - scenario: configured-backend-selection-invalid-configuration
+    test: src/config/memory-backends.test.ts
+    assertion: explicit memory backend configuration must be complete and unambiguous
+    status: passing
+  - scenario: configured-backend-selection-existing-graph-backend
+    test: test/store-registry.test.ts
+    assertion: returns GraphMemoryAdapter for bruno agent
+    status: passing
+  - scenario: configured-backend-selection-source-name-exclusion
+    test: __tests__/no-agent-names.test.ts
+    assertion: no source file outside the allowlist names an agent
+    status: passing

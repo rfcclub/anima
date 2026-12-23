@@ -249,7 +249,7 @@ export type SummaryWriteOutcome = "wrote" | "already" | "unresolved";
  * - `findByTag` + `remember` only: a check-then-write. The claim lease makes a duplicate unlikely
  *   (a stalled writer reports `"unresolved"` rather than completing), but a write that both stalls
  *   and resumes can still land twice. Accepted, because the alternative is refusing to summarize.
- * - Neither (e.g. `BrunoEntityAdapter`, whose write is a fire-and-forget inbox file): no dedupe at
+ * - Neither (e.g. `GraphMemoryAdapter`, whose write is a fire-and-forget inbox file): no dedupe at
  *   the destination at all. The claim lease is the only fence, and a takeover that races an
  *   in-flight write can duplicate the entry. Accepted; documented rather than claimed otherwise.
  *

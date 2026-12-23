@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { getBearerToken, rotateBearerToken } from "../src/services/abel-mem";
+import { getBearerToken, rotateBearerToken } from "../src/services/http-memory";
 
 test("getBearerToken returns a valid UUID", () => {
   const token = getBearerToken();

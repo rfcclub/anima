@@ -3,10 +3,10 @@
 // ---------------------------------------------------------------------------
 // An agent whose room config sets `memory.dedicatedStore` gets a single
 // DedicatedEpisodicStore on that backend database — no per-agent memory.db and
-// no fallback. Otherwise `memory.backend` picks the store (bruno-entity,
-// abel-mem or entity-store); nothing here branches on an agent name.
+// no fallback. Otherwise `memory.backend` picks the configured store.
 // ---------------------------------------------------------------------------
 
+import { memoryBackends } from "../config/memory-backends";
 import { dirname, join } from "node:path";
 import { animaPaths, type AnimaPaths } from "../core/paths";
 import type { MemoryBackend, RoomConfig } from "../config/types";
@@ -15,9 +15,9 @@ import {
   DedicatedEpisodicStore,
   expandHomePath,
 } from "./dedicated-episodic-store";
-import { BrunoEntityAdapter } from "./bruno-entity-adapter";
+import { GraphMemoryAdapter } from "./graph-memory-adapter";
 import { AnimaEntityStore } from "./anima-entity-store";
-import { AbelMemAdapter } from "./abel-mem-adapter";
+import { HttpMemoryAdapter } from "./http-memory-adapter";
 import { MemoryHealthRegistry } from "./health-registry";
 import { ContinuityAdapter, defaultContinuityDbPath } from "./continuity-adapter";
 import { LeaseStore, DomainRevisions } from "@anima/continuity-core";
@@ -123,14 +123,20 @@ export async function createAgentMemoryStore(
 
   const backend = resolveMemoryBackend(config);
 
-  if (backend === "bruno-entity") {
-    const store = new BrunoEntityAdapter({ agentName });
+  if (backend === memoryBackends.graph.id) {
+    const store = new GraphMemoryAdapter({
+      agentName,
+      recallScript: config.memory?.entityScript,
+      inboxWriterScript: config.memory?.substrateDir
+        ? join(config.memory.substrateDir, "5_ENGINE", "inbox_writer.py")
+        : undefined,
+    });
     MemoryHealthRegistry.getInstance().register(agentName, store);
     return maybeWrapHindsightPrimary(store, config, undefined, hindsightOptions, paths);
   }
 
-  if (backend === "abel-mem") {
-    const store = new AbelMemAdapter(undefined, agentName);
+  if (backend === memoryBackends.http.id) {
+    const store = new HttpMemoryAdapter(undefined, agentName);
     MemoryHealthRegistry.getInstance().register(agentName, store);
     return maybeWrapHindsightPrimary(store, config, undefined, hindsightOptions, paths);
   }

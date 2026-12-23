@@ -13,8 +13,8 @@
  * (idempotent-remember.ts) dedupes on the same idempotencyKey before writing,
  * so if the original client still holds that key it can retry after
  * abandoning and never produce a duplicate — for stores that implement
- * findByTag. BrunoEntityAdapter does not yet (its remember is a fire-and-forget
- * inbox write with no reliable read-back); abandoning an Bruno "remember" row
+ * findByTag. GraphMemoryAdapter does not yet (its remember is a fire-and-forget
+ * inbox write with no reliable read-back); abandoning a graph "remember" row
  * and retrying can duplicate that one memory. This is a named gap, not a
  * silent one.
  */
@@ -55,7 +55,7 @@ export function formatPendingList(agentId: string, rows: PendingMutationRow[], n
 export function formatAbandoned(agentId: string, leaseId: string, operation: string, idempotencyKey: string): string {
   return `abandoned: ${agentId} lease=${leaseId} operation=${operation} idempotencyKey=${idempotencyKey}. `
     + "Join is unblocked. If the original client still holds this idempotencyKey it can safely retry "
-    + "the remember for stores with dedupe (findByTag) — Bruno's store does not have it yet, so a retry there may duplicate.";
+    + "the remember for stores with dedupe (findByTag) — the graph store does not have it yet, so a retry there may duplicate.";
 }
 
 export interface RecoverDeps {

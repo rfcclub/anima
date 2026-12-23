@@ -56,7 +56,7 @@ describe("recall", () => {
     expect(results[0].content).toBe("Concept\tSynthetic Hive hit\n");
   });
 
-  test("a self/history query dispatches to real BrunoEntityAdapter.recall()", async () => {
+  test("a self/history query dispatches to real GraphMemoryAdapter.recall()", async () => {
     const child = processFixture("test", ["bruno_entity"]);
     expect(child.exit).toBe(0);
     expect(child.calls).toEqual([["--query", "test", "--topK", "5"]]);

@@ -1,28 +1,29 @@
 // ---------------------------------------------------------------------------
-// AbelMemAdapter — agent-memory-contract adapter for abel-mem
+// HttpMemoryAdapter — agent-memory-contract adapter for external memory
 // ---------------------------------------------------------------------------
-// Implements AgentMemoryStore by wrapping the AbelMemService.
-// This allows 2B's memory to be accessed through the standard ANIMA
+// Implements AgentMemoryStore by wrapping the HttpMemoryService.
+// This allows memory service's memory to be accessed through the standard ANIMA
 // memory interface used by all colony agents.
 // ---------------------------------------------------------------------------
 
+import { memoryBackends } from "../config/memory-backends";
 import type { AgentMemoryEntry, AgentMemoryStore, MemoryScope, RecallOptions } from "./contract";
-import { AbelMemService } from "../services/abel-mem";
+import { HttpMemoryService } from "../services/http-memory";
 
 /**
- * AbelMemAdapter — AgentMemoryStore adapter for the abel-mem HTTP service.
+ * HttpMemoryAdapter — AgentMemoryStore adapter for the external memory HTTP service.
  *
- * Wraps AbelMemService to provide the standard memory contract for 2B agents.
+ * Wraps HttpMemoryService to provide the standard memory contract for agents using the HTTP service.
  * All operations (remember, recall, bootstrap) are delegated to the external
- * abel-mem engine via HTTP. Falls back gracefully when the service is unreachable.
+ * external memory engine via HTTP. Falls back gracefully when the service is unreachable.
  */
-export class AbelMemAdapter implements AgentMemoryStore {
-  private readonly service: AbelMemService;
+export class HttpMemoryAdapter implements AgentMemoryStore {
+  private readonly service: HttpMemoryService;
 
   private readonly agentName: string;
 
-  constructor(service?: AbelMemService, agentName = "abel-mem") {
-    this.service = service ?? new AbelMemService();
+  constructor(service?: HttpMemoryService, agentName = memoryBackends.http.agentId) {
+    this.service = service ?? new HttpMemoryService();
     this.agentName = agentName;
   }
 
@@ -63,7 +64,7 @@ export class AbelMemAdapter implements AgentMemoryStore {
   }
 
   async forget(id: string): Promise<void> {
-    // abel-mem engine manages its own lifecycle — delegate deletion
+    // external memory engine manages its own lifecycle — delegate deletion
     await this.service.delete(id);
   }
 
@@ -80,7 +81,7 @@ export class AbelMemAdapter implements AgentMemoryStore {
           scope: "observation" as MemoryScope,
           tags: ["bootstrap", `agent-${result.agent}`],
           confidence: 0.9,
-          source: "abel-mem-adapter",
+          source: memoryBackends.http.source,
           createdAt: new Date().toISOString(),
         },
       ];
@@ -91,8 +92,8 @@ export class AbelMemAdapter implements AgentMemoryStore {
 }
 
 /**
- * Create a AbelMemAdapter with default service.
+ * Create an HttpMemoryAdapter with default service.
  */
-export function createAbelMemAdapter(): AbelMemAdapter {
-  return new AbelMemAdapter();
+export function createHttpMemoryAdapter(): HttpMemoryAdapter {
+  return new HttpMemoryAdapter();
 }
