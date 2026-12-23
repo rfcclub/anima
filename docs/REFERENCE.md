@@ -320,7 +320,7 @@ continuity:
   tenant: generic         # selects the continuity service config
 ```
 
-- Without `memory.backend`, a room with `type: shared` or `crossSessionBootstrap: true` gets `entity-store`; any other room has no cross-session store. An unknown value is rejected when the config loads.
+- Without `memory.backend`, a room with `type: shared` or `crossSessionBootstrap: true` gets `entity-store`; any other room has no cross-session store. A malformed backend id is rejected when the config loads; an id the store registry does not serve is rejected when that agent's store is built.
 - `entity-store` keeps its database at `~/.anima/agents/<agent>/memory.db`. The room's context database is `<rooms-dir>/<agent>/context.db`.
 - Rooms that used the old name-based behaviour must set it: `bruno` needs `memory.backend: bruno-entity`, `memory.substrateDir: ~/substrate` and `continuity.tenant: bruno`; `eli` needs `continuity.tenant: eli`. Rooms with no tenant that appear in the roster use the generic continuity service.
 - `src/core/paths.ts` (`AnimaPaths`) is the only module that reads `ANIMA_ROOMS_DIR`, `ANIMA_STATE_DIR` and `ANIMA_SUBSTRATE_DIR` or resolves anima paths from the home directory. The loader logs each agent's resolved backend and paths at load.

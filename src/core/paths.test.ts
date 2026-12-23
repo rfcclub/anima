@@ -71,6 +71,27 @@ describe("config validation", () => {
     await expect(createAgentMemoryStore(loadRoomConfig(roomYaml("x", "memory:\n  backend: nope\n")), "/unused")).rejects.toThrow(/unknown memory\.backend/);
   });
 
+  // The slug check at config load must not turn a configured backend into a
+  // startup abort: `abel-mem` and `bruno-entity` were valid before the check
+  // was loosened, and `module`/`custom` are served by the room's MemoryAdapter.
+  for (const [backend, adapter] of [
+    ["abel-mem", "AbelMemAdapter"],
+    ["bruno-entity", "BrunoEntityAdapter"],
+  ] as const) {
+    test(`still builds the adapter for memory.backend ${backend}`, async () => {
+      const config = loadRoomConfig(roomYaml("x", `memory:\n  backend: ${backend}\n`));
+      const store = await createAgentMemoryStore(config, "/unused");
+      expect(store?.constructor.name).toBe(adapter);
+    });
+  }
+
+  for (const backend of ["module", "custom"] as const) {
+    test(`leaves memory.backend ${backend} to the room MemoryAdapter`, async () => {
+      const config = loadRoomConfig(roomYaml("x", `memory:\n  backend: ${backend}\n`));
+      await expect(createAgentMemoryStore(config, "/unused")).resolves.toBeUndefined();
+    });
+  }
+
   test("reads continuity.tenant", () => {
     expect(loadRoomConfig(roomYaml("x", "continuity:\n  tenant: acme\n")).continuity?.tenant).toBe("acme");
   });
