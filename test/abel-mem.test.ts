@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, expect, test, mock } from "bun:test";
 import {
-  AbelMemService,
+  HttpMemoryService,
   authorizeRequest,
   getBearerToken,
   rotateBearerToken,
-} from "../src/services/abel-mem";
-import { AbelMemAdapter } from "../src/memory/abel-mem-adapter";
+} from "../src/services/http-memory";
+import { HttpMemoryAdapter } from "../src/memory/http-memory-adapter";
+import { createMemHandlers } from "../src/api/mem/handlers";
 
 // ── Fetch mocking ─────────────────────────────────────────────────────────────
 
@@ -43,7 +44,7 @@ function mockEndpoint(pattern: string, response: { status: number; body: unknown
   mockResponses.set(pattern, response);
 }
 
-// ── Token Management (imported from src/services/abel-mem) ──────────────────
+// ── Token Management (imported from src/services/http-memory) ──────────────────
 
 test("getBearerToken generates a valid UUID when env is not set", () => {
   const token = getBearerToken();
@@ -72,7 +73,7 @@ test("rotateBearerToken updates process.env", () => {
   expect(process.env["BEARER_2B_TOKEN"]).toBe(newToken);
 });
 
-// ── Authorization (imported from src/services/abel-mem) ────────────────────
+// ── Authorization (imported from src/services/http-memory) ────────────────────
 
 test("authorizeRequest returns true for matching Bearer token", () => {
   const token = getBearerToken();
@@ -104,13 +105,13 @@ test("authorizeRequest rejects non-Bearer auth schemes", () => {
   expect(authorizeRequest(`Digest ${token}`)).toBe(false);
 });
 
-// ── AbelMemService — with mocked HTTP ─────────────────────────────────────────
+// ── HttpMemoryService — with mocked HTTP ─────────────────────────────────────────
 
-test("AbelMemService health returns ok when HTTP responds", async () => {
+test("HttpMemoryService health returns ok when HTTP responds", async () => {
   setupMockFetch();
   mockEndpoint("/health", { status: 200, body: { status: "ok", version: "0.2.0" } });
 
-  const service = new AbelMemService("http://test.local:9999");
+  const service = new HttpMemoryService("http://test.local:9999");
   const health = await service.health();
 
   expect(health.status).toBe("ok");
@@ -118,11 +119,11 @@ test("AbelMemService health returns ok when HTTP responds", async () => {
   expect(health.version).toBe("0.2.0");
 });
 
-test("AbelMemService store returns stored id from HTTP response", async () => {
+test("HttpMemoryService store returns stored id from HTTP response", async () => {
   setupMockFetch();
   mockEndpoint("/api/memory", { status: 200, body: { id: "mem-123" } });
 
-  const service = new AbelMemService("http://test.local:9999");
+  const service = new HttpMemoryService("http://test.local:9999");
   const result = await service.store({
     content: "test memory",
     agent: "test-agent",
@@ -133,7 +134,7 @@ test("AbelMemService store returns stored id from HTTP response", async () => {
   expect(result.id).toBe("mem-123");
 });
 
-test("AbelMemService recall returns results from HTTP response", async () => {
+test("HttpMemoryService recall returns results from HTTP response", async () => {
   setupMockFetch();
   mockEndpoint("/api/memory?q=", {
     status: 200,
@@ -150,7 +151,7 @@ test("AbelMemService recall returns results from HTTP response", async () => {
     },
   });
 
-  const service = new AbelMemService("http://test.local:9999");
+  const service = new HttpMemoryService("http://test.local:9999");
   const result = await service.recall({ query: "test", topK: 5 });
 
   expect(result.results).toHaveLength(1);
@@ -158,49 +159,49 @@ test("AbelMemService recall returns results from HTTP response", async () => {
   expect(result.results[0].relevance).toBe(0.95);
 });
 
-test("AbelMemService bootstrap returns bootstrapped status from HTTP response", async () => {
+test("HttpMemoryService bootstrap returns bootstrapped status from HTTP response", async () => {
   setupMockFetch();
   mockEndpoint("/api/bootstrap", { status: 200, body: { status: "bootstrapped" } });
 
-  const service = new AbelMemService("http://test.local:9999");
+  const service = new HttpMemoryService("http://test.local:9999");
   const result = await service.bootstrap({ agent: "test-agent" });
 
   expect(result.status).toBe("bootstrapped");
   expect(result.agent).toBe("test-agent");
 });
 
-test("AbelMemService dream returns dream status from HTTP response", async () => {
+test("HttpMemoryService dream returns dream status from HTTP response", async () => {
   setupMockFetch();
   mockEndpoint("/api/dream", {
     status: 200,
     body: { status: "dreaming", reflection: "Deep thoughts..." },
   });
 
-  const service = new AbelMemService("http://test.local:9999");
+  const service = new HttpMemoryService("http://test.local:9999");
   const result = await service.dream({ agent: "test-agent" });
 
   expect(result.status).toBe("dreaming");
   expect(result.reflection).toBe("Deep thoughts...");
 });
 
-// ── AbelMemService — HTTP failure handling ────────────────────────────────────
+// ── HttpMemoryService — HTTP failure handling ────────────────────────────────────
 
-test("AbelMemService returns error health when HTTP fails", async () => {
+test("HttpMemoryService returns error health when HTTP fails", async () => {
   setupMockFetch();
   // No mock endpoint registered — fetch will return 404
 
-  const service = new AbelMemService("http://test.local:9999");
+  const service = new HttpMemoryService("http://test.local:9999");
   const health = await service.health();
 
   expect(health.status).toBe("error");
   expect(health.engine).toBe("unavailable");
 });
 
-test("AbelMemService falls back to engine_unavailable on HTTP error", async () => {
+test("HttpMemoryService falls back to engine_unavailable on HTTP error", async () => {
   setupMockFetch();
   mockEndpoint("/health", { status: 200, body: { status: "ok" } });
 
-  const service = new AbelMemService("http://test.local:9999");
+  const service = new HttpMemoryService("http://test.local:9999");
 
   // First call health to verify engine is available
   const health = await service.health();
@@ -215,28 +216,28 @@ test("AbelMemService falls back to engine_unavailable on HTTP error", async () =
   expect(result.status).toBe("engine_unavailable");
 });
 
-// ── AbelMemService — constructor defaults ─────────────────────────────────────
+// ── HttpMemoryService — constructor defaults ─────────────────────────────────────
 
-test("AbelMemService defaults to env var base URL when available", () => {
+test("HttpMemoryService defaults to env var base URL when available", () => {
   process.env["ANIMA_2B_MEM_BASE_URL"] = "http://custom:8888";
-  const service = new AbelMemService();
+  const service = new HttpMemoryService();
   expect(service.getBaseUrl()).toBe("http://custom:8888");
   delete process.env["ANIMA_2B_MEM_BASE_URL"];
 });
 
-test("AbelMemService defaults to localhost:3579", () => {
-  const service = new AbelMemService();
+test("HttpMemoryService defaults to localhost:3579", () => {
+  const service = new HttpMemoryService();
   expect(service.getBaseUrl()).toBe("http://127.0.0.1:3579");
 });
 
-// ── AbelMemAdapter.bootstrap() ─────────────────────────────────────────
+// ── HttpMemoryAdapter.bootstrap() ─────────────────────────────────────────
 
-test("AbelMemAdapter.bootstrap returns entries when service succeeds", async () => {
+test("HttpMemoryAdapter.bootstrap returns entries when service succeeds", async () => {
   setupMockFetch();
   mockEndpoint("/api/bootstrap", { status: 200, body: { status: "bootstrapped" } });
 
-  const service = new AbelMemService("http://test.local:9999");
-  const adapter = new AbelMemAdapter(service);
+  const service = new HttpMemoryService("http://test.local:9999");
+  const adapter = new HttpMemoryAdapter(service);
 
   const entries = await adapter.bootstrap();
 
@@ -246,12 +247,12 @@ test("AbelMemAdapter.bootstrap returns entries when service succeeds", async () 
   expect(entries[0].tags).toContain("bootstrap");
 });
 
-test("AbelMemAdapter.bootstrap returns entry with correct scope and confidence", async () => {
+test("HttpMemoryAdapter.bootstrap returns entry with correct scope and confidence", async () => {
   setupMockFetch();
   mockEndpoint("/api/bootstrap", { status: 200, body: { status: "bootstrapped" } });
 
-  const service = new AbelMemService("http://test.local:9999");
-  const adapter = new AbelMemAdapter(service);
+  const service = new HttpMemoryService("http://test.local:9999");
+  const adapter = new HttpMemoryAdapter(service);
 
   const entries = await adapter.bootstrap();
 
@@ -260,4 +261,24 @@ test("AbelMemAdapter.bootstrap returns entry with correct scope and confidence",
   expect(entry.confidence).toBeGreaterThanOrEqual(0.8);
   expect(typeof entry.id).toBe("string");
   expect(typeof entry.createdAt).toBe("string");
+});
+
+test("forbidden requests cannot reach the configured HTTP memory service", async () => {
+  let calls = 0;
+  const service = new HttpMemoryService("http://test.invalid");
+  service.store = async () => {
+    calls++;
+    return { id: "fixture", status: "stored" };
+  };
+  const handlers = createMemHandlers(service);
+  for (const authorization of [undefined, "Bearer invalid-token"]) {
+    const headers = new Headers({ "content-type": "application/json" });
+    if (authorization) headers.set("authorization", authorization);
+    const response = await handlers.handleStore(new Request("http://test.invalid/mem/store", {
+      method: "POST", headers, body: JSON.stringify({ content: "fixture", agent: "fixture" }),
+    }));
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "forbidden" });
+  }
+  expect(calls).toBe(0);
 });

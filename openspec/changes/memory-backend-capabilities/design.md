@@ -1,0 +1,2 @@
+# Design
+Use runtimeCapabilities.memoryBackends with HTTP and graph configurations. The explicit IDENTITY_RUNTIME_COLONY_JSON roster takes precedence over the bundled development roster. Validate complete settings and reject reserved or duplicate backend IDs. Room-specific entityScript and substrateDir override graph script defaults. Existing dedicated stores and entity-store fallback retain their routing. Preserve token precedence, rotation and bootstrap source through configured strings.

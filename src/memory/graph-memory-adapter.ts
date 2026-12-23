@@ -1,18 +1,18 @@
 // ---------------------------------------------------------------------------
-// BrunoEntityAdapter — agent-memory-contract adapter for Bruno's neural graph
+// GraphMemoryAdapter — agent-memory-contract adapter for the neural graph
 // ---------------------------------------------------------------------------
-// Bruno's memory is the bruno-entity neural graph at ~/work/bruno-entity/.
+// The graph backend uses configured external scripts.
 //
-//   recall()    →  node ~/work/bruno-entity/scripts/recall.mjs --query Q --topK N
-//   remember()  →  python3 ~/substrate/5_ENGINE/inbox_writer.py --type OBSERVATION ...
+//   recall()    →  node <recall script> --query Q --topK N
+//   remember()  →  python3 <inbox writer> --type OBSERVATION ...
 //   bootstrap() →  recall with a broad "recent context" query
 //
 // The adapter shells out to these external scripts. The exec function is
 // injectable for testability.
 // ---------------------------------------------------------------------------
 
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { memoryBackends } from "../config/memory-backends";
+import { expandHomePath } from "./dedicated-episodic-store";
 import type {
   AgentMemoryEntry,
   AgentMemoryStore,
@@ -39,14 +39,14 @@ export type ExecFn = (
   opts?: { env?: Record<string, string> },
 ) => Promise<ExecResult>;
 
-export interface BrunoEntityAdapterOptions {
+export interface GraphMemoryAdapterOptions {
   /** Path to the recall.mjs script. */
   recallScript?: string;
   /** Path to the inbox_writer.py script. */
   inboxWriterScript?: string;
   /** Pluggable exec function (default: Bun.spawn based). */
   execFn?: ExecFn;
-  /** Agent name used as source. Default: "bruno". */
+  /** Agent name used as source. Default: configured graph agent. */
   agentName?: string;
 }
 
@@ -73,21 +73,6 @@ const defaultExecFn: ExecFn = async (
 
 // ── Default paths ────────────────────────────────────────────────────────────
 
-const DEFAULT_RECALL_SCRIPT = join(
-  homedir(),
-  "work",
-  "bruno-entity",
-  "scripts",
-  "recall.mjs",
-);
-
-const DEFAULT_INBOX_WRITER = join(
-  homedir(),
-  "substrate",
-  "5_ENGINE",
-  "inbox_writer.py",
-);
-
 // ── Recall output shape ──────────────────────────────────────────────────────
 
 interface RecallNeuron {
@@ -109,30 +94,30 @@ interface RecallOutput {
 // ── Adapter ──────────────────────────────────────────────────────────────────
 
 /**
- * BrunoEntityAdapter — AgentMemoryStore bridge to Bruno's neural graph.
+ * GraphMemoryAdapter — AgentMemoryStore bridge to the neural graph.
  *
- * Shells out to the bruno-entity recall.mjs script for querying the neural
+ * Shells out to the configured recall.mjs script for querying the neural
  * graph and to inbox_writer.py for persisting observations. The exec
  * function is injectable for testability. Implements argument injection
  * protection by rejecting tag values starting with '-'.
  */
-export class BrunoEntityAdapter implements AgentMemoryStore {
+export class GraphMemoryAdapter implements AgentMemoryStore {
   private readonly recallScript: string;
   private readonly inboxWriterScript: string;
   private readonly execFn: ExecFn;
   private readonly agentName: string;
 
-  constructor(options?: BrunoEntityAdapterOptions) {
-    this.recallScript = options?.recallScript ?? DEFAULT_RECALL_SCRIPT;
-    this.inboxWriterScript = options?.inboxWriterScript ?? DEFAULT_INBOX_WRITER;
+  constructor(options?: GraphMemoryAdapterOptions) {
+    this.recallScript = expandHomePath(options?.recallScript ?? memoryBackends.graph.recallScript);
+    this.inboxWriterScript = expandHomePath(options?.inboxWriterScript ?? memoryBackends.graph.inboxWriterScript);
     this.execFn = options?.execFn ?? defaultExecFn;
-    this.agentName = options?.agentName ?? "bruno";
+    this.agentName = options?.agentName ?? memoryBackends.graph.agentId;
   }
 
   // ── AgentMemoryStore implementation ────────────────────────────────────────
 
   /**
-   * Recall from Bruno's neural graph via recall.mjs.
+   * Recall from the neural graph via recall.mjs.
    * Shells out to `node <recallScript> --query "<query>" --topK <topK>`
    * and parses the JSON output.
    */
@@ -158,7 +143,7 @@ export class BrunoEntityAdapter implements AgentMemoryStore {
 
       if (exitCode !== 0) {
         console.error(
-          `[BrunoEntityAdapter] recall.mjs exited ${exitCode}: ${stderr}`,
+          `[GraphMemoryAdapter] recall.mjs exited ${exitCode}: ${stderr}`,
         );
         return [];
       }
@@ -188,7 +173,7 @@ export class BrunoEntityAdapter implements AgentMemoryStore {
 
       return results.slice(0, topK);
     } catch (err) {
-      console.error(`[BrunoEntityAdapter] recall error: ${err}`);
+      console.error(`[GraphMemoryAdapter] recall error: ${err}`);
       return [];
     }
   }
@@ -291,11 +276,11 @@ export class BrunoEntityAdapter implements AgentMemoryStore {
       const { exitCode, stderr } = await this.execFn(args);
       if (exitCode !== 0) {
         console.error(
-          `[BrunoEntityAdapter] forget inbox write exited ${exitCode}: ${stderr}`,
+          `[GraphMemoryAdapter] forget inbox write exited ${exitCode}: ${stderr}`,
         );
       }
     } catch (err) {
-      console.error(`[BrunoEntityAdapter] forget inbox error: ${err}`);
+      console.error(`[GraphMemoryAdapter] forget inbox error: ${err}`);
     }
   }
 
@@ -322,7 +307,7 @@ export class BrunoEntityAdapter implements AgentMemoryStore {
 
       if (exitCode !== 0) {
         console.error(
-          `[BrunoEntityAdapter] bootstrap recall.mjs exited ${exitCode}: ${stderr}`,
+          `[GraphMemoryAdapter] bootstrap recall.mjs exited ${exitCode}: ${stderr}`,
         );
         return [];
       }
@@ -337,7 +322,7 @@ export class BrunoEntityAdapter implements AgentMemoryStore {
         .slice(0, maxEntries)
         .map((n) => this.neuronToEntry(n, parsed.confidence));
     } catch (err) {
-      console.error(`[BrunoEntityAdapter] bootstrap error: ${err}`);
+      console.error(`[GraphMemoryAdapter] bootstrap error: ${err}`);
       return [];
     }
   }
@@ -417,10 +402,10 @@ export class BrunoEntityAdapter implements AgentMemoryStore {
 // ── Factory ──────────────────────────────────────────────────────────────────
 
 /**
- * Create an BrunoEntityAdapter with default paths.
+ * Create a GraphMemoryAdapter with default paths.
  */
-export function createBrunoEntityAdapter(
-  options?: BrunoEntityAdapterOptions,
-): BrunoEntityAdapter {
-  return new BrunoEntityAdapter(options);
+export function createGraphMemoryAdapter(
+  options?: GraphMemoryAdapterOptions,
+): GraphMemoryAdapter {
+  return new GraphMemoryAdapter(options);
 }

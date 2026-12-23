@@ -14,7 +14,7 @@ export function idempotencyTag(idempotencyKey: string): string {
  * failure — or a recovery tool releasing a stuck mutation row — is always
  * safe to retry with the key it already holds).
  *
- * Stores without findByTag (e.g. BrunoEntityAdapter's fire-and-forget inbox
+ * Stores without findByTag (e.g. GraphMemoryAdapter's fire-and-forget inbox
  * write has no reliable tag lookup) cannot dedupe: the entry still carries
  * the tag for forensics, but every call writes. This is a named, accepted
  * gap, not a silent one.

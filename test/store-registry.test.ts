@@ -107,11 +107,11 @@ describe("createAgentMemoryStore", () => {
     expect(store).toBe("AnimaEntityStore");
   });
 
-  test("returns BrunoEntityAdapter for bruno agent", async () => {
+  test("returns GraphMemoryAdapter for bruno agent", async () => {
     const config = makeConfig("bruno");
     config.memory = { ...config.memory, backend: "bruno-entity" };
     const store = await probeFactory(config);
-    expect(store).toBe("BrunoEntityAdapter");
+    expect(store).toBe("GraphMemoryAdapter");
   });
 
   test("returns AnimaEntityStore for standard colony agents", async () => {

@@ -1,9 +1,9 @@
 import { describe, expect, test, beforeEach, afterEach, mock } from "bun:test";
 import {
-  BrunoEntityAdapter,
+  GraphMemoryAdapter,
   type ExecFn,
   type ExecResult,
-} from "../src/memory/bruno-entity-adapter";
+} from "../src/memory/graph-memory-adapter";
 import type { AgentMemoryEntry } from "../src/memory/contract";
 import { MemoryWriteError } from "../src/memory/errors";
 
@@ -89,11 +89,11 @@ const EMPTY_RECALL_OUTPUT = JSON.stringify({
 
 // ── Setup ────────────────────────────────────────────────────────────────────
 
-let adapter: BrunoEntityAdapter;
+let adapter: GraphMemoryAdapter;
 
 beforeEach(() => {
   execHandler = () => ({ stdout: "", stderr: "", exitCode: 0 });
-  adapter = new BrunoEntityAdapter({
+  adapter = new GraphMemoryAdapter({
     recallScript: "/tmp/fake-recall.mjs",
     inboxWriterScript: "/tmp/fake-inbox.py",
     execFn: mockExec,
@@ -118,7 +118,7 @@ function makeEntry(
 
 // ── Tests: recall ────────────────────────────────────────────────────────────
 
-describe("BrunoEntityAdapter.recall", () => {
+describe("GraphMemoryAdapter.recall", () => {
   test("returns parsed neurons from recall.mjs output", async () => {
     execHandler = () => ({
       stdout: SAMPLE_RECALL_OUTPUT,
@@ -232,7 +232,7 @@ describe("BrunoEntityAdapter.recall", () => {
 
 // ── Tests: remember ──────────────────────────────────────────────────────────
 
-describe("BrunoEntityAdapter.remember", () => {
+describe("GraphMemoryAdapter.remember", () => {
   test("writes via inbox_writer.py and returns entry", async () => {
     let capturedArgs: string[] = [];
     execHandler = (cmd) => {
@@ -321,7 +321,7 @@ describe("BrunoEntityAdapter.remember", () => {
 
 // ── Tests: bootstrap ─────────────────────────────────────────────────────────
 
-describe("BrunoEntityAdapter.bootstrap", () => {
+describe("GraphMemoryAdapter.bootstrap", () => {
   test("returns recent neurons for broad query", async () => {
     execHandler = () => ({
       stdout: SAMPLE_RECALL_OUTPUT,

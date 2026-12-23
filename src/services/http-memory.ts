@@ -1,30 +1,17 @@
-// ---------------------------------------------------------------------------
-// abel-mem HTTP Service — thin wrapper around abel-mem engine
-// ---------------------------------------------------------------------------
-// ANIMA hosts this service on a local port managed by the service registry.
-// All 3 2B instances (Claw, Code, Anima) share a single Bearer token.
-// The actual abel-mem engine lives at /home/user/work/abel-mem.
-//
-// When ANIMA_2B_MEM_ENABLED is true (default), ANIMA starts the service
-// in-process. If the engine module is unavailable, a stub service logs
-// errors and returns 503.
-// ---------------------------------------------------------------------------
-
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { memoryBackends } from "../config/memory-backends";
 
 // ── Token Management ───────────────────────────────────────────────────────
 
-const TOKEN_ENV_VAR = "BEARER_2B_TOKEN";
+const TOKEN_ENV_VAR = memoryBackends.http.tokenEnv;
 /** Name of the environment variable that holds the memory service bearer token. */
 export const BEARER_TOKEN_ENV = TOKEN_ENV_VAR;
 
 /**
- * Get the current 2B token from environment, or generate a new one.
- * Checks ANIMA_2B_MEM_TOKEN first (task-specific), then BEARER_2B_TOKEN.
+ * Get the current memory service token from environment, or generate a new one.
+ * Checks the configured task token first, then the shared token.
  */
 export function getBearerToken(): string {
-  const taskToken = process.env["ANIMA_2B_MEM_TOKEN"];
+  const taskToken = process.env[memoryBackends.http.taskTokenEnv];
   if (taskToken) return taskToken;
 
   const existing = process.env[TOKEN_ENV_VAR];
@@ -36,23 +23,23 @@ export function getBearerToken(): string {
 }
 
 /**
- * Rotate the 2B bearer token — generates a new UUID.
+ * Rotate the memory service bearer token — generates a new UUID.
  * Returns the new token. Callers should persist it to .env.
- * Also clears ANIMA_2B_MEM_TOKEN if set.
+ * Also clears the task token if set.
  */
 export function rotateBearerToken(): string {
   const newToken = crypto.randomUUID();
   process.env[TOKEN_ENV_VAR] = newToken;
-  delete process.env["ANIMA_2B_MEM_TOKEN"];
+  delete process.env[memoryBackends.http.taskTokenEnv];
   return newToken;
 }
 
 // ── Authorization ───────────────────────────────────────────────────────────
 
 /**
- * Authorize a request against the abel-mem service.
+ * Authorize a request against the external memory service.
  * Returns true if the bearer token is valid.
- * Scope "abel" is implicit — all valid token holders are 2B instances.
+ * Valid token holders share the configured service scope.
  */
 export function authorizeRequest(authHeader: string | null): boolean {
   if (!authHeader) return false;
@@ -103,29 +90,29 @@ export interface ServiceHealth {
   version?: string;
 }
 
-// ── abel-mem Service Wrapper ──────────────────────────────────────────────────
+// ── HTTP Memory Service ──────────────────────────────────────────────────
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:3579";
 
 /**
- * Thin wrapper around the abel-mem engine.
- * Makes actual HTTP calls to the abel-mem service API.
+ * Thin wrapper around the external memory engine.
+ * Makes actual HTTP calls to the external memory service API.
  */
 /**
- * AbelMemService — HTTP client for the external abel-mem memory engine.
+ * HttpMemoryService — HTTP client for the external memory engine.
  *
- * Provides store, recall, bootstrap, and dream operations against the abel-mem
+ * Provides store, recall, bootstrap, and dream operations against the external memory
  * REST API at configurable base URL (default http://127.0.0.1:3579). All
  * requests carry Bearer token auth. Implements circuit-breaker style graceful
  * degradation: failed requests flip engineAvailable to false, preventing
  * repeated calls against an unreachable service until the next health check.
  */
-export class AbelMemService {
+export class HttpMemoryService {
   private baseUrl: string;
   private engineAvailable = true;
 
   constructor(baseUrl?: string) {
-    this.baseUrl = baseUrl ?? process.env.ANIMA_2B_MEM_BASE_URL ?? DEFAULT_BASE_URL;
+    this.baseUrl = baseUrl ?? process.env[memoryBackends.http.baseUrlEnv] ?? DEFAULT_BASE_URL;
   }
 
   /**
@@ -136,7 +123,7 @@ export class AbelMemService {
   }
 
   /**
-   * Check if the abel-mem engine is reachable.
+   * Check if the external memory engine is reachable.
    * Tries GET /health on the service.
    */
   async health(): Promise<ServiceHealth> {
@@ -219,7 +206,7 @@ export class AbelMemService {
   }
 
   /**
-   * Bootstrap a 2B instance with initial memory state via POST /api/bootstrap.
+   * Bootstrap a memory service instance with initial memory state via POST /api/bootstrap.
    */
   async bootstrap(request: BootstrapRequest): Promise<{ status: string; agent: string }> {
     if (!this.engineAvailable) {
@@ -248,7 +235,7 @@ export class AbelMemService {
   }
 
   /**
-   * Trigger a dream cycle for a 2B instance via POST /api/dream.
+   * Trigger a dream cycle for a memory service instance via POST /api/dream.
    */
   async dream(request: DreamRequest): Promise<{ status: string; reflection?: string }> {
     if (!this.engineAvailable) {
