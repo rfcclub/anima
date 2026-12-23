@@ -31,6 +31,7 @@
         "@types/js-yaml": "^4.0.9",
         "@types/react": "^19.2.14",
         "@types/react-dom": "^19.2.3",
+        "gdp-wired": "0.73.0",
         "vitepress": "^1.6.4",
       },
       "peerDependencies": {
@@ -1028,6 +1029,8 @@
     "fsevents": ["fsevents@2.3.2", "", { "os": "darwin" }, "sha512-xiqMQR4xAeHTuB9uWm+fFRcIOgKBMiOBP+eXiyT7jsgVCq1bkVygt00oASowB7EdtpOHaaPgKt812P9ab+DDKA=="],
 
     "function-bind": ["function-bind@1.1.2", "", {}, "sha512-7XHNxH7qX9xG5mIwxkhumTox/MIRNcOgDrxWsMt2pAr23WHp6MrRlN7FBSFpCpr+oVO0F744iUgR82nJMfG2SA=="],
+
+    "gdp-wired": ["gdp-wired@0.73.0", "", { "peerDependencies": { "@gdp-ts/core": ">=0.1.0", "typescript": ">=5.0.0" }, "optionalPeers": ["@gdp-ts/core", "typescript"], "bin": { "gdp-wired": "dist/core/cli.js", "gdp-wired-check": "dist/interchange/cli.js", "gdp-wired-polyregular": "dist/research/polyregular/source-cli.js", "gdp-wired-agent-consult": "dist/core/agent-consult/cli.js" } }, "sha512-gv0iWclaWm3OkYyerV1Ls82kp6C3RRbKVnPGJtXlkmBYE/ukT++bpQe7oHQt47kXBk728tDQputM/anA3xXN6w=="],
 
     "gensync": ["gensync@1.0.0-beta.2", "", {}, "sha512-3hN7NaskYvMDLQY55gnW3NQ+mesEAepTqlg+VEbj7zzqEMBVNhzcGYYeqFo/TlYz6eQiFcp1HcsCZO+nGgS8zg=="],
 

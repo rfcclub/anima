@@ -10,6 +10,7 @@ import { buildReviewMessage } from "../mesh-jobs/review-message";
 import { parseReviewText, reviewConclusion, type ReviewEvent } from "../mesh-jobs/review-text";
 import type { ReviewTree } from "../mesh-jobs/review-tree";
 import type { ReviewVerdict } from "../mesh-jobs/verdict-retain";
+import { baseForRepo } from "./config";
 import type { ReviewInfo } from "./evidence";
 import { laneAgents } from "./lane-agents";
 import {
@@ -182,7 +183,19 @@ export async function createReviewOrderWorkerTick(
     }),
     log,
     manualRunningBoundary: true,
-    resolveContext: async () => ({ base: config.base }),
+    // The work tree starts from the pull request's own base branch. One configured base for every repository drops
+    // each order of a repository whose default branch differs from it before the reviewer gets a turn.
+    resolveContext: async (order) => {
+      let baseRef: string | undefined;
+      if (order.prNumber !== null) {
+        try {
+          baseRef = (await github.pullRequest(order.repo, order.prNumber)).baseRef;
+        } catch {
+          // Fall back to the configured base; the turn reads the pull request again and reports its own failure.
+        }
+      }
+      return { base: baseRef || baseForRepo(config.repoBases, config.base, order.repo) };
+    },
     runSession: async ({ order, signal, markRunning }): Promise<OrderSessionOutcome> => {
       const agentName = order.assignee?.trim() ?? "";
       const targetHead = order.prHead?.trim() ?? "";
