@@ -9,7 +9,23 @@
 set -euo pipefail
 
 ANIMA_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-AGENTS=(eli abel cleo finn gus ivan lena hana milo nora rhea pia sam)
+COLONY_JSON="$ANIMA_DIR/data/colony.json"
+if [[ ! -f "$COLONY_JSON" ]]; then
+  echo "verify-memory-access.sh: missing roster file: $COLONY_JSON" >&2
+  exit 1
+fi
+if command -v bun >/dev/null 2>&1; then
+  roster_out="$(bun -e 'const d = JSON.parse(await Bun.file(process.argv[1]).text()); for (const a of d.agents ?? []) if (a?.name) console.log(a.name);' "$COLONY_JSON")"
+elif command -v node >/dev/null 2>&1; then
+  roster_out="$(node -e 'const fs = require("node:fs"); const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); for (const a of d.agents ?? []) if (a?.name) console.log(a.name);' "$COLONY_JSON")"
+else
+  echo "verify-memory-access.sh: bun or node is required to read $COLONY_JSON" >&2
+  exit 1
+fi
+AGENTS=()
+while IFS= read -r agent_name; do
+  [[ -n "$agent_name" ]] && AGENTS+=("$agent_name")
+done <<< "$roster_out"
 TIMEOUT=90
 PASS=0
 FAIL=0

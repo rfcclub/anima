@@ -9,18 +9,17 @@ import { ChatPanel } from "../src/ui/features/town/components/ChatPanel";
 import { ColonySidebar } from "../src/ui/features/town/components/ColonySidebar";
 import { SessionInfo } from "../src/ui/features/town/components/SessionInfo";
 import { agentColor, AGENT_COLORS } from "../src/ui/features/town/components/types";
+import { ROSTER_AGENTS, agentPaletteColor } from "../src/ui/features/castle/lib/chambers";
 import type { AgentStatus, SessionResponse } from "../src/ui/features/town/components/types";
 
 // --------------- agentColor ---------------
 
-test("agentColor returns known colors", () => {
-  expect(agentColor("bruno")).toBe("#e94560");
-  expect(agentColor("eli")).toBe("#00d2ff");
-  expect(agentColor("milo")).toBe("#bb86fc");
-  expect(agentColor("sam")).toBe("#f0883e");
-  expect(agentColor("cleo")).toBe("#3fb950");
-  expect(agentColor("lena")).toBe("#ffd700");
-  expect(agentColor("ivan")).toBe("#8b949e");
+test("agentColor returns roster palette colors", () => {
+  const first = ROSTER_AGENTS[0]!.name;
+  const second = ROSTER_AGENTS[1]!.name;
+  expect(agentColor(first)).toBe(agentPaletteColor(first)!);
+  expect(agentColor(second)).toBe(agentPaletteColor(second)!);
+  expect(agentColor(first)).toMatch(/^#[0-9a-f]{6}$/i);
 });
 
 test("agentColor returns default for unknown agents", () => {
@@ -28,20 +27,16 @@ test("agentColor returns default for unknown agents", () => {
 });
 
 test("agentColor is case-insensitive", () => {
-  expect(agentColor("BRUNO")).toBe("#e94560");
-  expect(agentColor("Eli")).toBe("#00d2ff");
+  const first = ROSTER_AGENTS[0]!.name;
+  const second = ROSTER_AGENTS[1]!.name;
+  expect(agentColor(first.toUpperCase())).toBe(agentColor(first));
+  expect(agentColor(second.charAt(0).toUpperCase() + second.slice(1))).toBe(agentColor(second));
 });
 
-test("AGENT_COLORS has all 7 agents", () => {
-  expect(Object.keys(AGENT_COLORS).sort()).toEqual([
-    "bruno",
-    "cleo",
-    "eli",
-    "ivan",
-    "lena",
-    "milo",
-    "sam",
-  ]);
+test("AGENT_COLORS covers every roster agent", () => {
+  expect(Object.keys(AGENT_COLORS).sort()).toEqual(
+    ROSTER_AGENTS.map((a) => a.name.toLowerCase()).sort(),
+  );
 });
 
 // --------------- ColonySidebar ---------------

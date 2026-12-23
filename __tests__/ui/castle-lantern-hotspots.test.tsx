@@ -8,6 +8,7 @@ import { MapHotspotLayer, TokenView } from "../../src/ui/features/castle/compone
 import { RegionLabels } from "../../src/ui/features/castle/components/RegionLabels";
 import { WestWingChambers } from "../../src/ui/features/castle/components/WestWingChambers";
 import { EastWingChambers } from "../../src/ui/features/castle/components/EastWingChambers";
+import { AGENT_COLOR_PALETTE } from "../../src/ui/features/castle/lib/chambers";
 import { TOKEN_AGENT_IDS, tokenColors } from "../../src/ui/features/castle/lib/map-hotspot";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -15,8 +16,13 @@ import { dirname, join } from "node:path";
 const tailwindCss = readFileSync(join(import.meta.dir, "../../src/ui/styles/tailwind.css"), "utf8");
 
 const hall = COMMON_ROOM_SPRITES.find((s) => s.id === "hall")!;
-const bruno = WEST_WING_CHAMBERS.find((s) => s.id === "bruno")!;
-const sam = WEST_WING_CHAMBERS.find((s) => s.id === "sam")!;
+const firstChamber = WEST_WING_CHAMBERS[0]!;
+const secondChamber = WEST_WING_CHAMBERS[1]!;
+const thirdChamber = WEST_WING_CHAMBERS[2]!;
+const fourthChamber = EAST_WING_CHAMBERS[EAST_WING_CHAMBERS.length - 1]!;
+const unknownAgentId = "unregistered-guest";
+const cap = (id: string) => id.charAt(0).toUpperCase() + id.slice(1);
+const escapeAttr = (s: string) => s.replace(/'/g, "&#x27;");
 
 /** Visible text: markup with tags (and therefore attributes) removed. */
 const visibleText = (html: string) => html.replace(/<[^>]*>/g, " ");
@@ -47,50 +53,50 @@ describe("hotspotView", () => {
   });
 
   test("a chamber whose owner is home lists the owner first, then guests", () => {
-    const v = hotspotView({ sprite: bruno, ownerId: "bruno", occupants: ["kai", "bruno"] });
+    const v = hotspotView({ sprite: firstChamber, ownerId: firstChamber.id, occupants: [fourthChamber.id, firstChamber.id] });
     expect(v.home).toBe(true);
     expect(v.away).toBe(false);
-    expect(v.tokens).toEqual([{ agentId: "bruno", role: "owner" }, { agentId: "kai", role: "guest" }]);
-    expect(v.status).toBe("Bruno and Kai are in the room.");
+    expect(v.tokens).toEqual([{ agentId: firstChamber.id, role: "owner" }, { agentId: fourthChamber.id, role: "guest" }]);
+    expect(v.status).toBe(`${cap(firstChamber.id)} and ${cap(fourthChamber.id)} are in the room.`);
   });
 
   test("a chamber whose owner is home alone", () => {
-    expect(hotspotView({ sprite: bruno, ownerId: "bruno", occupants: ["bruno"] }).status).toBe("Bruno is home.");
+    expect(hotspotView({ sprite: firstChamber, ownerId: firstChamber.id, occupants: [firstChamber.id] }).status).toBe(`${cap(firstChamber.id)} is home.`);
   });
 
   test("an empty chamber is away and says where the owner is", () => {
-    const v = hotspotView({ sprite: sam, ownerId: "sam", occupants: [], ownerPlaceId: "chamber_milo" });
+    const v = hotspotView({ sprite: secondChamber, ownerId: secondChamber.id, occupants: [], ownerPlaceId: "library" });
     expect(v.away).toBe(true);
     expect(v.home).toBe(false);
     expect(v.tokens).toEqual([]);
-    expect(v.status).toBe("Sam is at Milo's Prism.");
+    expect(v.status).toBe(`${cap(secondChamber.id)} is at Library.`);
   });
 
   test("an empty chamber with the owner nowhere known", () => {
-    expect(hotspotView({ sprite: sam, ownerId: "sam", occupants: [], ownerPlaceId: null }).status).toBe("Sam is away.");
+    expect(hotspotView({ sprite: secondChamber, ownerId: secondChamber.id, occupants: [], ownerPlaceId: null }).status).toBe(`${cap(secondChamber.id)} is away.`);
   });
 
   test("a chamber with guests but no owner is not dimmed, and still says where the owner is", () => {
-    const v = hotspotView({ sprite: sam, ownerId: "sam", occupants: ["abel"], ownerPlaceId: "chamber_milo" });
+    const v = hotspotView({ sprite: secondChamber, ownerId: secondChamber.id, occupants: [thirdChamber.id], ownerPlaceId: "library" });
     expect(v.away).toBe(false);
-    expect(v.tokens).toEqual([{ agentId: "abel", role: "guest" }]);
-    expect(v.status).toBe("Sam is at Milo's Prism · Abel is visiting.");
+    expect(v.tokens).toEqual([{ agentId: thirdChamber.id, role: "guest" }]);
+    expect(v.status).toBe(`${cap(secondChamber.id)} is at Library · ${cap(thirdChamber.id)} is visiting.`);
   });
 
   test("a chamber with guests and the owner nowhere known", () => {
-    expect(hotspotView({ sprite: sam, ownerId: "sam", occupants: ["abel"], ownerPlaceId: null }).status).toBe("Sam is away · Abel is visiting.");
+    expect(hotspotView({ sprite: secondChamber, ownerId: secondChamber.id, occupants: [thirdChamber.id], ownerPlaceId: null }).status).toBe(`${cap(secondChamber.id)} is away · ${cap(thirdChamber.id)} is visiting.`);
   });
 
   test("the status and accessible name say what is happening, not only who is there", () => {
-    const idle = hotspotView({ sprite: hall, occupants: ["eli"] });
-    const meeting = hotspotView({ sprite: hall, occupants: ["eli"], activities: { eli: "meeting:m-1" } });
-    expect(idle.status).toBe("Eli is here.");
-    expect(meeting.status).toBe("Eli is here. In a meeting.");
-    expect(meeting.label).toBe("Town Hall, Meeting · Colony. Eli is here. In a meeting.");
-    expect(hotspotView({ sprite: hall, occupants: ["rhea"], activities: { rhea: "pulse:observe" } }).status).toBe("Rhea is here. Running pulse-anima (observe).");
-    expect(hotspotView({ sprite: hall, occupants: ["hana"], activities: { hana: "session:tech:s-1" } }).status).toBe("Hana is here. In session tech.");
-    expect(hotspotView({ sprite: bruno, ownerId: "bruno", occupants: ["bruno", "kai"], activities: { bruno: "meeting:m-2", kai: "meeting:m-2" } }).status)
-      .toBe("Bruno and Kai are in the room. In a meeting.");
+    const idle = hotspotView({ sprite: hall, occupants: ["alpha"] });
+    const meeting = hotspotView({ sprite: hall, occupants: ["alpha"], activities: { alpha: "meeting:m-1" } });
+    expect(idle.status).toBe("Alpha is here.");
+    expect(meeting.status).toBe("Alpha is here. In a meeting.");
+    expect(meeting.label).toBe("Town Hall, Meeting · Colony. Alpha is here. In a meeting.");
+    expect(hotspotView({ sprite: hall, occupants: ["beta"], activities: { beta: "pulse:observe" } }).status).toBe("Beta is here. Running pulse-anima (observe).");
+    expect(hotspotView({ sprite: hall, occupants: ["gamma"], activities: { gamma: "session:tech:s-1" } }).status).toBe("Gamma is here. In session tech.");
+    expect(hotspotView({ sprite: firstChamber, ownerId: firstChamber.id, occupants: [firstChamber.id, fourthChamber.id], activities: { [firstChamber.id]: "meeting:m-2", [fourthChamber.id]: "meeting:m-2" } }).status)
+      .toBe(`${cap(firstChamber.id)} and ${cap(fourthChamber.id)} are in the room. In a meeting.`);
   });
 });
 
@@ -140,7 +146,10 @@ describe("MapHotspotLayer", () => {
   const html = renderToStaticMarkup(
     <MapHotspotLayer
       attr="data-chamber"
-      presence={{ chamber_bruno: ["bruno"], chamber_milo: ["milo", "sam"] }}
+      presence={{
+        [`chamber_${firstChamber.id}`]: [firstChamber.id],
+        [`chamber_${thirdChamber.id}`]: [thirdChamber.id, secondChamber.id],
+      }}
       activities={{}}
       items={WEST_WING_CHAMBERS.map((c) => ({ sprite: c, ownerId: c.id, placeIds: [`chamber_${c.id}`], onClick: () => {} }))}
     />,
@@ -148,13 +157,15 @@ describe("MapHotspotLayer", () => {
 
   test("each hotspot is a button named by place, people and activity", () => {
     expect((html.match(/<button/g) ?? []).length).toBe(8);
-    expect(html).toContain('data-chamber="bruno"');
-    expect(html).toContain('aria-label="Bruno&#x27;s Garden, Private · Philosophy. Bruno is home."');
-    expect(html).toContain('aria-label="Sam&#x27;s Forge, Build · Create. Sam is at Milo&#x27;s Prism."');
+    expect(html).toContain(`data-chamber="${firstChamber.id}"`);
+    expect(html).toContain(`aria-label="${escapeAttr(firstChamber.label)}, ${escapeAttr(firstChamber.desc)}. ${cap(firstChamber.id)} is home."`);
+    expect(html).toContain(`aria-label="${escapeAttr(secondChamber.label)}, ${escapeAttr(secondChamber.desc)}. ${cap(secondChamber.id)} is at ${escapeAttr(thirdChamber.label)}."`);
   });
 
   test("draws no colored box, emoji or text label at rest", () => {
-    for (const c of WEST_WING_CHAMBERS) expect(html).not.toContain(c.color);
+    // Only the three active tokens carry their inline background colour; chamber buttons do not.
+    const buttonsOnly = html.replace(/<span[^>]*data-token="[^"]*"[^>]*>/g, "");
+    for (const c of WEST_WING_CHAMBERS) expect(buttonsOnly).not.toContain(c.color);
     expect(visibleText(html)).not.toMatch(EMOJI);
     for (const c of WEST_WING_CHAMBERS) expect(visibleText(html)).not.toContain(c.label);
   });
@@ -203,52 +214,69 @@ describe("a portrait token falls back to the agent's own colour", () => {
   const html = renderToStaticMarkup(
     <MapHotspotLayer
       attr="data-chamber"
-      presence={{ chamber_bruno: ["bruno"], chamber_milo: ["milo", "sam"] }}
+      presence={{
+        [`chamber_${firstChamber.id}`]: [firstChamber.id],
+        [`chamber_${thirdChamber.id}`]: [thirdChamber.id, secondChamber.id],
+      }}
       activities={{}}
       items={WEST_WING_CHAMBERS.map((c) => ({ sprite: c, ownerId: c.id, placeIds: [`chamber_${c.id}`], onClick: () => {} }))}
     />,
   );
 
-  test("maps an agent to its @theme background token, and anyone else to the muted one", () => {
-    expect(tokenColors("bruno").background).toBe("bg-bruno");
-    expect(tokenColors("kai").background).toBe("bg-kai");
-    expect(tokenColors("jade").background).toBe("bg-castle-muted");
+  test("maps a chamber agent to an inline palette color, and an unknown agent to bg-castle-muted with no override", () => {
+    expect(tokenColors(firstChamber.id)).toMatchObject({ background: "bg-castle-muted", foreground: "text-castle-ink" });
+    expect(tokenColors(firstChamber.id).color).toMatch(/^#[0-9a-fA-F]{6}$/);
+    expect(tokenColors(fourthChamber.id).color).toMatch(/^#[0-9a-fA-F]{6}$/);
+    expect(tokenColors(unknownAgentId)).toEqual({ background: "bg-castle-muted", foreground: "text-castle-ink" });
+    expect(tokenColors(unknownAgentId).color).toBeUndefined();
   });
 
-  test("every chamber owner has a colour token in tailwind.css", () => {
+  test("every chamber owner resolves a palette colour", () => {
     for (const c of [...WEST_WING_CHAMBERS, ...EAST_WING_CHAMBERS]) {
-      expect(tokenColors(c.id).background).toBe(`bg-${c.id}`);
-      expect(tailwindCss).toContain(`--color-${c.id}:`);
+      const colors = tokenColors(c.id);
+      expect(colors.background).toBe("bg-castle-muted");
+      expect(colors.color).toBe(c.color);
     }
   });
 
-  test("a rendered token carries its agent's colour class, not the panel colour", () => {
-    for (const agentId of ["bruno", "milo", "sam"]) {
-      expect(html).toMatch(new RegExp(`data-token="${agentId}"[^>]*bg-${agentId}`));
+  test("a rendered token carries bg-castle-muted and its inline background colour", () => {
+    for (const chamber of [firstChamber, thirdChamber, secondChamber]) {
+      expect(html).toMatch(new RegExp(`data-token="${chamber.id}"[^>]*bg-castle-muted[^>]*style="background-color:${chamber.color}"`));
     }
   });
 
-  test("the fallback initial is set in the ink foreground on every agent colour", () => {
+  test("the fallback initial is set in the ink foreground and clears 4.5:1 on every chamber and palette colour", () => {
+    const ink = themeColor("castle-ink");
     for (const id of TOKEN_AGENT_IDS) {
-      const { foreground } = tokenColors(id);
+      const { foreground, color } = tokenColors(id);
       expect(foreground).toBe("text-castle-ink");
-      const background = themeColor(id);
-      expect(contrast(background, themeColor("castle-ink"))).toBeGreaterThanOrEqual(4.5);
+      expect(color).toMatch(/^#[0-9a-fA-F]{6}$/);
+      expect(contrast(color!, ink)).toBeGreaterThanOrEqual(4.5);
     }
-    expect(contrast(themeColor("castle-muted"), themeColor("castle-ink"))).toBeGreaterThanOrEqual(4.5);
+    for (const paletteHex of AGENT_COLOR_PALETTE) {
+      expect(contrast(paletteHex, ink)).toBeGreaterThanOrEqual(4.5);
+    }
+    expect(contrast(themeColor("castle-muted"), ink)).toBeGreaterThanOrEqual(4.5);
   });
 
-  test("the rendered error state keeps the initial legible on Kai, Dana and an unknown agent", () => {
-    for (const [agentId, background] of [["kai", "kai"], ["dana", "dana"], ["jade", "castle-muted"]] as const) {
+  test("the rendered error state keeps the initial legible for chamber owners and an unknown agent", () => {
+    const ink = themeColor("castle-ink");
+    for (const [agentId, expectedColor] of [[fourthChamber.id, fourthChamber.color], [firstChamber.id, firstChamber.color], [unknownAgentId, undefined]] as const) {
       const fallback = renderToStaticMarkup(
         <TokenView token={{ agentId, role: "guest" }} failed={true} onPortraitError={() => {}} />,
       );
       expect(fallback).toContain(`data-token="${agentId}"`);
-      expect(fallback).toContain(`bg-${background}`);
+      expect(fallback).toContain("bg-castle-muted");
       expect(fallback).toContain("text-castle-ink");
       expect(fallback).toContain(`>${agentId.charAt(0).toUpperCase()}<`);
       expect(fallback).not.toContain("<img");
-      expect(contrast(themeColor(background), themeColor("castle-ink"))).toBeGreaterThanOrEqual(4.5);
+      if (expectedColor) {
+        expect(fallback).toContain(`style="background-color:${expectedColor}"`);
+        expect(contrast(expectedColor, ink)).toBeGreaterThanOrEqual(4.5);
+      } else {
+        expect(fallback).not.toContain("style=");
+        expect(contrast(themeColor("castle-muted"), ink)).toBeGreaterThanOrEqual(4.5);
+      }
     }
   });
 });
@@ -293,7 +321,7 @@ describe("the fallback utilities are in the shipped stylesheet", () => {
     // The state that matters after a portrait error: the initial on its
     // backing. Compile these too so the shipped CSS is proven for the classes
     // that actually render in the fallback, including an unknown agent.
-    ...[...TOKEN_AGENT_IDS, "jade"].map((agentId) =>
+    ...[...TOKEN_AGENT_IDS, unknownAgentId].map((agentId) =>
       renderToStaticMarkup(
         <TokenView token={{ agentId, role: "guest" }} failed={true} onPortraitError={() => {}} />,
       ),
@@ -307,28 +335,21 @@ describe("the fallback utilities are in the shipped stylesheet", () => {
     ),
   ];
 
-  test("the component's own class attribute names every agent's token utility", () => {
-    for (const id of TOKEN_AGENT_IDS) {
-      expect(classNames).toContain(`bg-${id}`);
-    }
+  test("the component's own class attribute names the shared fallback background and ink utilities", () => {
+    expect(classNames).toContain("bg-castle-muted");
     expect(classNames).toContain("text-castle-ink");
   });
 
-  test("every agent utility is a literal in the source the scanner reads", () => {
-    // A `bg-${id}` template would render the same class attribute yet never be
-    // found by Tailwind's scanner, so the rule would be missing at runtime.
+  test("the fallback utilities are literals in the source the scanner reads", () => {
     const source = readFileSync(join(import.meta.dir, "../../src/ui/features/castle/lib/map-hotspot.ts"), "utf8");
     expect(source).not.toContain("bg-${");
-    for (const id of [...TOKEN_AGENT_IDS, "castle-muted", "castle-ink"]) {
-      expect(source).toContain(`"bg-${id}"`.replace("bg-castle-ink", "text-castle-ink"));
-    }
+    expect(source).toContain('"bg-castle-muted"');
+    expect(source).toContain('"text-castle-ink"');
   });
 
-  test("compiling those classes emits a background rule for every agent", async () => {
+  test("compiling those classes emits background and ink rules", async () => {
     const css = await compileClasses(classNames);
-    for (const id of TOKEN_AGENT_IDS) {
-      expect(css).toMatch(new RegExp(`\\.bg-${id}\\s*\\{[^}]*background-color:\\s*var\\(--color-${id}\\)`));
-    }
+    expect(css).toMatch(/\.bg-castle-muted\s*\{[^}]*background-color:\s*var\(--color-castle-muted\)/);
     expect(css).toMatch(/\.text-castle-ink\s*\{[^}]*color:\s*var\(--color-castle-ink\)/);
   });
 });

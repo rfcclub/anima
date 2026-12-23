@@ -22,7 +22,7 @@ function Loading() {
 }
 
 /** Wrapper that keys RoomScreen by the :agent param so a client-side
- *  room→room navigation (/rooms/eli → /rooms/bruno) remounts the component,
+ *  room→room navigation (/rooms/<agent-a> → /rooms/<agent-b>) remounts the component,
  *  resetting all request-scoped UI state (addressee, turns, bootedRef).
  *  Without the key, React reuses the instance and the previous room's
  *  background/transcript/addressee survive into the new room (SC-306/307). */

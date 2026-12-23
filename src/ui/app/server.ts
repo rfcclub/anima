@@ -95,7 +95,7 @@ export async function buildClientBundle(uiDir: string = UI_DIR): Promise<void> {
       asset: "[name]-[hash].[ext]",
     },
     // Without this, the bundler emits relative asset URLs ("./index-*.js"),
-    // which resolve against the CURRENT route (e.g. /rooms/cleo serves the
+    // which resolve against the CURRENT route (e.g. /rooms/<agent> serves the
     // SPA shell but the browser then requests /rooms/index-*.js and 404s —
     // silently, since the SPA fallback returns index.html for that too, so
     // it comes back 200 with the wrong content-type and never executes).

@@ -153,9 +153,13 @@ export function TokenView({ token, failed, onPortraitError }: { token: HotspotTo
   const ring = token.role === "guest" ? "border-castle-parchment" : "border-castle-lantern";
   // The initial sits on the agent's own colour, so it needs the dark ink
   // foreground: parchment would all but vanish on the pale tokens.
-  const { background, foreground } = tokenColors(token.agentId);
+  const { background, foreground, color } = tokenColors(token.agentId);
   return (
-    <span data-token={token.agentId} className={`-ml-2 flex size-10 items-center justify-center overflow-hidden rounded-full border-2 ${ring} ${background} font-serif text-base font-bold ${foreground} shadow-md`}>
+    <span
+      data-token={token.agentId}
+      className={`-ml-2 flex size-10 items-center justify-center overflow-hidden rounded-full border-2 ${ring} ${background} font-serif text-base font-bold ${foreground} shadow-md`}
+      style={color ? { backgroundColor: color } : undefined}
+    >
       {failed ? (
         token.agentId.charAt(0).toUpperCase()
       ) : (

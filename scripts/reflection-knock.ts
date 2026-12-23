@@ -2,7 +2,7 @@
  * Knock a reflection-enabled agent so it ticks immediately.
  *
  * Usage:
- *   bun scripts/reflection-knock.ts eli "Please review the colony-mesh bridge"
+ *   bun scripts/reflection-knock.ts <agent> "Please review the colony-mesh bridge"
  */
 
 import { join } from "node:path";

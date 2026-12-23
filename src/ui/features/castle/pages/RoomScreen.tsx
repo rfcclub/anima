@@ -199,8 +199,8 @@ export function RoomScreen() {
 
   // Default active agent when nothing is explicitly selected: the owner
   // if present, else the (sole/primary) guest — NEVER the URL owner
-  // unconditionally. Fixes a bug: in Bruno's room with
-  // Bruno away and only Lena present, the status line (and, before the
+  // unconditionally. Fixes a bug: in an owner's room with the
+  // owner away and only a guest present, the status line (and, before the
   // room-transcript fix above, the chat log) still named the absent owner.
   const defaultActiveId = occupants.includes(agentId) ? agentId : (occupants[0] ?? agentId);
 

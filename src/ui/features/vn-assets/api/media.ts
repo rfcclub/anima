@@ -43,7 +43,7 @@ export function handleVNPortrait(agentId: string, emotion: string, _deps?: UISer
     gif: "image/gif", png: "image/png", webp: "image/webp", jpg: "image/jpeg", jpeg: "image/jpeg",
   };
 
-  // Try per-agent emotion portrait: portraits/bruno/neutral.{ext}
+  // Try per-agent emotion portrait: portraits/<agent>/neutral.{ext}
   for (const fmt of formats) {
     const emotionPath = join(assetsDir, "portraits", agentId, `${emotion}.${fmt}`);
     if (existsSync(emotionPath)) {
@@ -53,7 +53,7 @@ export function handleVNPortrait(agentId: string, emotion: string, _deps?: UISer
     }
   }
 
-  // Fallback: portraits/bruno.{ext} (main portrait regardless of emotion)
+  // Fallback: portraits/<agent>.{ext} (main portrait regardless of emotion)
   for (const fmt of formats) {
     const mainPath = join(assetsDir, "portraits", `${agentId}.${fmt}`);
     if (existsSync(mainPath)) {

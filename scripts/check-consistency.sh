@@ -36,8 +36,8 @@
 # under /bin/sh on Debian/Ubuntu (dash) it fails to parse.
 #
 # Usage: bash check-consistency.sh
-#   BLADE_DIR    BLADE root (default ~/agora/familia/abel/BLADE)
-#   MEMORY_FILE  MEMORY.md to validate against (default ~/agora/familia/abel/MEMORY.md)
+#   BLADE_DIR    BLADE root (required)
+#   MEMORY_FILE  MEMORY.md to validate against (required)
 #   SCENT_DIR    residue directory (default $BLADE_DIR/SCENT)
 #   REPORT_FILE  report destination (default $BLADE_DIR/consistency-report.md)
 #
@@ -51,8 +51,8 @@
 
 set -euo pipefail
 
-BLADE_DIR="${BLADE_DIR:-$HOME/agora/familia/abel/BLADE}"
-MEMORY_FILE="${MEMORY_FILE:-$HOME/agora/familia/abel/MEMORY.md}"
+BLADE_DIR="${BLADE_DIR:?set BLADE_DIR}"
+MEMORY_FILE="${MEMORY_FILE:?set MEMORY_FILE}"
 SCENT_DIR="${SCENT_DIR:-$BLADE_DIR/SCENT}"
 REPORT_FILE="${REPORT_FILE:-$BLADE_DIR/consistency-report.md}"
 

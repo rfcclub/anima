@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import { buildWingChambers, ROSTER_AGENTS } from "../../src/ui/features/castle/lib/chambers";
 import { WEST_WING_CHAMBERS } from "../../src/ui/features/castle/lib/west-wing-chambers";
 import { MAP_WIDTH, MAP_HEIGHT } from "../../src/ui/features/castle/engine/pixi-stage";
 
@@ -6,10 +7,40 @@ function overlaps(a: { left: number; top: number; width: number; height: number 
   return a.left < b.left + b.width && a.left + a.width > b.left && a.top < b.top + b.height && a.top + a.height > b.top;
 }
 
-test("WEST_WING_CHAMBERS has exactly the 8 west wing agents", () => {
-  expect(WEST_WING_CHAMBERS.map((c) => c.id).sort()).toEqual(
-    ["abel", "bruno", "cleo", "eli", "finn", "lena", "milo", "sam"].sort(),
+test("WEST_WING_CHAMBERS derives 8 chambers from data/colony.json", () => {
+  const expected = buildWingChambers(ROSTER_AGENTS, "west").map((c) => c.id);
+  expect(WEST_WING_CHAMBERS.length).toBe(8);
+  expect(WEST_WING_CHAMBERS.map((c) => c.id)).toEqual(expected);
+});
+
+test("buildWingChambers places synthetic agents with default fallback and explicit wing/metadata", () => {
+  const synthetic = Array.from({ length: 12 }, (_, i) => ({
+    name: `agent-${i}`,
+    primaryCompany: "eng",
+    roles: { eng: { title: `Role ${i}`, primary: true } },
+  }));
+  const fallbackWest = buildWingChambers(synthetic, "west");
+  expect(fallbackWest.map((c) => c.id)).toEqual(synthetic.slice(0, 8).map((a) => a.name));
+  expect(fallbackWest[0]!.label).toBe("Agent-0's Chamber");
+  expect(fallbackWest[0]!.desc).toBe("Role 0");
+  expect(fallbackWest[0]!.icon).toBe("🏠");
+  expect(fallbackWest[0]!.color).toMatch(/^#[0-9a-fA-F]{6}$/);
+
+  const explicit = buildWingChambers(
+    [
+      { name: "alpha", wing: "east" },
+      { name: "beta", wing: "west", chamberLabel: "Beta Loft", chamberDesc: "Ops", chamberIcon: "🛠️", color: "#123456" },
+    ],
+    "west",
   );
+  expect(explicit).toHaveLength(1);
+  expect(explicit[0]).toMatchObject({
+    id: "beta",
+    label: "Beta Loft",
+    desc: "Ops",
+    icon: "🛠️",
+    color: "#123456",
+  });
 });
 
 test("each chamber sits fully inside the 1920x1080 canvas", () => {
