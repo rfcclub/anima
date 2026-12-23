@@ -1,11 +1,4 @@
-/**
- * @anima/openclaw-adapter-bruno — OpenClaw plugin variant backed by an
- * bruno-entity shared DB.
- *
- * Connects to the bruno-entity DB for context engine + memory. Coexists with
- * the generic @anima/openclaw-adapter used by other agents.
- */
-
+import { settings, extractAgentId, requireMemory } from "./session-routing.js";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { existsSync, mkdirSync } from "node:fs";
@@ -14,7 +7,7 @@ import { createAnimaMemoryTools } from "@anima/openclaw-adapter/dist/tools/anima
 import { createLcmGrepTool } from "@anima/openclaw-adapter/dist/tools/lcm-grep.js";
 import { createLcmDescribeTool } from "@anima/openclaw-adapter/dist/tools/lcm-describe.js";
 import { createLcmExpandTool } from "@anima/openclaw-adapter/dist/tools/lcm-expand.js";
-import { MemoryStoreBruno, resolveBrunoMemoryDbPath, type EmbeddingFn } from "./memory-store.js";
+import { MemoryStoreShared, resolveSharedMemoryDbPath, type EmbeddingFn } from "./memory-store.js";
 import type { OpenClawPluginApi, MemoryScope } from "./types.js";
 
 /* ------------------------------------------------------------------ */
@@ -36,32 +29,26 @@ function ensureAgentDir(agentId: string): void {
 /*  Per-agent state                                                    */
 /* ------------------------------------------------------------------ */
 
-interface BrunoPluginState {
+interface SharedPluginState {
   adapter: AnimaContextEngineAdapter;
-  memory: MemoryStoreBruno;
+  memory: MemoryStoreShared;
   agentId: string;
 }
 
-const activeStates = new Map<string, BrunoPluginState>();
+const activeStates = new Map<string, SharedPluginState>();
 
-function getState(agentId: string): BrunoPluginState | null {
+function getState(agentId: string): SharedPluginState | null {
   return activeStates.get(agentId) ?? null;
 }
 
-function extractAgentId(sessionKey: string | undefined): string {
-  if (!sessionKey) return "bruno";
-  const parts = sessionKey.split(":");
-  return (parts.length >= 2 && parts[0] === "agent") ? (parts[1]?.trim() || "bruno") : "bruno";
-}
-
-const pendingInit = new Map<string, Promise<BrunoPluginState>>();
+const pendingInit = new Map<string, Promise<SharedPluginState>>();
 
 async function ensureState(
   agentId: string,
   log?: { info?: (m: string) => void; warn?: (m: string) => void },
   embeddingFn?: EmbeddingFn,
   embeddingModel?: string,
-): Promise<BrunoPluginState> {
+): Promise<SharedPluginState> {
   const existing = activeStates.get(agentId);
   if (existing) return existing;
 
@@ -71,19 +58,19 @@ async function ensureState(
   const promise = (async () => {
     ensureAgentDir(agentId);
     const ctxPath = resolveContextDbPath(agentId);
-    const memPath = resolveBrunoMemoryDbPath();
+    const memPath = resolveSharedMemoryDbPath();
 
     const adapter = new AnimaContextEngineAdapter(ctxPath, log ? { info: log.info ?? (() => {}), warn: log.warn ?? (() => {}), error: () => {} } : undefined);
-    const memory = new MemoryStoreBruno(memPath, agentId);
+    const memory = new MemoryStoreShared(memPath, agentId);
 
     await adapter.initialize(agentId, "openclaw");
     await memory.initialize();
 
     if (embeddingFn) memory.setEmbeddingFn(embeddingFn, embeddingModel ?? "gemini-embedding-2");
 
-    const state: BrunoPluginState = { adapter, memory, agentId };
+    const state: SharedPluginState = { adapter, memory, agentId };
     activeStates.set(agentId, state);
-    log?.info?.(`[bruno-anima] Agent "${agentId}" initialized: ctx=${ctxPath} mem=${memPath}`);
+    log?.info?.(`[${settings.logName}] Agent "${agentId}" initialized: ctx=${ctxPath} mem=${memPath}`);
     return state;
   })();
 
@@ -131,9 +118,9 @@ function resolveEmbeddingFn(api: OpenClawPluginApi, log?: (msg: string) => void)
     const providerCfg = providers?.[provider] as Record<string, unknown> | undefined;
     const apiKey = (providerCfg?.apiKey as string) ?? process.env.GEMINI_API_KEY ?? "";
 
-    if (!apiKey) { log?.(`[bruno-anima] No API key for ${provider}, embeddings disabled`); return undefined; }
+    if (!apiKey) { log?.(`[${settings.logName}] No API key for ${provider}, embeddings disabled`); return undefined; }
 
-    log?.(`[bruno-anima] Embedding: ${provider}/${model}`);
+    log?.(`[${settings.logName}] Embedding: ${provider}/${model}`);
     const endpoint = provider === "gemini" || provider.startsWith("gemini")
       ? `https://generativelanguage.googleapis.com/v1beta/models/${model}:embedContent`
       : `${(providerCfg?.baseUrl as string) ?? "https://api.openai.com/v1"}/embeddings`;
@@ -154,7 +141,7 @@ function resolveEmbeddingFn(api: OpenClawPluginApi, log?: (msg: string) => void)
       return json.embedding?.values ?? json.data?.[0]?.embedding ?? [];
     };
   } catch (err) {
-    log?.(`[bruno-anima] Embedding config error: ${String(err)}`);
+    log?.(`[${settings.logName}] Embedding config error: ${String(err)}`);
     return undefined;
   }
 }
@@ -166,7 +153,7 @@ function resolveEmbeddingFn(api: OpenClawPluginApi, log?: (msg: string) => void)
 const embedCounters = new Map<string, number>();
 const EMBED_BATCH = 5;
 
-async function batchEmbed(state: BrunoPluginState, agentId: string, conversationId: string): Promise<void> {
+async function batchEmbed(state: SharedPluginState, agentId: string, conversationId: string): Promise<void> {
   const db = state.adapter.getDb();
   if (!db) return;
   const rows = db.prepare(
@@ -191,34 +178,34 @@ async function batchEmbed(state: BrunoPluginState, agentId: string, conversation
 /*  Plugin                                                             */
 /* ------------------------------------------------------------------ */
 
-const brunoAdapterPlugin = {
-  id: "@anima/openclaw-adapter-bruno",
-  name: "Bruno's Anima Adapter",
-  description: "OpenClaw adapter that connects to an bruno-entity shared memory DB.",
+const sharedAdapterPlugin = {
+  id: settings.pluginId,
+  name: settings.pluginName,
+  description: "OpenClaw adapter that connects to a shared memory DB.",
   configSchema: { parse: (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {}) },
 
   register(api: OpenClawPluginApi) {
-    const embeddingFn = resolveEmbeddingFn(api, (msg) => api.logger?.info?.(`[bruno-anima] ${msg}`));
+    const embeddingFn = resolveEmbeddingFn(api, (msg) => api.logger?.info?.(`[${settings.logName}] ${msg}`));
 
     /* ── Context engine ── */
-    api.registerContextEngine("anima-bruno", (_ctx: any) => {
-      let currentAgentId = "bruno";
+    api.registerContextEngine(settings.engineId, (_ctx: any) => {
+      let currentAgentId = settings.agentId;
 
       return {
-        info: { id: "anima-bruno", name: "Bruno Anima Context Engine", version: "1.0.0", ownsCompaction: true },
+        info: { id: settings.engineId, name: settings.engineName, version: "1.0.0", ownsCompaction: true },
         initialize: async (agentId: string) => { currentAgentId = agentId; },
         bootstrap: async (input: any) => {
           const agentId = input?.sessionKey ? extractAgentId(input.sessionKey) : currentAgentId;
           let state = getState(agentId);
           if (!state) { await ensureState(agentId, api.logger, embeddingFn); state = getState(agentId); }
-          if (!state) throw new Error(`[bruno-anima] No state for ${agentId}`);
+          if (!state) throw new Error(`[${settings.logName}] No state for ${agentId}`);
           return state.adapter.bootstrap({ conversationId: input?.sessionId ?? input?.conversationId, messages: input?.messages });
         },
         ingest: async (input: any) => {
           const agentId = input?.sessionKey ? extractAgentId(input.sessionKey) : currentAgentId;
           let state = getState(agentId);
           if (!state) { await ensureState(agentId, api.logger, embeddingFn); state = getState(agentId); }
-          if (!state) throw new Error(`[bruno-anima] No state for ${agentId}`);
+          if (!state) throw new Error(`[${settings.logName}] No state for ${agentId}`);
           const convId = input?.sessionId ?? input?.conversationId;
           const msg = mapMessage(input?.message, convId);
           if (!msg) return { ingested: false } as any;
@@ -236,14 +223,14 @@ const brunoAdapterPlugin = {
           const agentId = input?.sessionKey ? extractAgentId(input.sessionKey) : currentAgentId;
           let state = getState(agentId);
           if (!state) { await ensureState(agentId, api.logger, embeddingFn); state = getState(agentId); }
-          if (!state) throw new Error(`[bruno-anima] No state for ${agentId}`);
+          if (!state) throw new Error(`[${settings.logName}] No state for ${agentId}`);
           return state.adapter.assemble({ conversationId: input?.sessionId ?? input?.conversationId, prompt: input?.prompt, tokenBudget: input?.tokenBudget });
         },
         compact: async (input: any) => {
           const agentId = input?.sessionKey ? extractAgentId(input.sessionKey) : currentAgentId;
           let state = getState(agentId);
           if (!state) { await ensureState(agentId, api.logger, embeddingFn); state = getState(agentId); }
-          if (!state) throw new Error(`[bruno-anima] No state for ${agentId}`);
+          if (!state) throw new Error(`[${settings.logName}] No state for ${agentId}`);
           return state.adapter.compact({ conversationId: input?.sessionId ?? input?.conversationId, targetTokens: input?.tokenBudget, currentTokens: input?.currentTokenCount });
         },
         search: async (query: string, opts?: any) => {
@@ -254,7 +241,7 @@ const brunoAdapterPlugin = {
           return state.adapter.search(query, opts);
         },
         checkIntegrity: async () => {
-          const state = getState("bruno");
+          const state = getState(currentAgentId);
           if (!state) return { healthy: false, checks: [] };
           return state.adapter.checkIntegrity();
         },
@@ -308,7 +295,7 @@ const brunoAdapterPlugin = {
           source: "session-end",
           metadata: { sessionId, tokensBefore: compact.tokensBefore, tokensAfter: compact.tokensAfter },
         });
-        api.logger?.info?.(`[bruno-anima] Session summary written for ${agentId}`);
+        api.logger?.info?.(`[${settings.logName}] Session summary written for ${agentId}`);
       } catch { /* non-fatal */ }
     });
 
@@ -324,24 +311,22 @@ const brunoAdapterPlugin = {
 
     // Anima memory tools — each registered with a factory that resolves
     // the calling agent from session context, preventing cross-agent IDOR.
-    const dummyMemCtx = { sessionKey: "agent:bruno:0" };
-    const templateTools = createAnimaMemoryTools(() => {
-      const state = getState("bruno");
-      return state ? { adapter: state.adapter, memoryStore: state.memory as any, agentId: state.agentId, platform: "openclaw" } : null;
+    const templateTools = createAnimaMemoryTools(async () => {
+      throw new Error("A session is required for memory tools");
     });
     for (const template of templateTools) {
       const toolName = template.name;
       api.registerTool((ctx: any) => {
         const agentId = toolCtx(ctx);
-        return createAnimaMemoryTools(() => {
+        return createAnimaMemoryTools(async () => requireMemory(agentId, getState), () => {
           const state = getState(agentId);
           return state ? { adapter: state.adapter, memoryStore: state.memory as any, agentId: state.agentId, platform: "openclaw" } : null;
         }).find(t => t.name === toolName)!;
       }, { name: toolName });
     }
 
-    api.logger?.info?.("[bruno-anima] Plugin registered: Bruno-Anima (3 LCM + 19 memory + 2 hooks) → bruno-entity");
+    api.logger?.info?.(`[${settings.logName}] Plugin registered`);
   },
 };
 
-export default brunoAdapterPlugin;
+export default sharedAdapterPlugin;
