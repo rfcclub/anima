@@ -81,7 +81,7 @@ export function createA2ATools(ctx: A2AToolContext): ProviderToolDefinition[] {
         properties: {
           to: {
             type: "string",
-            description: "Target agent name (e.g. 'lena', 'bruno', 'eli')",
+            description: "Target agent name (a name from the roster)",
           },
           subject: {
             type: "string",

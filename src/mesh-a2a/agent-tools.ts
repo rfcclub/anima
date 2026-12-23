@@ -10,7 +10,7 @@ import { presenceSocketPath } from "./agent-presence";
 
 export const MESH_TOOL_NAMES = new Set(["mesh_send", "mesh_agents"]);
 
-/** A mesh ID is `<agent>-<harness>-<id>@<machine>`; a bare name or a role address (`finn@anima`) is not. */
+/** A mesh ID is `<agent>-<harness>-<id>@<machine>`; a bare name or a role address (`<role>@anima`) is not. */
 function isMeshId(target: string): boolean {
   const [local, machine] = target.split("@");
   return Boolean(local && machine && local.includes("-"));
@@ -31,7 +31,7 @@ export async function runMeshTool(name: string, args: Record<string, unknown>, a
   const target = String(args.to ?? args.to_id ?? "");
   const content = String(args.content ?? args.body ?? "");
   if (!isMeshId(target)) {
-    return `Error: "${target}" is not a mesh ID. Send to a mesh ID listed by mesh_agents (agent-harness-id@machine); role addresses such as finn@anima are retired.`;
+    return `Error: "${target}" is not a mesh ID. Send to a mesh ID listed by mesh_agents (agent-harness-id@machine); role addresses such as <role>@anima are retired.`;
   }
   if (!content) return "Error: content is required";
   const sent = await client.send({ target, content });

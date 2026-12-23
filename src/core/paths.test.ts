@@ -63,8 +63,12 @@ describe("characterization: abel, bruno, eli resolve as before", () => {
 });
 
 describe("config validation", () => {
-  test("rejects an unknown memory.backend", () => {
-    expect(() => loadRoomConfig(roomYaml("x", "memory:\n  backend: nope\n"))).toThrow(/memory\.backend/);
+  test("rejects a malformed memory.backend", () => {
+    expect(() => loadRoomConfig(roomYaml("x", "memory:\n  backend: Not_A_Slug\n"))).toThrow(/memory\.backend/);
+  });
+
+  test("refuses to build a store for an unknown memory.backend", async () => {
+    await expect(createAgentMemoryStore(loadRoomConfig(roomYaml("x", "memory:\n  backend: nope\n")), "/unused")).rejects.toThrow(/unknown memory\.backend/);
   });
 
   test("reads continuity.tenant", () => {

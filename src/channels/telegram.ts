@@ -16,7 +16,6 @@ import { join } from "node:path";
 
 const MENTION_RE = /^@(\S+?)\s+(.+)/s;
 const MULTI_MENTION_RE = /^@([\w+]+)\s+(.+)/s;
-const DEFAULT_AGENT = "bruno";
 
 export type TelegramReplyFn = (text: string) => Promise<void>;
 

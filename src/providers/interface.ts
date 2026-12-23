@@ -91,7 +91,7 @@ export interface ProviderRequest {
   messages: ProviderMessage[];
   tools?: Array<ProviderToolDefinition | ProviderTool>;
   system?: string;
-  /** Agent name (e.g. "cleo") for logging and routing. */
+  /** Agent name (from the room config) for logging and routing. */
   agent: string;
   /** Stable conversation identity for providers that use session-aware routing. */
   sessionId?: string;

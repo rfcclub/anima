@@ -39,7 +39,7 @@ export interface AnimaMeshPresenceOptions {
   /**
    * A join carries `notAfter = now + joinDeadlineMs`; identity-runtime does not enroll it after that. The
    * client waits `joinGraceMs` longer (identity's own bounded enroll call), so when it gives up no
-   * enrollment of that join can still commit and revoke a replacement (Eli, review of bce805e5).
+   * enrollment of that join can still commit and revoke a replacement (review of bce805e5).
    */
   joinDeadlineMs?: number;
   joinGraceMs?: number;

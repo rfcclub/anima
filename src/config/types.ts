@@ -127,8 +127,9 @@ export interface ExtraAction {
 export type RecallMode = "normal" | "semantic" | "neural";
 
 /** Which memory store serves an agent. Registries key on this, never on the agent name. */
-export const MEMORY_BACKENDS = ["abel-mem", "bruno-entity", "entity-store", "module", "custom"] as const;
-export type MemoryBackend = (typeof MEMORY_BACKENDS)[number];
+/** A backend id is a lowercase slug. The store registry decides which ids it serves and rejects the rest. */
+export type MemoryBackend = string;
+const MEMORY_BACKEND_ID = /^[a-z][a-z0-9-]*$/;
 
 export interface MemoryConfig {
   /** Memory backend. Default: derived from `type` and `crossSessionBootstrap` (unchanged behaviour). */
@@ -722,10 +723,10 @@ function readMemoryBackend(parent: Record<string, unknown>, path: string): Memor
   if (value === undefined) {
     return undefined;
   }
-  if (!(MEMORY_BACKENDS as readonly string[]).includes(value)) {
+  if (!MEMORY_BACKEND_ID.test(value)) {
     throw new ConfigValidationError(`invalid field: ${path}`);
   }
-  return value as MemoryBackend;
+  return value;
 }
 
 function readRecallScope(parent: Record<string, unknown>, path: string): "full" | "pin" | "none" | undefined {

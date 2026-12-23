@@ -150,7 +150,7 @@ const TOOL_DEFS: Record<string, ProviderToolDefinition> = {
     parameters: {
       type: "object",
       properties: {
-        to: { type: "string", description: "The recipient's mesh ID, e.g. jade-anima-1a2b3c4d@host-1, from mesh_agents" },
+        to: { type: "string", description: "The recipient's mesh ID, e.g. <agent>-anima-1a2b3c4d@host-1, from mesh_agents" },
         content: { type: "string", description: "Message body" },
       },
       required: ["to", "content"],
@@ -448,7 +448,7 @@ const TOOL_DEFS: Record<string, ProviderToolDefinition> = {
     parameters: {
       type: "object",
       properties: {
-        to: { type: "string", description: "Name of the agent to delegate to (e.g. bruno, milo, sam)" },
+        to: { type: "string", description: "Name of the agent to delegate to (a name from the roster)" },
         subject: { type: "string", description: "Short summary of the delegation request" },
         body: { type: "string", description: "Full description of the task or question to delegate" },
       },

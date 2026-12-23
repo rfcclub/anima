@@ -137,7 +137,8 @@ export async function createAgentMemoryStore(
 
   // `module` and `custom` are served by the room's MemoryAdapter, not a store.
   if (backend !== "entity-store") {
-    return undefined;
+    if (backend === undefined || backend === "module" || backend === "custom") return undefined;
+    throw new Error(`unknown memory.backend: ${backend}`);
   }
 
   // ── Standard fallback — AnimaEntityStore with per-agent DB ──────────────
