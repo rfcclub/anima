@@ -37,3 +37,14 @@ test("returns false after exhausting retries, including when fetch throws", asyn
 
   expect(ok).toBe(false);
 });
+
+test("by default it waits for a server that needs half a minute to start listening", async () => {
+  let calls = 0;
+  const fetcher = (async () => {
+    calls += 1;
+    if (calls <= 30) throw new Error("ECONNREFUSED");
+    return new Response("ok", { status: 200 });
+  }) as unknown as typeof fetch;
+
+  expect(await verifyHealth("http://x/health", { fetcher, sleep: fakeSleep([]) })).toBe(true);
+});
