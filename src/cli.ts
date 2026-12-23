@@ -96,7 +96,6 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
     case "mode":
       await modeCommand(parseArgs(rest));
       return;
-    case "rotate-abel-token": // legacy alias
     case "rotate-memory-token":
       await rotateMemoryTokenCommand();
       return;
@@ -261,8 +260,17 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
       }
       return;
     default:
+      if (isRotateTokenCommand(command)) {
+        await rotateMemoryTokenCommand();
+        return;
+      }
       usage();
   }
+}
+
+/** Legacy `rotate-<label>-token` spellings dispatch to memory token rotation. */
+export function isRotateTokenCommand(command: string | undefined): boolean {
+  return typeof command === "string" && /^rotate-[a-z0-9-]+-token$/.test(command);
 }
 
 async function talk(args: ParsedArgs): Promise<void> {
