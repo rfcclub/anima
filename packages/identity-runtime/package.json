@@ -14,6 +14,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./roster": "./src/roster.ts",
+    "./continuity-profiles": "./src/continuity-profiles.ts",
     "./tenant-runtime": "./src/tenant-runtime.ts",
     "./tenant-http": "./src/tenant-http.ts",
     "./mesh-enrollment": "./src/mesh-enrollment.ts"

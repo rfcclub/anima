@@ -76,7 +76,7 @@ import { createGardenEvent } from "./garden/events";
 import { createWatchedContinuityService } from "./identity-runtime/watched-continuity-service";
 import { createStaticContinuityService } from "./identity-runtime/static-continuity-service";
 import { createAgentContinuityService } from "./identity-runtime/agent-continuity-service";
-import { capabilityFor } from "../packages/identity-runtime/src/continuity-profiles";
+import { capabilityFor } from "@anima/identity-runtime/continuity-profiles";
 import { readRosterAgentIds, resolveColonyPath } from "@anima/identity-runtime/roster";
 import { handleTenantContinuityRequest } from "./api/identity-runtime/handlers";
 import type { AnimaContinuityService } from "./identity-runtime/continuity-service";

@@ -1,4 +1,4 @@
-import { profiles } from "../../packages/identity-runtime/src/continuity-profiles";
+import { profiles } from "@anima/identity-runtime/continuity-profiles";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join as joinPath, dirname } from "node:path";

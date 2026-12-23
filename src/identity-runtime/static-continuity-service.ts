@@ -1,4 +1,4 @@
-import { profiles } from "../../packages/identity-runtime/src/continuity-profiles";
+import { profiles } from "@anima/identity-runtime/continuity-profiles";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { AgentLoader } from "../agents/loader";
