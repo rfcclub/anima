@@ -1,4 +1,4 @@
-import { profiles } from "../../packages/identity-runtime/src/continuity-profiles";
+import { profiles } from "@anima/identity-runtime/continuity-profiles";
 import { createHash } from "node:crypto";
 import { mkdir, lstat, readlink, rename, symlink, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
