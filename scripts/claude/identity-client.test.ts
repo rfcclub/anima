@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { composeQuery, formatRecall, hindsightRecall, promptToQuery, runHook, type HookDeps } from "./identity-client.ts";
+import {
+  composeQuery,
+  formatRecall,
+  hindsightRecall,
+  promptToQuery,
+  resolveLocalEntityDbPath,
+  runHook,
+  shouldEnableLocalRecall,
+  type HookDeps,
+} from "./identity-client.ts";
 import { createGuard } from "./sensitive-terms.ts";
 
 const hookJson = (out: string | undefined) => (out ? JSON.parse(out).hookSpecificOutput : undefined);
@@ -355,5 +364,34 @@ describe("runHook with a relevance filter", () => {
       relevance: async (q, c) => { seen = q; return c.map(() => true); },
     }));
     expect(seen).toBe("please fix recall-agent.sh (project: anima)");
+  });
+});
+
+describe("shouldEnableLocalRecall", () => {
+  test("fails closed when LOCAL_ENTITY_DIR or LOCAL_ENTITY_TENANT is unset or blank", () => {
+    expect(shouldEnableLocalRecall({}, "alpha")).toBe(false);
+    expect(shouldEnableLocalRecall({ LOCAL_ENTITY_DIR: "/entity" }, "alpha")).toBe(false);
+    expect(shouldEnableLocalRecall({ LOCAL_ENTITY_DIR: "/entity", LOCAL_ENTITY_TENANT: "   " }, "alpha")).toBe(false);
+    expect(shouldEnableLocalRecall({ LOCAL_ENTITY_DIR: "   ", LOCAL_ENTITY_TENANT: "alpha" }, "alpha")).toBe(false);
+  });
+
+  test("fails closed when LOCAL_ENTITY_TENANT does not match tenant", () => {
+    expect(shouldEnableLocalRecall({ LOCAL_ENTITY_DIR: "/entity", LOCAL_ENTITY_TENANT: "beta" }, "alpha")).toBe(false);
+  });
+
+  test("enables local recall when both are set and tenant matches case-insensitively", () => {
+    expect(shouldEnableLocalRecall({ LOCAL_ENTITY_DIR: "/entity", LOCAL_ENTITY_TENANT: "Alpha" }, "alpha")).toBe(true);
+    expect(shouldEnableLocalRecall({ LOCAL_ENTITY_DIR: "/entity", LOCAL_ENTITY_TENANT: " alpha " }, "alpha")).toBe(true);
+  });
+});
+
+describe("resolveLocalEntityDbPath", () => {
+  test("defaults to <entityDir>/data/<tenant>.db when override is absent or blank", () => {
+    expect(resolveLocalEntityDbPath("/entity", "alpha")).toBe("/entity/data/alpha.db");
+    expect(resolveLocalEntityDbPath("/entity", "alpha", "   ")).toBe("/entity/data/alpha.db");
+  });
+
+  test("prefers LOCAL_ENTITY_DB override when provided", () => {
+    expect(resolveLocalEntityDbPath("/entity", "alpha", "/custom/store.db")).toBe("/custom/store.db");
   });
 });

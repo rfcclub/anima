@@ -103,11 +103,14 @@ export function agentPaletteColor(agentId: string): string | undefined {
  */
 export function buildWingChambers(agents: readonly RosterAgent[], wing: "west" | "east"): MapSprite[] {
   const hasExplicitWing = agents.some((a) => a.wing !== undefined);
-  const selected = hasExplicitWing
-    ? agents.filter((a) => a.wing === wing)
-    : wing === "west"
-      ? agents.slice(0, COLS * ROWS)
-      : agents.slice(COLS * ROWS, COLS * ROWS * 2);
+  const maxChambers = COLS * ROWS;
+  const selected = (
+    hasExplicitWing
+      ? agents.filter((a) => a.wing === wing)
+      : wing === "west"
+        ? agents.slice(0, maxChambers)
+        : agents.slice(maxChambers, maxChambers * 2)
+  ).slice(0, maxChambers);
 
   return selected.map((agent, i) => {
     const rosterIndex = agents.indexOf(agent);

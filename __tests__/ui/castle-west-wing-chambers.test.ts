@@ -59,3 +59,15 @@ test("chambers do not overlap each other", () => {
     }
   }
 });
+
+test("buildWingChambers caps explicit wing selections at 8 so every rect stays within MAP_HEIGHT", () => {
+  const crowded = Array.from({ length: 10 }, (_, i) => ({
+    name: `slot-${i}`,
+    wing: "west" as const,
+  }));
+  const result = buildWingChambers(crowded, "west");
+  expect(result.length).toBe(8);
+  for (const c of result) {
+    expect(c.rect.top + c.rect.height).toBeLessThanOrEqual(MAP_HEIGHT);
+  }
+});
