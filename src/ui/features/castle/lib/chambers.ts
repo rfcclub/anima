@@ -78,7 +78,9 @@ function primaryRoleTitle(agent: RosterAgent): string | undefined {
 }
 
 /** Colony roster loaded via static ES JSON import so browser bundling and Bun tests both work. */
-export const ROSTER_AGENTS: readonly RosterAgent[] = (colonyData.agents ?? []) as readonly RosterAgent[];
+export const ROSTER_AGENTS: readonly RosterAgent[] = (
+  (colonyData.agents ?? []) as readonly RosterAgent[]
+).filter((a) => typeof a?.name === "string" && a.name.trim().length > 0);
 
 /**
  * Return an agent's valid `#rrggbb` color from `colony.json`, or its

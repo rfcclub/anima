@@ -89,9 +89,14 @@ echo "[2/4] Copying runtime assets..."
 # rooms/ — generate structure on first install (no source dependency)
 if [ ! -d "$ANIMA_HOME/rooms" ]; then
   AGENTS=()
+  ROSTER_OUT=$(bun -e 'const d = JSON.parse(await Bun.file(process.argv[1]).text()); for (const a of d.agents ?? []) if (typeof a?.name === "string" && a.name.trim()) console.log(a.name.trim());' "$PROJECT_DIR/data/colony.json")
   while IFS= read -r agent_name; do
     [[ -n "$agent_name" ]] && AGENTS+=("$agent_name")
-  done < <(bun -e 'const d = JSON.parse(await Bun.file(process.argv[1]).text()); for (const a of d.agents ?? []) if (a?.name) console.log(a.name);' "$PROJECT_DIR/data/colony.json")
+  done <<< "$ROSTER_OUT"
+  if [ "${#AGENTS[@]}" -eq 0 ]; then
+    echo "Error: failed to read any agents from $PROJECT_DIR/data/colony.json" >&2
+    exit 1
+  fi
   NOW=$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")
   DEFAULT_TRUST=$(cat <<TRUST
 {
