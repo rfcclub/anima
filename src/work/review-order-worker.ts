@@ -181,8 +181,9 @@ export async function createReviewOrderWorkerTick(
       authorActorByAgent: actors,
     }),
     log,
+    manualRunningBoundary: true,
     resolveContext: async () => ({ base: config.base }),
-    runSession: async ({ order, signal }): Promise<OrderSessionOutcome> => {
+    runSession: async ({ order, signal, markRunning }): Promise<OrderSessionOutcome> => {
       const agentName = order.assignee?.trim() ?? "";
       const targetHead = order.prHead?.trim() ?? "";
       if (!agentName || order.prNumber === null || !FULL_SHA.test(targetHead)) {
@@ -277,6 +278,7 @@ export async function createReviewOrderWorkerTick(
           turnAc.abort();
         }, turnTimeoutMs);
         try {
+          markRunning?.();
           const out = await input.runTurn({
             agent: agentName,
             message,

@@ -58,6 +58,77 @@ export const DEFAULT_MAX_HANDOFF_DEPTH = 5;
 export const REVIEW_RETRY_MAX_ROUND = 4;
 /** Structured `drop_reason` recorded when `handoff()` stops a chain at `maxDepth` (#1106). */
 export const DROP_REASON_HANDOFF_DEPTH_CAP = "handoff-depth-cap";
+/** Default lease duration for a claimed work-order attempt (#1255). */
+export const DEFAULT_CLAIM_LEASE_MS = 90_000;
+
+export type WorkOrderAttemptState =
+  | "claimed"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "cancelled"
+  | "expired"
+  | "unknown";
+
+export type WorkOrderStatusState = "queued" | WorkOrderAttemptState;
+
+export type WorkOrderAttemptReasonCode =
+  | "preparation_failed"
+  | "runner_failed"
+  | "cancelled"
+  | "released"
+  | "lease_expired"
+  | "missing_evidence";
+
+export interface WorkOrderAttempt {
+  orderId: string;
+  attempt: number;
+  lane: WorkOrderLane;
+  kind: WorkOrderKind;
+  assignee: string | null;
+  claimSource: string | null;
+  state: WorkOrderAttemptState;
+  reasonCode: WorkOrderAttemptReasonCode | null;
+  stateSince: string | null;
+  executionStartedAt: string | null;
+  leaseRenewedAt: string | null;
+  leaseExpiresAt: string | null;
+  observedAt: string | null;
+  finishedAt: string | null;
+}
+
+export type WorkOrderStatusLiveness = "queued" | "active" | "stale" | "unknown" | "terminal";
+
+export interface WorkOrderStatusRow {
+  order_id: string;
+  attempt: number | null;
+  is_current: 0 | 1;
+  lane: WorkOrderLane;
+  kind: WorkOrderKind;
+  assignee: string | null;
+  repo: string;
+  issue: number | null;
+  pr_number: number | null;
+  pr_head: string | null;
+  review_round: number;
+  state: WorkOrderStatusState;
+  reason_code: WorkOrderAttemptReasonCode | null;
+  state_since: string | null;
+  execution_started_at: string | null;
+  lease_renewed_at: string | null;
+  lease_expires_at: string | null;
+  observed_at: string | null;
+  finished_at: string | null;
+  liveness: WorkOrderStatusLiveness;
+}
+
+export type WorkOrderStatusReadResult =
+  | {
+      ok: true;
+      rows: WorkOrderStatusRow[];
+      activeCounts: { work: number; review: number; total: number };
+    }
+  | { ok: false; reason: "unavailable" };
 
 export interface WorkOrder {
   orderId: string;
@@ -111,11 +182,11 @@ export type ClaimWorkOrderResult =
 
 export type CompleteWorkOrderResult =
   | { ok: true; order: WorkOrder }
-  | { ok: false; reason: "not-found" | "not-claimed" | "wrong-assignee"; order?: WorkOrder };
+  | { ok: false; reason: "not-found" | "not-claimed" | "wrong-assignee" | "stale-attempt"; order?: WorkOrder };
 
 export type HandoffWorkOrderResult =
   | { ok: true; previous: WorkOrder; next: WorkOrder }
-  | { ok: false; reason: "not-found" | "not-claimed" | "wrong-assignee" | "depth-cap-reached"; order?: WorkOrder };
+  | { ok: false; reason: "not-found" | "not-claimed" | "wrong-assignee" | "stale-attempt" | "depth-cap-reached"; order?: WorkOrder };
 
 export type ReleaseStaleClaimResult =
   | { ok: true; action: "requeued" | "dropped"; order: WorkOrder }
@@ -123,7 +194,7 @@ export type ReleaseStaleClaimResult =
 
 export type DropWorkOrderResult =
   | { ok: true; order: WorkOrder }
-  | { ok: false; reason: "not-found" | "already-terminal"; order?: WorkOrder };
+  | { ok: false; reason: "not-found" | "already-terminal" | "wrong-assignee" | "stale-attempt"; order?: WorkOrder };
 
 export interface ListWorkOrdersFilter {
   assignee?: string | null;
@@ -399,7 +470,137 @@ function toWorkOrder(r: Row): WorkOrder {
   };
 }
 
-/** Ensures the `work_orders` table and queue indexes exist in an ANIMA SQLite database. */
+function toWorkOrderAttempt(r: Row): WorkOrderAttempt {
+  return {
+    orderId: r.order_id as string,
+    attempt: r.attempt as number,
+    lane: r.lane as WorkOrderLane,
+    kind: r.kind as WorkOrderKind,
+    assignee: (r.assignee as string | null) ?? null,
+    claimSource: (r.claim_source as string | null) ?? null,
+    state: r.state as WorkOrderAttemptState,
+    reasonCode: (r.reason_code as WorkOrderAttemptReasonCode | null) ?? null,
+    stateSince: (r.state_since as string | null) ?? null,
+    executionStartedAt: (r.execution_started_at as string | null) ?? null,
+    leaseRenewedAt: (r.lease_renewed_at as string | null) ?? null,
+    leaseExpiresAt: (r.lease_expires_at as string | null) ?? null,
+    observedAt: (r.observed_at as string | null) ?? null,
+    finishedAt: (r.finished_at as string | null) ?? null,
+  };
+}
+
+function normalizeLeaseMs(leaseMs: number | undefined): number {
+  const value = leaseMs ?? DEFAULT_CLAIM_LEASE_MS;
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new RangeError("leaseMs must be a positive finite number");
+  }
+  return value;
+}
+
+function attemptOutcomeForReason(reasonCode: WorkOrderAttemptReasonCode): {
+  state: WorkOrderAttemptState;
+  reasonCode: WorkOrderAttemptReasonCode;
+} {
+  switch (reasonCode) {
+    case "preparation_failed":
+    case "runner_failed":
+      return { state: "failed", reasonCode };
+    case "cancelled":
+    case "released":
+      return { state: "cancelled", reasonCode };
+    case "lease_expired":
+      return { state: "expired", reasonCode };
+    case "missing_evidence":
+      return { state: "unknown", reasonCode };
+    default:
+      throw new RangeError(`invalid work order attempt reason_code: ${String(reasonCode)}`);
+  }
+}
+
+/**
+ * Pure read-only status reader backed by `work_order_status_v1` (#1255).
+ * Never executes DDL or schema migrations, never leaks raw SQLite errors,
+ * and computes liveness + active counts at `opts.nowMs` (default `Date.now()`).
+ */
+export function readWorkOrderStatusV1(
+  db: Database,
+  opts: { nowMs?: number } = {},
+): WorkOrderStatusReadResult {
+  const nowMs = opts.nowMs ?? Date.now();
+  try {
+    const rawRows = db
+      .query(
+        `SELECT
+           order_id, attempt, is_current, lane, kind, assignee, repo, issue, pr_number, pr_head,
+           review_round, state, reason_code, state_since, execution_started_at,
+           lease_renewed_at, lease_expires_at, observed_at, finished_at
+         FROM work_order_status_v1
+         ORDER BY order_id ASC, is_current DESC, COALESCE(attempt, 0) DESC`,
+      )
+      .all() as Row[];
+
+    const activeCounts = { work: 0, review: 0, total: 0 };
+    const rows: WorkOrderStatusRow[] = rawRows.map((r) => {
+      const state = r.state as WorkOrderStatusState;
+      const lane = r.lane as WorkOrderLane;
+      const isCurrent: 0 | 1 = Number(r.is_current) === 1 ? 1 : 0;
+      const leaseExpiresAt = (r.lease_expires_at as string | null) ?? null;
+
+      let liveness: WorkOrderStatusLiveness;
+      if (state === "queued") {
+        liveness = "queued";
+      } else if (state === "claimed" || state === "running") {
+        const expMs = leaseExpiresAt ? Date.parse(leaseExpiresAt) : NaN;
+        if (!Number.isFinite(expMs)) {
+          liveness = "unknown";
+        } else if (expMs <= nowMs) {
+          liveness = "stale";
+        } else {
+          liveness = "active";
+        }
+      } else if (state === "unknown") {
+        liveness = "unknown";
+      } else {
+        liveness = "terminal";
+      }
+
+      if (isCurrent === 1 && (state === "claimed" || state === "running") && liveness === "active") {
+        if (lane === "review") activeCounts.review += 1;
+        else activeCounts.work += 1;
+        activeCounts.total += 1;
+      }
+
+      return {
+        order_id: r.order_id as string,
+        attempt: r.attempt === null || r.attempt === undefined ? null : Number(r.attempt),
+        is_current: isCurrent,
+        lane,
+        kind: r.kind as WorkOrderKind,
+        assignee: (r.assignee as string | null) ?? null,
+        repo: r.repo as string,
+        issue: r.issue === null || r.issue === undefined ? null : Number(r.issue),
+        pr_number: r.pr_number === null || r.pr_number === undefined ? null : Number(r.pr_number),
+        pr_head: (r.pr_head as string | null) ?? null,
+        review_round: Number(r.review_round),
+        state,
+        reason_code: (r.reason_code as WorkOrderAttemptReasonCode | null) ?? null,
+        state_since: (r.state_since as string | null) ?? null,
+        execution_started_at: (r.execution_started_at as string | null) ?? null,
+        lease_renewed_at: (r.lease_renewed_at as string | null) ?? null,
+        lease_expires_at: leaseExpiresAt,
+        observed_at: (r.observed_at as string | null) ?? null,
+        finished_at: (r.finished_at as string | null) ?? null,
+        liveness,
+      };
+    });
+
+    return { ok: true, rows, activeCounts };
+  } catch {
+    return { ok: false, reason: "unavailable" };
+  }
+}
+
+/** Ensures the `work_orders` table, `work_order_attempts` table, indexes, and `work_order_status_v1` view exist. */
 export function ensureWorkOrdersSchema(db: Database): void {
   db.run(`
     CREATE TABLE IF NOT EXISTS work_orders (
@@ -457,6 +658,124 @@ export function ensureWorkOrdersSchema(db: Database): void {
   db.run(
     "CREATE INDEX IF NOT EXISTS idx_work_orders_target ON work_orders(kind, repo, issue, pr_number, state)",
   );
+
+  // Durable attempt lifecycle table for work and review lanes (#1255).
+  db.run(`
+    CREATE TABLE IF NOT EXISTS work_order_attempts (
+      order_id TEXT NOT NULL REFERENCES work_orders(order_id),
+      attempt INTEGER NOT NULL CHECK (attempt >= 1),
+      lane TEXT NOT NULL CHECK (lane IN ('work', 'review')),
+      kind TEXT NOT NULL CHECK (kind IN ('implement', 'resolve-review', 'review')),
+      assignee TEXT,
+      claim_source TEXT,
+      state TEXT NOT NULL CHECK (state IN ('claimed', 'running', 'succeeded', 'failed', 'cancelled', 'expired', 'unknown')),
+      reason_code TEXT,
+      state_since TEXT,
+      execution_started_at TEXT,
+      lease_renewed_at TEXT,
+      lease_expires_at TEXT,
+      observed_at TEXT,
+      finished_at TEXT,
+      PRIMARY KEY (order_id, attempt),
+      CHECK (
+        (kind = 'review' AND lane = 'review')
+        OR (kind IN ('implement', 'resolve-review') AND lane = 'work')
+      ),
+      CHECK (
+        (state IN ('claimed', 'running', 'succeeded') AND reason_code IS NULL)
+        OR (state = 'failed' AND reason_code IS NOT NULL AND reason_code IN ('preparation_failed', 'runner_failed'))
+        OR (state = 'cancelled' AND reason_code IS NOT NULL AND reason_code IN ('cancelled', 'released'))
+        OR (state = 'expired' AND reason_code IS NOT NULL AND reason_code = 'lease_expired')
+        OR (state = 'unknown' AND reason_code IS NOT NULL AND reason_code = 'missing_evidence')
+      )
+    )
+  `);
+  db.run(
+    "CREATE INDEX IF NOT EXISTS idx_work_order_attempts_order ON work_order_attempts(order_id, attempt DESC)",
+  );
+  db.run(
+    "CREATE INDEX IF NOT EXISTS idx_work_order_attempts_state ON work_order_attempts(state, lane, lease_expires_at)",
+  );
+
+  // Read-only status view joining work_orders and work_order_attempts (#1255).
+  // Never joins or consults review_claims.
+  db.run(`
+    CREATE VIEW IF NOT EXISTS work_order_status_v1 AS
+    SELECT
+      a.order_id AS order_id,
+      a.attempt AS attempt,
+      CASE
+        WHEN o.state != 'open'
+          AND a.attempt = (SELECT MAX(a2.attempt) FROM work_order_attempts a2 WHERE a2.order_id = a.order_id)
+        THEN 1
+        ELSE 0
+      END AS is_current,
+      a.lane AS lane,
+      a.kind AS kind,
+      COALESCE(a.assignee, o.assignee) AS assignee,
+      o.repo AS repo,
+      o.issue AS issue,
+      o.pr_number AS pr_number,
+      o.pr_head AS pr_head,
+      o.review_round AS review_round,
+      a.state AS state,
+      a.reason_code AS reason_code,
+      a.state_since AS state_since,
+      a.execution_started_at AS execution_started_at,
+      a.lease_renewed_at AS lease_renewed_at,
+      a.lease_expires_at AS lease_expires_at,
+      a.observed_at AS observed_at,
+      a.finished_at AS finished_at
+    FROM work_order_attempts a
+    JOIN work_orders o ON o.order_id = a.order_id
+    UNION ALL
+    SELECT
+      o.order_id AS order_id,
+      NULL AS attempt,
+      1 AS is_current,
+      CASE WHEN o.kind = 'review' THEN 'review' ELSE 'work' END AS lane,
+      o.kind AS kind,
+      o.assignee AS assignee,
+      o.repo AS repo,
+      o.issue AS issue,
+      o.pr_number AS pr_number,
+      o.pr_head AS pr_head,
+      o.review_round AS review_round,
+      'queued' AS state,
+      NULL AS reason_code,
+      o.updated_at AS state_since,
+      NULL AS execution_started_at,
+      NULL AS lease_renewed_at,
+      NULL AS lease_expires_at,
+      o.updated_at AS observed_at,
+      NULL AS finished_at
+    FROM work_orders o
+    WHERE o.state = 'open'
+    UNION ALL
+    SELECT
+      o.order_id AS order_id,
+      NULL AS attempt,
+      1 AS is_current,
+      CASE WHEN o.kind = 'review' THEN 'review' ELSE 'work' END AS lane,
+      o.kind AS kind,
+      o.assignee AS assignee,
+      o.repo AS repo,
+      o.issue AS issue,
+      o.pr_number AS pr_number,
+      o.pr_head AS pr_head,
+      o.review_round AS review_round,
+      'unknown' AS state,
+      'missing_evidence' AS reason_code,
+      NULL AS state_since,
+      NULL AS execution_started_at,
+      NULL AS lease_renewed_at,
+      NULL AS lease_expires_at,
+      NULL AS observed_at,
+      NULL AS finished_at
+    FROM work_orders o
+    WHERE o.state != 'open'
+      AND NOT EXISTS (SELECT 1 FROM work_order_attempts a WHERE a.order_id = o.order_id)
+  `);
 }
 
 export class WorkOrderQueue {
@@ -497,6 +816,135 @@ export class WorkOrderQueue {
   get(orderId: string): WorkOrder | null {
     const row = this.db.query("SELECT * FROM work_orders WHERE order_id = ?").get(orderId) as Row | null;
     return row ? toWorkOrder(row) : null;
+  }
+
+  /** Returns the latest recorded attempt for `orderId`, or null if none exists. */
+  latestAttempt(orderId: string): WorkOrderAttempt | null {
+    const row = this.db
+      .query("SELECT * FROM work_order_attempts WHERE order_id = ? ORDER BY attempt DESC LIMIT 1")
+      .get(orderId) as Row | null;
+    return row ? toWorkOrderAttempt(row) : null;
+  }
+
+  /** Returns a specific attempt row for `(orderId, attempt)`, or null if absent. */
+  getAttempt(orderId: string, attempt: number): WorkOrderAttempt | null {
+    if (!Number.isSafeInteger(attempt) || attempt < 1) return null;
+    const row = this.db
+      .query("SELECT * FROM work_order_attempts WHERE order_id = ? AND attempt = ?")
+      .get(orderId, attempt) as Row | null;
+    return row ? toWorkOrderAttempt(row) : null;
+  }
+
+  private insertClaimAttempt(
+    order: Pick<WorkOrder, "orderId" | "kind">,
+    claimant: string,
+    source: string | null,
+    tsMs: number,
+    leaseMs: number,
+  ): number {
+    const row = this.db
+      .query("SELECT COALESCE(MAX(attempt), 0) AS max_attempt FROM work_order_attempts WHERE order_id = ?")
+      .get(order.orderId) as { max_attempt: number } | null;
+    const nextAttempt = (row?.max_attempt ?? 0) + 1;
+    const ts = new Date(tsMs).toISOString();
+    const leaseExpiresAt = new Date(tsMs + leaseMs).toISOString();
+    this.db.run(
+      `INSERT INTO work_order_attempts (
+        order_id, attempt, lane, kind, assignee, claim_source, state, reason_code,
+        state_since, execution_started_at, lease_renewed_at, lease_expires_at, observed_at, finished_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'claimed', NULL, ?, NULL, NULL, ?, ?, NULL)`,
+      [order.orderId, nextAttempt, laneOfKind(order.kind), order.kind, claimant, source, ts, leaseExpiresAt, ts],
+    );
+    return nextAttempt;
+  }
+
+  private checkAttemptFence(
+    orderId: string,
+    opts: { attempt?: number; source?: string; actor?: string },
+  ): { ok: true; activeAttempt: WorkOrderAttempt | null } | { ok: false; reason: "stale-attempt" } {
+    const latest = this.latestAttempt(orderId);
+    if (opts.source !== undefined) {
+      if (this.claimSource(orderId) !== opts.source) {
+        return { ok: false, reason: "stale-attempt" };
+      }
+      if (latest && (latest.state === "claimed" || latest.state === "running") && latest.claimSource !== opts.source) {
+        return { ok: false, reason: "stale-attempt" };
+      }
+    }
+    if (opts.attempt !== undefined) {
+      if (!Number.isSafeInteger(opts.attempt) || opts.attempt < 1) {
+        return { ok: false, reason: "stale-attempt" };
+      }
+      if (!latest || latest.attempt !== opts.attempt) {
+        return { ok: false, reason: "stale-attempt" };
+      }
+      if (latest.state !== "claimed" && latest.state !== "running") {
+        return { ok: false, reason: "stale-attempt" };
+      }
+      if (opts.actor !== undefined && (!latest.assignee || latest.assignee.toLowerCase() !== opts.actor.toLowerCase())) {
+        return { ok: false, reason: "stale-attempt" };
+      }
+    }
+    return {
+      ok: true,
+      activeAttempt: latest && (latest.state === "claimed" || latest.state === "running") ? latest : null,
+    };
+  }
+
+  /**
+   * Transitions the current active `claimed` attempt to `running` once, fencing on
+   * `(orderId, agent, attempt)` and optional `source`. Repeat or stale calls are no-ops.
+   */
+  markAttemptRunning(
+    orderId: string,
+    agent: string,
+    attempt: number,
+    opts: { source?: string; leaseMs?: number } = {},
+  ): boolean {
+    const actor = normalizeRequiredAgent(agent);
+    if (!Number.isSafeInteger(attempt) || attempt < 1) return false;
+    const explicitLeaseMs = opts.leaseMs !== undefined ? normalizeLeaseMs(opts.leaseMs) : undefined;
+    return this.db.transaction((): boolean => {
+      const existing = this.get(orderId);
+      if (!existing || existing.state !== "claimed") return false;
+      if (!existing.assignee || existing.assignee.toLowerCase() !== actor.toLowerCase()) return false;
+      if (opts.source !== undefined && this.claimSource(orderId) !== opts.source) return false;
+      const latest = this.latestAttempt(orderId);
+      if (!latest || latest.attempt !== attempt || latest.state !== "claimed") return false;
+      if (!latest.assignee || latest.assignee.toLowerCase() !== actor.toLowerCase()) return false;
+      if (opts.source !== undefined && latest.claimSource !== opts.source) return false;
+      const nowMs = this.now();
+      const ts = new Date(nowMs).toISOString();
+      const leaseExpiresAt = explicitLeaseMs !== undefined ? new Date(nowMs + explicitLeaseMs).toISOString() : null;
+      const res = this.db.run(
+        `UPDATE work_order_attempts
+         SET state = 'running',
+             reason_code = NULL,
+             state_since = ?,
+             execution_started_at = ?,
+             observed_at = ?,
+             lease_expires_at = COALESCE(?, lease_expires_at)
+         WHERE order_id = ? AND attempt = ? AND state = 'claimed'`,
+        [ts, ts, ts, leaseExpiresAt, orderId, attempt],
+      );
+      return res.changes > 0;
+    }).immediate();
+  }
+
+  /**
+   * Reconciles any unfinished (`claimed` / `running`) attempts whose parent order is no longer
+   * `claimed` to `unknown` / `missing_evidence` without overwriting observed timestamps.
+   */
+  reconcileOrphanedAttempts(): number {
+    return this.db.transaction((): number => {
+      return this.db.run(
+        `UPDATE work_order_attempts
+         SET state = 'unknown',
+             reason_code = 'missing_evidence'
+         WHERE state IN ('claimed', 'running')
+           AND order_id IN (SELECT order_id FROM work_orders WHERE state != 'claimed')`,
+      ).changes;
+    }).immediate();
   }
 
   hasActiveOrder(target: {
@@ -685,9 +1133,16 @@ export class WorkOrderQueue {
    * Atomically claim one specific open order if unassigned or assigned to `agent`. When `lane` is given, an order of
    * another lane is refused with `wrong-lane` and left untouched; without a lane the explicit id is trusted.
    */
-  claim(orderId: string, agent: string, lane?: WorkOrderLane): ClaimWorkOrderResult {
+  claim(
+    orderId: string,
+    agent: string,
+    lane?: WorkOrderLane,
+    opts: { source?: string; leaseMs?: number } = {},
+  ): ClaimWorkOrderResult {
     const claimant = normalizeRequiredAgent(agent);
     const wantedLane = lane === undefined ? undefined : assertLane(lane);
+    const leaseMs = normalizeLeaseMs(opts.leaseMs);
+    const source = opts.source ?? null;
     return this.db.transaction((): ClaimWorkOrderResult => {
       const existing = this.get(orderId);
       if (!existing) return { ok: false, reason: "not-found" };
@@ -701,12 +1156,13 @@ export class WorkOrderQueue {
       if (existing.assignee !== null && existing.assignee.toLowerCase() !== claimant.toLowerCase()) {
         return { ok: false, reason: "assigned-to-other", order: existing };
       }
-      const ts = this.stamp();
+      const nowMs = this.now();
+      const ts = new Date(nowMs).toISOString();
       const res = this.db.run(
         `UPDATE work_orders
-         SET state = 'claimed', assignee = ?, claimed_at = ?, updated_at = ?, claim_source = NULL
+         SET state = 'claimed', assignee = ?, claimed_at = ?, updated_at = ?, claim_source = ?
          WHERE order_id = ? AND state = 'open' AND (assignee IS NULL OR lower(assignee) = lower(?))`,
-        [claimant, ts, ts, orderId, claimant],
+        [claimant, ts, ts, source, orderId, claimant],
       );
       if (res.changes === 0) {
         const latest = this.get(orderId);
@@ -714,6 +1170,7 @@ export class WorkOrderQueue {
           ? { ok: false, reason: latest.state === "open" ? "assigned-to-other" : "not-open", order: latest }
           : { ok: false, reason: "not-found" };
       }
+      this.insertClaimAttempt(existing, claimant, source, nowMs, leaseMs);
       return { ok: true, order: this.get(orderId)! };
     }).immediate();
   }
@@ -728,10 +1185,11 @@ export class WorkOrderQueue {
     agent: string,
     lane: WorkOrderLane = "work",
     source?: string,
-    opts?: { repos?: readonly string[] },
+    opts?: { repos?: readonly string[]; leaseMs?: number },
   ): WorkOrder | null {
     const claimant = normalizeRequiredAgent(agent);
     const kinds = laneKindsSql(assertLane(lane));
+    const leaseMs = normalizeLeaseMs(opts?.leaseMs);
     let repoClause = "";
     let repoParams: string[] = [];
     if (opts?.repos !== undefined) {
@@ -760,7 +1218,8 @@ export class WorkOrderQueue {
         .get(due, claimant, claimant, claimant, ...kinds.params, ...repoParams, claimant) as Row | null;
       if (!candidate) return null;
       const orderId = candidate.order_id as string;
-      const pullTs = this.stamp();
+      const nowMs = this.now();
+      const pullTs = new Date(nowMs).toISOString();
       const res = this.db.run(
         `UPDATE work_orders
          SET state = 'claimed', assignee = ?, claimed_at = ?, updated_at = ?, claim_source = ?
@@ -770,7 +1229,15 @@ export class WorkOrderQueue {
            AND ${NOT_EXCLUDED_SQL}`,
         [claimant, pullTs, pullTs, source ?? null, orderId, claimant, claimant, claimant],
       );
-      return res.changes > 0 ? this.get(orderId) : null;
+      if (res.changes === 0) return null;
+      this.insertClaimAttempt(
+        { orderId, kind: candidate.kind as WorkOrderKind },
+        claimant,
+        source ?? null,
+        nowMs,
+        leaseMs,
+      );
+      return this.get(orderId);
     }).immediate();
   }
 
@@ -778,7 +1245,7 @@ export class WorkOrderQueue {
   complete(
     orderId: string,
     agent: string,
-    opts: { prNumber?: number; prHead?: string; credits?: WorkOrderCredits } = {},
+    opts: { prNumber?: number; prHead?: string; credits?: WorkOrderCredits; attempt?: number; source?: string } = {},
   ): CompleteWorkOrderResult {
     const actor = normalizeRequiredAgent(agent);
     const prNumber = opts.prNumber !== undefined ? assertPositiveInt(opts.prNumber, "prNumber") : undefined;
@@ -791,6 +1258,8 @@ export class WorkOrderQueue {
       if (!existing.assignee || existing.assignee.toLowerCase() !== actor.toLowerCase()) {
         return { ok: false, reason: "wrong-assignee", order: existing };
       }
+      const fence = this.checkAttemptFence(orderId, { attempt: opts.attempt, source: opts.source, actor });
+      if (!fence.ok) return { ok: false, reason: "stale-attempt", order: existing };
       const ts = this.stamp();
       this.db.run(
         `UPDATE work_orders
@@ -803,6 +1272,18 @@ export class WorkOrderQueue {
          WHERE order_id = ? AND state = 'claimed'`,
         [prNumber ?? null, prHead ?? null, credits, ts, ts, orderId],
       );
+      if (fence.activeAttempt) {
+        this.db.run(
+          `UPDATE work_order_attempts
+           SET state = 'succeeded',
+               reason_code = NULL,
+               state_since = ?,
+               observed_at = ?,
+               finished_at = ?
+           WHERE order_id = ? AND attempt = ? AND state IN ('claimed', 'running')`,
+          [ts, ts, ts, orderId, fence.activeAttempt.attempt],
+        );
+      }
       return { ok: true, order: this.get(orderId)! };
     }).immediate();
   }
@@ -832,18 +1313,42 @@ export class WorkOrderQueue {
     return this.walkChainToRoot(orderId).depth;
   }
 
-  /** Refreshes `claimed_at` while an agent actively works a claimed order so scans do not reclaim it mid-session. */
-  renewClaim(orderId: string, agent: string, source?: string): boolean {
+  /** Refreshes `claimed_at` and attempt lease while an agent actively works a claimed order. */
+  renewClaim(
+    orderId: string,
+    agent: string,
+    source?: string,
+    opts: { attempt?: number; leaseMs?: number } = {},
+  ): boolean {
     const actor = normalizeRequiredAgent(agent);
-    const ts = this.stamp();
-    const res = this.db.run(
-      `UPDATE work_orders
-       SET claimed_at = ?, updated_at = ?
-       WHERE order_id = ? AND state = 'claimed' AND lower(assignee) = lower(?)
-         AND (? IS NULL OR claim_source = ?)`,
-      [ts, ts, orderId, actor, source ?? null, source ?? null],
-    );
-    return res.changes > 0;
+    const leaseMs = normalizeLeaseMs(opts.leaseMs);
+    return this.db.transaction((): boolean => {
+      const fence = this.checkAttemptFence(orderId, { attempt: opts.attempt, source, actor });
+      if (!fence.ok) return false;
+      const nowMs = this.now();
+      const ts = new Date(nowMs).toISOString();
+      const leaseExpiresAt = new Date(nowMs + leaseMs).toISOString();
+      const res = this.db.run(
+        `UPDATE work_orders
+         SET claimed_at = ?, updated_at = ?
+         WHERE order_id = ? AND state = 'claimed' AND lower(assignee) = lower(?)
+           AND (? IS NULL OR claim_source = ?)`,
+        [ts, ts, orderId, actor, source ?? null, source ?? null],
+      );
+      if (res.changes === 0) return false;
+      const targetAttempt = opts.attempt ?? fence.activeAttempt?.attempt;
+      if (targetAttempt !== undefined) {
+        this.db.run(
+          `UPDATE work_order_attempts
+           SET lease_renewed_at = ?,
+               lease_expires_at = ?,
+               observed_at = ?
+           WHERE order_id = ? AND attempt = ? AND state IN ('claimed', 'running')`,
+          [ts, leaseExpiresAt, ts, orderId, targetAttempt],
+        );
+      }
+      return true;
+    }).immediate();
   }
 
   /** The lane process the order's latest claim belongs to; null when it was released or claimed by hand. */
@@ -864,7 +1369,14 @@ export class WorkOrderQueue {
     orderId: string,
     agent: string,
     note: string,
-    opts: { nextAssignee?: string | null; maxDepth?: number; credits?: WorkOrderCredits } = {},
+    opts: {
+      nextAssignee?: string | null;
+      maxDepth?: number;
+      credits?: WorkOrderCredits;
+      attempt?: number;
+      source?: string;
+      reasonCode?: WorkOrderAttemptReasonCode;
+    } = {},
   ): HandoffWorkOrderResult {
     const actor = normalizeRequiredAgent(agent);
     const nextAssignee = opts.nextAssignee === undefined ? actor : normalizeOptionalAssignee(opts.nextAssignee);
@@ -875,6 +1387,7 @@ export class WorkOrderQueue {
     const cleanNote = normalizeOptionalHandoff(note);
     if (!cleanNote) throw new RangeError("handoff note must be non-empty");
     const credits = normalizeOrderCredits(opts.credits);
+    const outcome = attemptOutcomeForReason(opts.reasonCode ?? "released");
     return this.db.transaction((): HandoffWorkOrderResult => {
       const existing = this.get(orderId);
       if (!existing) return { ok: false, reason: "not-found" };
@@ -882,7 +1395,32 @@ export class WorkOrderQueue {
       if (!existing.assignee || existing.assignee.toLowerCase() !== actor.toLowerCase()) {
         return { ok: false, reason: "wrong-assignee", order: existing };
       }
+      const fence = this.checkAttemptFence(orderId, { attempt: opts.attempt, source: opts.source, actor });
+      if (!fence.ok) return { ok: false, reason: "stale-attempt", order: existing };
       const ts = this.stamp();
+      const closeAttempt = () => {
+        if (!fence.activeAttempt) return;
+        if (outcome.state === "unknown") {
+          this.db.run(
+            `UPDATE work_order_attempts
+             SET state = 'unknown',
+                 reason_code = 'missing_evidence'
+             WHERE order_id = ? AND attempt = ? AND state IN ('claimed', 'running')`,
+            [orderId, fence.activeAttempt.attempt],
+          );
+        } else {
+          this.db.run(
+            `UPDATE work_order_attempts
+             SET state = ?,
+                 reason_code = ?,
+                 state_since = ?,
+                 observed_at = ?,
+                 finished_at = ?
+             WHERE order_id = ? AND attempt = ? AND state IN ('claimed', 'running')`,
+            [outcome.state, outcome.reasonCode, ts, ts, ts, orderId, fence.activeAttempt.attempt],
+          );
+        }
+      };
       if (this.handoffDepth(existing.orderId) >= maxDepth) {
         const cappedNote =
           normalizeOptionalHandoff(`dropped: handoff depth cap (${maxDepth}) reached: ${cleanNote}`) ?? cleanNote;
@@ -896,6 +1434,7 @@ export class WorkOrderQueue {
            WHERE order_id = ? AND state = 'claimed'`,
           [cappedNote, DROP_REASON_HANDOFF_DEPTH_CAP, credits, ts, orderId],
         );
+        closeAttempt();
         return { ok: false, reason: "depth-cap-reached", order: this.get(orderId)! };
       }
       this.db.run(
@@ -907,6 +1446,7 @@ export class WorkOrderQueue {
          WHERE order_id = ? AND state = 'claimed'`,
         [cleanNote, credits, ts, orderId],
       );
+      closeAttempt();
 
       // Derive the next round from all historical orders on the same target so the new order gets a fresh unique key.
       const maxRow = (
@@ -956,13 +1496,58 @@ export class WorkOrderQueue {
    * counted, since the order did not fail. Claims taken by hand carry no source and are left to the stale-claim rule.
    */
   releaseOrphanedLaneClaims(current: string, olderThanMs: number): number {
-    const cutoff = new Date(this.now() - olderThanMs).toISOString();
-    return this.db.run(
-      `UPDATE work_orders
-       SET state = 'open', claimed_at = NULL, claim_source = NULL, updated_at = ?
-       WHERE state = 'claimed' AND claim_source IS NOT NULL AND claim_source != ? AND claimed_at < ?`,
-      [this.stamp(), current, cutoff],
-    ).changes;
+    return this.db.transaction((): number => {
+      const nowMs = this.now();
+      const ts = new Date(nowMs).toISOString();
+      const cutoff = new Date(nowMs - olderThanMs).toISOString();
+      const matching = this.db
+        .query(
+          `SELECT order_id FROM work_orders
+           WHERE state = 'claimed' AND claim_source IS NOT NULL AND claim_source != ? AND claimed_at < ?`,
+        )
+        .all(current, cutoff) as Array<{ order_id: string }>;
+      if (matching.length === 0) return 0;
+
+      for (const { order_id: orderId } of matching) {
+        const unfinished = this.db
+          .query(
+            `SELECT attempt, lease_expires_at FROM work_order_attempts
+             WHERE order_id = ? AND state IN ('claimed', 'running')`,
+          )
+          .all(orderId) as Array<{ attempt: number; lease_expires_at: string | null }>;
+        for (const att of unfinished) {
+          const expMs = att.lease_expires_at ? Date.parse(att.lease_expires_at) : NaN;
+          if (Number.isFinite(expMs) && expMs <= nowMs) {
+            this.db.run(
+              `UPDATE work_order_attempts
+               SET state = 'expired',
+                   reason_code = 'lease_expired',
+                   state_since = ?,
+                   observed_at = ?,
+                   finished_at = ?
+               WHERE order_id = ? AND attempt = ? AND state IN ('claimed', 'running')`,
+              [ts, ts, ts, orderId, att.attempt],
+            );
+          } else {
+            this.db.run(
+              `UPDATE work_order_attempts
+               SET state = 'unknown',
+                   reason_code = 'missing_evidence'
+               WHERE order_id = ? AND attempt = ? AND state IN ('claimed', 'running')`,
+              [orderId, att.attempt],
+            );
+          }
+        }
+      }
+
+      const placeholders = matching.map(() => "?").join(", ");
+      return this.db.run(
+        `UPDATE work_orders
+         SET state = 'open', claimed_at = NULL, claim_source = NULL, updated_at = ?
+         WHERE order_id IN (${placeholders}) AND state = 'claimed'`,
+        [ts, ...matching.map((m) => m.order_id)],
+      ).changes;
+    }).immediate();
   }
 
   /**
@@ -976,11 +1561,22 @@ export class WorkOrderQueue {
       if (!existing) return { ok: false, reason: "not-found" };
       if (existing.state !== "claimed") return { ok: false, reason: "not-claimed", order: existing };
       const ts = this.stamp();
+      this.db.run(
+        `UPDATE work_order_attempts
+         SET state = 'expired',
+             reason_code = 'lease_expired',
+             state_since = ?,
+             observed_at = ?,
+             finished_at = ?
+         WHERE order_id = ? AND state IN ('claimed', 'running')`,
+        [ts, ts, ts, orderId],
+      );
       if (existing.claimReclaims === 0) {
         this.db.run(
           `UPDATE work_orders
            SET state = 'open',
                claimed_at = NULL,
+               claim_source = NULL,
                claim_reclaims = claim_reclaims + 1,
                handoff_note = COALESCE(handoff_note, ?),
                updated_at = ?
@@ -1021,15 +1617,43 @@ export class WorkOrderQueue {
   }
 
   /** Drop an open or claimed order (for example when its issue closed or assignee was removed). */
-  drop(orderId: string, note?: string, opts: { credits?: WorkOrderCredits } = {}): DropWorkOrderResult {
+  drop(
+    orderId: string,
+    note?: string,
+    opts: {
+      credits?: WorkOrderCredits;
+      agent?: string;
+      attempt?: number;
+      source?: string;
+      reasonCode?: WorkOrderAttemptReasonCode;
+    } = {},
+  ): DropWorkOrderResult {
     const cleanNote = normalizeOptionalHandoff(note);
     const credits = normalizeOrderCredits(opts.credits);
+    const actor = opts.agent !== undefined ? normalizeRequiredAgent(opts.agent) : undefined;
+    const outcome = attemptOutcomeForReason(opts.reasonCode ?? "cancelled");
+    const fenced = opts.attempt !== undefined || opts.source !== undefined;
     return this.db.transaction((): DropWorkOrderResult => {
       const existing = this.get(orderId);
       if (!existing) return { ok: false, reason: "not-found" };
       if (existing.state === "done" || existing.state === "dropped") {
         return { ok: false, reason: "already-terminal", order: existing };
       }
+      if (fenced) {
+        if (existing.state !== "claimed") {
+          return { ok: false, reason: "stale-attempt", order: existing };
+        }
+        const fence = this.checkAttemptFence(orderId, { attempt: opts.attempt, source: opts.source, actor });
+        if (!fence.ok) return { ok: false, reason: "stale-attempt", order: existing };
+        if (actor !== undefined && (!existing.assignee || existing.assignee.toLowerCase() !== actor.toLowerCase())) {
+          return { ok: false, reason: "wrong-assignee", order: existing };
+        }
+      } else if (actor !== undefined) {
+        if (!existing.assignee || existing.assignee.toLowerCase() !== actor.toLowerCase()) {
+          return { ok: false, reason: "wrong-assignee", order: existing };
+        }
+      }
+      const ts = this.stamp();
       this.db.run(
         `UPDATE work_orders
          SET state = 'dropped',
@@ -1037,8 +1661,33 @@ export class WorkOrderQueue {
              credits = COALESCE(?, credits),
              updated_at = ?
          WHERE order_id = ? AND state IN ('open', 'claimed')`,
-        [cleanNote, credits, this.stamp(), orderId],
+        [cleanNote, credits, ts, orderId],
       );
+      if (existing.state === "claimed") {
+        const latest = this.latestAttempt(orderId);
+        if (latest && (latest.state === "claimed" || latest.state === "running")) {
+          if (outcome.state === "unknown") {
+            this.db.run(
+              `UPDATE work_order_attempts
+               SET state = 'unknown',
+                   reason_code = 'missing_evidence'
+               WHERE order_id = ? AND attempt = ? AND state IN ('claimed', 'running')`,
+              [orderId, latest.attempt],
+            );
+          } else {
+            this.db.run(
+              `UPDATE work_order_attempts
+               SET state = ?,
+                   reason_code = ?,
+                   state_since = ?,
+                   observed_at = ?,
+                   finished_at = ?
+               WHERE order_id = ? AND attempt = ? AND state IN ('claimed', 'running')`,
+              [outcome.state, outcome.reasonCode, ts, ts, ts, orderId, latest.attempt],
+            );
+          }
+        }
+      }
       return { ok: true, order: this.get(orderId)! };
     }).immediate();
   }
