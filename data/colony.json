@@ -602,6 +602,7 @@
     },
     {
       "name": "finn",
+      "workAuthor": true,
       "reflectionEnabled": true,
       "substrateName": "Finn substrate",
       "substratePath": "~/.anima/substrate/finn/",

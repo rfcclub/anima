@@ -41,6 +41,8 @@ function shortShare(words: string[]): number {
 }
 
 /** Words that mark a real path (a URL, a source tree, a package layout). A run with none of them is not exempted as a path. */
+import colony from "../../data/colony.json";
+
 const PATH_WORDS = new Set(
   ("src lib libs bin dist build out test tests spec specs docs doc node_modules packages package scripts config configs app apps api " +
     "v1 v2 v3 v4 users user home usr var etc tmp opt private repos repo issues pulls pull blob tree raw master main heads refs ref git " +
@@ -50,8 +52,8 @@ const PATH_WORDS = new Set(
     // directory names of this project's own tree (see CLAUDE.md) and the words its paths are built from
     "agents continuity garden narrative memory channels session sessions cartridge cartridges conversation cost identity runtime substrate " +
     "mesh agora hive colony castle engine stage scene render loader briefs projection places presence reflection prompter handler handlers " +
-    "manager telegram features store stores adapter adapters hooks plugins tools skills prompts anima bruno orca work review loop pipeline " +
-    "ui castle2 town logs vn assets styles services components routes pages cache context ingestion gateway headless identity-runtime").split(" "),
+    "manager telegram features store stores adapter adapters hooks plugins tools skills prompts anima orca work review loop pipeline " +
+    "ui castle2 town logs vn assets styles services components routes pages cache context ingestion gateway headless identity-runtime").split(" ").concat(colony.agents.map((agent) => agent.name)),
 );
 
 /**
