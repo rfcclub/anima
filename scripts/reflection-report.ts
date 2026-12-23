@@ -3,7 +3,7 @@
  *
  * Usage:
  *   bun scripts/reflection-report.ts                 # all agents, last 48h
- *   bun scripts/reflection-report.ts --agent bruno    # single agent
+ *   bun scripts/reflection-report.ts --agent <agent>    # single agent
  *   bun scripts/reflection-report.ts --hours 24    # custom window
  */
 

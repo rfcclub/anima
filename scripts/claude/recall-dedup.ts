@@ -95,7 +95,7 @@ function render(items: Item[], label?: string, orientationBudgetChars = ORIENTAT
   for (const kind of ["hindsight", "local"] as const) {
     const group = items.filter(i => i.kind === kind);
     if (!group.length) continue;
-    const title = kind === "hindsight" ? `Hindsight, bank ${label}` : "local bruno-entity fallback — runtime returned nothing";
+    const title = kind === "hindsight" ? `Hindsight, bank ${label}` : "local entity fallback — runtime returned nothing";
     parts.push(`RECALLED MEMORY (${title}):\n${group.map(i => i.body).join("\n")}`);
     emitted.push(...group);
   }

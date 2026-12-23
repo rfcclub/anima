@@ -1,23 +1,6 @@
 @import "tailwindcss";
 
 @theme {
-  --color-bruno: #e94560;
-  --color-eli: #00d2ff;
-  --color-cleo: #3fb950;
-  --color-lena: #ffd700;
-  --color-milo: #bb86fc;
-  --color-sam: #f0883e;
-  --color-abel: #79c0ff;
-  --color-finn: #ff6b6b;
-  --color-gus: #56d4dd;
-  --color-hana: #ffab70;
-  --color-nora: #d2a8ff;
-  --color-pia: #7ee787;
-  --color-rhea: #f778ba;
-  --color-ivan: #8b949e;
-  --color-dana: #c9a84c;
-  --color-kai: #fde68a;
-
   /* Castle palette — consolidate hard-coded hex into named tokens.
      Usage: bg-castle-bg, text-castle-cream, border-castle-cream, etc.
      Alpha variants: castle-cream-faint (55), castle-bg-translucent (cc),
@@ -32,7 +15,7 @@
   --color-castle-muted: #8a7a5f;
   --color-castle-dim: #5a4f3a;
   /* Dark ink for text set on a light token (a portrait fallback initial):
-     #100c09 clears 4.5:1 on the palest agent colour (Kai's #fde68a) and on
+     #100c09 clears 4.5:1 on the palest palette colour (#fde68a) and on
      the muted parchment, where the parchment foreground all but vanishes. */
   --color-castle-ink: #100c09;
   --color-castle-lantern: #f3c97a;

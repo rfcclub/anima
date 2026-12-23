@@ -8,7 +8,7 @@
  *   identity-client.ts join                    join (or reuse the stored session), prints a summary
  *
  * Session lives in ~/.agent-runtime/<tenant>/session.json (0600). Recall goes
- * through the runtime over HTTP; on a host that also has local bruno-entity, an
+ * through the runtime over HTTP; on a host that also has a local entity store, an
  * empty/failed runtime answer falls back to it (same runtime-first, local-second
  * pattern as the SessionStart hook). The hook is fail-open: it always exits 0.
  */
@@ -206,7 +206,7 @@ export async function runHook(input: { prompt?: unknown; session_id?: unknown },
     parts.push(`RECALLED MEMORY (Hindsight, bank ${deps.hindsight.label}):\n${hindsightKept.join("\n")}`);
   }
   if (localKept.length > 0) {
-    parts.push(`RECALLED MEMORY (local bruno-entity fallback — runtime returned nothing):\n${localKept.join("\n")}`);
+    parts.push(`RECALLED MEMORY (local entity fallback — runtime returned nothing):\n${localKept.join("\n")}`);
   }
 
   const deduped = await deduplicateRecall(input.session_id, {
@@ -244,12 +244,12 @@ export class FileNoteGate implements NoteGate {
   }
 }
 
-/** Local bruno-entity recall for hosts that have it (checkout directory in BRUNO_ENTITY_DIR); "" when unset, the files are absent or nothing matches. */
-export async function brunoEntityLocalRecall(query: string, timeoutMs = DEFAULT_DEADLINE_MS): Promise<string> {
-  const entityDir = Bun.env.BRUNO_ENTITY_DIR;
+/** Local entity recall for hosts that have it (checkout directory in LOCAL_ENTITY_DIR, optional DB path in LOCAL_ENTITY_DB); "" when unset, the files are absent or nothing matches. */
+export async function localEntityRecall(query: string, timeoutMs = DEFAULT_DEADLINE_MS): Promise<string> {
+  const entityDir = Bun.env.LOCAL_ENTITY_DIR;
   if (!entityDir) return "";
   const script = join(entityDir, "scripts", "recall.mjs");
-  const db = join(entityDir, "data", "bruno.db");
+  const db = Bun.env.LOCAL_ENTITY_DB ?? join(entityDir, "data", "entity.db");
   if (!existsSync(script) || !existsSync(db)) return "";
   const proc = Bun.spawn(["node", script, "--db", db, "--query", query, "--topK", "3", "--session", `cc-uprompt-${Date.now()}`], {
     stdout: "pipe",
@@ -271,7 +271,8 @@ export async function brunoEntityLocalRecall(query: string, timeoutMs = DEFAULT_
 // ── CLI ────────────────────────────────────────────────────────────────────
 
 function config() {
-  const tenant = (Bun.env.IDENTITY_TENANT ?? Bun.env.AGENT_NAME ?? "bruno") as IdentityRuntimeTenant;
+  const tenant = (Bun.env.IDENTITY_TENANT ?? Bun.env.AGENT_NAME) as IdentityRuntimeTenant | undefined;
+  if (!tenant) throw new Error("set IDENTITY_TENANT or AGENT_NAME");
   if (!/^[a-z0-9][a-z0-9-]*$/.test(tenant)) throw new Error(`invalid tenant id: ${tenant}`); // the runtime rejects ids it has not registered
   const statePath = Bun.env.IDENTITY_SESSION_PATH ?? join(homedir(), ".agent-runtime", tenant, "session.json");
   const session = new HostSession({
@@ -330,7 +331,7 @@ async function main(args: string[]): Promise<void> {
       const project = projectName(directory);
       const out = await runHook(input, {
         recall: (q) => session.directRecall(q),
-        localRecall: tenant === "bruno" ? (q) => brunoEntityLocalRecall(q) : undefined,
+        localRecall: Bun.env.LOCAL_ENTITY_DIR ? (q) => localEntityRecall(q) : undefined,
         hindsight: hindsightSource(project),
         relevance: Bun.env.IDENTITY_HOOK_JEV === "0" || !Bun.env.OPENROUTER_API_KEY ? undefined : jevRelevance({ apiKey: Bun.env.OPENROUTER_API_KEY }),
         dedup: {

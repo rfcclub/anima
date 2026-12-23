@@ -1,3 +1,5 @@
+import { ROSTER_AGENTS, agentPaletteColor } from '../../castle/lib/chambers';
+
 export interface ModelOption {
   value: string;      // "providerId/modelId"
   label: string;      // "Provider — modelId"
@@ -35,17 +37,11 @@ export interface SessionResponse {
   context: SessionContext;
 }
 
-/** Agent identity colours */
-export const AGENT_COLORS: Record<string, string> = {
-  bruno: '#e94560',
-  eli: '#00d2ff',
-  milo: '#bb86fc',
-  sam: '#f0883e',
-  cleo: '#3fb950',
-  lena: '#ffd700',
-  ivan: '#8b949e',
-};
+/** Roster-derived agent identity colours. */
+export const AGENT_COLORS: Record<string, string> = Object.fromEntries(
+  ROSTER_AGENTS.map((a) => [a.name.toLowerCase(), agentPaletteColor(a.name) ?? '#8b949e']),
+);
 
 export function agentColor(name: string): string {
-  return AGENT_COLORS[name.toLowerCase()] ?? '#8b949e';
+  return agentPaletteColor(name) ?? '#8b949e';
 }
