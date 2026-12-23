@@ -1,10 +1,8 @@
 /**
- * types.ts — Types for the bruno-specific OpenClaw adapter.
+ * types.ts — Types for the shared-memory OpenClaw adapter.
  */
 
-export type MemoryScope =
-  | "fact" | "preference" | "observation" | "episode"
-  | "decision" | "project" | "identity" | "insight" | "dream";
+export type { MemoryScope } from "@anima/openclaw-adapter/dist/types.js";
 
 export interface OpenClawPluginApi {
   id: string;
