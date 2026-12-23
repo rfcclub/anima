@@ -13,4 +13,6 @@ When the diff, a required file, or other necessary context is unavailable, do no
 
 If the review request includes a HANDOFF note, read it first as background only; judge the exact head, not the note.
 
+Stateful rules: a change that adds or alters one (budget, quota, lease, slot, queue, state machine, workflow order, permission) needs a proven `gdp-wired` law or a stated reason in the pull request description why there is none. Neither present is a blocking finding. A law that no broken variant can fail, or that is proven only on a copy of the code, does not count.
+
 Post the review through the review tool with the matching review event: `REQUEST_CHANGES` when a blocking finding exists, with each blocking finding as an inline comment (review thread), and `APPROVE` when none does. Never leave findings only in a plain pull-request comment or a `COMMENT` review body; GitHub does not count those toward the review decision or required review-thread resolution.
