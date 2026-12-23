@@ -96,6 +96,7 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
     case "mode":
       await modeCommand(parseArgs(rest));
       return;
+    case "rotate-abel-token": // legacy alias
     case "rotate-memory-token":
       await rotateMemoryTokenCommand();
       return;
