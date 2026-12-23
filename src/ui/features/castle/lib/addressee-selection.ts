@@ -17,7 +17,7 @@ export function selectAll(): Addressee {
   return { kind: "all" };
 }
 
-/** Picking an ordering button (e.g. "Bruno-Eli") replaces any prior
+/** Picking an ordering button (e.g. "<owner>-<guest>") replaces any prior
  *  selection with an explicit N-way speaking order, replacing the single
  *  "All" button with {{owner}}-{{guest}} / {{guest}}-{{owner}} pairings. */
 export function selectOrder(order: string[]): Addressee {

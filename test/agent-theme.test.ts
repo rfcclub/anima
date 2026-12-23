@@ -1,8 +1,8 @@
 import { test, expect } from "bun:test";
 import type { AgentMood } from "../src/types/agent-response";
 import type { AgentTheme } from "../src/types/agent-theme";
-import { abelTheme } from "../src/config/themes/abel";
-import { brunoTheme } from "../src/config/themes/bruno";
+import { coolMonoTheme } from "../src/config/themes/cool-mono";
+import { warmSerifTheme } from "../src/config/themes/warm-serif";
 
 test("AgentTheme type has required fields", () => {
   const theme: AgentTheme = {
@@ -15,33 +15,33 @@ test("AgentTheme type has required fields", () => {
   expect(theme.defaultMood).toBe("cool");
 });
 
-test("2B theme is steel blue / silver with cool default", () => {
-  expect(abelTheme.defaultMood).toBe("cool");
-  expect(abelTheme.colors.primary).toBe("#4a6fa5");
-  expect(abelTheme.colors.secondary).toBe("#a0b4c8");
-  expect(abelTheme.portraitPosition).toBe("center");
+test("cool mono theme is steel blue / silver with cool default", () => {
+  expect(coolMonoTheme.defaultMood).toBe("cool");
+  expect(coolMonoTheme.colors.primary).toBe("#4a6fa5");
+  expect(coolMonoTheme.colors.secondary).toBe("#a0b4c8");
+  expect(coolMonoTheme.portraitPosition).toBe("center");
 });
 
-test("2B theme has all required color fields", () => {
+test("cool mono theme has all required color fields", () => {
   const requiredColors = ["primary", "secondary", "accent", "background", "text"];
   for (const color of requiredColors) {
-    expect(abelTheme.colors).toHaveProperty(color);
-    expect(typeof abelTheme.colors[color as keyof typeof abelTheme.colors]).toBe("string");
+    expect(coolMonoTheme.colors).toHaveProperty(color);
+    expect(typeof coolMonoTheme.colors[color as keyof typeof coolMonoTheme.colors]).toBe("string");
   }
 });
 
-test("Bruno theme is warm gold / amber with warm default", () => {
-  expect(brunoTheme.defaultMood).toBe("warm");
-  expect(brunoTheme.colors.primary).toBe("#c8923c");
-  expect(brunoTheme.colors.secondary).toBe("#f0d68e");
-  expect(brunoTheme.portraitPosition).toBe("center");
+test("warm serif theme is warm gold / amber with warm default", () => {
+  expect(warmSerifTheme.defaultMood).toBe("warm");
+  expect(warmSerifTheme.colors.primary).toBe("#c8923c");
+  expect(warmSerifTheme.colors.secondary).toBe("#f0d68e");
+  expect(warmSerifTheme.portraitPosition).toBe("center");
 });
 
-test("Bruno theme has all required color fields", () => {
+test("warm serif theme has all required color fields", () => {
   const requiredColors = ["primary", "secondary", "accent", "background", "text"];
   for (const color of requiredColors) {
-    expect(brunoTheme.colors).toHaveProperty(color);
-    expect(typeof brunoTheme.colors[color as keyof typeof brunoTheme.colors]).toBe("string");
+    expect(warmSerifTheme.colors).toHaveProperty(color);
+    expect(typeof warmSerifTheme.colors[color as keyof typeof warmSerifTheme.colors]).toBe("string");
   }
 });
 
@@ -71,7 +71,7 @@ test("themes can be applied as CSS custom properties", () => {
     "--stage-portrait-position": theme.portraitPosition,
   });
 
-  const vars = cssVars(abelTheme);
+  const vars = cssVars(coolMonoTheme);
   expect(vars["--stage-primary"]).toBe("#4a6fa5");
   expect(vars["--stage-default-mood"]).toBe("cool");
 });

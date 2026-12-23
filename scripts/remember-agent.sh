@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # remember-agent.sh — write one neuron to any ANIMA agent's memory.db (substrate-protocol, OMP/hook-callable)
-# Generalized from eli-remember.sh. Usage:
+# Generalized from per-agent remember scripts. Usage:
 #   remember-agent.sh <agent_name> --content "<text>" --scope <scope> [--type episode] [--confidence 0.8] [--tags a,b] [--source <src>]
-#   remember-agent.sh eli --content "the user dislikes over-engineered pilots" --scope preference --type preference --confidence 0.9
+#   remember-agent.sh <agent> --content "the user dislikes over-engineered pilots" --scope preference --type preference --confidence 0.9
 #
 # Writes one row to neurons (FTS auto-indexed via trigger). Does NOT touch continuity.db
 # — this is a direct substrate write for a trusted host path (OMP/hook), not an agent turn.

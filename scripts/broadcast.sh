@@ -3,7 +3,7 @@
 # Each agent boots on its OWN configured provider/model (no override).
 # Usage:
 #   bash scripts/broadcast.sh "your message here"
-#   bash scripts/broadcast.sh --agent lena "your message here"
+#   bash scripts/broadcast.sh --agent <agent> "your message here"
 
 set -euo pipefail
 
@@ -20,7 +20,23 @@ if [[ -f "$ANIMA_ENV" ]]; then
   set +a
 fi
 
-ALL_AGENTS=(bruno eli cleo abel pia milo sam finn hana gus rhea lena)
+COLONY_JSON="$ANIMA_DIR/data/colony.json"
+if [[ ! -f "$COLONY_JSON" ]]; then
+  echo "broadcast.sh: missing roster file: $COLONY_JSON" >&2
+  exit 1
+fi
+if command -v bun >/dev/null 2>&1; then
+  roster_out="$(bun -e 'const d = JSON.parse(await Bun.file(process.argv[1]).text()); for (const a of d.agents ?? []) if (a?.name) console.log(a.name);' "$COLONY_JSON")"
+elif command -v node >/dev/null 2>&1; then
+  roster_out="$(node -e 'const fs = require("node:fs"); const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); for (const a of d.agents ?? []) if (a?.name) console.log(a.name);' "$COLONY_JSON")"
+else
+  echo "broadcast.sh: bun or node is required to read $COLONY_JSON" >&2
+  exit 1
+fi
+ALL_AGENTS=()
+while IFS= read -r agent_name; do
+  [[ -n "$agent_name" ]] && ALL_AGENTS+=("$agent_name")
+done <<< "$roster_out"
 
 # Parse args
 AGENTS=("${ALL_AGENTS[@]}")

@@ -21,7 +21,7 @@ import { withDefaultModel } from "./providers/default-model";
 import type { Provider, ProviderType } from "./providers/interface";
 import type { ModeMap } from "./config/types";
 import { StagingManager } from "./continuity/staging";
-import { fireDailyIfDue, fireWeeklyIfDue } from "./continuity/wall-clock-schedule";
+import { fireDailyIfDue, fireEveryNDaysIfDue } from "./continuity/wall-clock-schedule";
 import { CrossingManager } from "./continuity/crossing";
 import { AnimaEntityStore } from "./memory/anima-entity-store";
 import { createAgentMemoryStore } from "./memory";
@@ -1009,21 +1009,22 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
     }
   }, 5 * 60 * 1000);
 
-  // Reflection sweep cron — weekly, Sunday 1h local (same wall-clock-anchored
-  // fix as deep dream above; was setInterval(fn, 7d) since process start).
+  // Reflection sweep cron — every 3 days at 3h local (same wall-clock-anchored
+  // fix as deep dream above; was setInterval(fn, 7d) since process start, then
+  // a Sunday-only weekly slot).
   // Same iterate-all-agents-sequentially pattern as deep dream. Per agent the
   // sweep first extracts proposals from the memory store into staging/INBOX.md,
   // then runs an agent turn that judges them and edits its own substrate. This
   // enforces WHEN the reflection happens — agents were never reliably
   // self-triggering /dream on their own — without deciding WHAT they keep.
   // Without a memory store there is nothing to extract, so the legacy free
-  // reflection still runs. (requirement: LucidDream runs at 1 AM every week)
+  // reflection still runs. (requirement: LucidDream runs every 3 days at 3 AM)
   const LUCID_DREAM_SWEEP_PROMPT =
     "Reflect freely on what you have noticed recently.";
   const lucidDreamSweepMarkerPath = join(roomsDir(), "staging", ".lucid-sweep-schedule.json");
   const lucidDreamSweepCheckTimer = setInterval(async () => {
     try {
-      if (!(await fireWeeklyIfDue(lucidDreamSweepMarkerPath, 1, 0))) return;
+      if (!(await fireEveryNDaysIfDue(lucidDreamSweepMarkerPath, 3, 3))) return;
       const sweep = new LucidDreamSweep();
       await sweep.run({
         roomsDir: roomsDir(),

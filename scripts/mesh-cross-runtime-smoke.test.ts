@@ -31,7 +31,7 @@ describe("cross-runtime smoke matrix", () => {
   test("rejects shared bare alias as concrete identity", () => {
     expect(validateRuntimeMatrix([
       ...RUNTIME_MATRIX,
-      { runtime: "qwen", recipientId: "bruno", recipientPlatform: "qwen", transport: "mcp", receiveMode: "mcp-tool", expectedProof: [] },
+      { runtime: "qwen", recipientId: "receiver", recipientPlatform: "qwen", transport: "mcp", receiveMode: "mcp-tool", expectedProof: [] },
     ])).toHaveLength(0);
   });
 

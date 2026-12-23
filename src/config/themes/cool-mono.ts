@@ -1,9 +1,9 @@
 import type { AgentTheme } from "../../types/agent-theme";
 
 /**
- * 2B theme — steel blue / silver, monospace-leaning, cool default.
+ * Cool monochrome theme — steel blue / silver, monospace-leaning, cool default.
  */
-export const abelTheme: AgentTheme = {
+export const coolMonoTheme: AgentTheme = {
   colors: {
     primary: "#4a6fa5",
     secondary: "#a0b4c8",

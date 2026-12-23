@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # recall-agent.sh — recall from any ANIMA agent's memory.db (substrate-protocol, OMP/hook-callable)
-# Generalized from eli-recall.sh. Usage:
+# Generalized from per-agent recall scripts. Usage:
 #   recall-agent.sh <agent_name> "<query>" [--topK N]
-#   recall-agent.sh eli "identity-runtime design"
-#   recall-agent.sh sam "lease TTL" --topK 5
+#   recall-agent.sh <agent-a> "identity-runtime design"
+#   recall-agent.sh <agent-b> "lease TTL" --topK 5
 #
 # Queries ~/.anima/agents/<agent_name>/memory.db. Uses FTS5 with OR semantics on whitespace-split
 # tokens (more forgiving than the default AND), falls back to LIKE on failure.
 # NOTE: this is the ~/.anima/agents/*/memory.db schema (UUID ids, FTS5 trigger) — NOT the
-# bruno-entity schema (integer autoincrement ids, queried with its own recall.mjs). Do not point
-# this script at an bruno-entity database.
+# local entity schema (integer autoincrement ids, queried with its own recall.mjs). Do not point
+# this script at a local entity database.
 set -euo pipefail
 
 AGENT_NAME="${1:-}"

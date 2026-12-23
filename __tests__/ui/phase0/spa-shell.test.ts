@@ -15,9 +15,9 @@ describe("SC-002 (spa-shell + tailwind-adoption): SPA shell + tailwind root css"
     expect(css).toContain('@import "tailwindcss"');
   });
 
-  test("tailwind.css declares agent brand color tokens", () => {
+  test("tailwind.css declares neutral castle theme tokens without hard-coded agent names", () => {
     const css = readFileSync("src/ui/styles/tailwind.css", "utf8");
-    expect(css).toContain("--color-bruno");
-    expect(css).toContain("--color-eli");
+    expect(css).toContain("--color-castle-muted");
+    expect(css).toContain("--color-castle-ink");
   });
 });

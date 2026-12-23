@@ -88,7 +88,15 @@ echo "[2/4] Copying runtime assets..."
 
 # rooms/ — generate structure on first install (no source dependency)
 if [ ! -d "$ANIMA_HOME/rooms" ]; then
-  AGENTS=(bruno abel cleo dana eli finn gus hana ivan milo nora rhea sam)
+  AGENTS=()
+  ROSTER_OUT=$(bun -e 'const d = JSON.parse(await Bun.file(process.argv[1]).text()); for (const a of d.agents ?? []) if (typeof a?.name === "string" && a.name.trim()) console.log(a.name.trim());' "$PROJECT_DIR/data/colony.json")
+  while IFS= read -r agent_name; do
+    [[ -n "$agent_name" ]] && AGENTS+=("$agent_name")
+  done <<< "$ROSTER_OUT"
+  if [ "${#AGENTS[@]}" -eq 0 ]; then
+    echo "Error: failed to read any agents from $PROJECT_DIR/data/colony.json" >&2
+    exit 1
+  fi
   NOW=$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")
   DEFAULT_TRUST=$(cat <<TRUST
 {
@@ -364,7 +372,7 @@ echo "Done."
 echo ""
 echo "=== ~/.anima/ structure ==="
 echo "  dist/          — compiled server.js + cli.js"
-echo "  rooms/         — agent workspaces (bruno, eli, milo, ...)"
+echo "  rooms/         — agent workspaces (<agent>, ...)"
 echo "  providers.d/   — model provider registry (gemini, anthropic, exampleprov, ...)"
 echo "  anima.env      — API keys + config"
 echo "  logs/          — server logs"
@@ -372,4 +380,4 @@ echo "  state/         — deploy stamp"
 echo "  backups/       — pre-migration backups"
 echo ""
 echo "Start:  systemctl --user start anima"
-echo "CLI:    bun ~/.anima/dist/cli.js talk --agent bruno --message \"hello\""
+echo "CLI:    bun ~/.anima/dist/cli.js talk --agent <agent> --message \"hello\""

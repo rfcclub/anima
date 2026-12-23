@@ -285,7 +285,7 @@ describe("runHook with a relevance filter", () => {
       relevance: async (_q, cands) => cands.map((c) => c.includes("keep")),
     })));
     expect(partly.additionalContext).toContain("Hindsight");
-    expect(partly.additionalContext).not.toContain("local bruno-entity");
+    expect(partly.additionalContext).not.toContain("local entity fallback");
     const none = await runHook({ prompt }, deps({
       hindsight: { label: "b", recall: async () => items("a") },
       relevance: async (_q, cands) => cands.map(() => false),
