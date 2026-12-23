@@ -7,7 +7,7 @@
  * a standalone AnimaMemoryStore, independent of context engine lifecycle.
  */
 
-import type { AnimaMemoryStore } from "../memory-store.js";
+import type { AnimaMemoryStore, AgentMemoryEntry } from "../memory-store.js";
 import type { AgentPluginState } from "../index.js";
 import type { MemoryScope } from "../types.js";
 
@@ -299,6 +299,17 @@ function safeJsonParse<T>(raw: unknown, defaultValue: T): T {
 /*  Exports                                                            */
 /* ------------------------------------------------------------------ */
 
+// Standalone and shared databases use different primary key types.
+type ToolEntry = Omit<AgentMemoryEntry, "id"> & { id: string | number };
+type ToolStore = Pick<AnimaMemoryStore,
+  "forget" | "getDbPath" | "getDb" | "getStats" | "diagnose" |
+  "scratchpadSet" | "scratchpadGet" | "scratchpadDelete"
+> & {
+  remember(...args: Parameters<AnimaMemoryStore["remember"]>): Promise<ToolEntry>;
+  recall(...args: Parameters<AnimaMemoryStore["recall"]>): Promise<ToolEntry[]>;
+  bootstrap(...args: Parameters<AnimaMemoryStore["bootstrap"]>): Promise<ToolEntry[]>;
+};
+
 /**
  * Create all anima_* memory tool factories.
  * v2: Accepts an async getMemoryStore function that resolves a standalone
@@ -306,7 +317,7 @@ function safeJsonParse<T>(raw: unknown, defaultValue: T): T {
  * Also accepts optional getState for context-dependent tools.
  */
 export function createAnimaMemoryTools(
-  getMemoryStore: (agentId?: string) => Promise<AnimaMemoryStore>,
+  getMemoryStore: (agentId?: string) => Promise<ToolStore>,
   getState?: () => AgentPluginState | null,
 ): AnimaTool[] {
   const toolMap: Record<string, (args: Record<string, unknown>) => Promise<ToolResult>> = {

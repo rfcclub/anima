@@ -1,10 +1,11 @@
 import { useState, useEffect, useCallback, useRef } from "react";
+import { ROSTER_AGENTS } from "../../castle/lib/chambers";
 import { COMMON_ROOM_SPRITES, WING_SPRITES } from "../../castle/lib/map-sprites";
 import { PUBLIC_SPRITE_TO_PLACE } from "../../castle/lib/place-labels";
 import { WEST_WING_CHAMBERS } from "../../castle/lib/west-wing-chambers";
 import { EAST_WING_CHAMBERS } from "../../castle/lib/east-wing-chambers";
 
-const AGENTS = ["bruno", "eli", "cleo", "lena", "milo", "sam", "abel", "finn", "gus", "hana", "nora", "pia", "rhea", "ivan", "dana", "kai"];
+const AGENTS = ROSTER_AGENTS.map((a) => a.name);
 // Derived from COMMON_ROOM_SPRITES/PUBLIC_SPRITE_TO_PLACE (not hand-listed) so
 // the background upload options can't drift from the actual common-room
 // placeIds the castle map and PublicRoomPage resolve backgrounds by.
@@ -216,7 +217,7 @@ export function VnAssetsPage() {
               <div className="text-[11px] text-[#8b7355] mb-1 leading-relaxed">Recommended: <strong className="text-[#b09070]">256×256</strong> PNG (transparent)</div>
               <div className="text-[11px] text-[#8b7355] mb-1 leading-relaxed">Replaces the emoji marker for one room on the castle map.</div>
               <div className="text-[11px] text-[#8b7355] mb-1 leading-relaxed">File: <code className="bg-[#c9a84c]/10 px-1 rounded text-[10px] text-[#c9a84c]">icons/{"{roomId}"}.png</code></div>
-              <div className="text-[9px] text-[#5a4e38] mt-1">roomId = agent id for chambers (bruno, eli, …) or hall / library / observatory / forge / bodega / bridge / west-wing / east-wing</div>
+              <div className="text-[9px] text-[#5a4e38] mt-1">roomId = agent id for chambers (&lt;agent-id&gt;, ...) or hall / library / observatory / forge / bodega / bridge / west-wing / east-wing</div>
             </div>
             <div className="bg-[#2a2218] border border-[#3a2e1e] rounded p-3.5">
               <div className="text-[28px] mb-1.5">🎵</div>

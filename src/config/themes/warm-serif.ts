@@ -1,9 +1,9 @@
 import type { AgentTheme } from "../../types/agent-theme";
 
 /**
- * Bruno theme — warm gold / amber / cream, warm default.
+ * Warm serif theme — warm gold / amber / cream, warm default.
  */
-export const brunoTheme: AgentTheme = {
+export const warmSerifTheme: AgentTheme = {
   colors: {
     primary: "#c8923c",
     secondary: "#f0d68e",

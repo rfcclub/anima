@@ -599,6 +599,7 @@ export class AgentLoader {
         return new NullMemoryAdapter();
       }
       return new CustomMemoryAdapter({
+        roomKey: name,
         entityScript: config.memory.entityScript,
         substrateDir: config.memory.substrateDir,
         defaultMode: config.memory.recallMode,

@@ -1,48 +1,32 @@
+import { agentPaletteColor } from "./chambers";
+import { EAST_WING_CHAMBERS } from "./east-wing-chambers";
 import { MAP_HEIGHT, MAP_WIDTH, type MapRect } from "./map-geometry";
 import type { MapSprite } from "./map-sprites";
 import { placeLabel } from "./place-labels";
 import type { PresenceMap } from "./use-presence";
+import { WEST_WING_CHAMBERS } from "./west-wing-chambers";
 
 /** Tokens drawn beside a building before the rest collapse into "+N". */
 export const MAX_TOKENS = 3;
 
-/** The background utility for an agent's portrait fallback, written out
- *  literally: Tailwind v4 only emits a utility whose class name appears as a
- *  literal string in a scanned source, so building the name from the agent id
- *  would leave every agent but the two named elsewhere without a rule at
- *  runtime. Each is an `@theme` `--color-<id>` token in
- *  src/ui/styles/tailwind.css. */
-const TOKEN_BACKGROUND: Record<string, string> = {
-  bruno: "bg-bruno",
-  eli: "bg-eli",
-  cleo: "bg-cleo",
-  lena: "bg-lena",
-  milo: "bg-milo",
-  sam: "bg-sam",
-  abel: "bg-abel",
-  finn: "bg-finn",
-  gus: "bg-gus",
-  hana: "bg-hana",
-  nora: "bg-nora",
-  pia: "bg-pia",
-  rhea: "bg-rhea",
-  ivan: "bg-ivan",
-  dana: "bg-dana",
-  kai: "bg-kai",
-};
+/** Agents whose fallback has a chamber colour of their own, derived from the
+ *  current roster chambers rather than hard-coded names. */
+export const TOKEN_AGENT_IDS: string[] = [...WEST_WING_CHAMBERS, ...EAST_WING_CHAMBERS].map((c) => c.id);
+const TOKEN_AGENT_ID_SET = new Set(TOKEN_AGENT_IDS.map((id) => id.toLowerCase()));
 
-/** Agents whose fallback has a colour of their own. */
-export const TOKEN_AGENT_IDS = Object.keys(TOKEN_BACKGROUND);
-
-/** Class names for a portrait fallback: the agent's own `@theme` colour for
- *  the initial, or the muted colour when the agent has none. The
- *  foreground is the dark ink token, which clears 4.5:1 on every agent colour
- *  (the lightest, Kai's `#fde68a`, and the muted one included) where the
+/** Class names and optional inline accent colour for a portrait fallback:
+ *  roster agents with a chamber get their `colony.json` colour or neutral
+ *  WCAG-AA palette slot; unknown agents fall back to `bg-castle-muted`. The
+ *  foreground is the dark ink token, which clears 4.5:1 on every palette
+ *  colour (the lightest, `#fde68a`, and the muted one included) where the
  *  parchment foreground would all but vanish on the pale ones. */
-export function tokenColors(agentId: string): { background: string; foreground: string } {
+export function tokenColors(agentId: string): { background: string; foreground: string; color?: string } {
+  const normalized = agentId.toLowerCase();
+  const color = TOKEN_AGENT_ID_SET.has(normalized) ? agentPaletteColor(normalized) : undefined;
   return {
-    background: TOKEN_BACKGROUND[agentId.toLowerCase()] ?? "bg-castle-muted",
+    background: "bg-castle-muted",
     foreground: "text-castle-ink",
+    ...(color ? { color } : {}),
   };
 }
 

@@ -1,12 +1,10 @@
 #!/usr/bin/env bun
-import { existsSync, lstatSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import yaml from "js-yaml";
 import { loadRoomConfig, type BootConfig, type ProviderType } from "../src/config/types";
 import { MaturationLedger } from "../src/continuity/maturation";
 import { AllowlistEnforcement } from "../src/evaluation/allowlist";
-
-type AgentName = "bruno" | "cleo" | "eli" | "sam" | "milo" | "lena" | "ivan" | "abel" | "finn" | "gus" | "hana" | "nora" | "pia" | "rhea";
 
 interface AgentDefaults {
   label: string;
@@ -20,34 +18,25 @@ const DEFAULT_PROVIDER: ProviderType = "claude";
 const DEFAULT_MODEL = "claude-3-5-sonnet-20241022";
 const DEFAULT_TOOLS = ["read", "grep", "glob"];
 
+const cap = (value: string) => (value ? value.charAt(0).toUpperCase() + value.slice(1) : value);
+
 function defaultsFor(label: string, boot: BootConfig): AgentDefaults {
   return { label, provider: DEFAULT_PROVIDER, model: DEFAULT_MODEL, boot, allowedTools: [...DEFAULT_TOOLS] };
 }
 
-const AGENT_DEFAULTS: Record<AgentName, AgentDefaults> = {
-  bruno: defaultsFor("Bruno", { soul: "SOUL.md", additional: [] }),
-  cleo: defaultsFor("Cleo", { soul: "SOUL.md", additional: [] }),
-  eli: defaultsFor("Eli", {
-    soul: "BOOT.md",
-    additional: ["PREFACE.md", "KERNEL.md", "STATE.md", "PROJECTS.md", "THREADS.md", "OWNER.md", "JUDGMENTS.md", "SCARS.md"],
-  }),
-  sam: defaultsFor("Sam", { soul: "SOUL.md", additional: [] }),
-  milo: defaultsFor("Milo", { soul: "SOUL.md", additional: [] }),
-  lena: defaultsFor("Lena", { soul: "SOUL.md", additional: [] }),
-  ivan: defaultsFor("Ivan", { soul: "SOUL.md", additional: [] }),
-  "abel": defaultsFor("abel", { soul: "SOUL.md", additional: [] }),
-  finn: defaultsFor("Finn", { soul: "SOUL.md", additional: [] }),
-  gus: defaultsFor("Gus", { soul: "SOUL.md", additional: [] }),
-  hana: defaultsFor("Hana", { soul: "SOUL.md", additional: [] }),
-  nora: defaultsFor("Nora", { soul: "SOUL.md", additional: [] }),
-  pia: defaultsFor("Pia", { soul: "SOUL.md", additional: [] }),
-  rhea: defaultsFor("Rhea", { soul: "SOUL.md", additional: [] }),
-};
+function loadRosterNames(): string[] {
+  const colonyPath = join(import.meta.dir, "..", "data", "colony.json");
+  if (!existsSync(colonyPath)) return [];
+  const data = JSON.parse(readFileSync(colonyPath, "utf8")) as { agents?: Array<{ name?: string }> };
+  return (data.agents ?? []).map((a) => a.name).filter((n): n is string => Boolean(n));
+}
+
+const ROSTER_NAMES = loadRosterNames();
 
 function usage(): never {
   console.error([
     "Usage: bun scripts/seed-room.ts <agent> <substrate-path> [options]",
-    "  agent: bruno | cleo | eli | sam | milo | lena | ivan | abel | finn | gus | hana | nora | pia | rhea",
+    `  agent: <agent>${ROSTER_NAMES.length > 0 ? ` (roster: ${ROSTER_NAMES.join(" | ")})` : ""}`,
     "  --force              Overwrite existing files and symlinks",
     "  --boot <files>       Comma-separated boot files (first=soul, rest=additional). Default: SOUL.md",
     "  --no-auto-mode       Disable auto mode and set allowedTools to []",
@@ -99,7 +88,7 @@ async function main(): Promise<void> {
     throw new Error(`substrate path does not exist: ${substratePath}`);
   }
 
-  const defaults = AGENT_DEFAULTS[agent];
+  const defaults = defaultsFor(cap(agent), { soul: "SOUL.md", additional: [] });
   const projectRoot = process.cwd();
   const roomDir = join(projectRoot, "rooms", agent);
   const stagingDir = join(roomDir, "staging");
@@ -155,7 +144,7 @@ async function main(): Promise<void> {
 }
 
 function buildConfig(
-  agent: AgentName,
+  agent: string,
   defaults: AgentDefaults,
   roomDir: string,
   noAutoMode: boolean | undefined,
@@ -233,8 +222,8 @@ function expandHome(path: string): string {
   return path;
 }
 
-function isAgentName(value: string): value is AgentName {
-  return value in AGENT_DEFAULTS;
+function isAgentName(value: string): boolean {
+  return /^[a-z0-9][a-z0-9_-]*$/.test(value);
 }
 
 if (import.meta.main) {

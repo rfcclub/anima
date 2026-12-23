@@ -115,7 +115,7 @@ const charAlias = (agentId: string) => `room-char-${agentId}`;
 /**
  * Compute + cache the owner portrait's rendered width + X WITHOUT adding it
  * to the canvas. Visitors positioned at "right" need ownerWidth to place
- * leftX = brunoLeftX + ownerWidth/1.2 (which overlaps the owner). The owner is
+ * leftX = ownerLeftX + ownerWidth/1.2 (which overlaps the owner). The owner is
  * rendered AFTER the visitors so it draws on top (Pixi: later add = upper),
  * hiding the overlap. This primes lastOwnerWidth/lastOwnerX in advance.
  */

@@ -27,7 +27,7 @@ export function hasBackground(sceneId: string, backgrounds: string[]): boolean {
 
 /**
  * Does a portrait for `agentId` exist? Portraits are listed either flat
- * ("bruno.png") or per-emotion under a folder ("bruno/neutral.png").
+ * ("<agent>.png") or per-emotion under a folder ("<agent>/neutral.png").
  */
 export function hasPortrait(agentId: string, portraits: string[]): boolean {
   return portraits.some((f) => stripExt(f) === agentId || f.startsWith(`${agentId}/`));
