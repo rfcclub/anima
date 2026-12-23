@@ -969,6 +969,8 @@
       "rootKey": "ELI_AGORA_ROOT",
       "cacheKey": "ELI_IDENTITY_CACHE_DIR",
       "recallSource": "eli_memory",
+      "envPrefix": "ELI_RUNTIME",
+      "runtimeName": "eli-runtime",
       "display": "Eli"
     },
     "static": {
@@ -982,6 +984,8 @@
       "display": "Bruno",
       "adapterLabel": "BrunoEntityAdapter",
       "runtimeLabel": "bruno-runtime",
+      "envPrefix": "BRUNO_RUNTIME",
+      "runtimeName": "bruno-runtime",
       "recallScript": "~/work/bruno-entity/scripts/recall.mjs"
     },
     "fallbackRoster": [

@@ -3,9 +3,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleBrunoContinuityRequest } from "../../../src/api/identity-runtime/handlers.ts";
-import { HttpBrunoContinuityClient } from "../src/anima-continuity-client.ts";
-import { startBrunoRuntimeHttp } from "../src/http.ts";
-import { BrunoRuntime } from "../src/runtime.ts";
+import { HttpStaticContinuityClient } from "../src/anima-continuity-client.ts";
+import { startStaticRuntimeHttp } from "../src/http.ts";
+import { StaticRuntime } from "../src/runtime.ts";
 import type { RemoteContinuityPort } from "../../identity-runtime/src/index.js";
 
 let root: string | undefined;
@@ -16,7 +16,7 @@ afterEach(() => { anima?.stop(); incarnation?.stop(); anima = undefined; incarna
 
 // Mirrors packages/eli-runtime/tests/e2e-active-client.test.ts: a real
 // ANIMA-shaped HTTP boundary (the actual handler, an injected service —
-// the full createBrunoContinuityService with real AgentLoader/compiler/
+// the full createStaticContinuityService with real AgentLoader/compiler/
 // store is exercised in the live smoke test, not in this unit e2e) + the
 // real bruno-runtime over its real HTTP client. Proves the runtime cannot
 // and does not compile or write anything itself — everything flows through
@@ -29,8 +29,8 @@ test("active client joins through ANIMA's bruno ContinuityService then writes th
     recall: async () => ({ resolution: { ok: false, requestedScope: "episodic_memory", diagnostic: { code: "undeclared_scope", message: "not declared" } }, results: [] }),
   };
   anima = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => handleBrunoContinuityRequest(request, service) });
-  const runtime = new BrunoRuntime({ dbPath: join(root, "runtime.db"), continuity: new HttpBrunoContinuityClient(`http://${anima.hostname}:${anima.port}`), now: () => 1 });
-  incarnation = startBrunoRuntimeHttp(runtime, "127.0.0.1", 0);
+  const runtime = new StaticRuntime({ dbPath: join(root, "runtime.db"), continuity: new HttpStaticContinuityClient(`http://${anima.hostname}:${anima.port}`), now: () => 1 });
+  incarnation = startStaticRuntimeHttp(runtime, "127.0.0.1", 0);
   const base = `http://${incarnation.hostname}:${incarnation.port}`;
   const joined = await (await fetch(`${base}/v1/join`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ clientId: "cli", surfaceId: "surface", message: "hello" }) })).json() as Record<string, unknown>;
   expect(joined.projection).toBe("Bruno canonical projection");

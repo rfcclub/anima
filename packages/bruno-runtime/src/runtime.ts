@@ -1,3 +1,4 @@
+import { profiles } from "../../identity-runtime/src/continuity-profiles.ts";
 import type { AgentMemoryEntry } from "../../../src/memory/contract.ts";
 import type {
   RemoteContinuityPort,
@@ -11,7 +12,7 @@ import {
 
 export type MeshRegistrationPort = TenantMeshRegistrationPort;
 
-export interface BrunoRuntimeOptions {
+export interface StaticRuntimeOptions {
   dbPath: string;
   continuity: RemoteContinuityPort;
   agentId?: string;
@@ -22,7 +23,7 @@ export interface BrunoRuntimeOptions {
   platform?: string;
 }
 
-export interface JoinBrunoInput {
+export interface JoinStaticInput {
   clientId: string;
   surfaceId: string;
   message: string;
@@ -30,7 +31,7 @@ export interface JoinBrunoInput {
   hostContext?: string[];
 }
 
-export interface BrunoJoinResponse {
+export interface StaticJoinResponse {
   projection: string;
   projectionId: string;
   stateHash: string;
@@ -42,7 +43,7 @@ export interface BrunoJoinResponse {
   capabilityToken: string;
 }
 
-export interface BrunoRememberInput {
+export interface StaticRememberInput {
   leaseId: string;
   clientId: string;
   capabilityToken: string;
@@ -52,16 +53,16 @@ export interface BrunoRememberInput {
 }
 
 /**
- * Compatibility facade for Bruno's former standalone incarnation runtime.
- * Bruno's direct-recall policy now lives in identity-runtime and is selected
+ * Compatibility facade for the configured tenant's former standalone incarnation runtime.
+ * The configured tenant's direct-recall policy now lives in identity-runtime and is selected
  * only by the shared tenant runtime.
  */
-export class BrunoRuntime {
+export class StaticRuntime {
   private readonly agentId: string;
   private readonly runtime: TenantIdentityRuntime;
 
-  constructor(options: BrunoRuntimeOptions) {
-    this.agentId = options.agentId ?? "bruno";
+  constructor(options: StaticRuntimeOptions) {
+    this.agentId = options.agentId ?? profiles.static.id;
     const runtimeOptions: TenantIdentityRuntimeOptions = {
       dbPath: options.dbPath,
       tenants: new Map([
@@ -81,12 +82,12 @@ export class BrunoRuntime {
     this.runtime = new TenantIdentityRuntime(runtimeOptions);
   }
 
-  async join(input: JoinBrunoInput): Promise<BrunoJoinResponse> {
+  async join(input: JoinStaticInput): Promise<StaticJoinResponse> {
     const joined = await this.runtime.join(this.agentId, input);
     return { ...joined, capabilityToken: joined.sessionToken };
   }
 
-  remember(input: BrunoRememberInput): Promise<RemoteRememberResult> {
+  remember(input: StaticRememberInput): Promise<RemoteRememberResult> {
     return this.runtime.remember({
       ...input,
       sessionToken: input.capabilityToken,

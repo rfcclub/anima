@@ -1,3 +1,4 @@
+import { profiles } from "../../identity-runtime/src/continuity-profiles.ts";
 import type { AgentMemoryEntry } from "../../../src/memory/contract.ts";
 import type {
   RemoteContinuityPort,
@@ -12,7 +13,7 @@ import {
 
 export type MeshRegistrationPort = TenantMeshRegistrationPort;
 
-export interface EliRuntimeOptions {
+export interface WatchedRuntimeOptions {
   dbPath: string;
   continuity: RemoteContinuityPort;
   agentId?: string;
@@ -23,7 +24,7 @@ export interface EliRuntimeOptions {
   platform?: string;
 }
 
-export interface JoinEliInput {
+export interface JoinWatchedInput {
   clientId: string;
   surfaceId: string;
   message: string;
@@ -31,7 +32,7 @@ export interface JoinEliInput {
   hostContext?: string[];
 }
 
-export interface EliJoinResponse {
+export interface WatchedJoinResponse {
   projection: string;
   projectionId: string;
   stateHash: string;
@@ -43,7 +44,7 @@ export interface EliJoinResponse {
   capabilityToken: string;
 }
 
-export interface EliRememberInput {
+export interface WatchedRememberInput {
   leaseId: string;
   clientId: string;
   capabilityToken: string;
@@ -52,7 +53,7 @@ export interface EliRememberInput {
   entry: Omit<AgentMemoryEntry, "id" | "createdAt">;
 }
 
-export interface EliRecallInput {
+export interface WatchedRecallInput {
   leaseId: string;
   clientId: string;
   capabilityToken: string;
@@ -62,15 +63,15 @@ export interface EliRecallInput {
 }
 
 /**
- * Compatibility facade for Eli's former standalone process.
+ * Compatibility facade for the configured tenant's former standalone process.
  * New callers use TenantIdentityRuntime with path-scoped admission directly.
  */
-export class EliRuntime {
+export class WatchedRuntime {
   private readonly agentId: string;
   private readonly runtime: TenantIdentityRuntime;
 
-  constructor(options: EliRuntimeOptions) {
-    this.agentId = options.agentId ?? "eli";
+  constructor(options: WatchedRuntimeOptions) {
+    this.agentId = options.agentId ?? profiles.watched.id;
     const runtimeOptions: TenantIdentityRuntimeOptions = {
       dbPath: options.dbPath,
       tenants: new Map([
@@ -90,19 +91,19 @@ export class EliRuntime {
     this.runtime = new TenantIdentityRuntime(runtimeOptions);
   }
 
-  async join(input: JoinEliInput): Promise<EliJoinResponse> {
+  async join(input: JoinWatchedInput): Promise<WatchedJoinResponse> {
     const joined = await this.runtime.join(this.agentId, input);
     return { ...joined, capabilityToken: joined.sessionToken };
   }
 
-  remember(input: EliRememberInput): Promise<RemoteRememberResult> {
+  remember(input: WatchedRememberInput): Promise<RemoteRememberResult> {
     return this.runtime.remember({
       ...input,
       sessionToken: input.capabilityToken,
     });
   }
 
-  recall(input: EliRecallInput): Promise<RemoteRecallResult> {
+  recall(input: WatchedRecallInput): Promise<RemoteRecallResult> {
     return this.runtime.recall({
       ...input,
       sessionToken: input.capabilityToken,

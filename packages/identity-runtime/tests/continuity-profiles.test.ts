@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { profiles, platformFor, capabilityFor, selectProfiles } from "../src/continuity-profiles";
+import { profiles, platformFor, capabilityFor, selectProfiles, runtimeEnv } from "../src/continuity-profiles";
 
 test("Platform precedence", () => {
   for (const profile of [profiles.watched, profiles.static]) {
@@ -29,4 +29,10 @@ test("Profiles are resolved from the supplied roster without embedded names", ()
   expect(capabilityFor(profiles.watched.id, configured)).toBeUndefined();
   expect(() => selectProfiles({})).toThrow();
   expect(() => selectProfiles({ continuityProfiles: { ...configured, static: configured.watched } })).toThrow();
+});
+
+test("Regression: runtime environment uses configured prefixes", () => {
+  const env = { CUSTOM_PORT: "42" };
+  expect(runtimeEnv({ envPrefix: "CUSTOM" }, "PORT", env)).toBe("42");
+  expect(runtimeEnv({ envPrefix: "OTHER" }, "PORT", env)).toBeUndefined();
 });
