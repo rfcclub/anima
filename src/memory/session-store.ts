@@ -107,6 +107,41 @@ export class SessionStore {
       version: SCHEMA_VERSION,
       migrate: () => this.migrateSchema(),
     });
+    // A database already at SCHEMA_VERSION skips migrateSchema, so additions made since it was stamped are
+    // applied here. The version stays: previous binaries can still open the file, and the additions are safe for them.
+    if (this.lacksLaterSchema()) this.db.transaction(() => this.addLaterSchema()).immediate();
+  }
+
+  private lacksLaterSchema(): boolean {
+    return !this.db.query("SELECT 1 FROM pragma_table_info('turns') WHERE name = 'deleted_at'").get()
+      || !this.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_context_breakdowns'").get();
+  }
+
+  /** Idempotent. Anything added to the schema after version 1 was first stamped belongs here. */
+  private addLaterSchema(): void {
+    // Invariant: one tombstone, one timestamp, idempotent on reruns. Every write that sets
+    // `deleted = 1` sets `deleted_at` in the *same* statement (compaction, branch deletion,
+    // windowed deletion, publishSummary; the backfill below covers rows tombstoned before the
+    // column existed). A row that is already deleted is never re-stamped: the soft-delete
+    // statements filter on `deleted = 0` and the backfill on `deleted_at IS NULL`, so running
+    // any path twice leaves the first tombstone time intact and the grace period is not reset.
+    //
+    // `deleted_at` is when a turn was tombstoned, which is not its `ts` (creation). Rows tombstoned
+    // before this column existed have no known deletion time: they get the migration time, so an old
+    // turn compacted long ago still waits out the full grace period instead of expiring immediately.
+    addColumnIfMissing(this.db, "turns", "deleted_at", "TEXT");
+    // A tombstone with no recorded deletion time is treated as "deleted now": withholding the
+    // purge from it for a full grace period is the conservative reading of an unknown date.
+    this.db.run("UPDATE turns SET deleted_at = ? WHERE deleted = 1 AND deleted_at IS NULL", [new Date().toISOString()]);
+    // Latest per-turn context breakdown per session (one row, overwritten each turn).
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS session_context_breakdowns (
+        session_id  TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        sections    TEXT NOT NULL,
+        model       TEXT,
+        recorded_at TEXT NOT NULL
+      )
+    `);
   }
 
   /**
@@ -151,32 +186,10 @@ export class SessionStore {
     addColumnIfMissing(this.db, "turns", "branch_id", "INTEGER REFERENCES branches(id)");
     addColumnIfMissing(this.db, "sessions", "active_branch_id", "INTEGER REFERENCES branches(id)");
     addColumnIfMissing(this.db, "turns", "deleted", "INTEGER NOT NULL DEFAULT 0");
-    // Invariant: one tombstone, one timestamp, idempotent on reruns. Every write that sets
-    // `deleted = 1` sets `deleted_at` in the *same* statement (compaction, branch deletion,
-    // windowed deletion, publishSummary; the backfill below covers rows tombstoned before the
-    // column existed). A row that is already deleted is never re-stamped: the soft-delete
-    // statements filter on `deleted = 0` and the backfill on `deleted_at IS NULL`, so running
-    // any path twice leaves the first tombstone time intact and the grace period is not reset.
-    //
-    // `deleted_at` is when a turn was tombstoned, which is not its `ts` (creation). Rows tombstoned
-    // before this column existed have no known deletion time: they get the migration time, so an old
-    // turn compacted long ago still waits out the full grace period instead of expiring immediately.
-    addColumnIfMissing(this.db, "turns", "deleted_at", "TEXT");
-    // A tombstone with no recorded deletion time is treated as "deleted now": withholding the
-    // purge from it for a full grace period is the conservative reading of an unknown date.
-    this.db.run("UPDATE turns SET deleted_at = ? WHERE deleted = 1 AND deleted_at IS NULL", [new Date().toISOString()]);
+    this.addLaterSchema();
     addColumnIfMissing(this.db, "sessions", "cache_read_tokens", "INTEGER NOT NULL DEFAULT 0");
     addColumnIfMissing(this.db, "sessions", "cache_write_tokens", "INTEGER NOT NULL DEFAULT 0");
     addColumnIfMissing(this.db, "sessions", "foreground_version", "INTEGER NOT NULL DEFAULT 0");
-    // Latest per-turn context breakdown per session (one row, overwritten each turn).
-    this.db.run(`
-      CREATE TABLE IF NOT EXISTS session_context_breakdowns (
-        session_id  TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-        sections    TEXT NOT NULL,
-        model       TEXT,
-        recorded_at TEXT NOT NULL
-      )
-    `);
     this.db.run(`
       CREATE TABLE IF NOT EXISTS session_foreground_turns (
         token TEXT PRIMARY KEY,
