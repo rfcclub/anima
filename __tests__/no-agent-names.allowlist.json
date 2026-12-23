@@ -62,14 +62,5 @@
   "src/substrate/default-prompt-assembler.ts",
   "src/tools/a2a.ts",
   "src/tools/definitions.ts",
-  "src/web-chat/console/app.js.txt",
-  "src/work/approval.ts",
-  "src/work/config.ts",
-  "src/work/consumer.ts",
-  "src/work/evidence.ts",
-  "src/work/gh-adapter.ts",
-  "src/work/issue-claims.ts",
-  "src/work/priority.ts",
-  "src/work/publish-secrets.ts",
-  "src/work/store.ts"
+  "src/web-chat/console/app.js.txt"
 ]

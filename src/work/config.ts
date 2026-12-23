@@ -6,6 +6,7 @@
  * A missing, non-finite or non-positive limit is rejected, never defaulted.
  */
 
+import colony from "../../data/colony.json";
 import type { SkillsConfig } from "../skills/types";
 import type { WorkExtraAuthor } from "../mesh-jobs/config";
 
@@ -170,8 +171,17 @@ export function checkSkillsConfig(value: unknown): SkillsConfig | undefined {
   };
 }
 
-/** Initial author, from the approved intent (#135 rev2): Finn on the Agnes model, no fallback. */
-export const DEFAULT_AUTHOR = { author: "finn", provider: "agnes", model: "agnes-3.0-flash" } as const;
+/** The roster entry marked `workAuthor`; an empty string when none is, which the author check rejects. */
+export function workAuthorFrom(agents: ReadonlyArray<{ name: string; workAuthor?: boolean }>): string {
+  return agents.find((agent) => agent.workAuthor === true)?.name ?? "";
+}
+
+/** Initial author (from the roster) and model (#135 rev2): no fallback. */
+export const DEFAULT_AUTHOR = {
+  author: workAuthorFrom(colony.agents as Array<{ name: string; workAuthor?: boolean }>),
+  provider: "agnes",
+  model: "agnes-3.0-flash",
+} as const;
 
 export interface WorkConfigInput {
   author?: string;
