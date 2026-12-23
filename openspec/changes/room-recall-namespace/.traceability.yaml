@@ -1,0 +1,7 @@
+scenarios:
+  - scenario: room-attribution-separate-rooms
+    test: __tests__/memory/custom-adapter.test.ts#Separate rooms retain their own namespace and explicit entries keep theirs
+    status: passing
+  - scenario: room-attribution-explicit-entries
+    test: __tests__/memory/custom-adapter.test.ts#Separate rooms retain their own namespace and explicit entries keep theirs
+    status: passing
