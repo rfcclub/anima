@@ -85,7 +85,6 @@
   "src/meeting/types.ts",
   "src/memory/abel-mem-adapter.ts",
   "src/memory/bruno-entity-adapter.ts",
-  "src/memory/custom-adapter.ts",
   "src/memory/hindsight-neuron-sync.ts",
   "src/memory/hindsight-retain.ts",
   "src/memory/index.ts",
