@@ -16,6 +16,8 @@ import { join } from "node:path";
 // ── Token Management ───────────────────────────────────────────────────────
 
 const TOKEN_ENV_VAR = "BEARER_2B_TOKEN";
+/** Name of the environment variable that holds the memory service bearer token. */
+export const BEARER_TOKEN_ENV = TOKEN_ENV_VAR;
 
 /**
  * Get the current 2B token from environment, or generate a new one.

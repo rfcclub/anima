@@ -47,7 +47,7 @@ import { reviewRound, reviewThread, type ReviewRound } from "./mesh-jobs/review-
 import { runCartridgeCli } from "./cartridge/cli";
 import { runSkillsCli } from "./skills/cli";
 import { runMeshTool } from "./mesh-a2a/agent-tools";
-import { rotateBearerToken } from "./services/abel-mem";
+import { rotateBearerToken, BEARER_TOKEN_ENV } from "./services/memory-token";
 import { appendBeamEntries, type BeamEntry } from "./dream/light-nap";
 import { meterProvider } from "./cost/meter";
 import { createReviewSessionCloser } from "./session/review-session-close";
@@ -96,8 +96,8 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
     case "mode":
       await modeCommand(parseArgs(rest));
       return;
-    case "rotate-abel-token":
-      await rotate2bTokenCommand();
+    case "rotate-memory-token":
+      await rotateMemoryTokenCommand();
       return;
     case "send-mail":
       await sendMailCommand(parseArgs(rest));
@@ -260,8 +260,17 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
       }
       return;
     default:
+      if (isRotateTokenCommand(command)) {
+        await rotateMemoryTokenCommand();
+        return;
+      }
       usage();
   }
+}
+
+/** Legacy `rotate-<label>-token` spellings dispatch to memory token rotation. */
+export function isRotateTokenCommand(command: string | undefined): boolean {
+  return typeof command === "string" && /^rotate-[a-z0-9-]+-token$/.test(command);
 }
 
 async function talk(args: ParsedArgs): Promise<void> {
@@ -718,10 +727,10 @@ export async function checkA2AMail(opts: CheckMailOptions): Promise<string> {
   return `${opts.agent}: the mesh mailbox is retired; requests now arrive in the agent's session through its A2A inbox`;
 }
 
-async function rotate2bTokenCommand(): Promise<void> {
+async function rotateMemoryTokenCommand(): Promise<void> {
   const newToken = rotateBearerToken();
-  process.stdout.write(`New BEARER_2B_TOKEN: ${newToken}\n`);
-  process.stdout.write("Add this to your .env file and restart ANIMA for all 2B instances.\n");
+  process.stdout.write(`New ${BEARER_TOKEN_ENV}: ${newToken}\n`);
+  process.stdout.write("Add this to your .env file and restart ANIMA for every instance that uses the memory service.\n");
 }
 
 async function sendMailCommand(args: ParsedArgs): Promise<void> {
@@ -1226,7 +1235,7 @@ function usage(): never {
     '  anima talk -a <agent> -m "<msg>" [--mode task-mode] [--permission plan|edit|auto]',
     '  anima session [status] <agent> [--reset] [--compact]',
     '  anima send-mail --from <agent> --to <mesh ID> --body <msg> [--subject <subj>]',
-    '  anima rotate-abel-token',
+    '  anima rotate-memory-token',
     '  anima check-mail [--agent <agent>] [--mark-read]',
     '  anima meet <agent> [agent...] --topic <topic> [--turns N] [--resume]',
     '  anima meet --list',

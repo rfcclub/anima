@@ -31,7 +31,7 @@ export function parseReviewText(text: string | undefined, agent: string): { even
   if (typeof text !== "string" || text === "") return null;
   const lines = text.split("\n");
   // The Reviewer line is the review's signature (`findReview` reads it at the start of the body), so it is the
-  // first line that carries anything. The identity is exact: `Reviewer: jade-x` is not a review by `jade`.
+  // first line that carries anything. The identity is exact: `Reviewer: <agent>-x` is not a review by `<agent>`.
   const name = agent.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const signature = new RegExp(`^\\s*Reviewer:\\s*${name}\\s*$`, "i");
   const firstContent = lines.find((line) => line.trim() !== "");

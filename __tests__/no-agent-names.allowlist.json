@@ -57,6 +57,7 @@
   "src/mesh-jobs/start.ts",
   "src/providers/interface.ts",
   "src/services/abel-mem.ts",
+  "src/services/memory-token.ts",
   "src/session/attach-client.ts",
   "src/session/cross-session-memory.ts",
   "src/substrate/default-prompt-assembler.ts",

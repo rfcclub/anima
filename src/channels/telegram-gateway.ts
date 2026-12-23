@@ -158,7 +158,7 @@ export class TelegramGateway {
       threadStore: options.threadStore,
       log: this.log,
       onEnd: options.onEnd,
-      defaultAgent: options.defaultAgent ?? Bun.env.ANIMA_DEFAULT_AGENT ?? "bruno",
+      defaultAgent: options.defaultAgent ?? Bun.env.ANIMA_DEFAULT_AGENT,
       ownerSenderIds: options.ownerSenderIds ?? parseOwnerSenderIds(Bun.env.ANIMA_TELEGRAM_OWNER_SENDER_IDS),
       ...(this.backgroundJobs ? {
         backgroundJobs: this.backgroundJobs,
