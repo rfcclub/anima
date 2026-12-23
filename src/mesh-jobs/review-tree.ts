@@ -5,10 +5,11 @@
  * Both use only mechanisms the agent already has: git against the same clone source a work uses, and the review
  * action of the agent's own GitHub App, so authorship and the evidence check are unchanged.
  */
-import { chownSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { chownSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleGithubTool } from "../tools/github-app";
+import { ApfsCloneError, cloneDirectoryApfs, isLinkedWorktree, isMacOs, isNormalRepository } from "../work/apfs-clone";
 import { runFovea, type FoveaConfig } from "../work/fovea";
 import type { ReviewEvent } from "./consumer";
 
@@ -60,6 +61,13 @@ export interface ReviewTree {
   dispose(): void;
 }
 
+export interface ReviewTreePreparerOptions {
+  baseDir?: string;
+  platform?: NodeJS.Platform;
+  cpBinary?: string;
+  onCloneError?: (error: Error) => void;
+}
+
 /**
  * A checkout of `repo` at exactly `headSha`, made fresh for one review turn and removed afterwards. Any failure
  * returns null: the review then runs from the diff alone, which is what it did before #725.
@@ -67,12 +75,15 @@ export interface ReviewTree {
  * The clone source is the work loop's `cloneUrl` (an https URL or a local path), so no new credential or network
  * path is introduced. The turn may only read it: the CLI adds it to `readOnlyRoots` and blocks writes.
  */
-export function reviewTreePreparer(cloneUrl: (repo: string) => string): (input: { repo: string; headSha: string; baseRef?: string; signal?: AbortSignal }) => Promise<ReviewTree | null> {
+export function reviewTreePreparer(
+  cloneUrl: (repo: string) => string,
+  options: ReviewTreePreparerOptions = {},
+): (input: { repo: string; headSha: string; baseRef?: string; signal?: AbortSignal }) => Promise<ReviewTree | null> {
   return async ({ repo, headSha, baseRef, signal }) => {
     if (!REPO.test(repo) || !FULL_SHA.test(headSha)) return null;
     let root: string;
     try {
-      root = mkdtempSync(join(tmpdir(), "anima-review-tree-"));
+      root = mkdtempSync(join(options.baseDir ?? tmpdir(), "anima-review-tree-"));
     } catch {
       return null;
     }
@@ -84,21 +95,62 @@ export function reviewTreePreparer(cloneUrl: (repo: string) => string): (input: 
       return null;
     };
     try {
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      mkdirSync(home, { recursive: true, mode: 0o700 });
-      // A root host runs Git as `nobody`: the tree, the home and the temporary root are that identity's, so the
-      // child can still write its own clone — and nothing outside it (#725).
-      if (gitPrivileges().drop) {
-        for (const owned of [root, dir, home]) chownSync(owned, NOBODY.uid, NOBODY.gid);
-      }
       const url = cloneUrl(repo);
-      if (!(await git(dir, home, ["init", "-q", "--template="], signal)).ok) return giveUp();
-      // A server that allows fetching a commit by id needs one round trip; otherwise take the branches and pick
-      // the job's head out of them. Either way the checkout is detached at exactly `headSha`.
-      const fetched = (await git(dir, home, ["fetch", "-q", "--no-tags", "--depth", "1", "--", url, headSha], signal)).ok
-        || (await git(dir, home, ["fetch", "-q", "--no-tags", "--", url, "+refs/heads/*:refs/remotes/anima/*"], signal)).ok;
-      if (!fetched) return giveUp();
-      if (!(await git(dir, home, ["checkout", "-q", "--detach", headSha], signal)).ok) return giveUp();
+      const useMacOs = isMacOs(options.platform);
+      const localExists = existsSync(url);
+      if (useMacOs && localExists && isLinkedWorktree(url)) {
+        options.onCloneError?.(
+          new ApfsCloneError("APFS clone requires a normal repository (.git directory), not a linked worktree"),
+        );
+        return giveUp();
+      }
+      if (useMacOs && localExists && isNormalRepository(url)) {
+        mkdirSync(home, { recursive: true, mode: 0o700 });
+        try {
+          await cloneDirectoryApfs(realpathSync(url), dir, {
+            platform: options.platform,
+            cpBinary: options.cpBinary,
+            signal,
+          });
+        } catch (err) {
+          options.onCloneError?.(err instanceof Error ? err : new Error(String(err)));
+          return giveUp();
+        }
+        rmSync(join(dir, ".git", "worktrees"), { recursive: true, force: true });
+        if (gitPrivileges().drop) {
+          for (const owned of [root, dir, home]) chownSync(owned, NOBODY.uid, NOBODY.gid);
+        }
+        const hasHead = (await git(dir, home, ["cat-file", "-e", `${headSha}^{commit}`], signal)).ok;
+        if (!hasHead) {
+          const fetched = (await git(dir, home, ["fetch", "-q", "--no-tags", "--depth", "1", "--", url, headSha], signal)).ok
+            || (await git(dir, home, ["fetch", "-q", "--no-tags", "--", url, "+refs/heads/*:refs/remotes/anima/*"], signal)).ok;
+          if (!fetched) return giveUp();
+        }
+        const config = await git(dir, home, ["config", "--null", "--list"], signal);
+        if (!config.ok) return giveUp();
+        const hasExternalFilter = config.out.split("\0").some((entry) => {
+          const key = entry.split("\n", 1)[0] ?? "";
+          return /^filter\..+\.(?:clean|smudge|process)$/i.test(key);
+        });
+        if (hasExternalFilter) return giveUp();
+        if (!(await git(dir, home, ["checkout", "-q", "-f", "--detach", headSha], signal)).ok) return giveUp();
+        if (!(await git(dir, home, ["clean", "-qfd"], signal)).ok) return giveUp();
+      } else {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        mkdirSync(home, { recursive: true, mode: 0o700 });
+        // A root host runs Git as `nobody`: the tree, the home and the temporary root are that identity's, so the
+        // child can still write its own clone — and nothing outside it (#725).
+        if (gitPrivileges().drop) {
+          for (const owned of [root, dir, home]) chownSync(owned, NOBODY.uid, NOBODY.gid);
+        }
+        if (!(await git(dir, home, ["init", "-q", "--template="], signal)).ok) return giveUp();
+        // A server that allows fetching a commit by id needs one round trip; otherwise take the branches and pick
+        // the job's head out of them. Either way the checkout is detached at exactly `headSha`.
+        const fetched = (await git(dir, home, ["fetch", "-q", "--no-tags", "--depth", "1", "--", url, headSha], signal)).ok
+          || (await git(dir, home, ["fetch", "-q", "--no-tags", "--", url, "+refs/heads/*:refs/remotes/anima/*"], signal)).ok;
+        if (!fetched) return giveUp();
+        if (!(await git(dir, home, ["checkout", "-q", "--detach", headSha], signal)).ok) return giveUp();
+      }
       // The reviewer must read the reviewed revision or nothing: a tree at another commit would be worse than none.
       if ((await git(dir, home, ["rev-parse", "HEAD"], signal)).out !== headSha) return giveUp();
       // Best-effort base ref fetch so code-map `impact` has a local comparison target when opted in (#278).
