@@ -428,6 +428,10 @@ export interface StartWorkOrderWorkerTickOptions {
   lanes?: readonly LaneProvider[];
   /** How long a claim of another lane process may go unrenewed before it is taken back. Default 90 s (three heartbeats). */
   orphanClaimMs?: number;
+  /** When true, `runSession` invokes `markRunning()` itself at its actual turn/execution boundary (#1255). */
+  manualRunningBoundary?: boolean;
+  /** Explicit lease duration (ms) for attempt liveness tracking (#1255). */
+  claimLeaseMs?: number;
   runOnStart?: boolean;
   /** Optional external cancellation signal forwarded to running order sessions. */
   signal?: AbortSignal;
@@ -528,6 +532,8 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
               ...(options.resolveContext ? { resolveContext: options.resolveContext } : {}),
               ...(lane?.kind === "kiro" ? { allowedRepos: lane.repos ?? [] } : {}),
               ...(options.signal ? { signal: options.signal } : {}),
+              ...(options.manualRunningBoundary !== undefined ? { manualRunningBoundary: options.manualRunningBoundary } : {}),
+              ...(options.claimLeaseMs !== undefined ? { claimLeaseMs: options.claimLeaseMs } : {}),
               runSession: (input) => options.runSession({ ...input, ...(lane ? { lane } : {}) }),
               ...(options.verifyDone ? { verifyDone: options.verifyDone } : {}),
               ...(options.checkpointCommit ? { checkpointCommit: options.checkpointCommit } : {}),

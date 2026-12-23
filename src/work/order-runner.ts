@@ -15,7 +15,7 @@
 
 import { rmSync } from "node:fs";
 import { isKiroRepoAllowed } from "./lane-providers";
-import { DEFAULT_MAX_HANDOFF_DEPTH, REVIEW_RETRY_MAX_ROUND, type WorkOrder, type WorkOrderCredits, type WorkOrderLane, type WorkOrderQueue } from "./order-queue";
+import { DEFAULT_CLAIM_LEASE_MS, DEFAULT_MAX_HANDOFF_DEPTH, REVIEW_RETRY_MAX_ROUND, type WorkOrder, type WorkOrderCredits, type WorkOrderLane, type WorkOrderQueue } from "./order-queue";
 import {
   cleanupFinishedOrderWorktrees,
   orderWorktreeRoot,
@@ -83,7 +83,12 @@ export interface RunNextWorkOrderDeps {
     workspace: OrderWorkspace;
     context: OrderExecutionContext;
     signal: AbortSignal;
+    markRunning?: () => boolean;
   }) => Promise<OrderSessionOutcome>;
+  /** When true, `runSession` invokes `markRunning()` itself at its actual turn/execution boundary (#1255). */
+  manualRunningBoundary?: boolean;
+  /** Explicit lease duration (ms) for attempt liveness tracking (#1255). */
+  claimLeaseMs?: number;
   verifyDone?: (input: {
     order: WorkOrder;
     workspace: OrderWorkspace;
@@ -179,13 +184,21 @@ function runOrderCleanup(
  * Unfinished attempts never resume in place: they become fresh child orders carrying a handoff note.
  */
 export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextWorkOrderResult> {
+  const heartbeatMs = deps.claimHeartbeatMs === undefined ? 30_000 : deps.claimHeartbeatMs;
+  const leaseMs =
+    deps.claimLeaseMs ??
+    (heartbeatMs > 0 ? Math.max(heartbeatMs * 3, DEFAULT_CLAIM_LEASE_MS) : DEFAULT_CLAIM_LEASE_MS);
   const order = deps.queue.pullAndClaim(
     deps.agent,
     deps.lane ?? "work",
     deps.claimSource,
-    deps.allowedRepos !== undefined ? { repos: deps.allowedRepos } : undefined,
+    {
+      ...(deps.allowedRepos !== undefined ? { repos: deps.allowedRepos } : {}),
+      leaseMs,
+    },
   );
   if (!order) return { status: "empty" };
+  const attempt = deps.queue.latestAttempt(order.orderId)?.attempt;
 
   const cancelController = new AbortController();
   const onExternalAbort = (): void => {
@@ -209,13 +222,27 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
         cancelController.abort();
         return;
       }
-      deps.queue.renewClaim(order.orderId, deps.agent, deps.claimSource);
+      const ok = deps.queue.renewClaim(order.orderId, deps.agent, deps.claimSource, { attempt, leaseMs });
+      if (!ok) cancelController.abort();
     } catch {
       // Best-effort heartbeat; runner still settles cleanly if queue closed.
     }
   };
+  let startedRunning = false;
+  const startRunning = (): boolean => {
+    if (startedRunning) return true;
+    if (attempt === undefined) {
+      startedRunning = true;
+      return true;
+    }
+    const ok = deps.queue.markAttemptRunning(order.orderId, deps.agent, attempt, {
+      source: deps.claimSource,
+      leaseMs,
+    });
+    if (ok) startedRunning = true;
+    return ok;
+  };
   // Started before preparation: an unrenewed claim is taken for one whose process is gone.
-  const heartbeatMs = deps.claimHeartbeatMs === undefined ? 30_000 : deps.claimHeartbeatMs;
   const heartbeatTimer = heartbeatMs > 0 ? setInterval(renew, heartbeatMs) : null;
   const stopHeartbeat = (): void => {
     if (heartbeatTimer) clearInterval(heartbeatTimer);
@@ -249,7 +276,12 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
     stopHeartbeat();
     if (takenOver()) return superseded();
     const reason = error instanceof Error ? error.message : String(error);
-    const dropped = deps.queue.drop(order.orderId, `dropped: workspace preparation failed: ${reason}`);
+    const dropped = deps.queue.drop(order.orderId, `dropped: workspace preparation failed: ${reason}`, {
+      attempt,
+      source: deps.claimSource,
+      reasonCode: "preparation_failed",
+    });
+    if (!dropped.ok && dropped.reason === "stale-attempt") return superseded();
     const cleanup =
       deps.cleanupOnFinish !== false
         ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop))
@@ -270,7 +302,12 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
     if (deps.allowedRepos !== undefined && !isKiroRepoAllowed(order.repo, deps.allowedRepos)) {
       if (takenOver()) return superseded();
       const reason = "repository is not in gateway allow-list";
-      const dropped = deps.queue.drop(order.orderId, `dropped: ${reason}`);
+      const dropped = deps.queue.drop(order.orderId, `dropped: ${reason}`, {
+        attempt,
+        source: deps.claimSource,
+        reasonCode: "preparation_failed",
+      });
+      if (!dropped.ok && dropped.reason === "stale-attempt") return superseded();
       const cleanup =
         deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
       deps.log?.("error", "work order blocked by repository allow-list", { orderId: order.orderId, repo: order.repo });
@@ -282,9 +319,19 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
       };
     }
 
+    if (!deps.manualRunningBoundary) {
+      if (!startRunning() && takenOver()) return superseded();
+    }
+
     let outcome: OrderSessionOutcome;
     try {
-      outcome = await deps.runSession({ order, workspace, context, signal: cancelController.signal });
+      outcome = await deps.runSession({
+        order,
+        workspace,
+        context,
+        signal: cancelController.signal,
+        markRunning: startRunning,
+      });
     } catch (error) {
       outcome = { status: "error", reason: error instanceof Error ? error.message : String(error) };
     }
@@ -300,8 +347,14 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
         const dropped = deps.queue.drop(
           order.orderId,
           "dropped: order cancelled",
-          credits !== undefined ? { credits } : undefined,
+          {
+            ...(credits !== undefined ? { credits } : {}),
+            attempt,
+            source: deps.claimSource,
+            reasonCode: "cancelled",
+          },
         );
+        if (!dropped.ok && dropped.reason === "stale-attempt") return superseded();
         settledOrder = dropped.ok ? dropped.order : (deps.queue.get(order.orderId) ?? settledOrder);
       } else if (credits !== undefined) {
         settledOrder = deps.queue.recordCredits(order.orderId, credits) ?? settledOrder;
@@ -354,7 +407,10 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
           prNumber,
           prHead,
           ...(credits !== undefined ? { credits } : {}),
+          attempt,
+          source: deps.claimSource,
         });
+        if (!doneRes.ok && doneRes.reason === "stale-attempt") return superseded();
         const cleanup = deps.cleanupOnFinish !== false ? runOrderCleanup(deps, false) : undefined;
         if (!doneRes.ok) {
           let latest = doneRes.order ?? order;
@@ -400,8 +456,14 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
       const dropped = deps.queue.drop(
         order.orderId,
         `dropped: retry after ${reason}`,
-        credits !== undefined ? { credits } : undefined,
+        {
+          ...(credits !== undefined ? { credits } : {}),
+          attempt,
+          source: deps.claimSource,
+          reasonCode: "released",
+        },
       );
+      if (!dropped.ok && dropped.reason === "stale-attempt") return superseded();
       const retryCapSpent = order.kind === "review"
         && order.assignee !== null
         && order.prHead !== null
@@ -451,8 +513,14 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
         const dropped = deps.queue.drop(
           order.orderId,
           `dropped: review ${reason}`,
-          credits !== undefined ? { credits } : undefined,
+          {
+            ...(credits !== undefined ? { credits } : {}),
+            attempt,
+            source: deps.claimSource,
+            reasonCode: startedRunning ? "runner_failed" : "preparation_failed",
+          },
         );
+        if (!dropped.ok && dropped.reason === "stale-attempt") return superseded();
         const cleanup =
           deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
         deps.log?.("error", "review order dropped on limit", { orderId: order.orderId, reason, agent: deps.agent });
@@ -494,7 +562,11 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
         // keep the depth cap.
         maxDepth: order.kind === "resolve-review" ? Infinity : (deps.maxHandoffDepth ?? DEFAULT_MAX_HANDOFF_DEPTH),
         ...(credits !== undefined ? { credits } : {}),
+        attempt,
+        source: deps.claimSource,
+        reasonCode: "released",
       });
+      if (!handed.ok && handed.reason === "stale-attempt") return superseded();
       const cleanup =
         deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
       if (!handed.ok) {
@@ -531,8 +603,14 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
     const dropped = deps.queue.drop(
       order.orderId,
       `dropped: ${outcome.reason}`,
-      credits !== undefined ? { credits } : undefined,
+      {
+        ...(credits !== undefined ? { credits } : {}),
+        attempt,
+        source: deps.claimSource,
+        reasonCode: startedRunning ? "runner_failed" : "preparation_failed",
+      },
     );
+    if (!dropped.ok && dropped.reason === "stale-attempt") return superseded();
     let finalOrder = dropped.ok ? (dropped.order ?? order) : (dropped.order ?? order);
     if (!dropped.ok && dropped.reason === "already-terminal" && credits !== undefined) {
       finalOrder = deps.queue.recordCredits(order.orderId, credits) ?? finalOrder;
