@@ -1,3 +1,4 @@
+import { profiles } from "./continuity-profiles";
 import {
   HttpAnimaTenantContinuityClient,
   type AnimaContinuityFetcher,
@@ -34,10 +35,10 @@ export interface ServiceTenantDefinition {
 export interface DefaultTenantDefinitionsOptions {
   animaOrigin: string;
   mesh?: TenantMeshRegistrationPort;
-  eliPlatform?: string;
-  brunoPlatform?: string;
+  watchedPlatform?: string;
+  staticPlatform?: string;
   /**
-   * Every other roster agent that is a tenant (bruno and eli have their own entries below).
+   * Every other roster agent that is a tenant (the specialized profiles have their own entries below).
    * Their identity is compiled from their substrate map by ANIMA, memory stays in ANIMA.
    */
   agentIds?: readonly string[];
@@ -64,19 +65,19 @@ export function createDefaultTenantDefinitions(
   const fetcher = options.fetcher ?? fetch;
   const tenants = new Map<string, TenantRuntimeTenant>([
     [
-      "eli",
+      profiles.watched.id,
       {
-        continuity: new HttpAnimaTenantContinuityClient(options.animaOrigin, "eli", fetcher, options.animaApiToken),
+        continuity: new HttpAnimaTenantContinuityClient(options.animaOrigin, profiles.watched.id, fetcher, options.animaApiToken),
         mesh: options.mesh,
-        platform: options.eliPlatform,
+        platform: options.watchedPlatform,
       },
     ],
     [
-      "bruno",
+      profiles.static.id,
       {
-        continuity: new HttpAnimaTenantContinuityClient(options.animaOrigin, "bruno", fetcher, options.animaApiToken),
+        continuity: new HttpAnimaTenantContinuityClient(options.animaOrigin, profiles.static.id, fetcher, options.animaApiToken),
         mesh: options.mesh,
-        platform: options.brunoPlatform,
+        platform: options.staticPlatform,
         recallPolicy: createDirectRecallPolicy({
           // A tenant is reached over the identity runtime's HTTP listener, which
           // binds every interface by default: its caller is a joining runtime, not
@@ -89,8 +90,8 @@ export function createDefaultTenantDefinitions(
         }),
       },
     ],
-    ...(options.agentIds ?? ["abel"])
-      .filter((agentId) => agentId !== "eli" && agentId !== "bruno")
+    ...(options.agentIds ?? profiles.fallbackRoster)
+      .filter((agentId) => agentId !== profiles.watched.id && agentId !== profiles.static.id)
       .map((agentId): [string, TenantRuntimeTenant] => [
         agentId,
         {

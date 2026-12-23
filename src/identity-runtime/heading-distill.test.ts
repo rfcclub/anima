@@ -1,5 +1,5 @@
 import { describe, test, expect } from "bun:test";
-import { HeadingLeadParagraphDistiller } from "./bruno-distill";
+import { HeadingLeadParagraphDistiller } from "./heading-distill";
 
 const SAMPLE = `# Self — Current Self-Model
 

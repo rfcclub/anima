@@ -73,9 +73,10 @@ import { getOrCreateActivationLayer } from "./continuity/activation-layer";
 import { createMeshChannelTurn, createMeshSessionHandlers } from "./continuity/mesh-session-handlers";
 import { JsonlGardenEventStore } from "./garden/event-store";
 import { createGardenEvent } from "./garden/events";
-import { createEliContinuityService } from "./identity-runtime/eli-continuity-service";
-import { createBrunoContinuityService } from "./identity-runtime/bruno-continuity-service";
+import { createWatchedContinuityService } from "./identity-runtime/watched-continuity-service";
+import { createStaticContinuityService } from "./identity-runtime/static-continuity-service";
 import { createAgentContinuityService } from "./identity-runtime/agent-continuity-service";
+import { capabilityFor } from "../packages/identity-runtime/src/continuity-profiles";
 import { readRosterAgentIds, resolveColonyPath } from "@anima/identity-runtime/roster";
 import { handleTenantContinuityRequest } from "./api/identity-runtime/handlers";
 import type { AnimaContinuityService } from "./identity-runtime/continuity-service";
@@ -197,16 +198,16 @@ function knownContinuityAgentIds(): string[] {
   return [...ids];
 }
 
-/** Continuity service factories keyed by tenant id, never by agent name. */
+/** Continuity service factories keyed by capability, never by agent name. */
 const GENERIC_CONTINUITY_TENANT = "generic";
 const continuityTenantFactories: Record<string, (agentId: string) => Promise<AnimaContinuityService>> = {
-  eli: () => createEliContinuityService({
+  watched: () => createWatchedContinuityService({
     roomsDir: roomsDir(),
     projectRoot: process.cwd(),
     readRoom: readContinuityRoom,
     commitRoom: commitContinuityRoom,
   }),
-  bruno: () => createBrunoContinuityService({
+  static: () => createStaticContinuityService({
     roomsDir: roomsDir(),
     readRoom: readContinuityRoom,
     commitRoom: commitContinuityRoom,
@@ -236,7 +237,8 @@ const continuityServices = new Map<string, Promise<AnimaContinuityService>>();
 function getContinuityService(agentId: string): Promise<AnimaContinuityService> | undefined {
   const tenant = configuredContinuityTenant(agentId)
     ?? (knownContinuityAgentIds().includes(agentId) ? GENERIC_CONTINUITY_TENANT : undefined);
-  const factory = tenant ? continuityTenantFactories[tenant] : undefined;
+  const capability = tenant && capabilityFor(tenant);
+  const factory = capability ? continuityTenantFactories[capability] : undefined;
   if (!tenant || !factory) return undefined;
   // Bespoke tenants share one service per tenant; the generic tenant has one per agent.
   const key = tenant === GENERIC_CONTINUITY_TENANT ? `${tenant}:${agentId}` : tenant;

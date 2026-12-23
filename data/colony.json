@@ -958,5 +958,34 @@
         "bestFor": "code review, analysis, research, line-level polish"
       }
     ]
+  },
+  "continuityProfiles": {
+    "watched": {
+      "id": "eli",
+      "platformKeys": [
+        "IDENTITY_RUNTIME_ELI_PLATFORM",
+        "ELI_RUNTIME_PLATFORM"
+      ],
+      "rootKey": "ELI_AGORA_ROOT",
+      "cacheKey": "ELI_IDENTITY_CACHE_DIR",
+      "recallSource": "eli_memory",
+      "display": "Eli"
+    },
+    "static": {
+      "id": "bruno",
+      "platformKeys": [
+        "IDENTITY_RUNTIME_BRUNO_PLATFORM",
+        "BRUNO_RUNTIME_PLATFORM"
+      ],
+      "rootKey": "BRUNO_SUBSTRATE_ROOT",
+      "runtimeKey": "BRUNO_IDENTITY_RUNTIME_ROOT",
+      "display": "Bruno",
+      "adapterLabel": "BrunoEntityAdapter",
+      "runtimeLabel": "bruno-runtime",
+      "recallScript": "~/work/bruno-entity/scripts/recall.mjs"
+    },
+    "fallbackRoster": [
+      "abel"
+    ]
   }
 }

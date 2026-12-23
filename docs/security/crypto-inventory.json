@@ -1142,7 +1142,7 @@
       ]
     },
     {
-      "id": "identity-hash-src-identity-runtime-bruno-continuity-service-ts",
+      "id": "identity-hash-src-identity-runtime-static-continuity-service-ts",
       "category": "integrity-digest",
       "algorithm": "SHA-256, full 64 hex characters",
       "purpose": "Content hash for Bruno's compiled identity",
@@ -1158,7 +1158,7 @@
       "unknowns": [
         "an unsigned hash detects accidental drift but not a deliberate local rewrite; custody of the identity files is outside this ticket"
       ],
-      "file": "src/identity-runtime/bruno-continuity-service.ts",
+      "file": "src/identity-runtime/static-continuity-service.ts",
       "symbols": [
         "hash"
       ],
@@ -1215,7 +1215,7 @@
       ]
     },
     {
-      "id": "identity-hash-src-identity-runtime-eli-continuity-service-ts",
+      "id": "identity-hash-src-identity-runtime-watched-continuity-service-ts",
       "category": "integrity-digest",
       "algorithm": "SHA-256, full 64 hex characters",
       "purpose": "Content hash for Eli's compiled identity",
@@ -1231,7 +1231,7 @@
       "unknowns": [
         "an unsigned hash detects accidental drift but not a deliberate local rewrite; custody of the identity files is outside this ticket"
       ],
-      "file": "src/identity-runtime/eli-continuity-service.ts",
+      "file": "src/identity-runtime/watched-continuity-service.ts",
       "symbols": [
         "hash"
       ],

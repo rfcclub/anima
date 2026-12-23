@@ -1,10 +1,11 @@
+import { profiles } from "../../packages/identity-runtime/src/continuity-profiles";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { AgentLoader } from "../agents/loader";
 import { defaultContinuityDbPath } from "../memory/continuity-adapter";
 import { createAgentMemoryStore } from "../memory/store-registry";
 import { RuntimeEventStore } from "./contract/runtime-events.ts";
-import { readBrunoCoreIdentityProjection, type BrunoCoreIdentityPaths } from "./bruno-core-identity-compiler";
+import { readStaticCoreIdentityProjection, type StaticCoreIdentityPaths } from "./static-core-identity-compiler";
 import { AnimaContinuityService, type AnimaContinuityServiceOptions } from "./continuity-service";
 import type { RuntimeProjection } from "./contract/runtime-projection.ts";
 import { idempotentRemember } from "./idempotent-remember";
@@ -13,14 +14,14 @@ import type { ProposalInbox } from "../memory/proposal-inbox";
 import { sharedKnowledgeCatalogForContinuityRecipient } from "../shared-knowledge/composition";
 import { ProjectionGrantStore } from "./projection-grant-store";
 
-function brunoCoreIdentityPaths(): BrunoCoreIdentityPaths {
+function staticCoreIdentityPaths(): StaticCoreIdentityPaths {
   return {
-    substrateRoot: Bun.env.BRUNO_SUBSTRATE_ROOT ?? `${homedir()}/substrate`,
-    identityRuntimeRoot: Bun.env.BRUNO_IDENTITY_RUNTIME_ROOT,
+    substrateRoot: Bun.env[profiles.static.rootKey] ?? `${homedir()}/substrate`,
+    identityRuntimeRoot: Bun.env[profiles.static.runtimeKey],
   };
 }
 
-export interface CreateBrunoContinuityServiceOptions {
+export interface CreateStaticContinuityServiceOptions {
   roomsDir: string;
   continuityDbPath?: string;
   proposalInboxDbPath?: string;
@@ -28,34 +29,15 @@ export interface CreateBrunoContinuityServiceOptions {
   readRoom?: AnimaContinuityServiceOptions["readRoom"];
   commitRoom?: AnimaContinuityServiceOptions["commitRoom"];
   /** Test seam; defaults to the real ~/substrate paths. */
-  coreIdentityPaths?: BrunoCoreIdentityPaths;
+  coreIdentityPaths?: StaticCoreIdentityPaths;
 }
 
-/**
- * ANIMA composition root for Bruno's canonical ContinuityService — mirrors
- * createEliContinuityService (eli-continuity-service.ts) exactly: ANIMA
- * owns the canonical compile (readBrunoCoreIdentityProjection, the static
- * SOUL + IDENTITY_IMMEDIATE artifact path) and the canonical write (the
- * real BrunoEntityAdapter store from createAgentMemoryStore). The raw
- * memory store is constructed and retained here; it is never passed to
- * the bruno-runtime process.
- *
- * Divergence from the Eli mirror, deliberate and documented:
- * - no AnimaProjectionCompiler construction at all — Eli constructs one
- *   but never calls it (leftover from its own pre-static-path design,
- *   see the archived 2026-07-30-core-identity-immediate-compiler change,
- *   D2); Bruno's factory omits the dead construction.
- * - no core-identity watcher — the compiled file's only consumer is
- *   compileProjection itself, which recompiles synchronously on staleness
- *   (eli's watcher exists to keep a symlinked file fresh for other
- *   CLI-script consumers; Bruno's design has no symlink).
- */
-export async function createBrunoContinuityService(
-  options: CreateBrunoContinuityServiceOptions,
+export async function createStaticContinuityService(
+  options: CreateStaticContinuityServiceOptions,
 ): Promise<AnimaContinuityService> {
-  const agent = await new AgentLoader({ roomsDir: options.roomsDir }).load("bruno");
+  const agent = await new AgentLoader({ roomsDir: options.roomsDir }).load(profiles.static.id);
   const rawStore = await createAgentMemoryStore(agent.config, agent.roomDir);
-  if (!rawStore) throw new Error("Bruno canonical memory store is unavailable");
+  if (!rawStore) throw new Error("Configured canonical memory store is unavailable");
 
   const dbPath = options.continuityDbPath ?? defaultContinuityDbPath(agent.name);
   const grantStore = new ProjectionGrantStore(dbPath);
@@ -69,7 +51,7 @@ export async function createBrunoContinuityService(
     commitRoom: options.commitRoom,
     grantStore,
     compileProjection: async () => appendSharedKnowledgeCatalog(
-      await readBrunoCoreIdentityProjection(options.coreIdentityPaths ?? brunoCoreIdentityPaths()),
+      await readStaticCoreIdentityProjection(options.coreIdentityPaths ?? staticCoreIdentityPaths()),
     ),
     canonicalStateHash: stateHash,
     claimCurrentState: (candidate) => {
@@ -86,7 +68,7 @@ export async function createBrunoContinuityService(
 }
 
 /**
- * Bruno's projection is a static compiled artifact, so it cannot carry a
+ * The projection is a static compiled artifact, so it cannot carry a
  * generated section by itself. The shared-knowledge catalog is volatile, so it
  * is appended after the artifact and never folded into its static hash.
  */

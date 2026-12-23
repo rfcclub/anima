@@ -1,3 +1,4 @@
+import { profiles } from "../../packages/identity-runtime/src/continuity-profiles";
 import { createHash } from "node:crypto";
 import { mkdir, lstat, readlink, rename, symlink, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -130,9 +131,9 @@ export class AsyncLock {
 const compileLock = new AsyncLock();
 
 export interface CoreIdentityPaths {
-  agoraRoot: string; // ~/agora/familia/eli
-  cacheDir: string; // ~/agora/familia/eli/identityCache
-  agentId?: string; // defaults "eli" — only affects the symlink target dir name
+  agoraRoot: string;
+  cacheDir: string;
+  agentId?: string;
   identityRuntimeRoot?: string; // test-only override; defaults to `${homedir()}/.identityRuntime`
 }
 
@@ -170,10 +171,9 @@ export async function ensureIdentityRuntimeSymlink(
 const OWNER_REQUIRED_TITLES = [
   "Continuity should become infrastructure",
   "Collaboration should be warm, direct, and operational",
-  "Eli and Owner naming anchor",
-  "Eli may proactively preserve useful continuity",
-  // Heading in the owner's file: Eli refers to herself as "em" and calls Owner "anh" (Vietnamese pronouns; written as \u escapes so it matches the source heading).
-  'Eli x\u01b0ng "em", g\u1ecdi Owner l\u00e0 "anh"',
+  `${profiles.watched.display} and Owner naming anchor`,
+  `${profiles.watched.display} may proactively preserve useful continuity`,
+  `${profiles.watched.display} x\u01b0ng "em", g\u1ecdi Owner l\u00e0 "anh"`,
   "Optional improvements are real invitations, not pressure",
 ];
 
@@ -228,12 +228,12 @@ export async function compileCoreIdentity(paths: CoreIdentityPaths): Promise<Cor
 
     try {
       await ensureIdentityRuntimeSymlink(
-        paths.agentId ?? "eli",
+        paths.agentId ?? profiles.watched.id,
         corePath,
         paths.identityRuntimeRoot ?? defaultIdentityRuntimeRoot(),
       );
     } catch (err) {
-      console.error(`identityRuntime symlink failed for ${paths.agentId ?? "eli"}:`, err);
+      console.error(`identityRuntime symlink failed for ${paths.agentId ?? profiles.watched.id}:`, err);
     }
 
     return manifest;
@@ -299,12 +299,12 @@ export async function readCoreIdentityProjection(
     // place left to keep the "stays pointed" guarantee holding.
     try {
       await ensureIdentityRuntimeSymlink(
-        paths.agentId ?? "eli",
+        paths.agentId ?? profiles.watched.id,
         `${paths.cacheDir}/CORE_IDENTITY.md`,
         paths.identityRuntimeRoot ?? defaultIdentityRuntimeRoot(),
       );
     } catch (err) {
-      console.error(`identityRuntime symlink failed for ${paths.agentId ?? "eli"}:`, err);
+      console.error(`identityRuntime symlink failed for ${paths.agentId ?? profiles.watched.id}:`, err);
     }
   }
 
