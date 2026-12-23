@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
@@ -16,6 +16,10 @@ import {
 import { runNextWorkOrder } from "../../src/work/order-runner";
 import type { OpenPrCandidate, PrFeedbackSummary } from "../../src/work/order-scanner";
 import { createReviewOrderWorkerTick } from "../../src/work/review-order-worker";
+import { SANDBOX_BINARY } from "../../src/work/sandbox";
+
+// Host order workspace commit/cleanup runs git inside the write sandbox (`sandbox-exec` on macOS).
+const hostTest = test.skipIf(!existsSync(SANDBOX_BINARY));
 
 const HEAD1 = "1".repeat(40);
 const HEAD2 = "2".repeat(40);
@@ -279,7 +283,7 @@ describe("work-order status durability & liveness (#1255)", () => {
     }
   });
 
-  test("(d) work lane silent runner transitions queued -> claimed -> renewed during prep -> running -> succeeded via independent readonly connection", async () => {
+  hostTest("(d) work lane silent runner transitions queued -> claimed -> renewed during prep -> running -> succeeded via independent readonly connection", async () => {
     let nowMs = Date.parse("2026-12-22T10:00:00.000Z");
     const queue = trackQueue(WorkOrderQueue.open(dbPath, { now: () => nowMs }));
     const roDb = trackDb(new Database(dbPath, { readonly: true }));
@@ -897,7 +901,7 @@ describe("work-order status durability & liveness (#1255)", () => {
     }
   });
 
-  test("(j) handoff and transient review retry close the prior attempt as cancelled/released", async () => {
+  hostTest("(j) handoff and transient review retry close the prior attempt as cancelled/released", async () => {
     const queue = trackQueue(WorkOrderQueue.open(dbPath));
     const roDb = trackDb(new Database(dbPath, { readonly: true }));
 
@@ -964,7 +968,7 @@ describe("work-order status durability & liveness (#1255)", () => {
     expect(deferredRev).toMatchObject({ state: "queued", attempt: null, liveness: "queued" });
   });
 
-  test("(k) fresh readonly query after missed notifications recovers authoritative current state", async () => {
+  hostTest("(k) fresh readonly query after missed notifications recovers authoritative current state", async () => {
     const queue = trackQueue(WorkOrderQueue.open(dbPath));
     const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 901, assignee: "finn" }).order;
 
