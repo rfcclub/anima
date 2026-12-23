@@ -2,6 +2,7 @@ import { homedir } from 'node:os';
 import type { MemoryAdapter, MemoryEntry, RecallOptions, RecallMode } from './adapter';
 
 export interface CustomMemoryAdapterOptions {
+  roomKey: string;
   entityScript: string;
   substrateDir?: string;
   defaultMode?: RecallMode;
@@ -25,12 +26,14 @@ function mapNeuronType(type: string): MemoryEntry['type'] {
 }
 
 export class CustomMemoryAdapter implements MemoryAdapter {
+  private readonly roomKey: string;
   private readonly entityScript: string;
   private readonly substrateDir: string | undefined;
   private readonly defaultMode: RecallMode;
   private readonly fallback: boolean;
 
   constructor(options: CustomMemoryAdapterOptions) {
+    this.roomKey = options.roomKey;
     this.entityScript = expandHome(options.entityScript);
     this.substrateDir = options.substrateDir ? expandHome(options.substrateDir) : undefined;
     this.defaultMode = options.defaultMode ?? 'normal';
@@ -120,7 +123,7 @@ export class CustomMemoryAdapter implements MemoryAdapter {
         const now = new Date().toISOString();
         return parsed.neurons.map((n) => ({
           id: n.id,
-          namespace: 'bruno',
+          namespace: this.roomKey,
           content: n.content,
           type: mapNeuronType(n.type),
           timestamp: now,
