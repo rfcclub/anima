@@ -1304,9 +1304,9 @@
       "impact": "low",
       "urgency": "P3",
       "unknowns": [],
-      "file": "src/memory/bruno-entity-adapter.ts",
+      "file": "src/memory/graph-memory-adapter.ts",
       "symbols": [
-        "BrunoEntityAdapter"
+        "GraphMemoryAdapter"
       ],
       "apis": [
         "randomUUID"
@@ -1711,7 +1711,7 @@
         "122 bits is enough entropy, but the value is a process-wide bearer token kept in an environment variable",
         "who persists the token to .env and how the three 2B instances are kept in step"
       ],
-      "file": "src/services/abel-mem.ts",
+      "file": "src/services/http-memory.ts",
       "symbols": [
         "getBearerToken",
         "rotateBearerToken"

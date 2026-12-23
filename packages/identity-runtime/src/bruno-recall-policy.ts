@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { BrunoEntityAdapter } from "../../../src/memory/bruno-entity-adapter.ts";
+import { GraphMemoryAdapter } from "../../../src/memory/graph-memory-adapter.ts";
 import type { ProviderMessage } from "../../../src/providers/interface.ts";
 import { ModeRouter } from "../../../src/providers/router.ts";
 import { decideQueryChoices } from "./jev-choice.ts";
@@ -209,7 +209,7 @@ const BRUNO_ENTITY_MIN_CONFIDENCE = 0.2;
 
 async function dispatchBrunoEntity(
   query: string,
-  adapter: Pick<BrunoEntityAdapter, "recall"> = new BrunoEntityAdapter(),
+  adapter: Pick<GraphMemoryAdapter, "recall"> = new GraphMemoryAdapter(),
 ): Promise<RecallResult> {
   const entries = await adapter.recall(query, { topK: 5, minConfidence: BRUNO_ENTITY_MIN_CONFIDENCE });
   return {
@@ -228,8 +228,8 @@ export interface RecallDeps {
   alwaysSources?: readonly RecallSource[];
   /** Replaces a source's dispatch; used by tests, never by production wiring. */
   dispatchers?: Partial<Record<RecallSource, (request: RecallQuery) => RecallResult | Promise<RecallResult>>>;
-  /** Test seam for the bruno_entity dispatch's relevance cut; production always uses a real BrunoEntityAdapter. */
-  brunoEntityAdapter?: Pick<BrunoEntityAdapter, "recall">;
+  /** Test seam for the bruno_entity dispatch's relevance cut; production always uses a real GraphMemoryAdapter. */
+  brunoEntityAdapter?: Pick<GraphMemoryAdapter, "recall">;
 }
 
 export async function recall(input: string | RecallQuery, deps: RecallDeps = {}): Promise<RecallResult[]> {

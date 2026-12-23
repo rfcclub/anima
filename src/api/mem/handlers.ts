@@ -1,13 +1,13 @@
 // ---------------------------------------------------------------------------
-// abel-mem HTTP API Handlers
+// External memory HTTP API Handlers
 // ---------------------------------------------------------------------------
 // Five endpoints: POST /mem/store, POST /mem/recall, POST /mem/bootstrap,
 // POST /mem/dream, GET /mem/health
-// All except /mem/health require Bearer token auth with scope "abel".
+// All except /mem/health require Bearer token auth for this service.
 // ---------------------------------------------------------------------------
 
-import { authorizeRequest } from "../../services/abel-mem";
-import type { AbelMemService } from "../../services/abel-mem";
+import { authorizeRequest } from "../../services/http-memory";
+import type { HttpMemoryService } from "../../services/http-memory";
 
 function json(body: unknown, status = 200): Response {
   return Response.json(body, { status });
@@ -28,7 +28,7 @@ function requireAuth(req: Request): Response | null {
   return null;
 }
 
-export function createMemHandlers(service: AbelMemService) {
+export function createMemHandlers(service: HttpMemoryService) {
   return {
     /** POST /mem/store — store a memory entry */
     async handleStore(req: Request): Promise<Response> {
@@ -76,7 +76,7 @@ export function createMemHandlers(service: AbelMemService) {
       }
     },
 
-    /** POST /mem/bootstrap — bootstrap a 2B instance */
+    /** POST /mem/bootstrap — bootstrap an instance */
     async handleBootstrap(req: Request): Promise<Response> {
       const authErr = requireAuth(req);
       if (authErr) return authErr;

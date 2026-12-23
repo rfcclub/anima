@@ -1,14 +1,14 @@
 import { test, expect, beforeEach } from "bun:test";
 import { createMemHandlers } from "../src/api/mem/handlers";
-import { AbelMemService, getBearerToken } from "../src/services/abel-mem";
+import { HttpMemoryService, getBearerToken } from "../src/services/http-memory";
 
-let service: AbelMemService;
+let service: HttpMemoryService;
 let handlers: ReturnType<typeof createMemHandlers>;
 let validToken: string;
 let engineAvailable = false;
 
 beforeEach(async () => {
-  service = new AbelMemService();
+  service = new HttpMemoryService();
   handlers = createMemHandlers(service);
   validToken = getBearerToken();
   try {

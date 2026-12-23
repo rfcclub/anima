@@ -42,12 +42,12 @@ export type {
 } from "./contract";
 
 // Core agent memory backends
-export { AbelMemAdapter } from "./abel-mem-adapter";
+export { HttpMemoryAdapter } from "./http-memory-adapter";
 export { DedicatedEpisodicStore, expandHomePath } from "./dedicated-episodic-store";
 export type { DedicatedEpisodicStoreOptions } from "./dedicated-episodic-store";
-export { BrunoEntityAdapter } from "./bruno-entity-adapter";
-export { createBrunoEntityAdapter } from "./bruno-entity-adapter";
-export type { ExecFn, ExecResult, BrunoEntityAdapterOptions } from "./bruno-entity-adapter";
+export { GraphMemoryAdapter } from "./graph-memory-adapter";
+export { createGraphMemoryAdapter } from "./graph-memory-adapter";
+export type { ExecFn, ExecResult, GraphMemoryAdapterOptions } from "./graph-memory-adapter";
 
 // Memory store registry
 export { createAgentMemoryStore } from "./store-registry";

@@ -75,8 +75,8 @@ describe("config validation", () => {
   // startup abort: `abel-mem` and `bruno-entity` were valid before the check
   // was loosened, and `module`/`custom` are served by the room's MemoryAdapter.
   for (const [backend, adapter] of [
-    ["abel-mem", "AbelMemAdapter"],
-    ["bruno-entity", "BrunoEntityAdapter"],
+    ["abel-mem", "HttpMemoryAdapter"],
+    ["bruno-entity", "GraphMemoryAdapter"],
   ] as const) {
     test(`still builds the adapter for memory.backend ${backend}`, async () => {
       const config = loadRoomConfig(roomYaml("x", `memory:\n  backend: ${backend}\n`));
