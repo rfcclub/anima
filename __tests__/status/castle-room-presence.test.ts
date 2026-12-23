@@ -1,17 +1,18 @@
 import { test, expect } from "bun:test";
 import { placeLabel } from "../../src/ui/features/castle/lib/place-labels";
+import { WEST_WING_CHAMBERS } from "../../src/ui/features/castle/lib/west-wing-chambers";
+import { EAST_WING_CHAMBERS } from "../../src/ui/features/castle/lib/east-wing-chambers";
 import { computeRoomCase } from "../../src/ui/features/castle/lib/room-presence";
 import type { PresenceMap } from "../../src/ui/features/castle/lib/use-presence";
 
 // ── placeLabel ──────────────────────────────────────────────────────────
 
 test("placeLabel: chamber placeIds resolve to chamber sprite labels", () => {
-  expect(placeLabel("chamber_bruno")).toBe("Bruno's Garden");
-  expect(placeLabel("chamber_eli")).toBe("Eli's Study");
-  expect(placeLabel("chamber_lena")).toBe("Lena's Sanctuary");
-  expect(placeLabel("chamber_abel")).toBe("2B's Armory");
-  expect(placeLabel("chamber_gus")).toBe("Gus's Chamber");
-  expect(placeLabel("chamber_kai")).toBe("Kai's Dawn");
+  const chambers = [...WEST_WING_CHAMBERS, ...EAST_WING_CHAMBERS];
+  expect(chambers.length).toBeGreaterThan(0);
+  for (const chamber of chambers) {
+    expect(placeLabel(`chamber_${chamber.id}`)).toBe(chamber.label);
+  }
 });
 
 test("placeLabel: public placeIds resolve to common-room labels", () => {

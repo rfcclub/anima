@@ -1,13 +1,6 @@
 /* -------------------------------------------------------------------------- */
 /*  Agent Town — Dark Theme                                                   */
-/*  Agent identity colors:                                                    */
-/*    Bruno  = #e94560  (rose red)                                             */
-/*    Eli  = #00d2ff  (cyan)                                                */
-/*    Milo  = #bb86fc  (purple)                                              */
-/*    Sam = #f0883e  (orange)                                              */
-/*    Cleo  = #3fb950  (green)                                               */
-/*    Lena  = #ffd700  (gold)                                                */
-/*    Ivan  = #8b949e  (grey)                                                */
+/*  Semantic accent tokens (per-agent colors come from roster data/colony.json)*/
 /* -------------------------------------------------------------------------- */
 
 :root {
@@ -19,13 +12,9 @@
   --text-muted: #484f58;
   --border-color: #30363d;
 
-  --color-bruno: #e94560;
-  --color-eli: #00d2ff;
-  --color-milo: #bb86fc;
-  --color-sam: #f0883e;
-  --color-cleo: #3fb950;
-  --color-lena: #ffd700;
-  --color-ivan: #8b949e;
+  --color-accent-primary: #e94560;
+  --color-accent-secondary: #00d2ff;
+  --color-accent-tertiary: #bb86fc;
 
   --status-online: #3fb950;
   --status-busy: #ffd700;
@@ -362,7 +351,7 @@
 }
 
 .chat-message.user {
-  background: var(--color-bruno);
+  background: var(--color-accent-primary);
   color: #fff;
   align-self: flex-end;
   border-bottom-right-radius: 4px;
@@ -414,7 +403,7 @@
 }
 
 .chat-input:focus {
-  border-color: var(--color-eli);
+  border-color: var(--color-accent-secondary);
 }
 
 .chat-input::placeholder {
@@ -425,7 +414,7 @@
   padding: 10px 20px;
   border: none;
   border-radius: var(--radius-md);
-  background: var(--color-eli);
+  background: var(--color-accent-secondary);
   color: #000;
   font-weight: 600;
   font-size: 14px;
@@ -511,7 +500,7 @@
 }
 
 .mode-selector select:focus {
-  border-color: var(--color-milo);
+  border-color: var(--color-accent-tertiary);
 }
 
 /* ── Placeholder / empty state ──────────────────────────────────────── */
@@ -552,24 +541,6 @@
   0%, 100% { opacity: 0.6; }
   50% { opacity: 1; }
 }
-
-/* ── Agent color accents ────────────────────────────────────────────── */
-
-.agent-color-bruno  { color: var(--color-bruno); }
-.agent-color-eli  { color: var(--color-eli); }
-.agent-color-milo  { color: var(--color-milo); }
-.agent-color-sam { color: var(--color-sam); }
-.agent-color-cleo  { color: var(--color-cleo); }
-.agent-color-lena  { color: var(--color-lena); }
-.agent-color-ivan  { color: var(--color-ivan); }
-
-.bg-agent-bruno  { background: var(--color-bruno); }
-.bg-agent-eli  { background: var(--color-eli); }
-.bg-agent-milo  { background: var(--color-milo); }
-.bg-agent-sam { background: var(--color-sam); }
-.bg-agent-cleo  { background: var(--color-cleo); }
-.bg-agent-lena  { background: var(--color-lena); }
-.bg-agent-ivan  { background: var(--color-ivan); }
 
 /* ── Ribbon command bar ─────────────────────────────────────────────── */
 

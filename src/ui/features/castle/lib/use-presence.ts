@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-/** A snapshot of who is where. Keyed by placeId (e.g. "chamber_bruno",
+/** A snapshot of who is where. Keyed by placeId (e.g. "chamber_<agent>",
  *  "hall_main"); value is the list of agentIds currently there (the owner
  *  plus any visitors). In-room = owner present; visiting = a non-owner
  *  present; away = owner absent. */

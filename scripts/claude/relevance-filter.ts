@@ -6,7 +6,7 @@
  * is silent while keeping an irrelevant one only costs tokens.
  *
  * What it sees is exactly the text pasted into `state` — it cannot look inside
- * bruno-entity or Hindsight — so callers must never send sensitive memories
+ * local entity store or Hindsight — so callers must never send sensitive memories
  * (see sensitive-terms.ts) and this module fails open on any error.
  */
 

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useParams, useLocation, useNavigate } from "react-router-dom";
+import { agentPaletteColor } from "../../castle/lib/chambers";
 import { COMMON_ROOM_SPRITES } from "../../castle/lib/map-sprites";
 import { PUBLIC_SPRITE_TO_PLACE } from "../../castle/lib/place-labels";
 import { occupantsForSprite, placesForSprite } from "../../castle/lib/public-places";
@@ -10,8 +11,6 @@ import { CASTLE } from "../../castle/lib/castle-style";
 import { hasBackground } from "../../../lib/vn-assets";
 import { matchPulseAnimaTickByIntegrateAndDream, matchPulseAnimaTickByIntegrate, animaComboFileName } from "../../../../narrative/pulse-anima-ticks";
 import { roomSceneFileName } from "../../../../narrative/room-scene-key";
-
-const AGENT_COLORS: Record<string, string> = { bruno: "#e94560", eli: "#00d2ff", cleo: "#3fb950", lena: "#ffd700", milo: "#bb86fc", sam: "#f0883e", "abel": "#79c0ff", finn: "#ff6b6b", gus: "#56d4dd", hana: "#ffab70", nora: "#d2a8ff", pia: "#7ee787", rhea: "#f778ba", ivan: "#8b949e" };
 
 interface RoomLogEntry { agentName?: string; content: string; ts: string }
 
@@ -351,7 +350,7 @@ export function PublicRoomPage() {
               fontSize: 11,
               fontWeight: 700,
               letterSpacing: "0.05em",
-              color: AGENT_COLORS[overlay.header.toLowerCase()] || CASTLE.cream,
+              color: agentPaletteColor(overlay.header) ?? CASTLE.cream,
               marginBottom: 2,
             }}
           >
@@ -393,7 +392,7 @@ export function PublicRoomPage() {
               style={{ alignSelf: "flex-start", maxWidth: "70%", background: "#2a2218", border: "1px solid #3a2e1e", borderRadius: 8, padding: "6px 12px", fontSize: 13 }}
             >
               {m.agentName && (
-                <div style={{ fontSize: 9, letterSpacing: "0.05em", marginBottom: 2, fontWeight: 600, color: AGENT_COLORS[m.agentName] || "#c9a84c" }}>
+                <div style={{ fontSize: 9, letterSpacing: "0.05em", marginBottom: 2, fontWeight: 600, color: agentPaletteColor(m.agentName) ?? "#c9a84c" }}>
                   {m.agentName.toUpperCase()}
                 </div>
               )}

@@ -823,7 +823,7 @@ export async function handleTalk(
       }
 
       // Explicit ordered turn-taking (2 or 3 speakers, any leader) — the
-      // client sends a comma-separated list, e.g. "bruno,eli" (guest leads,
+      // client sends a comma-separated list, e.g. "<guest>,<owner>" (guest leads,
       // owner follows) — generalizes "All" beyond the fixed
       // owner-then-primary-guest order. The "All" button becomes
       // {{owner}}-{{guest}} / {{guest}}-{{owner}} pairings, capped at 3 speakers.
@@ -893,8 +893,8 @@ export async function handleTalk(
       // Case 5: speaker is a visitor (owner away). Reload the visitor's
       // agent + provider + SESSION so the absent owner's pipeline + history
       // never run. The visitor sees their own conversation history, not the
-      // owner's — otherwise Lena reads Bruno's session turns and gets
-      // confused about who she is (the "I am Bruno" bug). Re-derive the
+      // owner's — otherwise a guest reads the owner's session turns and gets
+      // confused about who they are. Re-derive the
       // per-agent fields read above (they were set from the owner).
       if (resolution.speakerId !== agentName) {
         const speakerId = resolution.speakerId;
@@ -937,7 +937,7 @@ export async function handleTalk(
   // The agent actually speaking this turn — agentName (room owner) by
   // default, but a visitor when case 5 reload ran. The conversationId +
   // persistence key off this so the speaker's context engine + turns are
-  // their own, not the owner's (otherwise a visiting Bruno sees Eli's
+  // their own, not the owner's (otherwise a visiting guest sees the owner's
   // conversation history and gets confused about who she is).
   const talkAgent = agent?.config.identity.name ?? agentName;
 

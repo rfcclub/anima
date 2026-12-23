@@ -18,7 +18,7 @@ export interface RuntimeMatrixRow {
 export const RUNTIME_MATRIX: RuntimeMatrixRow[] = [
   {
     runtime: "codex",
-    recipientId: "eli",
+    recipientId: "sender",
     recipientPlatform: "codex",
     transport: "mcp",
     receiveMode: "sender",
@@ -26,7 +26,7 @@ export const RUNTIME_MATRIX: RuntimeMatrixRow[] = [
   },
   {
     runtime: "openclaw",
-    recipientId: "bruno",
+    recipientId: "receiver",
     recipientPlatform: "oc",
     transport: "openclaw-plugin",
     receiveMode: "auto-inject",
@@ -34,7 +34,7 @@ export const RUNTIME_MATRIX: RuntimeMatrixRow[] = [
   },
   {
     runtime: "anima",
-    recipientId: "bruno",
+    recipientId: "receiver",
     recipientPlatform: "anima",
     transport: "anima-adapter",
     receiveMode: "auto-listen",
@@ -42,7 +42,7 @@ export const RUNTIME_MATRIX: RuntimeMatrixRow[] = [
   },
   {
     runtime: "claudecode",
-    recipientId: "bruno",
+    recipientId: "receiver",
     recipientPlatform: "cc",
     transport: "mcp",
     receiveMode: "mcp-tool",
@@ -50,7 +50,7 @@ export const RUNTIME_MATRIX: RuntimeMatrixRow[] = [
   },
   {
     runtime: "qwen",
-    recipientId: "bruno",
+    recipientId: "receiver",
     recipientPlatform: "qwen",
     transport: "mcp",
     receiveMode: "mcp-tool",
@@ -58,7 +58,7 @@ export const RUNTIME_MATRIX: RuntimeMatrixRow[] = [
   },
   {
     runtime: "gemini",
-    recipientId: "bruno",
+    recipientId: "receiver",
     recipientPlatform: "gemini",
     transport: "mcp",
     receiveMode: "mcp-tool",
@@ -66,7 +66,7 @@ export const RUNTIME_MATRIX: RuntimeMatrixRow[] = [
   },
   {
     runtime: "antigravity",
-    recipientId: "bruno",
+    recipientId: "receiver",
     recipientPlatform: "agy",
     transport: "mcp",
     receiveMode: "mcp-tool",
@@ -217,7 +217,7 @@ export async function runCrossRuntimeSmoke(options: {
   let requestMessageId = 0;
   try {
     const result = bus.publish({
-      from_id: "eli",
+      from_id: "sender",
       from_platform: "codex",
       to_id: options.recipientId,
       to_platform: options.recipientPlatform,
