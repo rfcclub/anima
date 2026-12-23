@@ -15,7 +15,7 @@ export function nameMatcher(names: string[]): (text: string) => boolean {
   const upper = lower.toUpperCase();
   const capital = names.map((n) => n.charAt(0).toUpperCase() + n.slice(1)).join("|");
   const pattern = new RegExp(
-    `(?<![a-z0-9])(${lower})(?![a-z])|(?<![A-Z0-9])(${upper})(?![A-Za-z])|(${capital})(?![a-z])`,
+    `(?<![A-Za-z0-9])(${lower})(?![a-z])|(?<![A-Z0-9])(${upper})(?![A-Za-z])|(${capital})(?![a-z])`,
   );
   return (text) => pattern.test(text);
 }
@@ -37,7 +37,8 @@ function filesWithNames(): string[] {
 test("the matcher sees identifier segments and ignores ordinary words", () => {
   const hasName = nameMatcher(["sam", "eli"]);
   for (const text of ['"sam"', "SAM_TOKEN", "getEliService", "eli-runtime", "sam_rows"]) expect(hasName(text)).toBe(true);
-  for (const text of ["sample", "delivery", "believe", "SAMPLE_RATE", "isSame"]) expect(hasName(text)).toBe(false);
+  for (const text of ["sample", "delivery", "Delivery", "believe", "SAMPLE_RATE", "isSame"]) expect(hasName(text)).toBe(false);
+  expect(nameMatcher(["abel"])("placeLabel")).toBe(false);
 });
 
 test("no source file outside the allowlist names an agent", () => {
