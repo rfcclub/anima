@@ -1,13 +1,12 @@
+import colony from "../../data/colony.json";
+
 /**
  * Pulse-anima's Library gathering has 4 generated scene variants
  * (generated group art). Each stage's rotation in state.json
  * has a period of 4, so the whole cycle's 4-agent combination repeats on a
  * period-4 schedule too — there are exactly 4 combinations it will ever
  * be, one per tick, mapped to a specific batch image:
- *   Tick 1: observe=ivan, reflect=dana, dream=finn, integrate=abel
- *   Tick 2: observe=rhea, reflect=cleo, dream=eli, integrate=hana
- *   Tick 3: observe=gus, reflect=nora, dream=sam, integrate=lena
- *   Tick 4: observe=milo, reflect=kai, dream=pia, integrate=bruno
+ * The groups come from the roster's `pulseAnimaTicks`, each ordered observe, reflect, dream, integrate.
  *
  * Pure, no node/fs imports — safe to import from both the client bundle
  * (PublicRoomPage.tsx) and the server (room-scene-dispatcher.ts), which
@@ -16,12 +15,15 @@
  * must NEVER trigger a paid dynamic-blend generation; use library_batch_X.png
  * even if agents walk in, and never blend 5 people).
  */
-export const PULSE_ANIMA_TICKS: readonly (readonly string[])[] = [
-  ["ivan", "dana", "finn", "abel"],
-  ["rhea", "cleo", "eli", "hana"],
-  ["gus", "nora", "sam", "lena"],
-  ["milo", "kai", "pia", "bruno"],
-];
+/** The roster's tick groups; a group that is not four names is ignored. */
+export function pulseTicksFrom(roster: { pulseAnimaTicks?: unknown }): string[][] {
+  const groups = Array.isArray(roster.pulseAnimaTicks) ? roster.pulseAnimaTicks : [];
+  return groups.filter(
+    (group): group is string[] => Array.isArray(group) && group.length === 4 && group.every((name) => typeof name === "string"),
+  );
+}
+
+export const PULSE_ANIMA_TICKS: readonly (readonly string[])[] = pulseTicksFrom(colony);
 
 /** Returns the 1-indexed tick number if `occupants` exactly match one of the
  *  4 known pulse-anima combinations, else null. */
@@ -45,9 +47,8 @@ const INTEGRATE_ROLE_INDEX = 3;
  * cycle their own 4-name sequence independently and drift out of lockstep
  * over time — the exact 4-way combination `matchPulseAnimaTick` requires
  * eventually stops occurring at all once any stage's phase shifts relative
- * to the others (e.g. occupants {abel, ivan, kai, pia} mix Tick 1's
- * {ivan, abel} and Tick 4's {kai, pia} and match neither). The integrate role's own sequence
- * (["abel","hana","lena","bruno"]) still maps 1:1 onto the 4 ticks/images
+ * to the others (occupants that mix two ticks match neither). The integrate role's own sequence
+ * (one name per tick) still maps 1:1 onto the 4 ticks/images
  * regardless of where the other 3 stages currently are, so anchoring on
  * it alone keeps a batch image showing at all times instead of
  * permanently falling back to the plain default once the stages drift.
@@ -88,7 +89,7 @@ export function matchPulseAnimaTickByIntegrateAndDream(
 
 /**
  * The scene id (no extension) for the dedicated cross-tick combo art — e.g.
- * `animaComboFileName("abel", "pia") === "anima_abel_pia"`. 12 of these exist,
+ * `animaComboFileName("x", "y") === "anima_x_y"`. 12 of these exist,
  * one per integrate x dream pair that ISN'T already
  * covered by a same-tick anima_batchN image (4 pairs x 4 pairs - 4 same-tick
  * = 12). Order is integrate-then-dream, not sorted — that's the convention

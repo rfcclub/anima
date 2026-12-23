@@ -6,21 +6,25 @@
  * L1 = proving (code-change needs to earn trust)
  * L0 = approval required (default, not seeded)
  */
+import colony from "../../data/colony.json";
 import type { AutonomySeed } from "./autonomy-ladder";
 
-const TRUSTED_AGENTS = ["bruno", "eli", "cleo", "quin"];
-const PROVING_AGENTS = ["lena", "sam", "milo", "ivan"];
+interface SeedAgent {
+  name: string;
+  autonomy?: string;
+}
 
-export const DEFAULT_AUTONOMY_SEEDS: AutonomySeed[] = [
-  // Trusted agents → L2 for code-change and review
-  ...TRUSTED_AGENTS.flatMap((agentId) => [
-    { agentId, actionClass: "code-change" as const, level: 2 as const },
-    { agentId, actionClass: "review" as const, level: 2 as const },
-  ]),
-  // Proving agents → L1 for code-change only
-  ...PROVING_AGENTS.map((agentId) => ({
-    agentId,
-    actionClass: "code-change" as const,
-    level: 1 as const,
-  })),
-];
+/** Seeds from the roster: `autonomy: "trusted"` is L2 for code-change and review, `"proving"` is L1 for code-change. */
+export function autonomySeedsFrom(agents: readonly SeedAgent[]): AutonomySeed[] {
+  return agents.flatMap(({ name, autonomy }): AutonomySeed[] => {
+    if (autonomy === "trusted") {
+      return [
+        { agentId: name, actionClass: "code-change", level: 2 },
+        { agentId: name, actionClass: "review", level: 2 },
+      ];
+    }
+    return autonomy === "proving" ? [{ agentId: name, actionClass: "code-change", level: 1 }] : [];
+  });
+}
+
+export const DEFAULT_AUTONOMY_SEEDS: AutonomySeed[] = autonomySeedsFrom(colony.agents as SeedAgent[]);

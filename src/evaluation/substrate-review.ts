@@ -5,7 +5,7 @@
  * lifecycle to prevent substrate drift — stale descriptions that no longer
  * match the agent's current state.
  *
- * Phase 1 of bruno-identity-infrastructure: substrate self-review.
+ * Phase 1 of identity-infrastructure: substrate self-review.
  */
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";

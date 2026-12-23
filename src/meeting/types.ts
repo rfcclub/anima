@@ -25,9 +25,9 @@ export interface MeetingOptions {
  * room wiring (writing, polling, wake mechanism) is Phase 2.
  */
 export interface A2AMessage {
-  /** Sender agent name (e.g. "bruno"). */
+  /** Sender agent name . */
   from: string;
-  /** Recipient agent name (e.g. "eli"). Use "all" for broadcast. */
+  /** Recipient agent name Use "all" for broadcast. */
   to: string;
   /** ISO 8601 timestamp (e.g. "2026-05-17T12:00:00Z"). */
   timestamp: string;
@@ -47,8 +47,8 @@ const REQUIRED_A2A_FIELDS = ["from", "to", "timestamp", "topic", "turn"] as cons
  * Expected format:
  * ```markdown
  * ---
- * from: bruno
- * to: eli
+ * from: <sender>
+ * to: <recipient>
  * timestamp: 2026-05-17T12:00:00Z
  * topic: rate-limiter-design
  * turn: 3

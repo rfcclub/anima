@@ -43,7 +43,7 @@ let _initialized = false;
  *
  * Usage:
  *   import { ANIMA } from "../agora";
- *   const assignment = await ANIMA.requestLegio("bruno", "code_review");
+ *   const assignment = await ANIMA.requestLegio("<agent>", "code_review");
  */
 export const ANIMA = {
   /**

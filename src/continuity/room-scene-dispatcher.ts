@@ -15,7 +15,7 @@
  *   leave the room on its plain default background (never crash/never
  *   block the room render on a failed or skipped generation).
  * - 2+ agents → same, keyed by "<placeId>_<sorted_agent_ids_joined_by_'_'>"
- *   (see room-scene-key.ts) so "gus,bruno" and "bruno,gus" both resolve
+ *   (see room-scene-key.ts) so "b,a" and "a,b" both resolve
  *   to the same cached file.
  * - Pulse-anima's Library ticks are a hard exception: while
  *   pulse-anima-dispatcher.ts's LIBRARY_ACTIVE_FLAG is set (a real cycle is

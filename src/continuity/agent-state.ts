@@ -91,7 +91,7 @@ export class AgentState {
   }
 }
 
-/** Extract agent ids mentioned in a place id (e.g. "chamber_lena" → ["lena"]). */
+/** Extract agent ids mentioned in a place id (e.g. "chamber_<name>" → ["<name>"]). */
 function extractAgentIds(placeId: string): string[] {
   const ids: string[] = [];
   if (placeId.startsWith("chamber_")) {
