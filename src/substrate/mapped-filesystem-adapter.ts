@@ -158,7 +158,7 @@ export class MappedFilesystemAdapter implements SubstrateAdapter {
     }
 
     const files: ResolvedFile[] = [];
-    const sources = cfg.sources ?? []; // a scope shaped without `sources` (e.g. Lena's nocturne) contributes nothing
+    const sources = cfg.sources ?? []; // a scope shaped without `sources` (e.g. a nocturne scope) contributes nothing
     for (let i = 0; i < sources.length; i++) {
       const source = this.normalizeSource(sources[i]);
       if (source.type === "memory") {

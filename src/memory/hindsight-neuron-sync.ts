@@ -2,7 +2,7 @@
  * One-way sync: a Hindsight bank -> neurons in an agent's memory.db.
  *
  * memory.db stays the store of record; Hindsight is only a source of neurons.
- * Generalizes ~/.hermes/scripts/hindsight-to-memorydb-sync.py (ivan only).
+ * Generalizes ~/.hermes/scripts/hindsight-to-memorydb-sync.py (one agent only).
  */
 
 import type { MemoryConfig } from "../config/types";
