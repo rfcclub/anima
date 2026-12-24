@@ -2,14 +2,14 @@ import { profiles, runtimeEnv } from "../../identity-runtime/src/continuity-prof
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { MeshBus } from "colony-mesh";
+import { openOptionalMesh } from "@anima/identity-runtime/optional-mesh";
 import { HttpStaticContinuityClient } from "./anima-continuity-client";
 import { startStaticRuntimeHttp } from "./http";
 import { StaticRuntime } from "./runtime";
 
 const dbPath = runtimeEnv(profiles.static, "DB") ?? join(homedir(), ".anima", "agents", profiles.static.id, profiles.static.runtimeName + ".db");
 mkdirSync(dirname(dbPath), { recursive: true });
-const mesh = new MeshBus(runtimeEnv(profiles.static, "MESH_DB"));
+const mesh = await openOptionalMesh(runtimeEnv(profiles.static, "MESH_DB"));
 const runtime = new StaticRuntime({
   dbPath,
   // Canonical compilation and canonical writes live inside ANIMA

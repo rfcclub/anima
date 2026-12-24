@@ -2,14 +2,14 @@ import { profiles, runtimeEnv } from "../../identity-runtime/src/continuity-prof
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { MeshBus } from "colony-mesh";
+import { openOptionalMesh } from "@anima/identity-runtime/optional-mesh";
 import { HttpAnimaContinuityClient } from "./anima-continuity-client";
 import { startWatchedRuntimeHttp } from "./http";
 import { WatchedRuntime } from "./runtime";
 
 const dbPath = runtimeEnv(profiles.watched, "DB") ?? join(homedir(), ".anima", "agents", profiles.watched.id, profiles.watched.runtimeName + ".db");
 mkdirSync(dirname(dbPath), { recursive: true });
-const mesh = new MeshBus(runtimeEnv(profiles.watched, "MESH_DB"));
+const mesh = await openOptionalMesh(runtimeEnv(profiles.watched, "MESH_DB"));
 const runtime = new WatchedRuntime({
   dbPath,
   continuity: new HttpAnimaContinuityClient(

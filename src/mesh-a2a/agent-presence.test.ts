@@ -2,7 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sidecarClient } from "colony-mesh/a2a/mesh-sidecar-socket";
+import { loadMesh } from "./optional-package";
+import type { SocketClientModule } from "./agent-tools";
+const { sidecarClient } = (await loadMesh<SocketClientModule>("colony-mesh/a2a/mesh-sidecar-socket"))!;
 import { AnimaMeshPresence, presenceSocketPath } from "./agent-presence";
 
 const cleanups: Array<() => void | Promise<void>> = [];

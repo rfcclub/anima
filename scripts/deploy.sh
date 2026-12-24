@@ -198,7 +198,16 @@ echo "  ✓ package.json"
 # 3. Install deps (the runtime manifest has no devDependencies)
 echo "[3/4] Installing dependencies..."
 cd "$ANIMA_HOME"
+mesh_enabled=false
+if [ -d "$SOURCE_DIR/node_modules/colony-mesh" ] || [ -d "$ANIMA_HOME/node_modules/colony-mesh" ]; then
+  mesh_enabled=true
+fi
 bun install 2>&1 | tail -1
+# Mesh-enabled source installations explicitly provision the same pinned package at runtime.
+if [ "$mesh_enabled" = true ]; then
+  mesh_pin=$(bun -e 'console.log((await Bun.file("package.json").json()).peerDependencies["colony-mesh"])')
+  bun add --no-save --ignore-scripts "$mesh_pin"
+fi
 
 # 4. Create state dirs + seed env + stamp
 echo "[4/8] Creating runtime directories..."

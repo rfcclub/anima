@@ -1,3 +1,4 @@
+import { meshAvailable } from "./mesh-a2a/optional-package";
 import { statSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -602,6 +603,7 @@ function uiSessionDbPath(): string {
 }
 
 async function handleMeshNotify(req: Request): Promise<Response> {
+  if (!meshAvailable()) return json({ error: "mesh unavailable" }, 503);
   let body: { recipient_id?: string; from_id?: string; from_platform?: string; to_platform?: string; subject?: string; content?: string; thread_id?: string | null };
   try {
     body = await req.json() as typeof body;
@@ -1342,7 +1344,9 @@ if (import.meta.main) {
     try {
       const { agents: colonyAgents } = await loadColonyData();
       const agentNames = colonyAgents.map((a) => a.name).filter(Boolean);
-      if (agentNames.length > 0 && Bun.env.ANIMA_MESH_PRESENCE === "on") {
+      if (Bun.env.ANIMA_MESH_PRESENCE === "on" && !meshAvailable()) {
+        log("info", "mesh unavailable (optional package is not installed)");
+      } else if (agentNames.length > 0 && Bun.env.ANIMA_MESH_PRESENCE === "on") {
         const { AnimaMeshPresence, presenceRunDir } = await import("./mesh-a2a/agent-presence");
         const { AgentInboxes, a2aConversation } = await import("./mesh-a2a/agent-inbox");
         const { createInboxDelivery } = await import("./mesh-a2a/inbox-delivery");

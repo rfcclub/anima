@@ -2,7 +2,7 @@ import { profiles, platformFor } from "./continuity-profiles";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { MeshBus } from "colony-mesh";
+import { openOptionalMesh } from "./optional-mesh.ts";
 import { createDefaultTenantDefinitions, parseServiceTenants } from "./default-tenants.ts";
 import { loadEnvKeys } from "./load-env-keys.ts";
 import { loadMeshEnrollmentConfig } from "./mesh-enrollment.ts";
@@ -46,9 +46,9 @@ console.log(`identity-runtime service tenants: ${serviceTenants.length ? service
 const servicePrincipals = parseServicePrincipals(Bun.env.IDENTITY_RUNTIME_SERVICE_PRINCIPALS);
 console.log(`identity-runtime service principals: ${servicePrincipals.size ? [...servicePrincipals.keys()].join(", ") : "none"}`);
 
-const mesh = new MeshBus(Bun.env.IDENTITY_RUNTIME_MESH_DB);
+const mesh = await openOptionalMesh(Bun.env.IDENTITY_RUNTIME_MESH_DB);
 // Colony Mesh admission is off unless IDENTITY_RUNTIME_MESH_URL, _KEY_FILE and _KID are all set.
-const meshEnrollment = loadMeshEnrollmentConfig(Bun.env) ?? undefined;
+const meshEnrollment = mesh ? loadMeshEnrollmentConfig(Bun.env) ?? undefined : undefined;
 console.log("identity-runtime mesh enrollment: " + (meshEnrollment ? "on" : "off"));
 const runtime = new TenantIdentityRuntime({
   dbPath,
@@ -82,7 +82,7 @@ const server = startTenantIdentityRuntimeHttp(
   serviceSecurity,
   listenerTls,
 );
-installRuntimeShutdown({ runtime, server, closeResources: () => mesh.close() });
+installRuntimeShutdown({ runtime, server, closeResources: () => mesh?.close() });
 console.log(
   "identity-runtime listening on " + listenerScheme(listenerTls) + "://" + server.hostname + ":" + server.port,
 );

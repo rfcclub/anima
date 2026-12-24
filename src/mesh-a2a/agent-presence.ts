@@ -10,9 +10,18 @@
  */
 import { realpathSync } from "node:fs";
 import { hostname } from "node:os";
-import { join } from "node:path";
-import { describeInstallation, meshMachineName, MeshSidecar } from "colony-mesh/a2a/mesh-sidecar";
-import { serveSidecarSocket, type SidecarReply } from "colony-mesh/a2a/mesh-sidecar-socket";
+import { loadMesh } from "./optional-package";
+type SidecarReply = { status: number; body: unknown };
+type MeshSidecar = { state: string; start(): Promise<string | null>; stop(): Promise<void>; onlineMeshId(): string | null; inbox(): { address: string; capability: string } | null };
+type Installation = { agent: string; installationId: string; machine: string; cwd: string; harness: string; route: { kind: string; target: string } };
+type SidecarModule = {
+  describeInstallation(input: { agent: string; harness: string; cwd: string; machine: string }): Installation;
+  meshMachineName(hostname: string): string;
+  MeshSidecar: new (options: { baseUrl: string; fetch: typeof fetch; installation: Installation; lease?: { meshId: string; heartbeatCredential: string }; heartbeatIntervalMs?: number; proof(): Promise<string> }) => MeshSidecar;
+};
+export type SocketModule = { serveSidecarSocket(input: { path: string; list(): Promise<SidecarReply>; send(input: { target: string; content: string; messageId: string }): Promise<SidecarReply> }): { stop(): void } };
+const sidecarModule = await loadMesh<SidecarModule>("colony-mesh/a2a/mesh-sidecar");
+const socketModule = await loadMesh<SocketModule>("colony-mesh/a2a/mesh-sidecar-socket");
 
 export type PresenceLog = (level: "info" | "error", message: string, fields: Record<string, unknown>) => void;
 
@@ -60,13 +69,8 @@ const JOIN_GRACE_MS = 5_000;
 /** Mesh checks a proof's expiry in whole seconds before a synchronous commit; this covers that commit. */
 const FENCE_SLACK_MS = 100;
 
-export function presenceRunDir(animaHome: string): string {
-  return join(realpathSync(animaHome), "run", "mesh");
-}
-
-export function presenceSocketPath(animaHome: string, agent: string): string {
-  return join(presenceRunDir(animaHome), `${agent}.sock`);
-}
+export { presenceRunDir, presenceSocketPath } from "./presence-path";
+import { presenceSocketPath } from "./presence-path";
 
 export class AnimaMeshPresence {
   state: PresenceState = "idle";
@@ -79,11 +83,15 @@ export class AnimaMeshPresence {
   /** Serves every agent's socket, then joins the agents in turn. Never throws. */
   async start(): Promise<void> {
     if (this.state !== "idle") return;
+    if (!sidecarModule || !socketModule) {
+      safeLog(this.options.log, "error", "mesh unavailable", {});
+      return;
+    }
     const cwd = realpathSync(this.options.animaHome);
     for (const agent of this.options.agents) {
       const installation = new AgentInstallation(agent, cwd, this.options);
       try {
-        this.sockets.push(serveSidecarSocket({
+        this.sockets.push(socketModule.serveSidecarSocket({
           path: presenceSocketPath(this.options.animaHome, agent),
           list: () => installation.list(),
           send: (input) => installation.send(input),
@@ -224,10 +232,11 @@ class AgentInstallation {
       return { leaseId: renewed.leaseId, clientId: HARNESS, sessionToken: renewed.sessionToken };
     });
     this.session = session;
-    this.sidecar = new MeshSidecar({
+    if (!sidecarModule) return;
+    this.sidecar = new sidecarModule.MeshSidecar({
       baseUrl: this.options.meshUrl ?? "http://127.0.0.1:1526",
       fetch: this.fenced(),
-      installation: describeInstallation({ agent: this.agent, harness: HARNESS, cwd: this.cwd, machine: meshMachineName(this.machine) }),
+      installation: sidecarModule.describeInstallation({ agent: this.agent, harness: HARNESS, cwd: this.cwd, machine: sidecarModule.meshMachineName(this.machine) }),
       lease: enrollment.status === "enrolled" && enrollment.meshId && enrollment.heartbeatCredential
         ? { meshId: enrollment.meshId, heartbeatCredential: enrollment.heartbeatCredential }
         : undefined,
