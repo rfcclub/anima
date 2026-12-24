@@ -117,3 +117,38 @@ describe("createAnimaProjectionCompiler", () => {
     expect(projection.substrateTruncation).toBeUndefined();
   });
 });
+
+describe("remote surface projection", () => {
+  const remoteAgent: LoadedAgent = {
+    ...agent,
+    roomDir: "/fixture/eli",
+    config: { ...config, policy: { allowedRoots: ["/host/secret-root"], readOnlyRoots: ["/host/ro"], allowedTools: ["bash", "write_file"] } },
+    sessionContextFiles: [{ path: "/fixture/eli/notes/boot.md", content: "boot body", label: undefined } as never],
+    substrateAdapter,
+    substrateViewLayer,
+  };
+
+  test("omits host roots, host tools and raw paths for a remote surface", async () => {
+    const { prompt } = await new AnimaProjectionCompiler({ agent: remoteAgent }).compile(request);
+    expect(prompt).not.toContain("/host/");
+    expect(prompt).not.toContain("/fixture/eli");
+    expect(prompt).not.toContain("Allowed roots");
+    expect(prompt).not.toContain("bash");
+    expect(prompt).not.toContain("Pre-loaded Context");
+    expect(prompt).not.toContain("undeclared substrate path");
+    expect(prompt).toContain("### eli/notes/boot.md");
+  });
+
+  test("lists only the tools the remote surface exposes", async () => {
+    const { prompt } = await new AnimaProjectionCompiler({ agent: remoteAgent, remoteTools: ["anima_recall"] }).compile(request);
+    expect(prompt).toContain("Allowed tools: anima_recall");
+    expect(prompt).not.toContain("write_file");
+  });
+
+  test("the local surface keeps roots, tools and pre-loaded context", async () => {
+    const { prompt } = await new AnimaProjectionCompiler({ agent: remoteAgent }).compile({ ...request, surfaceId: "anima" });
+    expect(prompt).toContain("Allowed roots: /host/secret-root");
+    expect(prompt).toContain("Allowed tools: bash, write_file");
+    expect(prompt).toContain("Pre-loaded Context");
+  });
+});
