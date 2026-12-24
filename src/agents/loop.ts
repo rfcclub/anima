@@ -549,7 +549,7 @@ export async function runLoopMode(
         }
         if (!inHandoff) degenerate.observe(toolCall.name, text);
         if (!inHandoff && options.shadowToolOutput) {
-          try { options.shadowToolOutput({ toolName: toolCall.name, text, signal: options.signal }); } catch { /* advisory only */ }
+          try { options.shadowToolOutput({ toolName: toolCall.name, text: rawResult ?? text, signal: options.signal }); } catch { /* advisory only */ }
         }
         sections.push(`#${toolCall.id} ${toolCall.name} ${toolCall.arguments.slice(0, 300)}\n${text}`);
         // Handoff is a separate, bounded task: ordinary loop enforcement must not interrupt its note.
