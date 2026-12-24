@@ -86,7 +86,7 @@ Counts per agent
 | Agent | Free-topic turns | Fixed-agenda turns | Failed/offline | Eligible questions | Primary-eligible | Follow-up complete |
 
 Returns per agent
-| Agent | A | B | C | D | E | A+B rate (7d) | 1d | 3d | 7d | Median time to return | Returns /100 turns | Progress among A/B |
+| Agent | A | B | C | D | E | A+B rate (7d) | 1d | 3d | 7d | Median time to return | Returns /100 turns | Progress among A/B | Missing context | Incomplete follow-up | Insufficient opportunity |
 
 Controls and review
 Control packets, false-match counts, positive-check results, reviewers, agreement, kappa, unreviewed cases.
