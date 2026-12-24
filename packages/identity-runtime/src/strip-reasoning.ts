@@ -3,23 +3,24 @@
 // where a reply can start (start of text or line, after a role label, start of a JSON
 // string), so a tag mentioned in prose stays.
 const TAG = String.raw`<think(?:ing)?>`;
-const LABEL = String.raw`(?:User|Assistant|Human):`;
+const ROLE = String.raw`(?:[Uu][Ss][Ee][Rr]|[Aa][Ss][Ss][Ii][Ss][Tt][Aa][Nn][Tt]|[Hh][Uu][Mm][Aa][Nn]):`;
+const LABEL = String.raw`(?:\*\*${ROLE}\*\*|${ROLE})`;
 const START = String.raw`(?<=(?:^|\n|\\n|${LABEL}|:[ \t]*")[ \t]*)`;
 const OPEN = String.raw`<(think|thinking)>`;
-const ENTRY = String.raw`\n- \[[\w-]{2,}\] `; // a memory list entry, not a "- [x]" checklist
+const ENTRY = String.raw`\r?\n- \[[\w-]{2,}\] `; // a memory list entry, not a "- [x]" checklist
 
 // "<think> is a tag" (a space, then words) or a backticked tag is prose, not a block.
-const NOT_PROSE = String.raw`(?!\`|[ \t]+(?!\\n)[^ \t\n])`;
+const NOT_PROSE = String.raw`(?!\`|[ \t]+(?!\\n)[^ \t\r\n])`;
 // Inside a JSON string: the string just started, the line break before is escaped, or the
 // one after the tag is. Such a match never passes the closing quote.
 const JSON_PLACE = String.raw`(?:(?<=(?::[ \t]*"|\\n(?:${LABEL})?)[ \t]*)|(?=${TAG}[ \t]*\\n))`;
 const IN_JSON = new RegExp(START + JSON_PLACE + OPEN + NOT_PROSE + String.raw`(?:\\.|(?!</\1>)[^"\\\n])*(?:</\1>)?`, "g");
 const ONE_LINE = new RegExp(START + OPEN + String.raw`[^\n]*?</\1>`, "g");
 // Where a block that was cut off ends: the next list entry, heading or speaker.
-const BOUNDARY = String.raw`${ENTRY}|\n#{1,6} |\n${LABEL}`;
-const NEXT_OPEN = String.raw`${TAG}\n|\n(?:${LABEL}[ \t]*)?${TAG}`;
+const BOUNDARY = String.raw`${ENTRY}|\r?\n#{1,6} |\r?\n${LABEL}`;
+const NEXT_OPEN = String.raw`${TAG}\r?\n|\r?\n(?:${LABEL}[ \t]*)?${TAG}`;
 // Closing tag alone on its line: the reasoning may contain headings or speaker lines.
-const CLOSED_OWN_LINE = new RegExp(START + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${ENTRY}|${NEXT_OPEN})[\s\S])*?(?<=\n[ \t]*)</\1>[ \t]*(?=\r?\n|$)`, "g");
+const CLOSED_OWN_LINE = new RegExp(START + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${NEXT_OPEN})[\s\S])*?(?<=\n[ \t]*)</\1>[ \t]*(?=\r?\n|$)`, "g");
 // Closing tag inside a line: only if nothing that could end a cut block lies in between.
 const CLOSED_IN_LINE = new RegExp(START + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${BOUNDARY}|${NEXT_OPEN})[\s\S])*?(?<!\`)</\1>`, "g");
 // Cut off before the closing tag.

@@ -87,6 +87,24 @@ describe("stripReasoning", () => {
     }
   });
 
+  test("removes closed reasoning after whitespace and CRLF", () => {
+    expect(stripReasoning("Assistant: <think> \r\nthought\r\n</think>\r\nanswer")).toBe("Assistant: \r\nanswer");
+  });
+
+  test("removes a memory-shaped list inside a closed block", () => {
+    expect(stripReasoning("Assistant: <think>\nplan\n- [scent] keep\nmore\n</think>\nanswer")).toBe("Assistant: \nanswer");
+  });
+
+  test("removes reasoning after lowercase and bold role labels", () => {
+    for (const label of ["assistant:", "**Assistant:**", "**human:**", "USER:"]) {
+      expect(stripReasoning(label + " <think>\nthought\n</think>\nanswer")).toBe(label + " \nanswer");
+    }
+  });
+
+  test("preserves CRLF before a heading after truncated reasoning", () => {
+    expect(stripReasoning("Assistant: <think>\r\nthought\r\n## Kept")).toBe("Assistant: \r\n## Kept");
+  });
+
   test("walks recall results without changing their shape", () => {
     expect(stripReasoningDeep({ results: [{ content: block("thought") + "answer", score: 1, tags: ["x"] }], none: null }))
       .toEqual({ results: [{ content: "answer", score: 1, tags: ["x"] }], none: null });
