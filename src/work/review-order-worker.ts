@@ -22,6 +22,7 @@ import {
 import type { WorkOrderQueue } from "./order-queue";
 import type { OrderSessionOutcome } from "./order-runner";
 import type { OpenPrCandidate, PrFeedbackSummary } from "./order-scanner";
+import { agentActivity } from "../mesh-a2a/agent-activity";
 import { redactSecrets } from "./publish-secrets";
 
 const DEFAULT_REVIEW_TURN_TIMEOUT_MS = 30 * 60_000;
@@ -166,6 +167,7 @@ export async function createReviewOrderWorkerTick(
   const stopTick = startWorkOrderWorkerTick({
     queue,
     agents: reviewAgents,
+    activity: agentActivity,
     lane: "review",
     workRootBase: input.workRootBase,
     resolveRepoSource: (repo) => config.cloneUrl.replace("{repo}", repo.replace(/\.git$/i, "")),

@@ -89,6 +89,7 @@ import {
 import { buildKiroOrderPrompt, createKiroAdapter } from "./adapter-kiro";
 import { hostHandleThreads, publisherThreadActions, THREAD_REPLY_FILE } from "./order-thread-host";
 import type { BudgetEvidence, SessionRecord, StopRecord, WorkRecord } from "./store";
+import { agentActivity } from "../mesh-a2a/agent-activity";
 import { createRemoteSuite, formatRemoteSuite, loadRemoteSuiteConfig, spawnRemoteRunner, type RemoteSuite } from "./remote-suite";
 
 /** One remote suite per host process, so runs from all sessions share one queue. */
@@ -648,6 +649,7 @@ export async function createProductionOrderWorker(input: {
   const stopTick = startWorkOrderWorkerTick({
     queue,
     agents,
+    activity: agentActivity,
     workRootBase: input.workRootBase,
     resolveRepoSource: (repo) => config.cloneUrl.replace("{repo}", repo),
     baseBranch: config.base,

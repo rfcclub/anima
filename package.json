@@ -60,7 +60,7 @@
   },
   "peerDependencies": {
     "typescript": "^5",
-    "colony-mesh": "git+ssh://git@github.com/rfcclub/colony-mesh.git#7c0ea5e89a4a68d3163dbcd382970e92a4bd2f97"
+    "colony-mesh": "git+ssh://git@github.com/rfcclub/colony-mesh.git#3fc4d5f47fce553b0d8d0ce743b70b20c7af7891"
   },
   "trustedDependencies": [
     "@tsparticles/engine",

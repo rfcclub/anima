@@ -14,6 +14,7 @@
  */
 
 import { rmSync } from "node:fs";
+import type { OrderActivitySink } from "../mesh-a2a/agent-activity";
 import { isKiroRepoAllowed } from "./lane-providers";
 import { DEFAULT_CLAIM_LEASE_MS, DEFAULT_MAX_HANDOFF_DEPTH, REVIEW_RETRY_MAX_ROUND, type WorkOrder, type WorkOrderCredits, type WorkOrderLane, type WorkOrderQueue } from "./order-queue";
 import {
@@ -103,6 +104,8 @@ export interface RunNextWorkOrderDeps {
   forceCleanupOnDrop?: boolean;
   /** Interval for refreshing `claimed_at` while a session runs (defaults to 30s; <= 0 disables). */
   claimHeartbeatMs?: number;
+  /** Told when this agent claims an order and when it lets go or finishes it (#1314). */
+  activity?: OrderActivitySink;
   log?: (level: "info" | "error", msg: string, fields?: Record<string, unknown>) => void;
 }
 
@@ -184,6 +187,28 @@ function runOrderCleanup(
  * Unfinished attempts never resume in place: they become fresh child orders carrying a handoff note.
  */
 export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextWorkOrderResult> {
+  let result: RunNextWorkOrderResult | undefined;
+  try {
+    result = await runClaimedWorkOrder(deps);
+    return result;
+  } finally {
+    // A completed order is finished; a handed-off order is still carried through its continuation order, so the
+    // agent keeps holding work under that order; any other end (empty, dropped, thrown) lets the order go.
+    if (result?.status === "completed") deps.activity?.finished(deps.agent);
+    else if (result?.status === "handed-off") {
+      deps.activity?.handedOff?.(deps.agent, {
+        orderId: result.next.orderId,
+        kind: result.next.kind,
+        repo: result.next.repo,
+        issue: result.next.issue,
+        prNumber: result.next.prNumber,
+        attempt: deps.queue.latestAttempt(result.next.orderId)?.attempt,
+      });
+    } else if (result?.status !== "empty") deps.activity?.released(deps.agent);
+  }
+}
+
+async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextWorkOrderResult> {
   const heartbeatMs = deps.claimHeartbeatMs === undefined ? 30_000 : deps.claimHeartbeatMs;
   const leaseMs =
     deps.claimLeaseMs ??
@@ -199,6 +224,9 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
   );
   if (!order) return { status: "empty" };
   const attempt = deps.queue.latestAttempt(order.orderId)?.attempt;
+  deps.activity?.claimed(deps.agent, {
+    orderId: order.orderId, kind: order.kind, repo: order.repo, issue: order.issue, prNumber: order.prNumber, attempt,
+  });
 
   const cancelController = new AbortController();
   const onExternalAbort = (): void => {

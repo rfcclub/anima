@@ -23,6 +23,7 @@ import type { ChannelHandler, ChannelMessage, ChannelResponse } from "./types";
 import type { ChatBackgroundJobRegistry } from "./background-jobs";
 import { join, resolve } from "node:path";
 import { meterProvider } from "../cost/meter";
+import { agentActivity } from "../mesh-a2a/agent-activity";
 
 export interface AgentSessionChannelOptions {
   roomsDir?: string;
@@ -97,7 +98,12 @@ export class AgentSessionChannel implements ChannelHandler {
     );
   }
 
-  private async runAgentTurn(msg: ChannelMessage, backgroundJobOutput?: string): Promise<ChannelResponse> {
+  /** A turn is reported as running on the mesh heartbeat from its start to its end, whatever the outcome (#1314). */
+  private runAgentTurn(msg: ChannelMessage, backgroundJobOutput?: string): Promise<ChannelResponse> {
+    return agentActivity.trackTurn(msg.agentName, () => this.runAgentTurnUntracked(msg, backgroundJobOutput));
+  }
+
+  private async runAgentTurnUntracked(msg: ChannelMessage, backgroundJobOutput?: string): Promise<ChannelResponse> {
     let agent = this.agentCache.get(msg.agentName) ?? null;
     if (!agent) {
       agent = await this.loader.load(msg.agentName);
