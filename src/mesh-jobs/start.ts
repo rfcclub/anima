@@ -8,7 +8,8 @@ import { ghReader, spawnGh } from "./github";
 import { formatIntentTarget, INTENT_REVIEW_ENV, type IntentTarget } from "../tools/review-budget";
 import { GITHUB_PROFILE_ENV } from "../tools/github-actions";
 import { createReviewerImpact, reviewPoster, reviewTreePreparer } from "./review-tree";
-import { formatReviewHead, REVIEW_HEAD_ENV } from "../tools/review-head";
+import { formatReviewHead, REVIEW_DIFF_ONLY_ENV, REVIEW_HEAD_ENV } from "../tools/review-head";
+import { mintGithubReadToken } from "../tools/github-app";
 import { reviewStdoutText } from "./review-text";
 import { reviewerMarker } from "./pr-review-team";
 import { reviewVerdictRetainer } from "./verdict-retain";
@@ -108,7 +109,11 @@ export function skipClaimApprovalGate(
 
 /** The child's environment: ours, with the intent-review target, its session profile and the reviewed head set per
  *  turn, never inherited. */
-export function intentReviewEnv(intent?: IntentTarget, head?: { repo: string; pr: number; headSha: string }): Record<string, string | undefined> {
+export function intentReviewEnv(
+  intent?: IntentTarget,
+  head?: { repo: string; pr: number; headSha: string },
+  diffOnly?: boolean,
+): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env };
   if (intent) {
     env[INTENT_REVIEW_ENV] = formatIntentTarget(intent);
@@ -120,8 +125,14 @@ export function intentReviewEnv(intent?: IntentTarget, head?: { repo: string; pr
   }
   // A review's GitHub tool binds its POST to this exact revision, so a verdict on the old checkout cannot land on
   // a newer head (#725).
-  if (head && /^[0-9a-f]{40}$/i.test(head.headSha)) env[REVIEW_HEAD_ENV] = formatReviewHead(head);
-  else delete env[REVIEW_HEAD_ENV];
+  if (head && /^[0-9a-f]{40}$/i.test(head.headSha)) {
+    env[REVIEW_HEAD_ENV] = formatReviewHead(head);
+    if (diffOnly) env[REVIEW_DIFF_ONLY_ENV] = "1";
+    else delete env[REVIEW_DIFF_ONLY_ENV];
+  } else {
+    delete env[REVIEW_HEAD_ENV];
+    delete env[REVIEW_DIFF_ONLY_ENV];
+  }
   return env;
 }
 
@@ -141,7 +152,7 @@ export function cliTurnRunner(cliPath = join(homedir(), ".anima", "dist", "cli.j
       stdin: new Blob([message]),
       // The child is where the GitHub tool runs, so it is told which issue it reviews (#300) and, for a review,
       // which revision its verdict is for (#725). Never inherited.
-      env: intentReviewEnv(intent, profile === "review" && repo && pr && headSha ? { repo, pr, headSha } : undefined),
+      env: intentReviewEnv(intent, profile === "review" && repo && pr && headSha ? { repo, pr, headSha } : undefined, !reviewTree),
       // A review's stdout is the turn's final text: the host may post it when the agent skipped the review tool.
       stdout: profile === "review" ? "pipe" : "ignore",
       stderr: "pipe",
@@ -257,7 +268,9 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
         runTurn: cliTurnRunner(undefined, log),
         // A review reads the code at its head, and a review the agent wrote but never submitted is posted for it
         // through the agent's own App (#725). The body is passed through unchanged and never logged here.
-        prepareReviewTree: reviewTreePreparer((repo) => cloneSource(config, repo)),
+        prepareReviewTree: reviewTreePreparer((repo) => cloneSource(config, repo), {
+          tokenForRepo: ({ agent, repo }) => (agent ? mintGithubReadToken(agent, repo) : Promise.resolve(null)),
+        }),
         ...(config.work?.codeMap?.enabled ? {
           reviewImpact: createReviewerImpact(config.work.codeMap, {
             defaultBase: config.work.base,

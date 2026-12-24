@@ -19,6 +19,7 @@ import type { ConsumerLog, TurnRunner } from "../mesh-jobs/consumer";
 import { ghReader, spawnGh } from "../mesh-jobs/github";
 import { reviewerMarker } from "../mesh-jobs/pr-review-team";
 import { createReviewerImpact, reviewPoster, reviewTreePreparer } from "../mesh-jobs/review-tree";
+import { mintGithubReadToken } from "../tools/github-app";
 import { reviewVerdictRetainer } from "../mesh-jobs/verdict-retain";
 import type { MeshJobsPresence } from "../mesh-jobs/start";
 import { createReviewOrderWorkerTick, type ReviewOrderWorkerDeps } from "./review-order-worker";
@@ -1112,7 +1113,9 @@ export async function createProductionReviewOrderWorker(
     listOpenPrs: scannerGh.listOpenPrs,
     readPrFeedback: scannerGh.readPrFeedback,
     readPrReviews: scannerGh.readPrReviews!,
-    prepareReviewTree: reviewTreePreparer((repo) => config.cloneUrl.replace("{repo}", repo.replace(/\.git$/i, ""))),
+    prepareReviewTree: reviewTreePreparer((repo) => config.cloneUrl.replace("{repo}", repo.replace(/\.git$/i, "")), {
+      tokenForRepo: ({ agent, repo }) => (agent ? mintGithubReadToken(agent, repo) : Promise.resolve(null)),
+    }),
     ...(config.codeMap?.enabled
       ? {
           reviewImpact: createReviewerImpact(config.codeMap, {

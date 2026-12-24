@@ -7,7 +7,7 @@ import registry from "../../data/github-apps.json";
 import { canonicalize, isPathInside } from "./policy-enforcer";
 import { deniedGithubAction } from "./github-actions";
 import { reviewBudgets, type RefusalReason, type ReviewBudgets } from "./review-budget";
-import { parseReviewHead, REVIEW_HEAD_ENV } from "./review-head";
+import { parseReviewHead, REVIEW_DIFF_ONLY_ENV, REVIEW_HEAD_ENV, withDiffOnlyNote } from "./review-head";
 import { APPROVAL_BOX_MARKER, approvalMarker, APPROVAL_LABEL, intentRevision, legacyApprovalLogins, noteMarker, objectionMarker, revisionMarker, WORKFLOW_LOGIN } from "../mesh-jobs/intent-quorum";
 import { reviewEventForBody, type ReviewEvent } from "../mesh-jobs/review-text";
 import { decideReviewPost } from "./review-post-rules";
@@ -199,6 +199,36 @@ const BUDGET_MESSAGES: Record<RefusalReason, (issue: number) => string> = {
 };
 
 const basicAuth = (token: string): string => Buffer.from(`x-access-token:${token}`).toString("base64");
+
+export async function mintGithubReadToken(agentName: string, repoInput: string, overrides?: Partial<GithubDeps>): Promise<string> {
+  const app = Object.prototype.hasOwnProperty.call(APPS, agentName) ? APPS[agentName] : undefined;
+  if (!app) throw new Error(`unknown agent identity for GitHub token: ${agentName}`);
+  const repo = parseRepo(repoInput);
+  if (!repo) throw new Error(`repo not allowed for GitHub read token: ${repoInput}`);
+  const deps: GithubDeps = { ...defaultDeps(), ...overrides };
+  const key = `${agentName}:${repo}:contents-read`;
+  const cached = tokenCache.get(key);
+  if (cached && cached.expiresAt - 60_000 > deps.now()) return cached.token;
+  const jwt = signAppJwt(app.appId, deps.readKeyPem(app.slug), deps.now());
+  const ghRead = async (method: string, path: string, body?: unknown) => {
+    const res = await deps.fetch(`${API}${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${jwt}`, Accept: "application/vnd.github+json", "User-Agent": "anima-github-tool", ...(body ? { "Content-Type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    let json: any = {};
+    try { json = text ? JSON.parse(text) : {}; } catch { json = { message: text }; }
+    if (res.status >= 300) throw new Error(`GitHub token request failed (${res.status}): ${String(json?.message ?? "").slice(0, 200)}`);
+    return json;
+  };
+  const inst = await ghRead("GET", `/repos/${repo}/installation`);
+  const tok = await ghRead("POST", `/app/installations/${inst.id}/access_tokens`, { permissions: { contents: "read" } });
+  const token = String(tok.token ?? "");
+  if (!token) throw new Error("GitHub returned an empty installation token");
+  tokenCache.set(key, { token, expiresAt: Date.parse(tok.expires_at) });
+  return token;
+}
 
 export async function handleGithubTool(args: Record<string, unknown>, ctx: GithubCtx): Promise<string> {
   const deps: GithubDeps = { ...defaultDeps(), ...ctx.deps };
@@ -624,8 +654,9 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
           }
           if (missing.length > 0) throw new ToolError(`Error: not found at the PR head: ${missing.join(", ")}. Cite only files that exist in the PR or the repository, then submit the review again.`);
         }
+        const finalBody = withDiffOnlyNote(rawBody, process.env[REVIEW_DIFF_ONLY_ENV] === "1" && Boolean(boundHead));
         must(await gh("POST", `/repos/${repo}/pulls/${reviewPr}/reviews`, token, {
-          event, body: rawBody,
+          event, body: finalBody,
           ...(commitId ? { commit_id: commitId } : {}),
           ...(inline ? { comments: inline } : {}),
         }), "review");
