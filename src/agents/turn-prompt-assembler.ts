@@ -133,6 +133,7 @@ export async function assembleTurnPrompt(
       recentEvents,
       memoryAdapter: adapter,
       memoryRecall: { sessionStore: options.sessionStore, sessionId },
+      surfaceKind: "local",
     }).compile(compile);
     const joined = await joinAnimaIdentityRuntime(options.identityRuntime, {
       clientId: `anima:${options.agent.name}`,
