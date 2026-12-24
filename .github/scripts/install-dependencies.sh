@@ -30,5 +30,4 @@ export GIT_SSH_COMMAND="ssh -i \"$credential_dir/key\" -o IdentitiesOnly=yes -o 
 # Repository and dependency lifecycle scripts cannot read this key. Run the
 # repository's skills:sync only in the later, credential-free workflow step.
 bun install --frozen-lockfile --ignore-scripts
-mesh_pin=$(node -p 'require("./package.json").peerDependencies["colony-mesh"]')
-bun add --no-save --ignore-scripts "$mesh_pin"
+bun scripts/provision-mesh.ts

@@ -9,7 +9,7 @@ The API has no authentication yet. Read [Security Status](./security.md) before 
 ## Prerequisites
 
 - **Bun.** `package.json` uses Bun for every script, and the server and CLI rely on Bun APIs (`Bun.serve`, `Bun.spawn`, `bun:sqlite`).
-- **Colony Mesh (optional).** Standalone ANIMA does not require Mesh. For a Mesh-enabled checkout with repository access, run `bun add --no-save --ignore-scripts "$(node -p 'require("./package.json").peerDependencies["colony-mesh"]')"` after installing, then configure the Mesh presence and identity provider as usual.
+- **Colony Mesh (optional).** Standalone ANIMA does not require Mesh. For a Mesh-enabled checkout with repository access, run `bun scripts/provision-mesh.ts` after installing, then configure the Mesh presence and identity provider as usual.
 - An API key for at least one LLM provider (see [Providers](../providers/overview.md)).
 
 ## Install

@@ -48,6 +48,9 @@ console.log(`identity-runtime service principals: ${servicePrincipals.size ? [..
 
 const mesh = await openOptionalMesh(Bun.env.IDENTITY_RUNTIME_MESH_DB);
 // Colony Mesh admission is off unless IDENTITY_RUNTIME_MESH_URL, _KEY_FILE and _KID are all set.
+if (!mesh && Bun.env.IDENTITY_RUNTIME_MESH_URL && Bun.env.IDENTITY_RUNTIME_MESH_KEY_FILE && Bun.env.IDENTITY_RUNTIME_MESH_KID) {
+  console.warn("identity-runtime mesh enrollment unavailable: optional Mesh integration is not installed");
+}
 const meshEnrollment = mesh ? loadMeshEnrollmentConfig(Bun.env) ?? undefined : undefined;
 console.log("identity-runtime mesh enrollment: " + (meshEnrollment ? "on" : "off"));
 const runtime = new TenantIdentityRuntime({

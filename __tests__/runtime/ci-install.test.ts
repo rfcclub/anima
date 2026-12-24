@@ -52,8 +52,7 @@ process.exit(Number(process.env.FIXTURE_EXIT));`);
       const receipt = receipts[0];
       if (exit === 0) {
         expect(receipts).toHaveLength(2);
-        expect(receipts[1].argv.slice(0, 3)).toEqual(["add", "--no-save", "--ignore-scripts"]);
-        expect(receipts[1].argv[3]).toMatch(/^git\+ssh:/);
+        expect(receipts[1].argv).toEqual(["scripts/provision-mesh.ts"]);
       }
       expect(receipt.argv).toEqual(["install", "--frozen-lockfile", "--ignore-scripts"]);
       expect(receipt.mode).toBe(0o600);

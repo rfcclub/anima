@@ -205,8 +205,7 @@ fi
 bun install 2>&1 | tail -1
 # Mesh-enabled source installations explicitly provision the same pinned package at runtime.
 if [ "$mesh_enabled" = true ]; then
-  mesh_pin=$(bun -e 'console.log((await Bun.file("package.json").json()).peerDependencies["colony-mesh"])')
-  bun add --no-save --ignore-scripts "$mesh_pin"
+  bun "$SOURCE_DIR/scripts/provision-mesh.ts"
 fi
 
 # 4. Create state dirs + seed env + stamp
