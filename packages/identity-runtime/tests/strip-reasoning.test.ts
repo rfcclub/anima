@@ -51,6 +51,9 @@ describe("stripReasoning", () => {
     expect(stripReasoning("Assistant: " + block("thought").replace("\n" + close, "") + "\nUser: hi\nsome answer " + close + " tail"))
       .toBe("Assistant: \nUser: hi\nsome answer " + close + " tail");
     expect(stripReasoning(open + "\nthought\n## Kept\nprose " + close + " tail")).toBe("\n## Kept\nprose " + close + " tail");
+    // A tag that starts a line but has text after it is not "on its own line".
+    expect(stripReasoning("Assistant: " + open + "\nthought cut\n## Kept section\nkeep this line\n" + close + " tail"))
+      .toBe("Assistant: \n## Kept section\nkeep this line\n" + close + " tail");
   });
 
   test("leaves a tag mentioned in prose alone", () => {

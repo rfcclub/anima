@@ -18,8 +18,8 @@ const ONE_LINE = new RegExp(START + OPEN + String.raw`[^\n]*?</\1>`, "g");
 // Where a block that was cut off ends: the next list entry, heading or speaker.
 const BOUNDARY = String.raw`${ENTRY}|\n#{1,6} |\n${LABEL}`;
 const NEXT_OPEN = String.raw`${TAG}\n|\n(?:${LABEL}[ \t]*)?${TAG}`;
-// Closing tag on its own line: the reasoning may contain headings or speaker lines.
-const CLOSED_OWN_LINE = new RegExp(START + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${ENTRY}|${NEXT_OPEN})[\s\S])*?(?<=\n[ \t]*)</\1>`, "g");
+// Closing tag alone on its line: the reasoning may contain headings or speaker lines.
+const CLOSED_OWN_LINE = new RegExp(START + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${ENTRY}|${NEXT_OPEN})[\s\S])*?(?<=\n[ \t]*)</\1>[ \t]*(?=\n|$)`, "g");
 // Closing tag inside a line: only if nothing that could end a cut block lies in between.
 const CLOSED_IN_LINE = new RegExp(START + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${BOUNDARY}|${NEXT_OPEN})[\s\S])*?(?<!\`)</\1>`, "g");
 // Cut off before the closing tag.
