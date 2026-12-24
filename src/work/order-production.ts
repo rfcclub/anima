@@ -439,6 +439,8 @@ export interface StartWorkOrderWorkerTickOptions {
   runSession: (input: Parameters<RunNextWorkOrderDeps["runSession"]>[0] & { lane?: LaneProvider }) => ReturnType<RunNextWorkOrderDeps["runSession"]>;
   verifyDone?: RunNextWorkOrderDeps["verifyDone"];
   checkpointCommit?: RunNextWorkOrderDeps["checkpointCommit"];
+  /** Told when an agent claims, releases or finishes an order (#1314). */
+  activity?: RunNextWorkOrderDeps["activity"];
   log?: (level: "info" | "error", msg: string, fields?: Record<string, unknown>) => void;
 }
 
@@ -537,6 +539,7 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
               runSession: (input) => options.runSession({ ...input, ...(lane ? { lane } : {}) }),
               ...(options.verifyDone ? { verifyDone: options.verifyDone } : {}),
               ...(options.checkpointCommit ? { checkpointCommit: options.checkpointCommit } : {}),
+              ...(options.activity ? { activity: options.activity } : {}),
               ...(options.log ? { log: options.log } : {}),
             });
             resStatus = res.status;

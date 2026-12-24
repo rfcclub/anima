@@ -17,7 +17,7 @@ type Installation = { agent: string; installationId: string; machine: string; cw
 type SidecarModule = {
   describeInstallation(input: { agent: string; harness: string; cwd: string; machine: string }): Installation;
   meshMachineName(hostname: string): string;
-  MeshSidecar: new (options: { baseUrl: string; fetch: typeof fetch; installation: Installation; lease?: { meshId: string; heartbeatCredential: string }; heartbeatIntervalMs?: number; proof(): Promise<string> }) => MeshSidecar;
+  MeshSidecar: new (options: { baseUrl: string; fetch: typeof fetch; installation: Installation; lease?: { meshId: string; heartbeatCredential: string }; heartbeatIntervalMs?: number; activitySnapshot?: () => unknown; activityIntervalMs?: number; proof(): Promise<string> }) => MeshSidecar;
 };
 export type SocketModule = { serveSidecarSocket(input: { path: string; list(): Promise<SidecarReply>; send(input: { target: string; content: string; messageId: string }): Promise<SidecarReply> }): { stop(): void } };
 const sidecarModule = await loadMesh<SidecarModule>("colony-mesh/a2a/mesh-sidecar");
@@ -43,6 +43,10 @@ export interface AnimaMeshPresenceOptions {
   meshUrl?: string;
   machine?: string;
   heartbeatIntervalMs?: number;
+  /** Where each agent's current activity comes from (#1314). Without it heartbeats carry presence only. */
+  activity?: { snapshot(agent: string): unknown };
+  /** How often an unchanged activity is resent; colony-mesh bounds it to 10 s..300 s and defaults to 60 s. */
+  activityIntervalMs?: number;
   /** Delay before an identity join that could not complete is tried again. */
   joinRetryMs?: number;
   /**
@@ -241,6 +245,10 @@ class AgentInstallation {
         ? { meshId: enrollment.meshId, heartbeatCredential: enrollment.heartbeatCredential }
         : undefined,
       heartbeatIntervalMs: this.options.heartbeatIntervalMs,
+      ...(this.options.activity ? {
+        activitySnapshot: () => this.options.activity!.snapshot(this.agent),
+        activityIntervalMs: this.options.activityIntervalMs,
+      } : {}),
       proof: async () => {
         this.lastProofDeadline = Date.now() + deadlineMs;
         const issued = await session.forward(`${this.identityUrl}/identity-runtime/continuity/mesh-proof`, { notAfter: this.lastProofDeadline });

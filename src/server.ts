@@ -1348,13 +1348,14 @@ if (import.meta.main) {
         log("info", "mesh unavailable (optional package is not installed)");
       } else if (agentNames.length > 0 && Bun.env.ANIMA_MESH_PRESENCE === "on") {
         const { AnimaMeshPresence, presenceRunDir } = await import("./mesh-a2a/agent-presence");
+        const { agentActivity, activityIntervalFromEnv } = await import("./mesh-a2a/agent-activity");
         const { AgentInboxes, a2aConversation } = await import("./mesh-a2a/agent-inbox");
         const { createInboxDelivery } = await import("./mesh-a2a/inbox-delivery");
         const { ActivationStore } = await import("./continuity/activation-store");
         let replyStore: InstanceType<typeof ActivationStore> | null = null;
         const meshUrl = Bun.env.ANIMA_MESH_URL ?? "http://127.0.0.1:1526";
         const animaHome = Bun.env.ANIMA_HOME ?? join(process.env.HOME ?? "~", ".anima");
-        const meshPresence = new AnimaMeshPresence({ agents: agentNames, animaHome, meshUrl, log });
+        const meshPresence = new AnimaMeshPresence({ agents: agentNames, animaHome, meshUrl, log, activity: agentActivity, activityIntervalMs: activityIntervalFromEnv() });
         meshJobsPresence = meshPresence;
         const conversations = new Map<string, ReturnType<typeof a2aConversation>>();
         const conversationFor = (agentId: string) => {
