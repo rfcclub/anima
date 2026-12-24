@@ -317,6 +317,24 @@ describe("orca issue workflow: events and safety", () => {
     expect(steps.some((entry) => entry.step === "apply")).toBe(true);
   });
 
+  test("a reviewer's edit that removes its approval marker withdraws the workflow's label (#1263)", async () => {
+    const issue = issueOf();
+    const revision = revisionOf(issue);
+    const comments: IntentComment[] = [
+      { id: 1, author: "github-actions[bot]", body: BUTTON },
+      { id: 2, author: "cleo-gotako[bot]", body: "Never mind." },
+      { id: 3, author: "pia-gotako[bot]", body: `Approved.\n\n${approvalMarker(revision, "pia-gotako[bot]")}` },
+      { id: 4, author: "github-actions[bot]", body: `Approved.\n\n${appliedLabelMarker(revision)}` },
+    ];
+    const port = new FakePort({ ...issue, labels: [...issue.labels, LABEL] }, comments);
+    const steps = await runOrcaIssue(port, {
+      kind: "comment-edited", number: 7, commentId: 2, sender: "cleo-gotako[bot]",
+      previousBody: `Approved.\n\n${approvalMarker(revision, "cleo-gotako[bot]")}`, body: "Never mind.",
+    }, OPTIONS);
+    expect(port.labels).not.toContain(LABEL);
+    expect(steps.some((entry) => entry.step === "withdraw")).toBe(true);
+  });
+
   test("a reviewer's edit of its own approval into a not-ready stops the label being applied", async () => {
     const issue = issueOf();
     const revision = revisionOf(issue);

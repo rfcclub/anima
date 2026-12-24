@@ -416,8 +416,18 @@ export function workApproved(input: {
   // a further reviewer. A label the workflow applied before the reviewer said "not ready" does not outrank the
   // reviewer who withdrew the approval it was applied for (rfcclub/anima#780 review).
   if (decision.status === "not-ready") return false;
-  if (workflowApplied(input.comments, input.revision)) return true;
   if (decision.status === "approved") return true;
+  // The workflow judges the quorum against the default-branch roster, which can be wider than the roster this caller
+  // holds (the work lane's own reviewers). Its applied marker for this exact text, together with a quorum of approvals
+  // still standing on that text from logins other than the author, is the same evidence read against that wider roster
+  // (#1263 review). The marker alone is never enough: with the approvals gone it admits nothing.
+  if (workflowApplied(input.comments, input.revision)) {
+    const author = input.authorLogin.toLowerCase();
+    const standing = new Set(
+      approvedLogins(input.comments, input.revision).map((login) => login.toLowerCase()).filter((login) => login !== author),
+    );
+    if (standing.size >= INTENT_QUORUM) return true;
+  }
   // Nothing else admits work. A label is not evidence by itself: it names no text, and the comments that would say
   // who approved what can be removed, so falling back to "the label is on and nothing contradicts it" would let a
   // label with no review evidence at all start work — and let whoever can touch a label or a comment forge an
@@ -496,10 +506,10 @@ export function labelAction(input: {
   if (!labelled) return { action: "none", reason: "no-quorum" };
   // The label the workflow withdrew for this very text is not one it applies again for the same text.
   if (last?.kind === "withdrew") return { action: "none", reason: "withdrawn" };
-  // The workflow already applied the label for this very text: the quorum has not shrunk, so this label is its own and
-  // stays. A label that disappeared after the workflow applied it for this revision was removed by hand: it is not
-  // restored, because only a person can remove a label and the owner's removal always wins.
-  if (last?.kind === "applied") return { action: "none", reason: "already-approved" };
+  // The workflow applied the label for this very text, and the quorum no longer holds (a reviewer edited its approval
+  // away): the label rests on approvals that are gone, so the workflow withdraws its own label. A label removed by hand
+  // is handled above (not labelled) and is not restored.
+  if (last?.kind === "applied") return { action: "withdraw", revision, previous: revision };
   // The label is older than this text only when the latest transition the workflow saw is its own grant for an older
   // revision. Anything after that — a grant, a veto, or a withdrawal — means a person owns the label as it stands now,
   // so the workflow never touches it.
