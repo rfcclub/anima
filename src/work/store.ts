@@ -2865,6 +2865,11 @@ export class WorkStore {
    * GitHub again. The review and revise operations still pending for that number are retired in the same step: there
    * is no pull request left to review or revise, and their retry would keep asking GitHub for the number on every
    * tick. Returns true when this call wrote the record.
+   *
+   * No gdp-wired law: gdp-wired is declared in package.json but not installed in this tree, and no law or seal-gate
+   * setup exists to extend, so a law cannot be proven here. The rule is a monotone record over the work's own events
+   * (one `pull-request-missing` per number, re-opened only by recording the pull request again) and is covered by
+   * example tests in __tests__/work/missing-pull-request.test.ts.
    */
   recordMissingPullRequest(workId: string, number: number): boolean {
     return this.db.transaction((): boolean => {
