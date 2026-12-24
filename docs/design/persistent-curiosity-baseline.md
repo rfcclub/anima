@@ -8,6 +8,8 @@ This repository is public. The filled-in report, the setup record and every ques
 
 It adds this protocol, the frozen rubric and a blank report template. It changes no runtime, prompt, schedule, tool, permission, memory or cron. It makes no model call and starts no session. The 14-day window has not run. A report that does not exist yet must not be described as a result of "zero returns".
 
+This change only references #1211 (`Refs #1211`). It must not close it. Close #1211 only after the window has run and the private baseline report exists.
+
 ## 2. Setup record (written before the window opens)
 
 Write the record locally, once, before any result is seen. Do not edit it afterwards; append a dated correction instead.
