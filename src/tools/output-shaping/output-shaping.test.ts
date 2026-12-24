@@ -51,6 +51,7 @@ describe("spotlight wire", () => {
     const kept = validateSpotlightResponse(request, { answers, usage: { input_tokens: 42 } });
     expect(kept.usage).toEqual({ input_tokens: 42 });
     expect(typeof kept.usage!.input_tokens).toBe("number");
+    expect(JSON.stringify(kept.usage)).not.toContain("redacted");
     for (const bad of ["[redacted]", null, "42", Number.NaN, Number.POSITIVE_INFINITY, {}]) {
       const dropped = validateSpotlightResponse(request, { answers, usage: { input_tokens: bad } });
       expect(dropped.usage).toBeUndefined();
