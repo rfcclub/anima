@@ -8,7 +8,11 @@
  *   the harness with inherited stdio, start the fail-open Colony Mesh sidecar, and exit with
  *   the harness's exit code. Used directly and by the Windows shims (agent-loader.cmd / .ps1).
  *
+ * - `substrate`: list the substrate files a remote lease may load (virtual ids), or print one by
+ *   id, through HostSession. Fail closed: any error exits non-zero and prints nothing.
+ *
  * Usage:
+ *   bun agent-loader.ts substrate --agent <id> --harness <name> [--id <virtual id>]
  *   bun agent-loader.ts prepare --agent <id> --harness <name> [--force]
  *   bun agent-loader.ts launch [--force] <agent> <harness> [host args...]
  */
@@ -20,6 +24,7 @@ import { join, posix as posixPath, resolve, win32 as win32Path } from "node:path
 import { isTenantId, readRosterAgentIds, resolveColonyPath } from "../../packages/identity-runtime/src/roster.ts";
 import { isStale, writeCacheAtomic } from "./fetch-identity-cache.ts";
 import { fetchIdentityProjection, type ProjectionFetcher } from "./fetch-projection.ts";
+import { FileSessionStore, HostSession } from "./host-session.ts";
 
 export const EXIT_USAGE = 64;
 export const EXIT_FETCH = 69;
@@ -251,6 +256,49 @@ export async function prepareIdentity(options: PrepareOptions): Promise<string> 
     throw new LoaderError(EXIT_WRITE, `agent-loader: ${agent}: cannot write ${target}: ${describe(error)}`);
   }
   return target;
+}
+
+export interface SubstrateOptions {
+  agent: string;
+  harness: string;
+  /** A virtual id from the list; absent lists every file the lease may load. */
+  id?: string;
+  origin: string;
+  home: string;
+  rosterCandidates: string[];
+  fetcher?: ProjectionFetcher;
+  timeoutMs?: number;
+}
+
+/** The substrate list (no id) or one file (with id), as pretty JSON. Throws LoaderError on any failure. */
+export async function substrateIdentity(options: SubstrateOptions): Promise<string> {
+  const { agent, harness } = options;
+  const surface = validateAgentAndHarness(agent, harness, options.rosterCandidates);
+  const session = new HostSession({
+    origin: options.origin,
+    tenant: agent,
+    clientId: surface.clientId,
+    surfaceId: surface.surfaceId(agent),
+    joinMessage: `Load ${agent} substrate for ${surface.surfaceId(agent)}.`,
+    store: new FileSessionStore(join(options.home, ".agent-runtime", agent, `${harness}-substrate-session.json`)),
+    fetcher: options.fetcher,
+    timeoutMs: options.timeoutMs ?? FETCH_TIMEOUT_MS,
+  });
+  try {
+    const result = options.id ? await session.loadSubstrate(options.id) : await session.listSubstrate();
+    return JSON.stringify(result, null, 2);
+  } catch (error) {
+    throw new LoaderError(EXIT_FETCH, `agent-loader: ${agent}: substrate ${options.id ? "load" : "list"} failed: ${describe(error)}`);
+  }
+}
+
+export function parseSubstrateArgs(argv: string[]): { agent: string; harness: string; id?: string } {
+  const usage = "usage: agent-loader.ts substrate --agent <id> --harness <name> [--id <virtual id>]";
+  if (argv[0] !== "substrate") throw new LoaderError(EXIT_USAGE, usage);
+  const agent = readFlag(argv, "agent", usage);
+  const harness = readFlag(argv, "harness", usage);
+  if (!agent || !harness) throw new LoaderError(EXIT_USAGE, `agent-loader: --agent and --harness are required\n${usage}`);
+  return { agent, harness, id: readFlag(argv, "id", usage) };
 }
 
 /** A flag value must be a real value: present and not the next flag. Fail closed otherwise. */
@@ -528,6 +576,15 @@ if (import.meta.main) {
         rosterCandidates: rosterCandidates(repoRoot, home),
       });
       process.stdout.write(`${path}\n`);
+    } else if (subcommand === "substrate") {
+      const args = parseSubstrateArgs(argv);
+      const out = await substrateIdentity({
+        ...args,
+        origin,
+        home,
+        rosterCandidates: rosterCandidates(repoRoot, home),
+      });
+      process.stdout.write(`${out}\n`);
     } else if (subcommand === "launch") {
       const args = parseLaunchArgs(argv);
       const launchDir = defaultLaunchDir(process.platform, home, repoRoot, Bun.env);
@@ -543,7 +600,7 @@ if (import.meta.main) {
       });
       process.exit(code);
     } else {
-      throw new LoaderError(EXIT_USAGE, "usage: agent-loader.ts <prepare|launch> ...");
+      throw new LoaderError(EXIT_USAGE, "usage: agent-loader.ts <prepare|launch|substrate> ...");
     }
   } catch (error) {
     if (!(error instanceof LoaderError)) throw error;
