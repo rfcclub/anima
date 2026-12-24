@@ -5,6 +5,7 @@ export const EXPECTED_MESH_TOOLS = [
   "mesh_send",
   "mesh_agents",
   "mesh_agent_send",
+  "mesh_activity_detail",
   "mesh_peek",
   "mesh_pull",
   "mesh_ack",
