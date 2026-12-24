@@ -1,4 +1,6 @@
 import type { ProviderChunk } from "../../providers/interface";
+import { panelFrame, tspEnabled } from "../../tsp/consumer";
+import type { PanelEnvelope } from "../../tsp/panel";
 
 /**
  * Build a ReadableStream that yields SSE-formatted chunks from an
@@ -11,7 +13,7 @@ import type { ProviderChunk } from "../../providers/interface";
  * of always falling back to the room owner (see readBeats in castle lib/beat-stream.ts, used by
  * RoomScreen.tsx).
  */
-export function sseFromGenerator(gen: AsyncGenerator<ProviderChunk>, agentTag?: string): ReadableStream<Uint8Array> {
+export function sseFromGenerator(gen: AsyncGenerator<ProviderChunk>, agentTag?: string, panel?: PanelEnvelope): ReadableStream<Uint8Array> {
   const enc = new TextEncoder();
   // After the client has left nothing more is written: an enqueue on a cancelled stream throws.
   let left = false;
@@ -46,6 +48,8 @@ export function sseFromGenerator(gen: AsyncGenerator<ProviderChunk>, agentTag?: 
         const msg = error instanceof Error ? error.message : String(error);
         controller.enqueue(enc.encode(`data: ${JSON.stringify({ error: msg })}\n\n`));
       } finally {
+        // Opt-in panel frame, after all text: text-only clients ignore it and keep the full text.
+        if (panel && tspEnabled()) controller.enqueue(enc.encode(panelFrame(panel)));
         controller.enqueue(enc.encode("data: [DONE]\n\n"));
         controller.close();
       }
