@@ -109,8 +109,9 @@ interface Pin {
 }
 
 /**
- * No gdp-wired law: a pin caches a derived tool list and holds no budget, lease or
- * permission. Authority is the grant set, read again on every call by `authorize`.
+ * No gdp-wired law: a pin caches a derived tool list and owns no budget, lease or
+ * permission state. `authorize` refuses a call (the turn runner reports "tool blocked")
+ * but only by reading the live grant set again on every call; the pin never decides.
  */
 export class ToolSurfaceStore {
   private readonly pins = new Map<string, Pin>();
