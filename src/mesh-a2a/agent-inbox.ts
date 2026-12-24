@@ -3,7 +3,9 @@
  * `MeshInboxChannel` (structured `deliver`), and answers go back on the same conversation.
  */
 import { join } from "node:path";
-import { MeshInboxChannel, type InboxItem } from "colony-mesh/a2a/inbox-channel";
+import { loadMesh } from "./optional-package";
+type InboxItem = { cursor: number; conversationId: string; sender: string; content: string; replyTo?: string };
+const mesh = await loadMesh<{ MeshInboxChannel: new (config: ChannelConfig & { notify(): void }) => InboxChannel }>("colony-mesh/a2a/inbox-channel");
 import type { A2AInboxRequest } from "../continuity/mesh-ingress";
 import type { MeshConversationPort } from "../continuity/mesh-session-handlers";
 
@@ -119,7 +121,10 @@ export class AgentInboxes {
   private readonly makeChannel: (config: ChannelConfig) => InboxChannel;
 
   constructor(private readonly options: AgentInboxesOptions) {
-    this.makeChannel = options.channel ?? ((config) => new MeshInboxChannel({ ...config, notify: () => {} }));
+    this.makeChannel = options.channel ?? ((config) => {
+      if (!mesh) throw new Error("mesh unavailable");
+      return new mesh.MeshInboxChannel({ ...config, notify: () => {} });
+    });
   }
 
   start(): void {

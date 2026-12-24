@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import type { MeshDelivery } from "colony-mesh";
+import type { MeshDelivery } from "../mesh-a2a/legacy-wire";
 import { ActivationBroker } from "./activation-broker";
 import { ActivationBudget } from "./activation-budget";
 import { ActivationExecutor } from "./activation-executor";

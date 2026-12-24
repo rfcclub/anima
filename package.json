@@ -35,7 +35,6 @@
     "@google/generative-ai": "^0.24.1",
     "@tailwindcss/postcss": "^4.0.0",
     "bun-plugin-tailwind": "^0.1.2",
-    "colony-mesh": "git+ssh://git@github.com/rfcclub/colony-mesh.git#7c0ea5e89a4a68d3163dbcd382970e92a4bd2f97",
     "dompurify": "^3.4.12",
     "glob": "^13.0.6",
     "js-yaml": "^4.1.0",
@@ -60,7 +59,8 @@
     "vitepress": "^1.6.4"
   },
   "peerDependencies": {
-    "typescript": "^5"
+    "typescript": "^5",
+    "colony-mesh": "git+ssh://git@github.com/rfcclub/colony-mesh.git#7c0ea5e89a4a68d3163dbcd382970e92a4bd2f97"
   },
   "trustedDependencies": [
     "@tsparticles/engine",
@@ -69,5 +69,10 @@
   "workspaces": [
     "packages/*"
   ],
-  "license": "MIT"
+  "license": "MIT",
+  "peerDependenciesMeta": {
+    "colony-mesh": {
+      "optional": true
+    }
+  }
 }

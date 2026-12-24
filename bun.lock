@@ -13,7 +13,6 @@
         "@google/generative-ai": "^0.24.1",
         "@tailwindcss/postcss": "^4.0.0",
         "bun-plugin-tailwind": "^0.1.2",
-        "colony-mesh": "git+ssh://git@github.com/rfcclub/colony-mesh.git#7c0ea5e89a4a68d3163dbcd382970e92a4bd2f97",
         "dompurify": "^3.4.12",
         "glob": "^13.0.6",
         "js-yaml": "^4.1.0",
@@ -35,8 +34,12 @@
         "vitepress": "^1.6.4",
       },
       "peerDependencies": {
+        "colony-mesh": "git+ssh://git@github.com/rfcclub/colony-mesh.git#7c0ea5e89a4a68d3163dbcd382970e92a4bd2f97",
         "typescript": "^5",
       },
+      "optionalPeers": [
+        "colony-mesh",
+      ],
     },
     "packages/anima-desktop": {
       "name": "anima-desktop",
@@ -118,7 +121,6 @@
       "version": "0.1.0",
       "dependencies": {
         "@anima/continuity-core": "workspace:*",
-        "colony-mesh": "git+ssh://git@github.com/rfcclub/colony-mesh.git#7c0ea5e89a4a68d3163dbcd382970e92a4bd2f97",
         "glob": "^13.0.6",
         "js-yaml": "^4.1.0",
       },
@@ -126,6 +128,12 @@
         "@types/bun": "latest",
         "typescript": "^5.9.3",
       },
+      "peerDependencies": {
+        "colony-mesh": "git+ssh://git@github.com/rfcclub/colony-mesh.git#7c0ea5e89a4a68d3163dbcd382970e92a4bd2f97",
+      },
+      "optionalPeers": [
+        "colony-mesh",
+      ],
     },
     "packages/openclaw-adapter-shared": {
       "name": "@anima/openclaw-adapter-shared",
@@ -845,8 +853,6 @@
     "cliui": ["cliui@8.0.1", "", { "dependencies": { "string-width": "^4.2.0", "strip-ansi": "^6.0.1", "wrap-ansi": "^7.0.0" } }, "sha512-BSeNnyus75C4//NQ9gQt1/csTXyo/8Sb+afLAkzAptFuMsod9HFokGNudZpi/oQV73hnVK+sR+5PVRMd+Dr7YQ=="],
 
     "clone-response": ["clone-response@1.0.3", "", { "dependencies": { "mimic-response": "^1.0.0" } }, "sha512-ROoL94jJH2dUVML2Y/5PEDNaSHgeOdSDicUyS7izcF63G6sTc/FTjLub4b8Il9S8S0beOfYt0TaA5qvFK+w0wA=="],
-
-    "colony-mesh": ["colony-mesh@git+ssh://git@github.com/rfcclub/colony-mesh.git#7c0ea5e89a4a68d3163dbcd382970e92a4bd2f97", { "bin": { "colony-mesh": "bin/colony-mesh.ts", "colony-meshd": "bin/colony-mesh.ts", "telegram-bridge": "bin/telegram-bridge.ts", "hermes-mesh": "bin/hermes-mesh.ts" } }, "7c0ea5e89a4a68d3163dbcd382970e92a4bd2f97"],
 
     "color-convert": ["color-convert@2.0.1", "", { "dependencies": { "color-name": "~1.1.4" } }, "sha512-RRECPsj7iu/xb5oKYcsFHSppFNnsj/52OVTRKb4zP5onXwVF3zVmmToNcOfGC+CRDpfK/U584fMg38ZHCaElKQ=="],
 

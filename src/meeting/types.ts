@@ -1,7 +1,7 @@
 import yaml from "js-yaml";
 
 // Re-export mesh types for consumers migrating from A2A
-export type { MeshMessage, MeshEnvelope, Pattern, Role } from "colony-mesh";
+export type { MeshMessage, MeshEnvelope, Pattern, Role } from "../mesh-a2a/legacy-wire";
 
 /**
  * Options for configuring a multi-agent meeting session.

@@ -1,4 +1,4 @@
-import type { MeshDelivery } from "colony-mesh";
+import type { MeshDelivery } from "../mesh-a2a/legacy-wire";
 import type { ActivationCandidate } from "./activation-candidate";
 import type { ActivationBroker, ClaimedActivation } from "./activation-broker";
 import type { BudgetGrant } from "./activation-budget";

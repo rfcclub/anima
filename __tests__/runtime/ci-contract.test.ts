@@ -34,7 +34,7 @@ test("CI-1 PR/master workflow uses a clean container and one committed Bun pin",
 });
 test("CI-1 install secret is confined before lifecycle scripts in each job", () => {
   const ci = workflow();
-  for (const job of Object.values(ci.jobs) as any[]) {
+  for (const job of [ci.jobs.install, ci.jobs.test]) {
   const steps = job.steps;
   const index = steps.findIndex((s: any) => s.run === "bash .github/scripts/install-dependencies.sh");
   expect(index).toBeGreaterThan(0);
@@ -75,9 +75,20 @@ test("CI-1 browser tests run on the non-root hosted VM with UUID and enforced sa
 });
 
 test("CI-1 cache saves registry children without the root or private Git trees", () => {
-  for (const job of Object.values(workflow().jobs) as any[]) {
+  for (const job of [workflow().jobs.install, workflow().jobs.test]) {
     const cache = job.steps.find((s: any) => s.uses?.startsWith("actions/cache@"));
     expect(cache.with.path.trim().split("\n")).toEqual(["~/.bun/install/cache/*", "!~/.bun/install/cache/@G@*"]);
     expect(cache.with.key).toContain("bun-registry-v2-");
   }
+});
+
+test("Standalone CI proves install and startup without private Mesh access", () => {
+  const job = workflow().jobs.standalone;
+  expect(job).toBeDefined();
+  expect(JSON.stringify(job)).not.toContain("secrets.");
+  const commands = job.steps.map((step: any) => step.run ?? "").join("\n");
+  expect(commands).toContain("bun install --frozen-lockfile");
+  expect(commands).toContain("test ! -e node_modules/colony-mesh");
+  expect(commands).toContain("bun run typecheck");
+  expect(commands).toContain("standalone-smoke.sh");
 });

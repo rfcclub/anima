@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { MeshDelivery } from "colony-mesh";
+import type { MeshDelivery } from "../mesh-a2a/legacy-wire";
 import { MeshIngress } from "./mesh-ingress";
 
 function delivery(role: string, overrides: Partial<MeshDelivery["message"]> = {}): MeshDelivery {

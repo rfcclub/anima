@@ -1,4 +1,4 @@
-import type { MeshDelivery } from "colony-mesh";
+import type { MeshDelivery } from "../mesh-a2a/legacy-wire";
 import type { AttentionInput, AttentionItem, MeshSourceInput } from "./activation-store";
 
 export type MeshIngressRoute = "candidate" | "wake" | "informational";
