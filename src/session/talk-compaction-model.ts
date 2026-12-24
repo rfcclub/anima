@@ -19,6 +19,9 @@ export const DECISION_MODEL_COMPACT_AT = 0.5;
  * arithmetic decision is returned unchanged. On error, timeout or an answer outside [0, 1] the arithmetic decision
  * stands. A valid answer can only decide when a kept tail exists (`hasEligible`); the hook never sees or writes the
  * summary, and it returns a boolean only.
+ *
+ * No gdp-wired law: this is a pure function with no state, budget, lease, queue or state machine, and nothing outside
+ * tests calls it. A law is required before a caller wires it in or it gains state.
  */
 export async function resolveCompactionDecision(input: {
   arithmetic: TalkCompactionDecision;
