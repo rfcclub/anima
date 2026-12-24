@@ -2862,7 +2862,7 @@ export class WorkStore {
   /**
    * Records that GitHub answered the work's recorded pull request number does not exist (rfcclub/anima#1261): a final
    * answer, written once per recorded number so a later tick reads it from the work's own events instead of asking
-   * GitHub again. The review and revise operations still pending for that number are retired in the same step: there
+   * GitHub again. Every operation still pending for that number (whatever its purpose) are retired in the same step: there
    * is no pull request left to review or revise, and their retry would keep asking GitHub for the number on every
    * tick. Returns true when this call wrote the record.
    *
@@ -2876,7 +2876,7 @@ export class WorkStore {
       if (this.missingPullRequestRecorded(workId, number)) return false;
       const retired: string[] = [];
       for (const entry of this.listOutbox(workId)) {
-        if (entry.status !== "pending" || (entry.purpose !== "review" && entry.purpose !== "revise")) continue;
+        if (entry.status !== "pending") continue;
         const target = entry.payload as { number?: unknown } | null;
         if (target?.number !== number) continue;
         this.supersedeOutbox(entry.key);

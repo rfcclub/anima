@@ -190,6 +190,19 @@ describe("a recorded pull request number GitHub answers 404 for", () => {
     expect(logged.filter((entry) => entry.message === "outbox operation failed; will retry")).toEqual([]);
     expect(github.pullRequestCalls).toBe(1);
   });
+
+  test("a pending row of any other purpose for that number is retired too", async () => {
+    blockedWithRecordedNumber("in-review");
+    const key = `owner-notice:${workId}:12`;
+    store.enqueueOutbox({ key, workId, purpose: "owner-notice", payload: { repo: "rfcclub/anima", number: 12 } });
+    const { github, reconciler } = make();
+    github.pullRequestError = notFound();
+
+    await reconciler.tick();
+    await reconciler.tick();
+
+    expect(store.listOutbox(workId).find((entry) => entry.key === key)!.status).toBe("superseded");
+  });
 });
 
 describe("a 404 that is not proof the pull request is gone", () => {
