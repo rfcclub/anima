@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { decideTalkCompaction } from "./talk-compaction";
 import { resolveCompactionDecision } from "./talk-compaction-model";
 
 const base = (compact: boolean) => ({ compact, threshold: 100, preTurnTokens: 120, predictedPostTurnTokens: 130 });
@@ -7,8 +8,15 @@ describe("talk compaction decision-model hook", () => {
   test("flag off reproduces the arithmetic decision and never calls the model", async () => {
     let calls = 0;
     const model = async () => { calls++; return 1; };
-    for (const compact of [true, false]) {
-      expect(await resolveCompactionDecision({ arithmetic: base(compact), hasEligible: true, enabled: false, model })).toBe(compact);
+    const turns = [
+      { role: "user", content: "x".repeat(4000) },
+      { role: "assistant", content: "y".repeat(4000) },
+      { role: "user", content: "x".repeat(4000) },
+      { role: "assistant", content: "y".repeat(4000) },
+    ] as never;
+    for (const threshold of [10, 1_000_000]) {
+      const arithmetic = decideTalkCompaction({ turns, incomingMessage: "hi", threshold });
+      expect(await resolveCompactionDecision({ arithmetic, hasEligible: true, enabled: false, model })).toBe(arithmetic.compact);
     }
     expect(calls).toBe(0);
   });
@@ -32,14 +40,14 @@ describe("talk compaction decision-model hook", () => {
     expect(await on(0.9, false)).toBe(false);
   });
 
-  test("the model gets frozen numbers only and cannot mutate the stored summary", async () => {
-    const store = { summary: "pinned" };
+  test("the model gets frozen numbers only", async () => {
+    let seen: Record<string, unknown> = {};
     const model = async (f: Record<string, unknown>) => {
-      expect(Object.keys(f).sort()).toEqual(["predictedPostTurnTokens", "preTurnTokens", "threshold"]);
-      expect(() => { (f as { threshold: number }).threshold = 1; }).toThrow();
+      seen = f;
       return 0.9;
     };
-    await resolveCompactionDecision({ arithmetic: base(false), hasEligible: true, enabled: true, model });
-    expect(store.summary).toBe("pinned");
+    expect(await resolveCompactionDecision({ arithmetic: base(false), hasEligible: true, enabled: true, model })).toBe(true);
+    expect(Object.keys(seen).sort()).toEqual(["preTurnTokens", "predictedPostTurnTokens", "threshold"]);
+    expect(Object.isFrozen(seen)).toBe(true);
   });
 });
