@@ -7,6 +7,11 @@ import { keptTailStart } from "./castle-compaction";
  * after it both exceed T = 50% of min(W, 256,000): 128,000 for any model whose window is 256K or larger, and half
  * of its own window for a smaller one. W is the room's `session.contextWindow` when it names one. A room may
  * replace T through `session.compactThreshold`.
+ *
+ * This arithmetic rule is the whole trigger (rfcclub/anima#689, #1158). The optional decision-model hook that #689
+ * listed as a second item was dropped: no talk call site supplied a model and there was no configuration flag, so
+ * the hook was a test-only branch production never took. A model that answers "compact now?" belongs behind a real
+ * flag, and it must keep the both-crossing gate and the arithmetic answer as its fallback.
  */
 export const TALK_WINDOW_CAP = 256_000;
 /** Assumed window when the room does not name one (256K, so T is 128,000). */
