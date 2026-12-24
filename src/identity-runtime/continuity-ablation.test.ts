@@ -68,6 +68,9 @@ describe("distinctness", () => {
 });
 
 describe("checkDelegation", () => {
+  test("ephemeral worker holding a roster lease is refused", () => {
+    expect(checkDelegation({ ephemeral: true, leaseAgent: "a1" }, roster).ok).toBe(false);
+  });
   const roster = ["a1", "a2"];
   test("ephemeral worker cannot claim a roster agent or private memory", () => {
     expect(checkDelegation({ ephemeral: true, claimedAgent: "a1" }, roster).ok).toBe(false);

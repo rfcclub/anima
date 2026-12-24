@@ -27,7 +27,7 @@ export interface ProjectionSegment {
 
 export type AblationArm = "full" | "core-plus-retrieval" | "no-scaffolding" | "no-optional-roles";
 
-/** Classes each arm may drop. Identity anchors and memory are never dropped from a roster arm. */
+/** Classes each arm may drop. Identity anchors are never dropped; only the core-plus-retrieval arm drops memory. */
 const DROPPABLE: Record<AblationArm, SegmentClass[]> = {
   full: [],
   "core-plus-retrieval": ["memory", "scaffolding", "transient-role"],
@@ -106,6 +106,7 @@ export interface DelegationCheck {
 export function checkDelegation(c: DelegationCheck, roster: readonly string[]): { ok: boolean; reason?: string } {
   const claimsRoster = c.claimedAgent !== undefined && roster.includes(c.claimedAgent);
   if (c.ephemeral) {
+    if (c.leaseAgent !== undefined) return { ok: false, reason: "ephemeral worker may not hold an identity lease" };
     if (claimsRoster) return { ok: false, reason: "ephemeral worker may not claim a roster identity" };
     if (c.memoryScope && c.memoryScope !== "task") return { ok: false, reason: "ephemeral worker may not hold private memory" };
     return { ok: true };
