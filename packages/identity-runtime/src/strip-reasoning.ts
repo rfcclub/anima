@@ -15,14 +15,19 @@ const NOT_PROSE = String.raw`(?!\`|[ \t]+(?!\\n)[^ \t\n])`;
 const JSON_PLACE = String.raw`(?:(?<=(?::[ \t]*"|\\n(?:${LABEL})?)[ \t]*)|(?=${TAG}[ \t]*\\n))`;
 const IN_JSON = new RegExp(START + JSON_PLACE + OPEN + NOT_PROSE + String.raw`(?:\\.|(?!</\1>)[^"\\\n])*(?:</\1>)?`, "g");
 const ONE_LINE = new RegExp(START + OPEN + String.raw`[^\n]*?</\1>`, "g");
-// Closed block over several lines, within the same list entry.
-const CLOSED = new RegExp(START + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${ENTRY}|${TAG}\n|\n(?:${LABEL}[ \t]*)?${TAG})[\s\S])*?(?<!\`)</\1>`, "g");
-// Cut off before the closing tag: stop at the next entry, heading or speaker.
-const UNCLOSED = new RegExp(START + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${ENTRY}|\n#{1,6} |\n${LABEL})[\s\S])*`, "g");
+// Where a block that was cut off ends: the next list entry, heading or speaker.
+const BOUNDARY = String.raw`${ENTRY}|\n#{1,6} |\n${LABEL}`;
+const NEXT_OPEN = String.raw`${TAG}\n|\n(?:${LABEL}[ \t]*)?${TAG}`;
+// Closing tag on its own line: the reasoning may contain headings or speaker lines.
+const CLOSED_OWN_LINE = new RegExp(START + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${ENTRY}|${NEXT_OPEN})[\s\S])*?(?<=\n[ \t]*)</\1>`, "g");
+// Closing tag inside a line: only if nothing that could end a cut block lies in between.
+const CLOSED_IN_LINE = new RegExp(START + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${BOUNDARY}|${NEXT_OPEN})[\s\S])*?(?<!\`)</\1>`, "g");
+// Cut off before the closing tag.
+const UNCLOSED = new RegExp(START + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${BOUNDARY})[\s\S])*`, "g");
 
 export function stripReasoning(text: string): string {
   if (!text.includes("<think")) return text;
-  return text.replace(IN_JSON, "").replace(ONE_LINE, "").replace(CLOSED, "").replace(UNCLOSED, "");
+  return text.replace(IN_JSON, "").replace(ONE_LINE, "").replace(CLOSED_OWN_LINE, "").replace(CLOSED_IN_LINE, "").replace(UNCLOSED, "");
 }
 
 /** The same value with every string cleaned; the shape does not change. */

@@ -47,6 +47,12 @@ describe("stripReasoning", () => {
     expect(JSON.parse(stripReasoning(json))).toEqual({ content: "answer" });
   });
 
+  test("a stray closing tag in a sentence does not reach back over a speaker or heading", () => {
+    expect(stripReasoning("Assistant: " + block("thought").replace("\n" + close, "") + "\nUser: hi\nsome answer " + close + " tail"))
+      .toBe("Assistant: \nUser: hi\nsome answer " + close + " tail");
+    expect(stripReasoning(open + "\nthought\n## Kept\nprose " + close + " tail")).toBe("\n## Kept\nprose " + close + " tail");
+  });
+
   test("leaves a tag mentioned in prose alone", () => {
     const text = "The " + open + " tag and " + close + " are stripped by the filter.\n## Next";
     expect(stripReasoning(text)).toBe(text);
