@@ -28,6 +28,19 @@ describe("tool surface", () => {
     expect(names(first.tools)).toEqual(["activate_skill", "read_file"]);
   });
 
+  test("a changed required set or limit reselects; an empty selection is not pinned", () => {
+    const store = new ToolSurfaceStore();
+    const base = { mode: "sticky" as const, grants: () => catalog, intent: "read documents" };
+    store.acquire(scope, { ...base, required: [] });
+    const added = store.acquire(scope, { ...base, required: ["activate_skill"] });
+    expect(added.outcome).toBe("reselected");
+    expect(names(added.tools)).toContain("activate_skill");
+    expect(store.acquire(scope, { ...base, required: ["activate_skill"], limit: 0 }).outcome).toBe("reselected");
+    const other = { agent: "a", room: "r", session: "empty" };
+    expect(store.acquire(other, { ...base, intent: "zzz", required: [] }).tools).toEqual([]);
+    expect(store.acquire(other, { ...base, intent: "read documents", required: [] }).outcome).toBe("selected");
+  });
+
   test("changed intent keeps the pin; a task switch reselects; per-turn always reselects", () => {
     const store = new ToolSurfaceStore();
     const base = { grants: () => catalog, required: ["activate_skill"], taskId: "t1" };

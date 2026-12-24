@@ -102,6 +102,8 @@ function selectByIntent(catalog: readonly ToolLike[], intent: string, required: 
 interface Pin {
   catalogHash: string;
   taskId: string | undefined;
+  requiredKey: string;
+  limit: number;
   names: Set<string>;
   tools: ToolLike[];
 }
@@ -135,9 +137,11 @@ export class ToolSurfaceStore {
     }
 
     const catalogHash = fingerprint(catalog);
+    const requiredKey = JSON.stringify([...required].sort());
     const pin = this.pins.get(key);
     const pinValid = request.mode === "sticky" && !request.refresh && pin !== undefined
-      && pin.catalogHash === catalogHash && pin.taskId === request.taskId;
+      && pin.catalogHash === catalogHash && pin.taskId === request.taskId
+      && pin.requiredKey === requiredKey && pin.limit === limit && pin.tools.length > 0;
 
     let current: Pin;
     let outcome: ToolSurfaceHandle["outcome"];
@@ -146,9 +150,10 @@ export class ToolSurfaceStore {
       outcome = "reused";
     } else {
       const tools = selectByIntent(catalog, request.intent, required, limit);
-      current = { catalogHash, taskId: request.taskId, names: new Set(tools.map((t) => t.name)), tools };
+      current = { catalogHash, taskId: request.taskId, requiredKey, limit, names: new Set(tools.map((t) => t.name)), tools };
       outcome = pin ? "reselected" : "selected";
-      if (request.mode === "sticky") this.pins.set(key, current);
+      // An empty selection is never pinned: the next turn selects again.
+      if (request.mode === "sticky" && tools.length > 0) this.pins.set(key, current);
       else this.pins.delete(key);
     }
 
