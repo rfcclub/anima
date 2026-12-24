@@ -473,6 +473,15 @@ describe("work admission: the label must name this revision (#780)", () => {
     expect(workApproved({ ...base, comments: gone, revision: REV_B })).toBe(false);
   });
 
+  test("a quorum the workflow counted with a wider roster still admits the work (#1263)", () => {
+    const comments = [
+      box(), approvalOf(REV_A, REVIEWERS[0]!), approvalOf(REV_A, "branch-only-reviewer"),
+      { id: 9, author: BOT, body: `Approved.\n\n${appliedLabelMarker(REV_A)}` },
+    ];
+    expect(workApproved({ ...base, comments, revision: REV_A })).toBe(true);
+    expect(workApproved({ ...base, comments: comments.filter((c) => c.id !== 9), revision: REV_A })).toBe(false);
+  });
+
   test("a quorum that no longer holds withdraws the workflow's own label (#1263)", () => {
     const comments = [
       approvalOf(REV_A, REVIEWERS[0]!), { id: 5, author: BOT, body: `Approved.\n\n${appliedLabelMarker(REV_A)}` },
