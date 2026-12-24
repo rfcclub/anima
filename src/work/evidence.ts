@@ -97,6 +97,13 @@ export interface ReviewCommentInfo {
 export interface WorkGitHub {
   findPullRequest(repo: string, headBranch: string): Promise<PullRequestInfo | null>;
   pullRequest(repo: string, number: number): Promise<PullRequestInfo>;
+  /**
+   * Whether the repository itself is readable with the current token. Used to tell a pull request that does not
+   * exist from a 404 caused by a token that lost access to the repository (rfcclub/anima#1261): only with the
+   * repository readable is a missing pull request a final answer. Absent means the check cannot be made, so a missing
+   * pull request is never retired on its own.
+   */
+  repositoryReadable?(repo: string): Promise<boolean>;
   reviews(repo: string, number: number): Promise<ReviewInfo[]>;
   /** Inline comments on submitted PR reviews, with their review and commit IDs. */
   reviewComments?(repo: string, number: number): Promise<ReviewCommentInfo[]>;
@@ -116,6 +123,21 @@ export type Verdict = { ok: true } | { ok: false; reason: string };
 export const NO_VERIFIED_PR_PREFIX = "no verified pull request: ";
 export const PUBLISH_FALLBACK_NO_PR_PREFIX = "publish fallback produced no verified pull request: ";
 const AUTHOR_MISMATCH_PREFIX = "pull request author is ";
+
+/**
+ * GitHub's own answer for a pull request number that does not exist, as `gh api` words it (`gh: Not Found (HTTP 404)`)
+ * or as GraphQL does. Anything vaguer may be an outage in disguise and is never read as a missing pull request.
+ */
+const PULL_REQUEST_GONE = /HTTP 404\b|could not resolve to a pull ?request with the number/i;
+
+/**
+ * True when GitHub answered that the pull request number does not exist (rfcclub/anima#1261). A 404 can also come
+ * from a token that lost access to the repository, so this alone is never proof: the caller confirms the repository
+ * itself is readable before it retires the number.
+ */
+export function isPullRequestNotFound(error: unknown): boolean {
+  return PULL_REQUEST_GONE.test(error instanceof Error ? error.message : String(error));
+}
 
 /**
  * True for a block written by the consumer (either path) only because the pull request's author did not match the

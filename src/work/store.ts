@@ -2859,6 +2859,51 @@ export class WorkStore {
     }).immediate();
   }
 
+  /**
+   * Records that GitHub answered the work's recorded pull request number does not exist (rfcclub/anima#1261): a final
+   * answer, written once per recorded number so a later tick reads it from the work's own events instead of asking
+   * GitHub again. Every operation still pending for that number (whatever its purpose) are retired in the same step: there
+   * is no pull request left to review or revise, and their retry would keep asking GitHub for the number on every
+   * tick. Returns true when this call wrote the record.
+   *
+   * No gdp-wired law: gdp-wired is declared in package.json but not installed in this tree, and no law or seal-gate
+   * setup exists to extend, so a law cannot be proven here. The rule is a monotone record over the work's own events
+   * (one `pull-request-missing` per number, re-opened only by recording the pull request again) and is covered by
+   * example tests in __tests__/work/missing-pull-request.test.ts.
+   */
+  recordMissingPullRequest(workId: string, number: number): boolean {
+    return this.db.transaction((): boolean => {
+      if (this.missingPullRequestRecorded(workId, number)) return false;
+      const retired: string[] = [];
+      for (const entry of this.listOutbox(workId)) {
+        if (entry.status !== "pending") continue;
+        const target = entry.payload as { number?: unknown } | null;
+        if (target?.number !== number) continue;
+        this.supersedeOutbox(entry.key);
+        retired.push(entry.key);
+      }
+      this.writeEvent(workId, "pull-request-missing", { number, ...(retired.length > 0 ? { keys: retired } : {}) });
+      return true;
+    }).immediate();
+  }
+
+  /**
+   * Whether the work's recorded pull request number is already known not to exist (rfcclub/anima#1261). Recording the
+   * number again (`recordPullRequest`) re-opens it: the work has a pull request to watch again.
+   */
+  missingPullRequestRecorded(workId: string, number: number): boolean {
+    // The latest event about this number decides: a later `pull-request` (the number recorded again) re-opens it, and
+    // a `pull-request-missing` for another number says nothing about this one. Read from the work's own events, so a
+    // restarted process reaches the same answer without asking GitHub.
+    const row = this.db.query(
+      `SELECT kind FROM work_events
+        WHERE work_id = ? AND kind IN ('pull-request', 'pull-request-missing')
+          AND json_extract(detail_json, '$.number') = ?
+        ORDER BY seq DESC LIMIT 1`,
+    ).get(workId, number) as { kind: string } | null;
+    return row?.kind === "pull-request-missing";
+  }
+
   recordPullRequest(workId: string, pr: { number: number; head: string; url: string }): void {
     const hadPullRequest = this.getWork(workId)?.prNumber === pr.number;
     this.db.run("UPDATE works SET pr_number = ?, pr_head = ?, pr_url = ?, updated_at = ? WHERE work_id = ?", [pr.number, pr.head, pr.url, this.stamp(), workId]);

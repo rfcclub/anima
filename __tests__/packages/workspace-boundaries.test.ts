@@ -68,9 +68,14 @@ test("WP-2: TypeScript accepts a public import but rejects a real unexported int
   }
 }, 45_000);
 
-test("WP-1: Mesh dependency is pinned to a Git commit without a sibling checkout", () => {
-  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  expect(pkg.dependencies["colony-mesh"]).toMatch(/^git\+ssh:\/\/git@github\.com\/rfcclub\/colony-mesh\.git#[0-9a-f]{40}$/);
+test("Standalone Mesh is an optional pinned peer in both manifests", () => {
+  for (const path of ["package.json", "packages/identity-runtime/package.json"]) {
+    const pkg = JSON.parse(readFileSync(join(root, path), "utf8"));
+    expect(pkg.dependencies["colony-mesh"]).toBeUndefined();
+    expect(pkg.peerDependencies["colony-mesh"]).toMatch(/^git\+ssh:\/\/git@github\.com\/rfcclub\/colony-mesh\.git#[0-9a-f]{40}$/);
+    expect(pkg.peerDependenciesMeta["colony-mesh"].optional).toBe(true);
+  }
+  expect(readFileSync(join(root, "bun.lock"), "utf8")).not.toContain('"colony-mesh": [');
 });
 
 test("WP-3: deployment stages an installable bundle manifest without source workspaces", () => {
@@ -87,7 +92,8 @@ test("WP-3: deployment stages an installable bundle manifest without source work
     const deployed = JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
     expect(deployed.workspaces).toBeUndefined();
     expect(Object.values(deployed.dependencies).some((value: any) => value.startsWith("workspace:"))).toBe(false);
-    expect(deployed.dependencies["colony-mesh"]).toBe(source.dependencies["colony-mesh"]);
+    expect(deployed.peerDependencies["colony-mesh"]).toBe(source.peerDependencies["colony-mesh"]);
+    expect(deployed.peerDependenciesMeta["colony-mesh"].optional).toBe(true);
     expect(deployed.dependencies.react).toBe(source.dependencies.react);
     expect(source.workspaces).toEqual(["packages/*"]);
   } finally {

@@ -119,3 +119,27 @@ jobs:
             ANIMA_BREAKER_DISABLED=false NODE_ENV=test TZ=America/Toronto NO_COLOR=1 \
             PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/anima-playwright" \
             bash -euo pipefail -c 'bun run typecheck; bun test; bun run build'
+
+  standalone:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+      - name: Install without private repository access
+        run: |
+          test ! -e ../colony-mesh
+          GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=false bun install --frozen-lockfile
+          test ! -e node_modules/colony-mesh
+          bash .github/scripts/pin-bun-runtime.sh "$(command -v bun)"
+          bun run typecheck
+          bun run build
+      - name: Start standalone servers and probe Mesh unavailability
+        run: bash .github/scripts/standalone-smoke.sh

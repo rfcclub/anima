@@ -9,7 +9,7 @@ The API has no authentication yet. Read [Security Status](./security.md) before 
 ## Prerequisites
 
 - **Bun.** `package.json` uses Bun for every script, and the server and CLI rely on Bun APIs (`Bun.serve`, `Bun.spawn`, `bun:sqlite`).
-- **The `colony-mesh` package, checked out next to this repo.** `package.json` declares `"colony-mesh": "link:../colony-mesh"`, and both `src/cli.ts` and `src/server.ts` import it. Without `../colony-mesh`, `bun install` reports a failed package and every CLI command exits with `Cannot find package 'colony-mesh'`.
+- **Colony Mesh (optional).** Standalone ANIMA does not require Mesh. For a Mesh-enabled checkout with repository access, run `bun scripts/provision-mesh.ts` after installing, then configure the Mesh presence and identity provider as usual.
 - An API key for at least one LLM provider (see [Providers](../providers/overview.md)).
 
 ## Install

@@ -5,8 +5,10 @@
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { sidecarClient } from "colony-mesh/a2a/mesh-sidecar-socket";
-import { presenceSocketPath } from "./agent-presence";
+import { loadMesh } from "./optional-package";
+type Reply = { status: number; body: unknown };
+export type SocketClientModule = { sidecarClient(path: string): { list(): Promise<Reply>; send(input: { target: string; content: string; messageId?: string }): Promise<Reply> } };
+import { presenceSocketPath } from "./presence-path";
 
 export const MESH_TOOL_NAMES = new Set(["mesh_send", "mesh_agents"]);
 
@@ -20,10 +22,12 @@ function animaHome(): string {
   return process.env.ANIMA_HOME ?? join(process.env.HOME ?? "~", ".anima");
 }
 
-export async function runMeshTool(name: string, args: Record<string, unknown>, agentName: string): Promise<string> {
+export async function runMeshTool(name: string, args: Record<string, unknown>, agentName: string, load = () => loadMesh<SocketClientModule>("colony-mesh/a2a/mesh-sidecar-socket")): Promise<string> {
+  const mesh = await load().catch(() => undefined);
+  if (!mesh) return "Error: mesh unavailable (optional Mesh integration is not installed)";
   const socket = presenceSocketPath(animaHome(), agentName);
   if (!existsSync(socket)) return "Error: agent has no mesh ID: the ANIMA server is not running";
-  const client = sidecarClient(socket);
+  const client = mesh.sidecarClient(socket);
   if (name === "mesh_agents") {
     const listed = await client.list();
     return listed.status === 200 ? JSON.stringify(listed.body, null, 2) : `Error: mesh list failed (${listed.status})`;

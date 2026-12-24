@@ -3,7 +3,9 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
-import { sidecarClient } from "colony-mesh/a2a/mesh-sidecar-socket";
+import { loadMesh } from "./optional-package";
+import type { SocketClientModule } from "./agent-tools";
+const { sidecarClient } = (await loadMesh<SocketClientModule>("colony-mesh/a2a/mesh-sidecar-socket"))!;
 import { AnimaMeshPresence, presenceSocketPath } from "./agent-presence";
 
 /**

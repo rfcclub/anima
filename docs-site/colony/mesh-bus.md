@@ -3,7 +3,7 @@
 ## Overview
 
 ::: info Where the mesh lives
-The mesh server and its storage are the external `colony-mesh` package (`"colony-mesh": "link:../colony-mesh"` in `package.json`). It isn't in this repo, so delivery details on this page (queues, claims, acks) describe that package's protocol and can't be checked against ANIMA's code. On the ANIMA side, agents get these tools (`src/tools/definitions.ts`): `mesh_send`, `mesh_peek`, `mesh_pull`, `mesh_ack`, `mesh_status`, `mesh_thread`, `mesh_subscribe`, `mesh_unsubscribe`, `mesh_register_recipient`, `mesh_unregister_recipient`. How the server routes incoming messages is in [Mesh channel](../channels/mesh.md).
+The mesh server and its storage are the external `colony-mesh` package (an optional peer in `package.json`). It isn't in this repo, so delivery details on this page (queues, claims, acks) describe that package's protocol and can't be checked against ANIMA's code. On the ANIMA side, agents get these tools (`src/tools/definitions.ts`): `mesh_send`, `mesh_peek`, `mesh_pull`, `mesh_ack`, `mesh_status`, `mesh_thread`, `mesh_subscribe`, `mesh_unsubscribe`, `mesh_register_recipient`, `mesh_unregister_recipient`. How the server routes incoming messages is in [Mesh channel](../channels/mesh.md).
 :::
 
 The colony mesh is ANIMA's **cross-runtime message bus** — enabling agents to communicate regardless of which runtime they're on.

@@ -6,7 +6,8 @@ import { createAutoGuard, type AutoGuard } from "./auto-guard";
 import { TurnRunner, type TurnContext } from "./turn-runner";
 import { bootstrapTurnMemory } from "./turn-memory-bootstrap";
 import { assembleTurnMessages, assembleTurnPrompt, historySection } from "./turn-prompt-assembler";
-import { buildTurnToolset, type McpManagerLike } from "./turn-toolset-builder";
+import type { ToolSurfaceHandle } from "./tool-surface";
+import { buildTurnToolset, type McpManagerLike, type ToolSurfaceOptions } from "./turn-toolset-builder";
 import { ACTIVATE_SKILL_TOOL_NAME, resolveSkillSessionFromConfig } from "./skill-tool";
 import type { SkillSessionManager } from "../skills";
 export { PRIOR_HISTORY_TOKEN_BUDGET } from "./turn-prompt-assembler";
@@ -104,6 +105,8 @@ export interface RunAgentSessionOptions {
   skillSession?: SkillSessionManager;
   /** Optional host-gated background bash job hooks (e.g. Telegram when enabled). */
   backgroundJobs?: ExecuteToolOptions["backgroundJobs"];
+  /** Opt-in: keep the model-visible tool list stable across turns (#1140). */
+  toolSurface?: ToolSurfaceOptions;
   /** Automated background command output data placed in system context (never role:'user'). */
   backgroundJobOutput?: string;
 }
@@ -125,6 +128,7 @@ interface PreparedTurnContext {
   mcpManager: McpManagerLike | undefined;
   autoGuard: AutoGuard | undefined;
   tools: Array<ProviderToolDefinition | ProviderTool>;
+  surface?: ToolSurfaceHandle;
   /** The skills served as catalog lines this turn; present only when the turn can activate them. */
   skillCatalog?: SkillCatalog;
   skillSession?: SkillSessionManager;
@@ -340,6 +344,7 @@ export class AgentSession {
       ...(ctx.skillSession ? { skillSession: ctx.skillSession } : {}),
       guard: ctx.autoGuard?.handler, mcpManager: ctx.mcpManager,
       skillCatalog: ctx.skillCatalog,
+      ...(ctx.surface ? { toolSurface: ctx.surface } : {}),
       limits: { maxIterations: MAX_TOOL_ITERATIONS },
       onEvent: (event) => {
         if (event.type === "tool-call") {

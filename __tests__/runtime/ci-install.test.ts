@@ -28,10 +28,10 @@ console.log(JSON.stringify({
 process.exit(Number(process.env.FIXTURE_EXIT));`);
     writeFileSync(join(bin, "bun"), `#!/bin/sh\nexec '${process.execPath.replaceAll("'", "'\\''")}' '${fixture.replaceAll("'", "'\\''")}' "$@"\n`, { mode: 0o700 });
     const child = Bun.spawn(["/bin/bash", installer], {
-      env: { PATH: `${bin}:/usr/bin:/bin`, HOME: root, TMPDIR: temporary, FIXTURE_EXIT: String(exit), ...(missing ? {} : { COLONY_MESH_DEPLOY_KEY: key }) },
+      env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: temporary, FIXTURE_EXIT: String(exit), ...(missing ? {} : { COLONY_MESH_DEPLOY_KEY: key }) },
       stdout: "pipe", stderr: "pipe",
     });
-    const timer = setTimeout(() => child.kill(), 5000);
+    const timer = setTimeout(() => child.kill(), 15000);
     let code: number, stdout: string, stderr: string;
     try { [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]); }
     finally { clearTimeout(timer); }
@@ -48,7 +48,12 @@ process.exit(Number(process.env.FIXTURE_EXIT));`);
     } else {
       expect(existsSync(invoked)).toBe(true);
       expect({ code, stderr }).toEqual({ code: exit, stderr: "" });
-      const receipt = JSON.parse(stdout);
+      const receipts = stdout.trim().split("\n").map(line => JSON.parse(line));
+      const receipt = receipts[0];
+      if (exit === 0) {
+        expect(receipts).toHaveLength(2);
+        expect(receipts[1].argv).toEqual(["scripts/provision-mesh.ts"]);
+      }
       expect(receipt.argv).toEqual(["install", "--frozen-lockfile", "--ignore-scripts"]);
       expect(receipt.mode).toBe(0o600);
       for (const field of ["keyMatches", "secretAbsent", "strictHost", "identitiesOnly", "knownHosts"]) expect(receipt[field]).toBe(true);
@@ -63,8 +68,8 @@ process.exit(Number(process.env.FIXTURE_EXIT));`);
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
-test("CI-4 security: installer confines the read-only identity and cleans it on success", () => runInstaller(0));
-test("CI-5 installer preserves raw install failure and cleans credentials", () => runInstaller(23));
+test("CI-4 security: installer confines the read-only identity and cleans it on success", () => runInstaller(0), 20000);
+test("CI-5 installer preserves raw install failure and cleans credentials", () => runInstaller(23), 20000);
 test("CI-5 unauthorized install without credentials refuses before key writes or Bun invocation", () => runInstaller(0, true));
 
 for (const shape of ["outside", "traversal", "symlink", "name"] as const) {
@@ -83,7 +88,7 @@ for (const shape of ["outside", "traversal", "symlink", "name"] as const) {
       writeFileSync(join(bin, "mktemp"), "#!/bin/sh\nprintf '%s\\n' \"$FIXTURE_RETURNED_PATH\"\n", { mode: 0o700 });
       writeFileSync(join(bin, "bun"), "#!/bin/sh\nprintf 'BUN_INVOKED\\n'\n", { mode: 0o700 });
       const child = Bun.spawn(["/bin/bash", installer], {
-        env: { PATH: `${bin}:/usr/bin:/bin`, HOME: root, TMPDIR: temporary, FIXTURE_RETURNED_PATH: returned, COLONY_MESH_DEPLOY_KEY: key },
+        env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: temporary, FIXTURE_RETURNED_PATH: returned, COLONY_MESH_DEPLOY_KEY: key },
         stdout: "pipe", stderr: "pipe",
       });
       const timer = setTimeout(() => child.kill(), 5000);
