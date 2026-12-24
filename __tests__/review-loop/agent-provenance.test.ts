@@ -76,7 +76,7 @@ describe("AP-2 allowed_signers is exactly the registry", () => {
 
 describe("AP-3 commit provenance", () => {
   const jadeKey = fingerprint(key("jade"));
-  const commit = (over: Partial<{ sha: string; message: string; signature: "good" | "none" | "bad"; fingerprint: string | null; viaMerge?: boolean }> = {}) => ({
+  const commit = (over: Partial<{ sha: string; message: string; signature: "good" | "none" | "bad"; fingerprint: string | null; viaMerge?: boolean; viaSiblingRef?: boolean }> = {}) => ({
     sha: "a".repeat(40), message: "fix the thing\n\nAgent: jade", signature: "good" as const, fingerprint: jadeKey, ...over,
   });
   test("a signed commit with the matching trailer passes", () => {
@@ -121,6 +121,38 @@ describe("AP-3 commit provenance", () => {
   });
   test("a merged commit signed by the branch owner with matching trailer passes", () => {
     expect(auditCommits("jade", key("jade"), [commit({ viaMerge: true })])).toEqual({ ok: true, problems: [] });
+  });
+  test("a first-parent commit reachable from a sibling ref reports owner-specific reasons when unambiguous (#1286)", () => {
+    expect(auditCommits("jade", key("jade"), [
+      commit({ viaMerge: true, viaSiblingRef: true, message: "owner work without trailer" }),
+    ]).problems).toEqual([{ sha: "a".repeat(40), reason: "agent_trailer_missing" }]);
+    expect(auditCommits("jade", key("jade"), [
+      commit({ viaMerge: true, viaSiblingRef: true, signature: "none", fingerprint: null, message: "wip\n\nAgent: jade" }),
+    ]).problems).toEqual([{ sha: "a".repeat(40), reason: "unsigned" }]);
+    // Indistinguishable from a fast-forwarded sibling commit, foreign key, foreign trailer, duplicate trailer, or bad signature.
+    expect(auditCommits("jade", key("jade"), [
+      commit({ viaMerge: true, viaSiblingRef: true, signature: "none", fingerprint: null, message: "no trailer" }),
+    ]).problems).toEqual([{ sha: "a".repeat(40), reason: "foreign_commit" }]);
+    expect(auditCommits("jade", key("jade"), [
+      commit({ viaMerge: true, viaSiblingRef: true, fingerprint: fingerprint(key("eli")), message: "spoof\n\nAgent: jade" }),
+    ]).problems).toEqual([{ sha: "a".repeat(40), reason: "foreign_commit" }]);
+    expect(auditCommits("jade", key("jade"), [
+      commit({ viaMerge: true, viaSiblingRef: true, message: "dup\n\nAgent: jade\nAgent: jade" }),
+    ]).problems).toEqual([{ sha: "a".repeat(40), reason: "foreign_commit" }]);
+    expect(auditCommits("jade", key("jade"), [
+      commit({ viaMerge: true, viaSiblingRef: true, signature: "bad", fingerprint: null, message: "bad\n\nAgent: jade" }),
+    ]).problems).toEqual([{ sha: "a".repeat(40), reason: "foreign_commit" }]);
+    // True non-first-parent merges (viaSiblingRef unset) still collapse to foreign_commit (#1174).
+    expect(auditCommits("jade", key("jade"), [
+      commit({ viaMerge: true, message: "merged without trailer" }),
+    ]).problems).toEqual([{ sha: "a".repeat(40), reason: "foreign_commit" }]);
+    expect(auditCommits("jade", key("jade"), [
+      commit({ viaMerge: true, signature: "none", fingerprint: null, message: "spoofed\n\nAgent: jade" }),
+    ]).problems).toEqual([{ sha: "a".repeat(40), reason: "foreign_commit" }]);
+    // Calling with viaSiblingRef alone (without viaMerge) also stays fail-closed.
+    expect(auditCommits("jade", key("jade"), [
+      commit({ viaSiblingRef: true, signature: "none", fingerprint: null, message: "no trailer" }),
+    ]).problems).toEqual([{ sha: "a".repeat(40), reason: "foreign_commit" }]);
   });
   test("a validly signed foreign-agent commit with a foreign Agent trailer reports foreign_commit even without viaMerge (#1253)", () => {
     expect(auditCommits("jade", key("jade"), [
