@@ -56,6 +56,12 @@ export interface SystemPromptOptions {
    * absence is not proof, so the catalog is withheld.
    */
   provider?: { localOnly?: boolean };
+  /**
+   * Set when the prompt is compiled for a remote surface. Host-local roots,
+   * host-only tool names, raw file paths and the disk-read boot directive are
+   * withheld; `tools` lists only what that surface exposes. Absent means local.
+   */
+  remoteSurface?: { tools?: readonly string[] };
 }
 
 export interface StructuredPrompt {
@@ -90,15 +96,15 @@ export function buildSystemPrompt(
   // Instructions capped at 4K chars
   staticSections.push("## Instructions", truncateContent(loadedAgent.geneContent.trim(), MAX_FILE_CHARS));
 
-  staticSections.push("## Context", formatSessionContext(loadedAgent.sessionContextFiles));
+  staticSections.push("## Context", formatSessionContext(loadedAgent.sessionContextFiles, remoteAgent(loadedAgent, options)));
 
-  const preloadedFiles = collectPreloadedPaths(loadedAgent);
+  const preloadedFiles = options.remoteSurface ? [] : collectPreloadedPaths(loadedAgent);
   if (preloadedFiles.length > 0) {
     staticSections.push("## Pre-loaded Context", preloadedDirective(preloadedFiles));
   }
 
   if (loadedAgent.additionalSessionContext && loadedAgent.additionalSessionContext.length > 0) {
-    staticSections.push("## Additional Context", formatSessionContext(loadedAgent.additionalSessionContext));
+    staticSections.push("## Additional Context", formatSessionContext(loadedAgent.additionalSessionContext, remoteAgent(loadedAgent, options)));
   }
 
   for (const file of loadedAgent.additionalContent) {
@@ -122,7 +128,10 @@ export function buildSystemPrompt(
   // Soft mode hint
   staticSections.push("## Mode", modeDirective(mode));
   if (options.loop) staticSections.push(LOOP_DIRECTIVE);
-  staticSections.push("## Tools", toolPolicySummary(loadedAgent));
+  const toolsBody = options.remoteSurface
+    ? remoteToolSummary(options.remoteSurface.tools)
+    : toolPolicySummary(loadedAgent);
+  if (toolsBody) staticSections.push("## Tools", toolsBody);
 
   const staticPrefix = staticSections.map((s) => s.trim()).join("\n\n") + "\n";
 
@@ -202,15 +211,15 @@ export function buildSystemPromptFromPlan(
   }
 
   staticSections.push("## Instructions", truncateContent(loadedAgent.geneContent.trim(), MAX_FILE_CHARS));
-  staticSections.push("## Context", formatSessionContext(loadedAgent.sessionContextFiles));
+  staticSections.push("## Context", formatSessionContext(loadedAgent.sessionContextFiles, remoteAgent(loadedAgent, options)));
 
-  const preloadedFiles = collectPreloadedPaths(loadedAgent);
+  const preloadedFiles = options.remoteSurface ? [] : collectPreloadedPaths(loadedAgent);
   if (preloadedFiles.length > 0) {
     staticSections.push("## Pre-loaded Context", preloadedDirective(preloadedFiles));
   }
 
   if (loadedAgent.additionalSessionContext && loadedAgent.additionalSessionContext.length > 0) {
-    staticSections.push("## Additional Context", formatSessionContext(loadedAgent.additionalSessionContext));
+    staticSections.push("## Additional Context", formatSessionContext(loadedAgent.additionalSessionContext, remoteAgent(loadedAgent, options)));
   }
 
   for (const file of loadedAgent.additionalContent) {
@@ -240,7 +249,10 @@ export function buildSystemPromptFromPlan(
   staticSections.push("## Runtime", runtimeSection(loadedAgent));
   staticSections.push("## Mode", modeDirective(mode));
   if (options.loop) staticSections.push(LOOP_DIRECTIVE);
-  staticSections.push("## Tools", toolPolicySummary(loadedAgent));
+  const toolsBody = options.remoteSurface
+    ? remoteToolSummary(options.remoteSurface.tools)
+    : toolPolicySummary(loadedAgent);
+  if (toolsBody) staticSections.push("## Tools", toolsBody);
 
   // Language, framework, project, task — stable within a session, cacheable
   if (plan.language) {
@@ -313,9 +325,33 @@ export function buildSystemPromptFromPlan(
   return { full, staticPrefix, dynamicSuffix, staticHash };
 }
 
-function formatSessionContext(files: LoadedAgent["sessionContextFiles"]): string {
+/** The agent id and room directory, set only for a remote compile (labels must not carry host paths). */
+function remoteAgent(
+  loadedAgent: LoadedAgent,
+  options: SystemPromptOptions,
+): { name: string; roomDir: string } | undefined {
+  return options.remoteSurface ? { name: loadedAgent.name, roomDir: loadedAgent.roomDir } : undefined;
+}
+
+/** `<agent>/<relative path>`, the virtual id a remote client sees instead of a host path. */
+function virtualId(remote: { name: string; roomDir: string }, path: string): string {
+  const root = remote.roomDir.replace(/[\\/]+$/, "");
+  const normal = path.replace(/\\/g, "/");
+  const base = root.replace(/\\/g, "/");
+  const relative = normal.startsWith(`${base}/`) ? normal.slice(base.length + 1) : normal.split("/").pop() ?? normal;
+  return `${remote.name}/${relative}`;
+}
+
+function remoteToolSummary(tools: readonly string[] | undefined): string {
+  return tools && tools.length > 0 ? `Allowed tools: ${tools.join(", ")}` : "";
+}
+
+function formatSessionContext(
+  files: LoadedAgent["sessionContextFiles"],
+  remote?: { name: string; roomDir: string },
+): string {
   return files.map((file) => {
-    const label = file.label ?? file.path;
+    const label = file.label ?? (remote ? virtualId(remote, file.path) : file.path);
     const limit = file.maxChars ?? MAX_FILE_CHARS;
     const content = truncateContent(file.content.trim(), limit);
     return `### ${label}\n${content}`;
