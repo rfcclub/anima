@@ -1,0 +1,10 @@
+scenarios:
+  - scenario: failed-chains-are-capped-three-failed-chains
+    test: __tests__/work/reorder-cap.test.ts
+    assertion: "attempt cap for approved issues (#1326) > three chains that end without a pull request stop new orders and flag the issue"
+  - scenario: failed-chains-are-capped-continuations-and-infrastructure-drops
+    test: __tests__/work/reorder-cap.test.ts
+    assertion: "attempt cap for approved issues (#1326) > drops caused by infrastructure do not count"
+  - scenario: failed-chains-are-capped-a-person-answers
+    test: __tests__/work/reorder-cap.test.ts
+    assertion: "attempt cap for approved issues (#1326) > a comment from a person starts the count again"

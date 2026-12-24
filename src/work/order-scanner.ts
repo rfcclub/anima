@@ -121,6 +121,8 @@ export interface ScanWorkOrdersDeps {
   hasLiveLegacyWork?: (repo: string, issue: number) => boolean;
   /** Reclaim claimed orders inactive past this duration (first timeout requeues; second drops). */
   staleClaimTimeoutMs?: number;
+  /** Further accounts whose comments are not a person answering (agent apps outside the lane, external reviewers). */
+  automationLogins?: readonly string[];
   now?: () => number;
 }
 
@@ -219,10 +221,10 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
   const blocked: ScanWorkOrdersResult["blocked"] = [];
   const stalledIssues: ScanWorkOrdersResult["stalledIssues"] = [];
   const cappedIssues: ScanWorkOrdersResult["cappedIssues"] = [];
-  // Logins that are not a person answering: the lane's authors and reviewers, and the automation accounts.
+  // Logins that are not a person answering: the lane's authors and reviewers, every agent app and the automation accounts.
   const actorLogin = (login: string): string => login.trim().toLowerCase().replace(/^app\//, "").replace(/\[bot\]$/, "");
   const automatedLogins = new Set(
-    [...actorMap.keys(), ...reviewerLogins, "github-actions", "agora-colony-bot"].map(actorLogin),
+    [...actorMap.keys(), ...reviewerLogins, ...(deps.automationLogins ?? []), "github-actions", "agora-colony-bot"].map(actorLogin),
   );
   let skippedLegacy = 0;
   const openPrsByRepo = new Map<string, OpenPrCandidate[]>();
@@ -322,8 +324,10 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         const settled = deps.queue
           .list({ state: ["done", "dropped"], kind: "implement", repo })
           .filter((order) => order.issue === issue.number);
+        // The repository owner always counts as a person, even when a lane author also works through that account.
+        const owner = actorLogin(repo.split("/")[0]!);
         const answeredAt = (issue.comments ?? [])
-          .filter((comment) => !automatedLogins.has(actorLogin(comment.author)))
+          .filter((comment) => actorLogin(comment.author) === owner || !automatedLogins.has(actorLogin(comment.author)))
           .map((comment) => comment.createdAt);
         if (!mayOrderImplement(failedChains(settled, answeredAt))) {
           cappedIssues.push({ repo, issue: issue.number });

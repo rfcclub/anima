@@ -15,6 +15,7 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "anima-reorder-cap-"));
   queue = WorkOrderQueue.open(join(dir, "work.db"));
   issue = { repo: REPO, number: 7, labels: ["orca:approved"], comments: [] };
+  ownerActor = {};
 });
 
 afterEach(() => {
@@ -22,6 +23,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+let ownerActor: Record<string, string> = {};
 const scan = () => scanWorkOrders({
   queue,
   github: {
@@ -32,7 +34,8 @@ const scan = () => scanWorkOrders({
   } as OrderScannerGitHub,
   repos: [REPO],
   knownAgents: new Set(["finn", "cleo"]),
-  actorToAgent: { "finn-bot": "finn", "cleo-bot": "cleo" },
+  actorToAgent: { "finn-bot": "finn", "cleo-bot": "cleo", ...ownerActor },
+  automationLogins: ["outside-lane-app"],
 });
 
 /** Orders the issue once and drops the order with `note`, as a chain that ended without a pull request. */
@@ -71,6 +74,30 @@ describe("attempt cap for approved issues (#1326)", () => {
     expect(res.created).toHaveLength(1);
   });
 
+  test("three chains that each hit the handoff depth cap stop new orders", async () => {
+    for (let chain = 0; chain < 3; chain += 1) {
+      const res = await scan();
+      expect(res.created).toHaveLength(1);
+      let id = res.created[0]!.orderId;
+      for (let depth = 0; depth < 8; depth += 1) {
+        expect(queue.claim(id, "finn").ok).toBe(true);
+        const handed = queue.handoff(id, "finn", "[host] stop=done verification failed: no verified open PR", { nextAssignee: "finn", maxDepth: 4 });
+        if (!handed.ok) break;
+        id = handed.next.orderId;
+      }
+    }
+    const res = await scan();
+    expect(res.created).toHaveLength(0);
+    expect(res.cappedIssues).toEqual([{ repo: REPO, issue: 7 }]);
+  });
+
+  test("the repository owner counts as a person even when a lane author uses that account", async () => {
+    ownerActor = { org: "finn" };
+    for (let i = 0; i < 3; i += 1) await chainEnds("dropped: blocked");
+    issue = { ...issue, comments: [{ author: "org", createdAt: later() }] };
+    expect((await scan()).created).toHaveLength(1);
+  });
+
   test("drops caused by infrastructure do not count", async () => {
     for (const note of ["dropped: error", "dropped: tool_fault", "dropped: workspace preparation failed: disk", "dropped: error"]) {
       await chainEnds(note);
@@ -95,6 +122,7 @@ describe("attempt cap for approved issues (#1326)", () => {
         { author: "app/cleo-bot", createdAt: later() },
         { author: "github-actions", createdAt: later() },
         { author: "agora-colony-bot", createdAt: later() },
+        { author: "outside-lane-app", createdAt: later() },
       ],
     };
     const res = await scan();
