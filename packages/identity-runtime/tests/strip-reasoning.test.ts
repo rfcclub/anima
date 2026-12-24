@@ -38,6 +38,15 @@ describe("stripReasoning", () => {
     expect(stripReasoning("Assistant: " + block("plan\n- [x] done thought\n- [ ] open thought") + "\nanswer")).toBe("Assistant: \nanswer");
   });
 
+  test("space after the tag, text after the closing tag and a cut block on the tag line", () => {
+    expect(stripReasoning(open + " \nthought\n" + close)).toBe("");
+    expect(stripReasoning(open + "\nthought" + close + "answer\nrest")).toBe("answer\nrest");
+    expect(stripReasoning(open + "cut thought\nmore thought\n## Kept")).toBe("\n## Kept");
+    expect(stripReasoning("Assistant: <thinking>thought</thinking>ok\nnext line")).toBe("Assistant: ok\nnext line");
+    const json = JSON.stringify({ content: open + " \nthought" + close + "answer" });
+    expect(JSON.parse(stripReasoning(json))).toEqual({ content: "answer" });
+  });
+
   test("leaves a tag mentioned in prose alone", () => {
     const text = "The " + open + " tag and " + close + " are stripped by the filter.\n## Next";
     expect(stripReasoning(text)).toBe(text);

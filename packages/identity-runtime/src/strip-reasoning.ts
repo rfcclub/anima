@@ -8,20 +8,21 @@ const START = String.raw`(?<=(?:^|\n|\\n|${LABEL}|:[ \t]*")[ \t]*)`;
 const OPEN = String.raw`<(think|thinking)>`;
 const ENTRY = String.raw`\n- \[[\w-]{2,}\] `; // a memory list entry, not a "- [x]" checklist
 
+// "<think> is a tag" (a space, then words) or a backticked tag is prose, not a block.
+const NOT_PROSE = String.raw`(?!\`|[ \t]+(?!\\n)[^ \t\n])`;
 // Inside a JSON string: the string just started, the line break before is escaped, or the
 // one after the tag is. Such a match never passes the closing quote.
-const JSON_PLACE = String.raw`(?:(?<=(?::[ \t]*"|\\n(?:${LABEL})?)[ \t]*)|(?=${TAG}\\n))`;
-const IN_JSON = new RegExp(START + JSON_PLACE + OPEN + String.raw`(?![ \t\`])(?:\\.|(?!</\1>)[^"\\\n])*(?:</\1>)?`, "g");
-// Closed block in plain text: the closing tag starts or ends a line, within the same list entry.
-const CLOSED = new RegExp(START + OPEN + String.raw`(?![ \t\`])(?:(?!</\1>|${ENTRY}|${TAG}\n|\n(?:${LABEL}[ \t]*)?${TAG})[\s\S])*?(?:(?<=\n[ \t]*)</\1>|</\1>(?=[ \t]*(?:\n|$)))`, "g");
-// Cut off before the closing tag: stop at the next entry, heading or speaker.
-const LABELLED = String.raw`(?<=${LABEL}[ \t]*${TAG})(?![ \t\`])`;
-const UNCLOSED = new RegExp(START + OPEN + String.raw`(?:\n|${LABELLED})(?:(?!${ENTRY}|\n#{1,6} |\n${LABEL})[\s\S])*`, "g");
+const JSON_PLACE = String.raw`(?:(?<=(?::[ \t]*"|\\n(?:${LABEL})?)[ \t]*)|(?=${TAG}[ \t]*\\n))`;
+const IN_JSON = new RegExp(START + JSON_PLACE + OPEN + NOT_PROSE + String.raw`(?:\\.|(?!</\1>)[^"\\\n])*(?:</\1>)?`, "g");
 const ONE_LINE = new RegExp(START + OPEN + String.raw`[^\n]*?</\1>`, "g");
+// Closed block over several lines, within the same list entry.
+const CLOSED = new RegExp(START + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${ENTRY}|${TAG}\n|\n(?:${LABEL}[ \t]*)?${TAG})[\s\S])*?(?<!\`)</\1>`, "g");
+// Cut off before the closing tag: stop at the next entry, heading or speaker.
+const UNCLOSED = new RegExp(START + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${ENTRY}|\n#{1,6} |\n${LABEL})[\s\S])*`, "g");
 
 export function stripReasoning(text: string): string {
   if (!text.includes("<think")) return text;
-  return text.replace(IN_JSON, "").replace(CLOSED, "").replace(UNCLOSED, "").replace(ONE_LINE, "");
+  return text.replace(IN_JSON, "").replace(ONE_LINE, "").replace(CLOSED, "").replace(UNCLOSED, "");
 }
 
 /** The same value with every string cleaned; the shape does not change. */

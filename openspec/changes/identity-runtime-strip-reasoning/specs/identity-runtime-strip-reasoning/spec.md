@@ -11,7 +11,7 @@ The runtime MUST remove reasoning blocks from the compiled prompt, recall result
 
 #### Scenario: A block was cut off
 - WHEN a block has no closing tag
-- THEN removal stops at the next list entry, heading or speaker.
+- THEN removal stops at the next list entry, heading or speaker. A closed block is also never matched across a list entry, so a cut block cannot take later entries with it.
 
 #### Scenario: A tag mentioned in prose
 - WHEN a tag name appears inside a sentence
