@@ -102,6 +102,9 @@ export interface DelegationCheck {
 /**
  * Fail closed. An ephemeral worker may not claim a roster identity or carry a
  * private memory scope. A permanent identity needs a lease issued to the same id.
+ *
+ * No gdp-wired law yet: this is a pure, stateless function with no lease store,
+ * queue or runtime caller behind it. Add a law when it is wired to a backend.
  */
 export function checkDelegation(c: DelegationCheck, roster: readonly string[]): { ok: boolean; reason?: string } {
   const claimsRoster = c.claimedAgent !== undefined && roster.includes(c.claimedAgent);
