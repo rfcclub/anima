@@ -129,6 +129,8 @@ describe("shapeToolOutput", () => {
     const r2 = await shapeToolOutput({ ...base, text: huge });
     expect(r2.fallback).toBe("oversized");
     expect(r2.text).toBe(huge);
+    const big = "x".repeat(3 * 1024 * 1024);
+    expect((await shapeToolOutput({ ...base, text: big, budgetChars: 4_000_000 })).fallback).toBe("oversized");
   });
 
   test("returns small output unchanged", async () => {

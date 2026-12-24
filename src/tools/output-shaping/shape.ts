@@ -80,10 +80,10 @@ function fallback(text: string, lines: number, scorer: string, reason: FallbackR
 export async function shapeToolOutput(options: ShapeOptions): Promise<ShapeResult> {
   const { text, scorer } = options;
   const lines = text.split("\n");
-  if (text.length <= options.budgetChars) return fallback(text, lines.length, scorer.name, "within_budget");
   if (lines.length > MAX_SHAPE_LINES || text.length > MAX_SHAPE_CHARS) {
     return fallback(text, lines.length, scorer.name, "oversized");
   }
+  if (text.length <= options.budgetChars) return fallback(text, lines.length, scorer.name, "within_budget");
   let scores: number[];
   try {
     scores = await scorer.score({ intent: options.intent, probe: options.probe, items: lines, signal: options.signal });
