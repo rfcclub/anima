@@ -159,9 +159,11 @@ export async function runOrcaIssue(
     // An edit is a signal to re-read the decisions; which decision it is comes from the markers, never from the
     // event's text (#780). Two kinds of edit change a decision: the workflow's own button, and a reviewer editing its
     // own comment. GitHub keeps an edited comment where it was, so skipping the edit would leave the label stale until
-    // some unrelated event re-ran the workflow (#780 review).
+    // some unrelated event re-ran the workflow (#780 review). An edit that removes the marker is a decision change too, so
+    // the previous body counts: otherwise a reviewer could withdraw an approval and leave the label standing (#1263).
     const edited = (await port.comments(event.number)).find((comment) => comment.id === event.commentId);
-    if (!edited || !(isApprovalBox(edited) || DECISION_MARKER_ANY.test(edited.body))) {
+    if (!edited || !(isApprovalBox(edited) || DECISION_MARKER_ANY.test(event.previousBody)
+      || DECISION_MARKER_ANY.test(edited.body))) {
       return [{ step: "skipped", reason: "not-a-button-edit", issue: event.number }];
     }
   }
@@ -248,6 +250,7 @@ function githubPort(repo: string, token: string): IssuePort {
           out.push({
             id: Number(comment.id), body: String(comment.body ?? ""), author: String(comment.user?.login ?? ""),
             ...(comment.html_url ? { url: String(comment.html_url) } : {}),
+            ...(comment.updated_at ? { updatedAt: String(comment.updated_at) } : {}),
           });
         }
         if (list.length < 100) break;
