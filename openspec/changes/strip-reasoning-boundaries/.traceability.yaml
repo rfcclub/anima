@@ -1,0 +1,16 @@
+scenarios:
+  - scenario: reasoning-block-boundaries-crlf-after-tag-whitespace
+    test: packages/identity-runtime/tests/strip-reasoning.test.ts
+    assertion: "stripReasoning > removes closed reasoning after whitespace and CRLF"
+  - scenario: reasoning-block-boundaries-list-line-inside-closed-reasoning
+    test: packages/identity-runtime/tests/strip-reasoning.test.ts
+    assertion: "stripReasoning > removes a memory-shaped list inside a closed block"
+  - scenario: reasoning-block-boundaries-formatted-speaker-labels
+    test: packages/identity-runtime/tests/strip-reasoning.test.ts
+    assertion: "stripReasoning > removes reasoning after lowercase and bold role labels"
+  - scenario: reasoning-block-boundaries-truncated-crlf-boundary
+    test: packages/identity-runtime/tests/strip-reasoning.test.ts
+    assertion: "stripReasoning > preserves CRLF before a heading after truncated reasoning"
+  - scenario: reasoning-block-boundaries-lowercase-role-like-reasoning-text
+    test: packages/identity-runtime/tests/strip-reasoning.test.ts
+    assertion: "stripReasoning > lowercase role text inside reasoning does not truncate an inline closed block"
