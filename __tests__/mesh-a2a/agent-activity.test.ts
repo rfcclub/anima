@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { activityIntervalFromEnv, AgentActivityTracker, DEFAULT_ACTIVITY_INTERVAL_MS, type ActivityOrder } from "../../src/mesh-a2a/agent-activity";
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import { runNextWorkOrder } from "../../src/work/order-runner";
+import { SANDBOX_BINARY } from "../../src/work/sandbox";
 
 let clock: number;
 let tracker: AgentActivityTracker;
@@ -144,6 +145,51 @@ describe("order runner reports to the activity sink (#1314)", () => {
     expect(calls).toHaveLength(2);
     expect(calls[0]).toMatch(new RegExp(`^claimed:finn:${ord.orderId}:\\d+$`));
     expect(calls[1]).toBe("released:finn");
+  });
+
+  test.skipIf(!existsSync(SANDBOX_BINARY))("a handed-off order keeps the agent holding its continuation order", async () => {
+    const calls: string[] = [];
+    const sink = {
+      claimed: (agent: string, o: ActivityOrder) => calls.push(`claimed:${agent}:${o.orderId}`),
+      released: (agent: string) => calls.push(`released:${agent}`),
+      finished: (agent: string) => calls.push(`finished:${agent}`),
+    };
+    // A handed-off order needs a real workspace, so the test needs a bare origin and the write sandbox.
+    const gitIn = (cwd: string, args: string[]): string => {
+      const proc = Bun.spawnSync(["git", ...args], {
+        cwd,
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          HOME: dir,
+          GIT_AUTHOR_NAME: "Test Author",
+          GIT_AUTHOR_EMAIL: "test@example.invalid",
+          GIT_COMMITTER_NAME: "Test Author",
+          GIT_COMMITTER_EMAIL: "test@example.invalid",
+        },
+      });
+      if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString()}`);
+      return proc.stdout.toString().trim();
+    };
+    const originDir = join(dir, "origin.git");
+    const seedDir = join(dir, "seed");
+    mkdirSync(seedDir, { recursive: true });
+    gitIn(seedDir, ["init", "-b", "master"]);
+    writeFileSync(join(seedDir, "README.md"), "# Seed\n", "utf-8");
+    gitIn(seedDir, ["add", "README.md"]);
+    gitIn(seedDir, ["commit", "-m", "initial"]);
+    gitIn(dir, ["clone", "--bare", seedDir, originDir]);
+    const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 12, assignee: "finn" }).order;
+    const res = await runNextWorkOrder({
+      agent: "finn", queue, workRootBase: join(dir, "work"), resolveRepoSource: () => originDir,
+      runSession: async () => ({ status: "limit", agentNote: "half done", reason: "max_reached" }),
+      activity: sink,
+    });
+    expect(res.status).toBe("handed-off");
+    if (res.status !== "handed-off") throw new Error("expected handed-off");
+    expect(calls[0]).toBe(`claimed:finn:${ord.orderId}`);
+    // The agent still carries the continuation order: claimed again, never released.
+    expect(calls[1]).toBe(`claimed:finn:${res.next.orderId}`);
+    expect(calls).not.toContain("released:finn");
   });
 });
 

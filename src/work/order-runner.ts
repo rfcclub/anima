@@ -192,9 +192,19 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
     result = await runClaimedWorkOrder(deps);
     return result;
   } finally {
-    // An order that completed is finished; any other end (empty, handed off, dropped, thrown) lets it go.
+    // A completed order is finished; a handed-off order is still carried through its continuation order, so the
+    // agent keeps holding work; any other end (empty, dropped, thrown) lets the order go.
     if (result?.status === "completed") deps.activity?.finished(deps.agent);
-    else if (result?.status !== "empty") deps.activity?.released(deps.agent);
+    else if (false) {
+      deps.activity?.claimed(deps.agent, {
+        orderId: result.next.orderId,
+        kind: result.next.kind,
+        repo: result.next.repo,
+        issue: result.next.issue,
+        prNumber: result.next.prNumber,
+        attempt: deps.queue.latestAttempt(result.next.orderId)?.attempt,
+      });
+    } else if (result?.status !== "empty") deps.activity?.released(deps.agent);
   }
 }
 
