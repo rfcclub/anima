@@ -1744,49 +1744,50 @@ export class Reconciler {
         }
         // A reported claim on the current head that later fails or expires resumes the escalation then.
         if (details.claims.some((claim) => claim.state === "reported")) continue;
-        // The owner escalation runs from the enqueue, not from the offer: an offer that can never be delivered
-        // (unreachable alternate) must not suppress it. Past the second deadline the offer is skipped and the owner
-        // path below runs (rfcclub/anima#730).
-        if (job.offeredAt === null && this.now() - job.enqueuedAt < secondDeadline) {
-          if (this.now() - job.enqueuedAt < firstDeadline) continue;
-          const asked = store.rereviewNoticeLogins({ ...job, kinds: ["review", "offer"] });
-          const authorMeshIds = job.authorMeshId ? [...config.authorMeshIds, job.authorMeshId] : config.authorMeshIds;
-          // An offer that was recorded but never delivered is retried to the same reviewer, not handed to another.
-          const pendingOffer = store.rereviewPendingOffer(job);
-          const reviewer = (pendingOffer &&
-            config.reviewers.find((entry) => entry.login.toLowerCase() === pendingOffer.toLowerCase()))
-            ?? pickResendReviewer(config.reviewers, { asked, authorMeshIds, authorActor: job.authorLogin });
-          if (!reviewer) {
-            // Every eligible reviewer was already asked: the owner deadline still runs from now.
-            store.markRereviewJobNoAlternate(job.jobId);
-            continue;
-          }
-          const notice = { ...job, kind: "offer" as const, login: reviewer.login };
-          // An offer the mesh already took is never sent a second time, even if this job row lost its offer mark:
-          // the sent flag is the authority (rfcclub/anima#730).
-          if (store.rereviewNoticeSent(notice)) {
+        if (job.offeredAt === null) {
+          // The owner escalation runs from the enqueue, not from the offer: an offer that can never be delivered
+          // (unreachable alternate) must not suppress it. Past the second deadline the offer is skipped and the
+          // owner path below runs (rfcclub/anima#730).
+          if (this.now() - job.enqueuedAt < secondDeadline) {
+            if (this.now() - job.enqueuedAt < firstDeadline) continue;
+            const asked = store.rereviewNoticeLogins({ ...job, kinds: ["review", "offer"] });
+            const authorMeshIds = job.authorMeshId ? [...config.authorMeshIds, job.authorMeshId] : config.authorMeshIds;
+            // An offer that was recorded but never delivered is retried to the same reviewer, not handed to another.
+            const pendingOffer = store.rereviewPendingOffer(job);
+            const reviewer = (pendingOffer &&
+              config.reviewers.find((entry) => entry.login.toLowerCase() === pendingOffer.toLowerCase()))
+              ?? pickResendReviewer(config.reviewers, { asked, authorMeshIds, authorActor: job.authorLogin });
+            if (!reviewer) {
+              // Every eligible reviewer was already asked: the owner deadline still runs from now.
+              store.markRereviewJobNoAlternate(job.jobId);
+              continue;
+            }
+            const notice = { ...job, kind: "offer" as const, login: reviewer.login };
+            // An offer the mesh already took is never sent a second time, even if this job row lost its offer mark:
+            // the sent flag is the authority (rfcclub/anima#730).
+            if (store.rereviewNoticeSent(notice)) {
+              store.markRereviewJobOffered(job.jobId);
+              continue;
+            }
+            if (!this.deps.notify) {
+              store.markRereviewJobNoAlternate(job.jobId);
+              continue;
+            }
+            // Recorded before it is sent and marked delivered after the mesh took it, so a failed send is retried.
+            if (!store.rereviewNoticePending(notice) && !store.recordRereviewNotice(notice)) {
+              store.markRereviewJobNoAlternate(job.jobId);
+              continue;
+            }
+            await this.deps.notify({
+              target: reviewer.meshId,
+              text: buildOfferNotice({
+                repo: job.repo, number: job.number, url: `https://github.com/${job.repo}/pull/${job.number}`, head: job.head,
+              }),
+              messageId: rereviewMessageId(rereviewNoticeKey(notice)),
+            });
+            store.markRereviewNoticeSent(notice);
             store.markRereviewJobOffered(job.jobId);
             continue;
-          }
-          if (!this.deps.notify) {
-            store.markRereviewJobNoAlternate(job.jobId);
-            continue;
-          }
-          // Recorded before it is sent and marked delivered after the mesh took it, so a failed send is retried.
-          if (!store.rereviewNoticePending(notice) && !store.recordRereviewNotice(notice)) {
-            store.markRereviewJobNoAlternate(job.jobId);
-            continue;
-          }
-          await this.deps.notify({
-            target: reviewer.meshId,
-            text: buildOfferNotice({
-              repo: job.repo, number: job.number, url: `https://github.com/${job.repo}/pull/${job.number}`, head: job.head,
-            }),
-            messageId: rereviewMessageId(rereviewNoticeKey(notice)),
-          });
-          store.markRereviewNoticeSent(notice);
-          store.markRereviewJobOffered(job.jobId);
-          continue;
           }
         } else if (this.now() - job.offeredAt < secondDeadline) continue;
         const asked = store.rereviewNoticeLogins({ ...job, kinds: ["review", "offer"] });
