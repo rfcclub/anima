@@ -23,7 +23,7 @@ Write the record locally, once, before any result is seen. Do not edit it afterw
 | Reviewers | Reviewer ids, and whether each is human or local read-only tooling. No agent scores itself. |
 | Budget | 0 extra model calls, 0 extra provider spend, 0 new sessions |
 
-Days 1-7 collect eligible questions. Days 8-14 finish the seven-day follow-up. A question first raised in days 8-14 is listed apart and is not in the primary cohort. The window is never extended and participants are never replaced.
+Days 1-7 collect eligible questions. Days 8-14 finish the seven-day follow-up. A qualifying return may fall in either week (for example, a day-1 question returned on day 2), so returns in days 1-7 count. A question first raised in days 8-14 is listed apart and is not in the primary cohort. The window is never extended and participants are never replaced.
 
 ## 3. Rubric `curiosity-rubric-v1`
 
@@ -49,7 +49,7 @@ Primary, per agent: eligible original questions with at least one verified A or 
 
 Secondary: 1-, 3- and 7-day rates (each with its own follow-up denominator), time to first return, verified returns per 100 eligible turns. Also report C, D and E counts, distinct eligible questions, missing context, incomplete follow-up and insufficient-opportunity questions. Do not use question-times-opportunity pairs as a denominator.
 
-Adequacy floor (exploratory, not a sample-size claim): at least 5 fully observable eligible free-topic turns and 3 primary-eligible questions per agent. Below it, the agent's baseline is "inconclusive": give raw observations and do not claim absence of curiosity. Above it, zero verified returns is still only a result about this sample. If no usable context exists, write "could not measure", not "did not happen".
+Adequacy floor (exploratory, not a sample-size claim): at least 5 fully observable eligible free-topic turns and 3 primary-eligible questions with the required follow-up per agent. Below it, the agent's baseline is "inconclusive": give raw observations and do not claim absence of curiosity. Above it, zero verified returns is still only a result about this sample. If no usable context exists, write "could not measure", not "did not happen".
 
 ## 5. Review and controls
 
