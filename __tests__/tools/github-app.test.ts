@@ -1,4 +1,6 @@
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { generateKeyPairSync, verify } from "node:crypto";
 import { _resetGithubTokenCache, handleGithubTool, validateBranch, type GithubDeps } from "../../src/tools/github-app";
 import { ReviewBudgets } from "../../src/tools/review-budget";
@@ -56,6 +58,7 @@ beforeEach(() => {
   route("POST", /\/app\/installations\/111\/access_tokens$/, { token: TOKEN, expires_at: new Date(1_800_003_600_000).toISOString() });
   // Lowest priority: an issue with no comments, so the duplicate check passes unless a test sets comments.
   route("GET", /\/repos\/rfcclub\/anima\/issues\/\d+\/comments/, []);
+  route("GET", /\/repos\/rfcclub\/(anima|orca)\/pulls\/\d+\/reviews/, []);
 });
 
 describe("gate and identity", () => {
@@ -318,6 +321,7 @@ describe("review event matches the verdict in the body", () => {
 
   test("SC verdict: COMMENT stays COMMENT for an incomplete review or prose mention", async () => {
     await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "COMMENT", body: "Reviewer: finn\nVerdict: COMMENT (incomplete review)\nMissing files" });
+    route("GET", /\/pulls\/5$/, { user: { login: "bruno-gotako[bot]" }, head: { sha: "def456" } });
     await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "COMMENT", body: "Reviewer: finn\nreviewed; I do not REQUEST_CHANGES here" });
     expect(reviews()[0]!.body).toMatchObject({ event: "COMMENT" });
     expect(reviews()[1]!.body).toMatchObject({ event: "COMMENT" });
@@ -677,6 +681,109 @@ describe("review bound to a head (#725)", () => {
       delete process.env.ANIMA_REVIEW_HEAD;
     }
   });
+});
+
+describe("review body and duplicate guard (#1335)", () => {
+  const HEAD_A = "a".repeat(40);
+  const HEAD_B = "b".repeat(40);
+  const posts = () => calls.filter((c) => c.method === "POST" && c.url.endsWith("/reviews"));
+
+  test("empty, whitespace, and missing review bodies are refused before any network call for all events", async () => {
+    for (const event of ["APPROVE", "REQUEST_CHANGES", "COMMENT"]) {
+      for (const body of [undefined, "", "   \n\t  ", null]) {
+        const args: Record<string, unknown> = { action: "review", repo: "rfcclub/anima", pr: 5, event };
+        if (body !== undefined) args.body = body;
+        const out = await run("finn", args);
+        expect(out).toContain("Error");
+        expect(out).toContain("body");
+      }
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  test("a normal review posts once, a repeat on the same head and verdict is refused, and changed verdict or new head posts", async () => {
+    const existing: Array<{ user: { login: string }; state: string; commit_id: string; body: string }> = [];
+    route("GET", /\/repos\/rfcclub\/anima\/pulls\/5$/, { user: { login: "bruno-gotako[bot]" }, head: { sha: HEAD_A } });
+    route("GET", /\/repos\/rfcclub\/anima\/pulls\/5\/reviews/, existing);
+    routes.unshift({
+      m: "POST",
+      re: /\/repos\/rfcclub\/anima\/pulls\/5\/reviews$/,
+      res: (reqBody) => {
+        existing.push({
+          user: { login: "finn-gotako[bot]" },
+          state: reqBody.event === "APPROVE" ? "APPROVED" : reqBody.event === "REQUEST_CHANGES" ? "CHANGES_REQUESTED" : "COMMENTED",
+          commit_id: reqBody.commit_id ?? HEAD_A,
+          body: reqBody.body,
+        });
+        return { status: 200, json: { id: existing.length } };
+      },
+    });
+
+    // First APPROVE succeeds.
+    expect(await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "APPROVE", body: "Reviewer: finn\nAPPROVE\nNo findings." })).toContain("ok");
+    expect(posts()).toHaveLength(1);
+
+    // Repeat APPROVE on the same head is refused.
+    const dup = await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "APPROVE", body: "Reviewer: finn\nAPPROVE\nAgain." });
+    expect(dup).toContain("Error");
+    expect(dup).toContain("already posted");
+    expect(posts()).toHaveLength(1);
+
+    // Changing the verdict on the same head is allowed.
+    expect(await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "REQUEST_CHANGES", body: "Reviewer: finn\nREQUEST_CHANGES\nFound a bug." })).toContain("ok");
+    expect(posts()).toHaveLength(2);
+
+    // Same verdict on a new head is allowed.
+    route("GET", /\/repos\/rfcclub\/anima\/pulls\/5$/, { user: { login: "bruno-gotako[bot]" }, head: { sha: HEAD_B } });
+    expect(await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "APPROVE", body: "Reviewer: finn\nAPPROVE\nFixed." })).toContain("ok");
+    expect(posts()).toHaveLength(3);
+  });
+
+  test("pre-existing empty reviews from the same reviewer do not block a valid non-empty review", async () => {
+    route("GET", /\/repos\/rfcclub\/anima\/pulls\/5$/, { user: { login: "bruno-gotako[bot]" }, head: { sha: HEAD_A } });
+    route("GET", /\/repos\/rfcclub\/anima\/pulls\/5\/reviews/, [
+      { user: { login: "finn-gotako[bot]" }, state: "APPROVED", commit_id: HEAD_A, body: "" },
+      { user: { login: "finn-gotako[bot]" }, state: "APPROVED", commit_id: HEAD_A, body: "   \n " },
+    ]);
+    route("POST", /\/repos\/rfcclub\/anima\/pulls\/5\/reviews$/, { id: 99 }, 200);
+
+    const out = await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "APPROVE", body: "Reviewer: finn\nAPPROVE\nReal review." });
+    expect(out).toContain("ok");
+    expect(posts()).toHaveLength(1);
+  });
+
+  test("in-process guard blocks an immediate repeat even if GET /reviews lags behind", async () => {
+    route("GET", /\/repos\/rfcclub\/anima\/pulls\/5$/, { user: { login: "bruno-gotako[bot]" }, head: { sha: HEAD_A } });
+    route("GET", /\/repos\/rfcclub\/anima\/pulls\/5\/reviews/, []);
+    route("POST", /\/repos\/rfcclub\/anima\/pulls\/5\/reviews$/, { id: 1 }, 200);
+
+    expect(await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "APPROVE", body: "Reviewer: finn\nAPPROVE\nFirst." })).toContain("ok");
+    const repeat = await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "APPROVE", body: "Reviewer: finn\nAPPROVE\nSecond." });
+    expect(repeat).toContain("already posted");
+    expect(posts()).toHaveLength(1);
+  });
+});
+
+describe("review post laws (gdp-wired, #1335)", () => {
+  const bin = join("node_modules", ".bin", "gdp-wired");
+  const root = join(import.meta.dir, "..", "..");
+  const check = (file: string) => {
+    const run = Bun.spawnSync([bin, "check", "--no-propose", file], { cwd: root, stdout: "pipe", stderr: "pipe" });
+    return { code: run.exitCode, out: run.stdout.toString() + run.stderr.toString() };
+  };
+  const installed = existsSync(join(root, bin));
+
+  test.skipIf(!installed)("the real rules prove all five laws", () => {
+    const res = check("src/tools/review-post-rules.ts");
+    expect(res.out).toContain("5 of 5 stated laws proven");
+    expect(res.code).toBe(0);
+  }, 60_000);
+
+  test.skipIf(!installed)("negative control: allowing empty bodies and same-head repeats is refused", () => {
+    const res = check("test/fixtures/gdp/review-post-broken.ts");
+    expect(res.out).toContain("2 broken");
+    expect(res.code).toBe(1);
+  }, 60_000);
 });
 
 describe("call log", () => {

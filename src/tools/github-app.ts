@@ -10,6 +10,7 @@ import { reviewBudgets, type RefusalReason, type ReviewBudgets } from "./review-
 import { parseReviewHead, REVIEW_HEAD_ENV } from "./review-head";
 import { APPROVAL_BOX_MARKER, approvalMarker, APPROVAL_LABEL, intentRevision, legacyApprovalLogins, noteMarker, objectionMarker, revisionMarker, WORKFLOW_LOGIN } from "../mesh-jobs/intent-quorum";
 import { reviewEventForBody, type ReviewEvent } from "../mesh-jobs/review-text";
+import { decideReviewPost } from "./review-post-rules";
 
 export interface GithubDeps {
   fetch: typeof fetch;
@@ -43,6 +44,11 @@ const DEFAULT_DUPLICATE_WINDOW_MS = 3_600_000;
 const MAX_DUPLICATE_PAGES = 5;
 const APPS = registry as Record<string, { appId: number; slug: string }>;
 const tokenCache = new Map<string, { token: string; expiresAt: number }>();
+const postedReviews = new Set<string>();
+
+function reviewStateFor(event: ReviewEvent): "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" {
+  return event === "APPROVE" ? "APPROVED" : event === "REQUEST_CHANGES" ? "CHANGES_REQUESTED" : "COMMENTED";
+}
 
 /** True when the agent name has a registered GitHub App. */
 export function hasGithubApp(agent: string): boolean {
@@ -51,6 +57,7 @@ export function hasGithubApp(agent: string): boolean {
 
 export function _resetGithubTokenCache(): void {
   tokenCache.clear();
+  postedReviews.clear();
 }
 
 type BranchCheck = { ok: true; branch: string } | { ok: false };
@@ -502,9 +509,15 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
       case "review": {
         const requestedEvent = String(args.event ?? "");
         if (!["APPROVE", "REQUEST_CHANGES", "COMMENT"].includes(requestedEvent)) throw new ToolError("Error: event must be APPROVE, REQUEST_CHANGES or COMMENT");
+        // Empty, whitespace-only, or missing bodies are refused before any network call (#1335).
+        const rawBody = typeof args.body === "string" ? args.body : "";
+        const hasBody = rawBody.trim().length > 0 ? 1 : 0;
+        if (decideReviewPost(hasBody, 0, 0) === 1) {
+          throw new ToolError("Error: review body is required and cannot be empty");
+        }
         // GitHub counts only a real CHANGES_REQUESTED review as a blocking review; a COMMENT review whose body
         // verdict is REQUEST_CHANGES would be invisible to the merge gate and to auto-merge (#1105).
-        const event = reviewEventForBody(requestedEvent as ReviewEvent, String(args.body ?? ""));
+        const event = reviewEventForBody(requestedEvent as ReviewEvent, rawBody);
         const reviewPr = prNumber(args.pr);
         target = `pr#${reviewPr}`;
         let inline: Array<{ path: string; line: number; body: string; side: string }> | undefined;
@@ -544,6 +557,40 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         if (commitId && String(pr.head?.sha ?? "").toLowerCase() !== commitId) {
           throw new ToolError(`Error: PR head moved (now ${String(pr.head?.sha ?? "unknown").slice(0, 7)}): refusing to post a review written for ${commitId.slice(0, 7)}`);
         }
+        // Duplicate guard (#1335): ignore pre-existing blank reviews; refuse only a repeat non-empty review
+        // by this reviewer on the same PR head and effective verdict.
+        const targetHead = (commitId ?? String(pr.head?.sha ?? "")).toLowerCase();
+        const targetState = reviewStateFor(event);
+        const localKey = `${ownLogin.toLowerCase()}|${repo}#${reviewPr}@${targetHead}|${targetState}`;
+        let sameHead = 0;
+        let sameVerdict = 0;
+        if (targetHead && postedReviews.has(localKey)) {
+          sameHead = 1;
+          sameVerdict = 1;
+        } else if (targetHead) {
+          for (let page = 1; ; page++) {
+            const read = await gh("GET", `/repos/${repo}/pulls/${reviewPr}/reviews?per_page=100&page=${page}`, token);
+            if (read.status !== 200 || !Array.isArray(read.json)) {
+              throw new ToolError(`Error: could not verify earlier reviews (GitHub answered ${read.status}); review not posted`, "unverifiable");
+            }
+            const earlier = read.json as Array<{ user?: { login?: string }; state?: string; commit_id?: string; body?: string }>;
+            for (const r of earlier) {
+              if (String(r.user?.login ?? "").toLowerCase() !== ownLogin.toLowerCase()) continue;
+              if (typeof r.body !== "string" || !r.body.trim()) continue;
+              if (String(r.commit_id ?? "").toLowerCase() !== targetHead) continue;
+              sameHead = 1;
+              if (String(r.state ?? "").toUpperCase() === targetState) sameVerdict = 1;
+            }
+            if (sameHead === 1 && sameVerdict === 1) break;
+            if (earlier.length < 100) break;
+            if (page >= MAX_DUPLICATE_PAGES) {
+              throw new ToolError("Error: could not verify earlier reviews (too many reviews); review not posted", "unverifiable");
+            }
+          }
+        }
+        if (decideReviewPost(hasBody, sameHead, sameVerdict) === 2) {
+          throw new ToolError(`Error: review already posted for PR #${reviewPr} at ${targetHead.slice(0, 7)} with verdict ${event}`, "duplicate");
+        }
         const cited = [...new Set([...extractCitedPaths(String(args.body ?? "")), ...(inline ?? []).map((c) => c.path)])];
         if (cited.length > MAX_CITED_PATHS) throw new ToolError(`Error: the review cites ${cited.length} files, at most ${MAX_CITED_PATHS} can be checked`);
         if (cited.length > 0) {
@@ -578,10 +625,11 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
           if (missing.length > 0) throw new ToolError(`Error: not found at the PR head: ${missing.join(", ")}. Cite only files that exist in the PR or the repository, then submit the review again.`);
         }
         must(await gh("POST", `/repos/${repo}/pulls/${reviewPr}/reviews`, token, {
-          event, body: args.body,
+          event, body: rawBody,
           ...(commitId ? { commit_id: commitId } : {}),
           ...(inline ? { comments: inline } : {}),
         }), "review");
+        if (targetHead) postedReviews.add(localKey);
         return finish(true, JSON.stringify({ status: "ok", event, ...(event !== requestedEvent ? { requested_event: requestedEvent } : {}) }));
       }
       case "review_threads": {

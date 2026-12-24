@@ -381,6 +381,11 @@ describe("MeshJobConsumer: evidence", () => {
     expect(findReview([review({ authorType: "User" })], "jade", "abc1234", CLAIM_AT)).toBeNull();
   });
 
+  test("a review with an empty or whitespace body is never evidence (#1335)", () => {
+    expect(findReview([review({ body: "" })], "jade", "abc1234", CLAIM_AT)).toBeNull();
+    expect(findReview([review({ body: "   \n\t " })], "jade", "abc1234", CLAIM_AT)).toBeNull();
+  });
+
   test("a head shorter than 7 characters matches nothing and is not run", async () => {
     expect(findReview([review()], "jade", "abc", CLAIM_AT)).toBeNull();
     const jobs = new FakeJobs(); jobs.jobResult = job({ target: { repo: "rfcclub/anima", kind: "pr", number: 80, headSha: "abc" } });
