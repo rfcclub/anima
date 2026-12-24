@@ -56,6 +56,11 @@ describe("stripReasoning", () => {
       .toBe("Assistant: \n## Kept section\nkeep this line\n" + close + " tail");
   });
 
+  test("a closed block with Windows line endings is removed whole", () => {
+    const crlf = ["Assistant: " + open, "thought", "## heading inside", "more thought", close, "answer"].join("\r\n");
+    expect(stripReasoning(crlf)).toBe("Assistant: \r\nanswer");
+  });
+
   test("leaves a tag mentioned in prose alone", () => {
     const text = "The " + open + " tag and " + close + " are stripped by the filter.\n## Next";
     expect(stripReasoning(text)).toBe(text);
