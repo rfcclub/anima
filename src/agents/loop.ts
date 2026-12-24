@@ -173,6 +173,11 @@ export interface LoopRunOptions {
   onWorkConversationStarted?: (sessionId: string) => void;
   now?: () => number;
   /**
+   * Opt-in shadow observer for tool-output shaping (rfcclub/anima#1090). Called with the final result text of an
+   * ordinary tool call; it is not awaited and cannot change what the model receives.
+   */
+  shadowToolOutput?: (info: { toolName: string; text: string; signal?: AbortSignal }) => void;
+  /**
    * The handoff as its own task (owner, 2026-11-27). When `due()` turns true between turns, or the iteration limit
    * is reached, the run is not cut off: the turn in flight finishes, then the model gets up to `turns` more turns
    * in the same conversation, offered only `tools`, whose only job is the handoff note. After each of those turns
@@ -543,6 +548,9 @@ export async function runLoopMode(
           }
         }
         if (!inHandoff) degenerate.observe(toolCall.name, text);
+        if (!inHandoff && options.shadowToolOutput && rawResult !== undefined) {
+          try { options.shadowToolOutput({ toolName: toolCall.name, text: rawResult, signal: options.signal }); } catch { /* advisory only */ }
+        }
         sections.push(`#${toolCall.id} ${toolCall.name} ${toolCall.arguments.slice(0, 300)}\n${text}`);
         // Handoff is a separate, bounded task: ordinary loop enforcement must not interrupt its note.
         if (inHandoff) continue;
