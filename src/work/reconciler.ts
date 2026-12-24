@@ -1744,11 +1744,10 @@ export class Reconciler {
         }
         // A reported claim on the current head that later fails or expires resumes the escalation then.
         if (details.claims.some((claim) => claim.state === "reported")) continue;
-        if (job.offeredAt === null) {
-          // The owner escalation runs from the enqueue, not from the offer: an offer that can never be delivered
-          // (unreachable alternate) must not suppress it. Past the second deadline the offer is skipped and the
-          // owner path below runs (rfcclub/anima#730).
-          if (this.now() - job.enqueuedAt < secondDeadline) {
+        // The owner escalation runs from the enqueue, not from the offer: an offer that can never be delivered
+        // (unreachable alternate) must not suppress it. Past the second deadline the offer is skipped and the owner
+        // path below runs (rfcclub/anima#730).
+        if (job.offeredAt === null && this.now() - job.enqueuedAt < secondDeadline) {
           if (this.now() - job.enqueuedAt < firstDeadline) continue;
           const asked = store.rereviewNoticeLogins({ ...job, kinds: ["review", "offer"] });
           const authorMeshIds = job.authorMeshId ? [...config.authorMeshIds, job.authorMeshId] : config.authorMeshIds;
