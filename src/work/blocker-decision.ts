@@ -21,9 +21,13 @@ const DETERMINISTIC_CLASSES: ReadonlySet<BlockReasonClass> = new Set([
   "limit", "start-expired", "approval-changed", "actor-mismatch", "fallback-head", "operator",
 ]);
 
+/** Reasons in class "other" that already have a deterministic path (dirty tree at done, stalled revise job). */
+const DETERMINISTIC_REASON = /^(dirty tree at done\b|revise job stalled$)/;
+
 /** Only an unknown cause or a no-progress block is eligible for a decision. */
-export function isDecisionEligible(cls: BlockReasonClass): boolean {
-  return !DETERMINISTIC_CLASSES.has(cls);
+export function isDecisionEligible(cls: BlockReasonClass, reason?: string | null): boolean {
+  if (DETERMINISTIC_CLASSES.has(cls)) return false;
+  return !DETERMINISTIC_REASON.test(reason ?? "");
 }
 
 export type BlockerActionKind = "diagnose-readonly" | "wait-evidence" | "escalate";
@@ -106,7 +110,7 @@ export function buildSnapshot(
 
 /** The small typed set policy permits for a snapshot. Retry, provider and author changes are not offered. */
 export function enumerateActions(snapshot: BlockerSnapshot): BlockerAction[] {
-  if (!isDecisionEligible(snapshot.reasonClass)) return [];
+  if (!isDecisionEligible(snapshot.reasonClass, snapshot.reason)) return [];
   const kinds: BlockerActionKind[] = ["diagnose-readonly", "wait-evidence", "escalate"];
   return kinds.map((kind) => ({ id: `${kind}:${snapshot.revision}`, kind }));
 }
@@ -199,7 +203,7 @@ export async function observeBlockerDecisions(deps: BlockerDecisionDeps): Promis
     if (work.state !== "blocked") continue;
     const events = deps.store.listEvents(work.workId);
     const snapshot = buildSnapshot(work, events);
-    if (!isDecisionEligible(snapshot.reasonClass)) continue; // deterministic path; no record, no call
+    if (!isDecisionEligible(snapshot.reasonClass, snapshot.reason)) continue; // deterministic path; no record, no call
     const record = (detail: Record<string, unknown>) => {
       try { deps.store.appendEvent(work.workId, OUTCOME, { ...detail, revision: snapshot.revision, executed: false }); }
       catch (error) {
@@ -286,7 +290,7 @@ export function reportBlockerDecisions(events: ReadonlyArray<{ kind: string; det
     else fallbacks[String(detail.reason)] = (fallbacks[String(detail.reason)] ?? 0) + 1;
     if (typeof detail.latencyMs === "number") latencies.push(detail.latencyMs);
   }
-  const decisions = outcomes.length;
+  const decisions = outcomes.filter((e) => d(e).reason !== "intervention-bound").length;
   return {
     decisions, proposed, fallbacks, calls: events.filter((e) => e.kind === REQUESTED).length,
     meanLatencyMs: latencies.length ? latencies.reduce((a, b) => a + b, 0) / latencies.length : null,

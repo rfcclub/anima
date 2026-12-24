@@ -46,7 +46,8 @@ const validAnswer = (r: DecisionRequest) => ({ actionId: r.actions[0]!.id, evide
 describe("blocker decisions", () => {
   test("rule-handled classes make no decision call and no record", async () => {
     const adapter = fakeDecisionAdapter(validAnswer);
-    for (const reason of ["sessions exhausted (3 of 3 used)", "approval changed", "operator stopped the work"]) {
+    for (const reason of ["sessions exhausted (3 of 3 used)", "approval changed", "operator stopped the work",
+      "dirty tree at done: the revise session left uncommitted edits and published no new head", "revise job stalled"]) {
       store.setState(workId, "blocked", reason);
       await tickWith({ mode: "observe", adapter }).tick();
       store.setState(workId, "running");
@@ -137,6 +138,16 @@ describe("blocker decisions", () => {
     store.setState(workId, "running");
     store.setState(workId, "blocked", "approval changed");
     expect(enumerateActions(buildSnapshot(store.getWork(workId)!, store.listEvents(workId)))).toEqual([]);
+  });
+
+  test("the report does not count the intervention-bound record as a decision", async () => {
+    store.setState(workId, "blocked", "something odd");
+    const adapter = fakeDecisionAdapter(validAnswer);
+    const reconciler = tickWith({ mode: "observe", adapter });
+    await reconciler.tick();
+    await reconciler.tick();
+    const report = reportBlockerDecisions(store.listEvents(workId));
+    expect(report).toMatchObject({ decisions: 1, calls: 1 });
   });
 
   test("the report counts calls, fallbacks and latency and withholds a verdict on few decisions", async () => {
