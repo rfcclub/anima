@@ -42,6 +42,8 @@ export interface ActivityOrder {
 /** What the order runner calls; the tracker implements it. */
 export interface OrderActivitySink {
   claimed(agent: string, order: ActivityOrder): void;
+  /** The order was handed off: the agent still holds work, now carried by the continuation order. */
+  handedOff?(agent: string, order: ActivityOrder): void;
   released(agent: string): void;
   finished(agent: string): void;
 }
@@ -84,6 +86,7 @@ export class AgentActivityTracker implements OrderActivitySink {
   turnStarted(agent: string): void { this.apply(agent, "turn_start"); }
   turnEnded(agent: string): void { this.apply(agent, "turn_end"); }
   claimed(agent: string, order: ActivityOrder): void { this.apply(agent, "claim", order); }
+  handedOff(agent: string, order: ActivityOrder): void { this.apply(agent, "handoff", order); }
   released(agent: string): void { this.apply(agent, "release"); }
   finished(agent: string): void { this.apply(agent, "finish"); }
   /** Forgets the agent: back to unknown. */
@@ -100,7 +103,7 @@ export class AgentActivityTracker implements OrderActivitySink {
     s.seen = 1;
     s.turns = nextTurns(s.turns, event);
     s.held = nextHeld(s.held, event);
-    if (event === "claim") s.order = order ?? null;
+    if (event === "claim" || event === "handoff") s.order = order ?? null;
     if (s.held === 0) s.order = null;
     if (event === "turn_end") s.lastEnd = "turn_ended";
     if (event === "finish") s.lastEnd = "completed";

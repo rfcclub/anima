@@ -66,6 +66,13 @@ describe("agent activity (#1314)", () => {
     expect(tracker.snapshot("finn")!.order).toBeUndefined();
   });
 
+  test("a handed-off order keeps the agent working under its continuation order", () => {
+    tracker.claimed("finn", order);
+    tracker.handedOff("finn", { ...order, orderId: "ord_cont", attempt: 2 });
+    // Still carried: working, and the snapshot names the continuation order rather than the finished one.
+    expect(tracker.snapshot("finn")).toMatchObject({ activity: "issue_accepted", state: "working", order: "ord_cont", attempt: 2 });
+  });
+
   test("seq and observed_at rise on every change", () => {
     tracker.turnStarted("finn");
     const a = tracker.snapshot("finn")!;
@@ -151,6 +158,7 @@ describe("order runner reports to the activity sink (#1314)", () => {
     const calls: string[] = [];
     const sink = {
       claimed: (agent: string, o: ActivityOrder) => calls.push(`claimed:${agent}:${o.orderId}`),
+      handedOff: (agent: string, o: ActivityOrder) => calls.push(`handed-off:${agent}:${o.orderId}`),
       released: (agent: string) => calls.push(`released:${agent}`),
       finished: (agent: string) => calls.push(`finished:${agent}`),
     };
@@ -187,8 +195,8 @@ describe("order runner reports to the activity sink (#1314)", () => {
     expect(res.status).toBe("handed-off");
     if (res.status !== "handed-off") throw new Error("expected handed-off");
     expect(calls[0]).toBe(`claimed:finn:${ord.orderId}`);
-    // The agent still carries the continuation order: claimed again, never released.
-    expect(calls[1]).toBe(`claimed:finn:${res.next.orderId}`);
+    // The agent still carries the continuation order: handed off, never released.
+    expect(calls[1]).toBe(`handed-off:finn:${res.next.orderId}`);
     expect(calls).not.toContain("released:finn");
   });
 });
@@ -202,15 +210,15 @@ describe("activity laws (gdp-wired)", () => {
   };
   const installed = existsSync(join(root, bin));
 
-  test.skipIf(!installed)("the real rules prove all twelve laws", () => {
+  test.skipIf(!installed)("the real rules prove all thirteen laws", () => {
     const res = check("src/mesh-a2a/agent-activity-rules.ts");
-    expect(res.out).toContain("12 of 12 stated laws proven");
+    expect(res.out).toContain("13 of 13 stated laws proven");
     expect(res.code).toBe(0);
   }, 60_000);
 
-  test.skipIf(!installed)("negative control: a restart that keeps turns and a level without evidence are refused", () => {
+  test.skipIf(!installed)("negative control: a restart that keeps turns, a handoff that releases the order and a level without evidence are refused", () => {
     const res = check("test/fixtures/gdp/agent-activity-broken.ts");
-    expect(res.out).toContain("2 broken");
+    expect(res.out).toContain("3 broken");
     expect(res.code).toBe(1);
   }, 60_000);
 });

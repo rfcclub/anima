@@ -193,10 +193,10 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
     return result;
   } finally {
     // A completed order is finished; a handed-off order is still carried through its continuation order, so the
-    // agent keeps holding work; any other end (empty, dropped, thrown) lets the order go.
+    // agent keeps holding work under that order; any other end (empty, dropped, thrown) lets the order go.
     if (result?.status === "completed") deps.activity?.finished(deps.agent);
-    else if (false) {
-      deps.activity?.claimed(deps.agent, {
+    else if (result?.status === "handed-off") {
+      deps.activity?.handedOff?.(deps.agent, {
         orderId: result.next.orderId,
         kind: result.next.kind,
         repo: result.next.repo,
