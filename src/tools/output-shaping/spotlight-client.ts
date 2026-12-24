@@ -2,6 +2,9 @@
  * Loopback-only scorer adapter for a Spotlight-compatible endpoint (rfcclub/anima#1090).
  * It never falls back to a cloud endpoint, never logs payloads, and sends only its own local bearer secret,
  * never a provider credential.
+ *
+ * No gdp-wired law: this adapter keeps no state. The loopback check is a pure per-call URL validation and the
+ * timeout is a per-request abort. There is no budget, lease, queue or state machine to prove.
  */
 import type { ScoreRequest, ToolOutputScorer } from "./scorer";
 import {
