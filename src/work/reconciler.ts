@@ -23,6 +23,7 @@ import { DEFAULT_REVISE_STALL_MS, LEGACY_ALLOWANCE_BLOCK_REASON, LIMIT_BLOCK_REA
 import type { TreeRead } from "./stops";
 import { acquireWorkLock } from "./supervisor";
 import { raiseBlockedWorks } from "./block-raise";
+import { observeBlockerDecisions, type BlockerDecisionDeps } from "./blocker-decision";
 
 /** Above start-work jobs (-10): a pull request that is waiting for its author is finished before new work starts. */
 /**
@@ -122,6 +123,8 @@ export interface ReconcilerDeps {
    */
   reviewOrderLane?: boolean;
   now?: () => number;
+  /** Opt-in blocker decisions (rfcclub/anima#828). Absent or `mode: "off"` does nothing; `observe` records proposals and runs none. */
+  blockerDecision?: Omit<BlockerDecisionDeps, "store">;
   /** Mesh IDs the system records as busy right now (active claims, open sessions). Never self-reported; absent means nobody is busy. */
   busyReviewers?: () => Iterable<string> | Promise<Iterable<string>>;
   /** Source of the random pick among free reviewers; a fixed one makes the assignment reproducible. */
@@ -375,6 +378,15 @@ export class Reconciler {
       });
     } catch (error) {
       this.log("error", "block raise failed", { error: errorText(error) });
+    }
+    if (!this.deps.blockerDecision) return;
+    try {
+      await observeBlockerDecisions({
+        ...this.deps.blockerDecision, store: this.deps.store, now: () => this.now(),
+        log: (level, message, fields) => this.log(level, message, fields),
+      });
+    } catch (error) {
+      this.log("error", "blocker decision failed", { error: errorText(error) });
     }
   }
 

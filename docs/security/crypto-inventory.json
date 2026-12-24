@@ -2284,6 +2284,30 @@
       ]
     },
     {
+      "id": "blocker-decision-snapshot-revision",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256, first 16 hex characters",
+      "purpose": "Revision of a blocker snapshot so a decision binds to the exact block it answered",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the work record and its decision events",
+      "trustBoundary": "local work state only; nothing is authenticated or authorized by it",
+      "retention": "decision events in the work store",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "src/work",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "truncatedDigest": "change-detector",
+      "file": "src/work/blocker-decision.ts",
+      "symbols": [
+        "buildSnapshot"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
       "id": "work-broker-capability",
       "category": "constant-time-comparison",
       "algorithm": "SHA-256 digest of the session token, compared with timingSafeEqual",
