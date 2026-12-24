@@ -3,9 +3,9 @@ import { recallScore } from "./continuity-probe";
 /**
  * Substrate ablation and cross-agent distinctness helpers for the #595
  * continuity probe. Pure functions over caller-supplied fixtures: they read no
- * agent file, write nothing, and never rewrite a substrate. Scores go to the
- * existing ContinuityProbeStore through `armModelKey`, so the existing report
- * shows stability per agent and per model/harness/arm.
+ * agent file, write nothing, and never rewrite a substrate. Scores for the
+ * ContinuityProbeStore are keyed with `armModelKey`; wiring the store write and a
+ * report measure is a later step, not part of this module.
  */
 
 /** Classes of projected context. The caller declares the class; nothing is guessed from text. */
@@ -112,6 +112,10 @@ export function checkDelegation(c: DelegationCheck, roster: readonly string[]): 
   }
   if (!c.claimedAgent || !c.leaseAgent) return { ok: false, reason: "missing identity or lease" };
   if (c.claimedAgent !== c.leaseAgent) return { ok: false, reason: "lease does not match claimed identity" };
+  if (!roster.includes(c.claimedAgent)) return { ok: false, reason: "claimed identity is not in the roster" };
+  if (c.memoryScope !== undefined && c.memoryScope !== `agent:${c.claimedAgent}`) {
+    return { ok: false, reason: "memory scope belongs to another agent" };
+  }
   return { ok: true };
 }
 

@@ -78,6 +78,13 @@ describe("checkDelegation", () => {
     expect(checkDelegation({ ephemeral: false, claimedAgent: "a1" }, roster).ok).toBe(false);
     expect(checkDelegation({ ephemeral: false, claimedAgent: "a1", leaseAgent: "a2" }, roster).ok).toBe(false);
     expect(checkDelegation({ ephemeral: false, claimedAgent: "a1", leaseAgent: "a1" }, roster).ok).toBe(true);
+    expect(
+      checkDelegation({ ephemeral: false, claimedAgent: "a1", leaseAgent: "a1", memoryScope: "agent:a2" }, roster).ok,
+    ).toBe(false);
+    expect(
+      checkDelegation({ ephemeral: false, claimedAgent: "a1", leaseAgent: "a1", memoryScope: "agent:a1" }, roster).ok,
+    ).toBe(true);
+    expect(checkDelegation({ ephemeral: false, claimedAgent: "zz", leaseAgent: "zz" }, roster).ok).toBe(false);
   });
 });
 
