@@ -24,6 +24,7 @@ import { assertMeshInstallationHint, type MeshEnrollmentPort, type MeshEnrollmen
 import { StaticServiceContinuity, staticJoinResult } from "./service-continuity.ts";
 import { buildPathRewriter, rewriteProjectionPaths, type SubstrateFile, type SubstrateLoaderPort, type SubstrateMappingEntry } from "../../../src/identity-runtime/substrate-load.ts";
 import type { TenantCaller } from "./tenant-security.ts";
+import { stripReasoning, stripReasoningDeep } from "./strip-reasoning.ts";
 import { tenantInstanceId } from "./tenant-instance-id.ts";
 import { TenantMutationOutbox } from "./tenant-mutation-outbox.ts";
 
@@ -429,6 +430,8 @@ export class TenantIdentityRuntime {
         // the loader when this join can actually reach one.
         substrateLoading: substrateReadScopes.length > 0,
       } satisfies ActiveJoinIntent);
+    // The compiled prompt carries stored memories; their old reasoning blocks are not context.
+    remote.projection = { ...remote.projection, prompt: stripReasoning(remote.projection.prompt) };
     if (tenant.substrateLoader) {
       const substrateRoot = tenant.substrateLoader.root();
       const rewriter = await buildPathRewriter(tenant.substrateLoader, agentId, substrateRoot, substrateReadScopes);
@@ -670,12 +673,12 @@ export class TenantIdentityRuntime {
     if (input.stateHash !== lease.baseManifest.stateHash) {
       throw new Error("recall stateHash is stale");
     }
-    return tenant.continuity.recall({
+    return stripReasoningDeep(await tenant.continuity.recall({
       grantId: session.grantId,
       stateHash: input.stateHash,
       query: input.query,
       substrateScope: input.substrateScope,
-    });
+    }));
   }
 
   async directRecall(input: TenantDirectRecallInput): Promise<unknown> {
@@ -752,16 +755,16 @@ export class TenantIdentityRuntime {
         ...(input.kind ? { kind: input.kind } : {}),
         ...(input.since ? { since: input.since } : {}),
       };
-      return tenant.recallPolicy.recall(input.query, Object.keys(filters).length > 0 ? filters : undefined);
+      return stripReasoningDeep(await tenant.recallPolicy.recall(input.query, Object.keys(filters).length > 0 ? filters : undefined));
     }
     if (tenant.continuity.directRecall) {
-      return tenant.continuity.directRecall({
+      return stripReasoningDeep(await tenant.continuity.directRecall({
         grantId: session.grantId,
         stateHash: input.stateHash,
         query: input.query,
         ...(input.kind ? { kind: input.kind } : {}),
         ...(input.since ? { since: input.since } : {}),
-      });
+      }));
     }
     throw new Error("tenant direct recall is unavailable");
   }
