@@ -4,7 +4,11 @@
  * never a provider credential.
  */
 import type { ScoreRequest, ToolOutputScorer } from "./scorer";
-import { SpotlightWireError, validateSpotlightResponse, type SpotlightRequest } from "./spotlight-wire";
+import {
+  SpotlightWireError,
+  validateSpotlightResponse,
+  type SpotlightRequest,
+} from "./spotlight-wire";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
@@ -32,7 +36,9 @@ export function assertLoopbackUrl(raw: string): URL {
   return url;
 }
 
-export function createSpotlightScorer(options: SpotlightClientOptions): ToolOutputScorer {
+export function createSpotlightScorer(
+  options: SpotlightClientOptions,
+): ToolOutputScorer {
   const base = assertLoopbackUrl(options.baseUrl);
   const endpoint = new URL("/v1/spotlight", base);
   const doFetch = options.fetchImpl ?? fetch;
@@ -48,21 +54,33 @@ export function createSpotlightScorer(options: SpotlightClientOptions): ToolOutp
         questions: { line: { probe } },
         ...(options.thinking ? { thinking: options.thinking } : {}),
       };
-      const timeout = AbortSignal.timeout(timeoutMs);
-      const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-      const response = await doFetch(endpoint, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          ...(options.localSecret ? { authorization: `Bearer ${options.localSecret}` } : {}),
-        },
-        body: JSON.stringify(body),
-        signal: combined,
-        redirect: "error",
-      });
-      if (!response.ok) throw new SpotlightWireError(`endpoint answered ${response.status}`);
-      const parsed = validateSpotlightResponse(body, await response.json());
-      return parsed.answers.line!.scores;
+      // Bun lacks AbortSignal.timeout/any, so combine with a plain AbortController.
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      if (signal?.aborted) abort();
+      else signal?.addEventListener("abort", abort, { once: true });
+      const timer = setTimeout(abort, timeoutMs);
+      try {
+        const response = await doFetch(endpoint, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(options.localSecret
+              ? { authorization: `Bearer ${options.localSecret}` }
+              : {}),
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+          redirect: "error",
+        });
+        if (!response.ok)
+          throw new SpotlightWireError(`endpoint answered ${response.status}`);
+        const parsed = validateSpotlightResponse(body, await response.json());
+        return parsed.answers.line!.scores;
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+      }
     },
   };
 }
