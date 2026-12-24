@@ -159,6 +159,7 @@ export function readCommits(ctx: Context, range: string, expectedAgent?: string)
     const key = git(ctx, ["log", "-1", "--format=%GK", sha]).trim();
     const facts: CommitFacts = { sha, message, signature, fingerprint: signature === "good" && key ? key : null };
     if (!firstParent.has(sha) || siblingCommits.has(sha)) facts.viaMerge = true;
+    if (firstParent.has(sha) && siblingCommits.has(sha)) facts.viaSiblingRef = true;
     return facts;
   });
 }

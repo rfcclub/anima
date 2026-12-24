@@ -545,3 +545,37 @@ test("AP-5 unsigned commit on agent branch with no sibling ref still reports uns
     problems: [{ sha: jadeSha, reason: "unsigned" }],
   });
 });
+
+test("AP-5 owner-signed commit missing Agent trailer with descendant sibling ref reports agent_trailer_missing (#1286)", () => {
+  const f = fixture(["jade", "eli"]);
+  const jadeSha = f.commit("jade", "jade work without trailer", true);
+  f.run(["branch", "eli/side", "jade/fixture"]);
+
+  expect(audit(f.ctx, "jade", "master..jade/fixture")).toEqual({
+    ok: false,
+    problems: [{ sha: jadeSha, reason: "agent_trailer_missing" }],
+  });
+});
+
+test("AP-5 unsigned owner commit with Agent trailer and descendant sibling ref reports unsigned (#1286)", () => {
+  const f = fixture(["jade", "eli"]);
+  const jadeSha = f.commit("jade", "jade wip\n\nAgent: jade", false);
+  f.run(["branch", "eli/side", "jade/fixture"]);
+
+  expect(audit(f.ctx, "jade", "master..jade/fixture")).toEqual({
+    ok: false,
+    problems: [{ sha: jadeSha, reason: "unsigned" }],
+  });
+});
+
+test("AP-5 unsigned commit without Agent trailer and descendant sibling ref stays foreign_commit (#1286)", () => {
+  // Identical git DAG/ref topology to #1253 fast-forward merge of unsigned sibling commit without trailer.
+  const f = fixture(["jade", "eli"]);
+  const jadeSha = f.commit("jade", "unsigned without trailer", false);
+  f.run(["branch", "eli/side", "jade/fixture"]);
+
+  expect(audit(f.ctx, "jade", "master..jade/fixture")).toEqual({
+    ok: false,
+    problems: [{ sha: jadeSha, reason: "foreign_commit" }],
+  });
+});
