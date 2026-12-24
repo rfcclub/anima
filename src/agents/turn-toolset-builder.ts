@@ -88,5 +88,7 @@ export async function buildTurnToolset(
       ...(surfaceOptions.required ?? []),
     ],
   });
-  return { mcpManager, tools: surface.tools as typeof granted, surface };
+  // `tools` stays the full authorized grant set; the narrowed model-visible list
+  // lives only in `surface.tools`, so nothing downstream mistakes it for the grant.
+  return { mcpManager, tools: granted, surface };
 }
