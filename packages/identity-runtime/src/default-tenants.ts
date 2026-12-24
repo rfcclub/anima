@@ -12,6 +12,36 @@ import {
   type TenantRuntimeTenant,
 } from "./tenant-runtime.ts";
 import { StaticServiceContinuity } from "./service-continuity.ts";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { load as parseYaml } from "js-yaml";
+import { mappedSubstrateLoader } from "../../../src/identity-runtime/substrate-load.ts";
+
+/** Scopes an agent tenant may read on demand when its substrate map declares them. */
+export const DEFAULT_SUBSTRATE_READ_SCOPES: readonly string[] = ["identity_core", "current_state"];
+
+/**
+ * The substrate loader and read grant for one agent, from `<mapRoot>/<agent>/substrate.map.yaml`.
+ * A missing, malformed or mismatched map yields nothing, so the tenant keeps the default deny.
+ */
+function substrateWiring(
+  mapRoot: string | undefined,
+  agentId: string,
+): Pick<TenantRuntimeTenant, "substrateLoader" | "substrateReadScopes"> {
+  if (!mapRoot || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(agentId)) return {};
+  const mapPath = join(mapRoot, agentId, "substrate.map.yaml");
+  if (!existsSync(mapPath)) return {};
+  try {
+    const mapContent = readFileSync(mapPath, "utf-8");
+    const map = parseYaml(mapContent) as { agent_id?: unknown; scopes?: Record<string, unknown> } | null;
+    if (!map || map.agent_id !== agentId) return {};
+    const scopes = DEFAULT_SUBSTRATE_READ_SCOPES.filter((scope) => map.scopes && scope in map.scopes);
+    if (scopes.length === 0) return {};
+    return { substrateLoader: mappedSubstrateLoader({ mapContent }), substrateReadScopes: scopes };
+  } catch {
+    return {};
+  }
+}
 
 /**
  * A non-model service installation admitted by explicit owner configuration.
@@ -52,6 +82,11 @@ export interface DefaultTenantDefinitionsOptions {
    */
   serviceTenants?: readonly ServiceTenantDefinition[];
   fetcher?: AnimaContinuityFetcher;
+  /**
+   * Directory holding `<agent>/substrate.map.yaml`. An agent with a valid map there gets on-demand
+   * substrate loading; every other tenant keeps `substrateReadScopes = []` and stays default-deny.
+   */
+  substrateMapRoot?: string;
 }
 
 /**
@@ -70,6 +105,7 @@ export function createDefaultTenantDefinitions(
         continuity: new HttpAnimaTenantContinuityClient(options.animaOrigin, profiles.watched.id, fetcher, options.animaApiToken),
         mesh: options.mesh,
         platform: options.watchedPlatform,
+        ...substrateWiring(options.substrateMapRoot, profiles.watched.id),
       },
     ],
     [
@@ -78,6 +114,7 @@ export function createDefaultTenantDefinitions(
         continuity: new HttpAnimaTenantContinuityClient(options.animaOrigin, profiles.static.id, fetcher, options.animaApiToken),
         mesh: options.mesh,
         platform: options.staticPlatform,
+        ...substrateWiring(options.substrateMapRoot, profiles.static.id),
         recallPolicy: createDirectRecallPolicy({
           // A tenant is reached over the identity runtime's HTTP listener, which
           // binds every interface by default: its caller is a joining runtime, not
@@ -98,6 +135,7 @@ export function createDefaultTenantDefinitions(
           continuity: new HttpAnimaTenantContinuityClient(options.animaOrigin, agentId, fetcher, options.animaApiToken),
           mesh: options.mesh,
           platform: options.agentPlatform,
+          ...substrateWiring(options.substrateMapRoot, agentId),
         },
       ]),
   ]);
