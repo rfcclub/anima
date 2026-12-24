@@ -157,6 +157,15 @@ describe("shadow mode", () => {
     expect(JSON.stringify(reports[0])).not.toContain("AssertionError");
   });
 
+  test("a failing shaping is reported with a fallback reason", async () => {
+    const reports: ShadowReport[] = [];
+    const intent = () => { throw new Error("boom"); };
+    await observeToolOutput({ scorer: lexicalScorer, intent, onReport: (r) => reports.push(r) }, "bash", "a\nb");
+    expect(reports).toHaveLength(1);
+    expect(reports[0]!.fallback).toBe("scorer_error");
+    expect(reports[0]!.detail).toBe("Error");
+  });
+
   test("a throwing reporter never escapes", async () => {
     await observeToolOutput({ scorer: lexicalScorer, intent: () => "x", budgetChars: 10, onReport: () => { throw new Error("no"); } }, "bash", "a\n".repeat(50));
   });

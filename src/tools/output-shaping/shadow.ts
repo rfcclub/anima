@@ -55,7 +55,24 @@ export async function observeToolOutput(config: ShadowConfig, toolName: string, 
       shapedChars: result.shapedChars,
       latencyMs: Math.round(performance.now() - started),
     });
-  } catch {
-    // Shadow telemetry is advisory and must not change the run.
+  } catch (error) {
+    // Shadow telemetry is advisory and must not change the run, but a failed shaping must not look valid.
+    const aborted = signal?.aborted === true;
+    try {
+      config.onReport({
+        toolName,
+        scorer: config.scorer.name,
+        fallback: aborted ? "aborted" : "scorer_error",
+        detail: error instanceof Error ? error.name : "unknown",
+        totalLines: 0,
+        keptLines: 0,
+        protectedLines: 0,
+        originalChars: text.length,
+        shapedChars: text.length,
+        latencyMs: Math.round(performance.now() - started),
+      });
+    } catch {
+      // The report sink failed too; nothing more to do.
+    }
   }
 }
