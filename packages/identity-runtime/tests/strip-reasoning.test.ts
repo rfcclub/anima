@@ -95,6 +95,12 @@ describe("stripReasoning", () => {
     expect(stripReasoning("Assistant: <think>\nplan\n- [scent] keep\nmore\n</think>\nanswer")).toBe("Assistant: \nanswer");
   });
 
+  test("a block cut off inside a list entry does not take later entries up to a stray closing tag", () => {
+    expect(stripReasoning("- [episode] Assistant: <think>\ncut off\n- [scent] keep\nother text\n</think>\nanswer"))
+      .toBe("- [episode] Assistant: \n- [scent] keep\nother text\n</think>\nanswer");
+    expect(stripReasoning("- [episode] Assistant: <think>\nplan\nmore\n</think>\nanswer")).toBe("- [episode] Assistant: \nanswer");
+  });
+
   test("removes reasoning after lowercase and bold role labels", () => {
     for (const label of ["assistant:", "**Assistant:**", "**human:**", "USER:"]) {
       expect(stripReasoning(label + " <think>\nthought\n</think>\nanswer")).toBe(label + " \nanswer");
