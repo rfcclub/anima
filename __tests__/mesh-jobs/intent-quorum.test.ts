@@ -462,9 +462,25 @@ describe("work admission: the label must name this revision (#780)", () => {
     // The workflow posts its approval box on every intent it sees. From then on a label with no evidence for this
     // exact text starts nothing: an edit can land after the workflow's last look.
     expect(workApproved({ ...base, comments: [box()], revision: REV_A })).toBe(false);
-    const older = [box(), { id: 9, author: BOT, body: `note\n\n${appliedLabelMarker(REV_B)}` }];
+    const older = [
+      box(), approvalOf(REV_B, REVIEWERS[0]!), approvalOf(REV_B, REVIEWERS[1]!),
+      { id: 9, author: BOT, body: `note\n\n${appliedLabelMarker(REV_B)}` },
+    ];
     expect(workApproved({ ...base, comments: older, revision: REV_A })).toBe(false);
     expect(workApproved({ ...base, comments: older, revision: REV_B })).toBe(true);
+    // The applied marker alone is provenance, not approval: with the quorum gone the label admits nothing (#1263).
+    const gone = [box(), { id: 9, author: BOT, body: `note\n\n${appliedLabelMarker(REV_B)}` }];
+    expect(workApproved({ ...base, comments: gone, revision: REV_B })).toBe(false);
+  });
+
+  test("a quorum that no longer holds withdraws the workflow's own label (#1263)", () => {
+    const comments = [
+      approvalOf(REV_A, REVIEWERS[0]!), { id: 5, author: BOT, body: `Approved.\n\n${appliedLabelMarker(REV_A)}` },
+    ];
+    expect(labelAction({
+      label: "orca:approved", authorLogin: "rfcclub", reviewers: REVIEWERS, title: "Intent", body: "BODY",
+      labels: ["orca:approved"], comments, revision: REV_A,
+    })).toEqual({ action: "withdraw", revision: REV_A, previous: REV_A });
   });
 
   test("a quorum on this text admits the work", () => {
@@ -472,8 +488,11 @@ describe("work admission: the label must name this revision (#780)", () => {
     expect(workApproved({ ...base, comments, revision: REV_A })).toBe(true);
   });
 
-  test("the workflow's own grant for this text admits the work; for older text it does not", () => {
-    const applied: IntentComment[] = [{ id: 5, author: BOT, body: `Approved.\n\n<!-- anima-intent-approved:${REV_A} -->` }];
+  test("the workflow's own grant for this text admits the work while the quorum holds; for older text it does not", () => {
+    const applied: IntentComment[] = [
+      approvalOf(REV_A, REVIEWERS[0]!), approvalOf(REV_A, REVIEWERS[1]!),
+      { id: 5, author: BOT, body: `Approved.\n\n<!-- anima-intent-approved:${REV_A} -->` },
+    ];
     expect(workApproved({ ...base, comments: applied, revision: REV_A })).toBe(true);
     expect(workApproved({ ...base, comments: applied, revision: REV_B })).toBe(false);
   });

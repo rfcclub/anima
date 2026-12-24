@@ -416,7 +416,6 @@ export function workApproved(input: {
   // a further reviewer. A label the workflow applied before the reviewer said "not ready" does not outrank the
   // reviewer who withdrew the approval it was applied for (rfcclub/anima#780 review).
   if (decision.status === "not-ready") return false;
-  if (workflowApplied(input.comments, input.revision)) return true;
   if (decision.status === "approved") return true;
   // Nothing else admits work. A label is not evidence by itself: it names no text, and the comments that would say
   // who approved what can be removed, so falling back to "the label is on and nothing contradicts it" would let a
@@ -496,10 +495,10 @@ export function labelAction(input: {
   if (!labelled) return { action: "none", reason: "no-quorum" };
   // The label the workflow withdrew for this very text is not one it applies again for the same text.
   if (last?.kind === "withdrew") return { action: "none", reason: "withdrawn" };
-  // The workflow already applied the label for this very text: the quorum has not shrunk, so this label is its own and
-  // stays. A label that disappeared after the workflow applied it for this revision was removed by hand: it is not
-  // restored, because only a person can remove a label and the owner's removal always wins.
-  if (last?.kind === "applied") return { action: "none", reason: "already-approved" };
+  // The workflow applied the label for this very text, and the quorum no longer holds (a reviewer edited its approval
+  // away): the label rests on approvals that are gone, so the workflow withdraws its own label. A label removed by hand
+  // is handled above (not labelled) and is not restored.
+  if (last?.kind === "applied") return { action: "withdraw", revision, previous: revision };
   // The label is older than this text only when the latest transition the workflow saw is its own grant for an older
   // revision. Anything after that — a grant, a veto, or a withdrawal — means a person owns the label as it stands now,
   // so the workflow never touches it.
