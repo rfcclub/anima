@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { handleGithubTool } from "../tools/github-app";
 import { ApfsCloneError, cloneDirectoryApfs, isLinkedWorktree, isMacOs, isNormalRepository } from "../work/apfs-clone";
 import { runFovea, type FoveaConfig } from "../work/fovea";
+import { redactSecrets } from "../work/publish-secrets";
 import type { ReviewEvent } from "./consumer";
 
 const FULL_SHA = /^[0-9a-f]{40}$/;
@@ -19,11 +20,41 @@ const SAFE_BRANCH_REF = /^[A-Za-z0-9._/-]{1,128}$/;
 /** Stop a repository's own configuration from naming a program for Git to run, as the work workspace does. */
 const NEUTRAL = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"];
 
-function gitEnv(home: string): Record<string, string> {
+function gitEnv(home: string, allowProtocol = "https:ssh:file", extra: Record<string, string> = {}): Record<string, string> {
   return {
     PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, GIT_TERMINAL_PROMPT: "0",
-    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ALLOW_PROTOCOL: "https:ssh:file",
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ALLOW_PROTOCOL: allowProtocol,
+    ...extra,
   };
+}
+
+function basicAuth(token: string): string {
+  return Buffer.from(`x-access-token:${token}`).toString("base64");
+}
+
+function redactGit(text: string, secrets: string[]): string {
+  let clean = text;
+  for (const s of secrets) {
+    if (s) clean = clean.replaceAll(s, "[REDACTED]");
+  }
+  return redactSecrets(clean);
+}
+
+export function classifyGitFailure(stderr: string): "authentication refused" | "commit not found" | "network failure" | "git failed" {
+  if (/authentication failed|could not read username|invalid username or password|access denied|\b401\b|\b403\b|repository .* not found|permission to .* denied/i.test(stderr)) {
+    return "authentication refused";
+  }
+  if (/couldn't find remote ref|not our ref|did not send all necessary objects|bad object|not a valid object name|reference is not a tree/i.test(stderr)) {
+    return "commit not found";
+  }
+  if (/could not resolve host|failed to connect|connection refused|timed out|network is unreachable|\bssl\b|\btls\b/i.test(stderr)) {
+    return "network failure";
+  }
+  return "git failed";
+}
+
+function isGithubHttpsUrl(url: string): boolean {
+  return url.startsWith("https://github.com/");
 }
 
 /** The unprivileged identity the Git child drops to when the host runs as root: `nobody`. */
@@ -47,13 +78,30 @@ export function gitPrivileges(getuid = process.getuid?.(), getgid = process.getg
 }
 
 /** Git off the event loop: a fetch is network I/O, and the claim's heartbeats must keep running during it. */
-async function git(cwd: string, home: string, args: string[], signal?: AbortSignal): Promise<{ ok: boolean; out: string }> {
+async function git(
+  cwd: string,
+  home: string,
+  args: string[],
+  signal?: AbortSignal,
+  opts?: { extraEnv?: Record<string, string>; allowProtocol?: string; secrets?: string[] },
+): Promise<{ ok: boolean; out: string; err: string }> {
   const { drop: _drop, ...privileges } = gitPrivileges();
   const proc = Bun.spawn(["git", ...NEUTRAL, ...args], {
-    cwd, env: gitEnv(home), stdin: "ignore", stdout: "pipe", stderr: "pipe", signal, ...privileges,
+    cwd,
+    env: gitEnv(home, opts?.allowProtocol, opts?.extraEnv),
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    signal,
+    ...privileges,
   });
-  const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-  return { ok: code === 0, out: out.trim() };
+  const [out, err, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  const secrets = opts?.secrets ?? [];
+  return { ok: code === 0, out: out.trim(), err: redactGit(err.trim(), secrets) };
 }
 
 export interface ReviewTree {
@@ -66,44 +114,96 @@ export interface ReviewTreePreparerOptions {
   platform?: NodeJS.Platform;
   cpBinary?: string;
   onCloneError?: (error: Error) => void;
+  /** Mints a contents-read GitHub App installation token for a private clone (#1336). */
+  tokenForRepo?: (input: { agent?: string; repo: string }) => Promise<string | null>;
+  /** URLs eligible to receive the GitHub token via `http.extraheader`. Defaults to `https://github.com/`. */
+  authUrlMatch?: (url: string) => boolean;
+  /** Allowed Git protocols. Defaults strictly to `https:ssh:file`. */
+  gitAllowProtocol?: string;
 }
 
 /**
  * A checkout of `repo` at exactly `headSha`, made fresh for one review turn and removed afterwards. Any failure
  * returns null: the review then runs from the diff alone, which is what it did before #725.
  *
- * The clone source is the work loop's `cloneUrl` (an https URL or a local path), so no new credential or network
- * path is introduced. The turn may only read it: the CLI adds it to `readOnlyRoots` and blocks writes.
+ * The clone source is the work loop's `cloneUrl` (an https URL or a local path). For `https://github.com/...` URLs
+ * a read-only installation token is passed via child environment (`http.extraheader`), never written to the URL,
+ * `.git/config`, command arguments, or logs (#1336). The turn may only read the checkout.
  */
 export function reviewTreePreparer(
   cloneUrl: (repo: string) => string,
   options: ReviewTreePreparerOptions = {},
-): (input: { repo: string; headSha: string; baseRef?: string; signal?: AbortSignal }) => Promise<ReviewTree | null> {
-  return async ({ repo, headSha, baseRef, signal }) => {
+): (input: {
+  agent?: string;
+  repo: string;
+  headSha: string;
+  baseRef?: string;
+  signal?: AbortSignal;
+  onError?: (message: string) => void;
+}) => Promise<ReviewTree | null> {
+  const allowProtocol = options.gitAllowProtocol ?? "https:ssh:file";
+  const authUrlMatch = options.authUrlMatch ?? isGithubHttpsUrl;
+  return async ({ agent, repo, headSha, baseRef, signal, onError }) => {
     if (!REPO.test(repo) || !FULL_SHA.test(headSha)) return null;
     let root: string;
     try {
       root = mkdtempSync(join(options.baseDir ?? tmpdir(), "anima-review-tree-"));
     } catch {
+      onError?.("could not create temporary review directory");
       return null;
     }
     const dir = join(root, "tree");
     const home = join(root, "home");
     const dispose = () => rmSync(root, { recursive: true, force: true });
-    const giveUp = (): null => {
+    const giveUp = (message?: string): null => {
+      if (message) onError?.(message);
       try { dispose(); } catch { /* the tree is unusable either way */ }
       return null;
+    };
+    const secrets: string[] = [];
+    let fetchEnv: Record<string, string> = {};
+    const reportGit = (step: string, res: { err: string }): string => {
+      const kind = classifyGitFailure(res.err);
+      const detail = res.err.replace(/\s+/g, " ").trim().slice(0, 240);
+      return detail ? `${kind} (${step}: ${detail})` : `${kind} (${step})`;
     };
     try {
       const url = cloneUrl(repo);
       const useMacOs = isMacOs(options.platform);
       const localExists = existsSync(url);
+      if (options.tokenForRepo && authUrlMatch(url)) {
+        try {
+          const token = await options.tokenForRepo({ ...(agent ? { agent } : {}), repo });
+          if (token) {
+            const headerVal = basicAuth(token);
+            secrets.push(token, headerVal);
+            fetchEnv = {
+              GIT_CONFIG_COUNT: "1",
+              GIT_CONFIG_KEY_0: "http.extraheader",
+              GIT_CONFIG_VALUE_0: `Authorization: Basic ${headerVal}`,
+            };
+          }
+        } catch (err) {
+          onError?.(`authentication refused (token error: ${redactGit(err instanceof Error ? err.message : String(err), secrets).slice(0, 200)})`);
+        }
+      }
+      const gitOpts = { allowProtocol, secrets };
+      const fetchOpts = { allowProtocol, extraEnv: fetchEnv, secrets };
       if (useMacOs && localExists && isLinkedWorktree(url)) {
         options.onCloneError?.(
           new ApfsCloneError("APFS clone requires a normal repository (.git directory), not a linked worktree"),
         );
-        return giveUp();
+        return giveUp("source repository is a linked worktree");
       }
+      const fetchHead = async (): Promise<{ ok: boolean; err: string }> => {
+        const first = await git(dir, home, ["fetch", "-q", "--no-tags", "--depth", "1", "--", url, headSha], signal, fetchOpts);
+        if (first.ok) return first;
+        const firstKind = classifyGitFailure(first.err);
+        if (firstKind === "authentication refused" || firstKind === "network failure") return first;
+        const second = await git(dir, home, ["fetch", "-q", "--no-tags", "--", url, "+refs/heads/*:refs/remotes/anima/*"], signal, fetchOpts);
+        if (second.ok) return second;
+        return { ok: false, err: second.err || first.err };
+      };
       if (useMacOs && localExists && isNormalRepository(url)) {
         mkdirSync(home, { recursive: true, mode: 0o700 });
         try {
@@ -113,28 +213,30 @@ export function reviewTreePreparer(
             signal,
           });
         } catch (err) {
-          options.onCloneError?.(err instanceof Error ? err : new Error(String(err)));
-          return giveUp();
+          const error = err instanceof Error ? err : new Error(String(err));
+          options.onCloneError?.(error);
+          return giveUp(redactGit(error.message, secrets).slice(0, 240));
         }
         rmSync(join(dir, ".git", "worktrees"), { recursive: true, force: true });
         if (gitPrivileges().drop) {
           for (const owned of [root, dir, home]) chownSync(owned, NOBODY.uid, NOBODY.gid);
         }
-        const hasHead = (await git(dir, home, ["cat-file", "-e", `${headSha}^{commit}`], signal)).ok;
+        const hasHead = (await git(dir, home, ["cat-file", "-e", `${headSha}^{commit}`], signal, gitOpts)).ok;
         if (!hasHead) {
-          const fetched = (await git(dir, home, ["fetch", "-q", "--no-tags", "--depth", "1", "--", url, headSha], signal)).ok
-            || (await git(dir, home, ["fetch", "-q", "--no-tags", "--", url, "+refs/heads/*:refs/remotes/anima/*"], signal)).ok;
-          if (!fetched) return giveUp();
+          const fetched = await fetchHead();
+          if (!fetched.ok) return giveUp(reportGit("fetch", fetched));
         }
-        const config = await git(dir, home, ["config", "--null", "--list"], signal);
-        if (!config.ok) return giveUp();
+        const config = await git(dir, home, ["config", "--null", "--list"], signal, gitOpts);
+        if (!config.ok) return giveUp(reportGit("config", config));
         const hasExternalFilter = config.out.split("\0").some((entry) => {
           const key = entry.split("\n", 1)[0] ?? "";
           return /^filter\..+\.(?:clean|smudge|process)$/i.test(key);
         });
-        if (hasExternalFilter) return giveUp();
-        if (!(await git(dir, home, ["checkout", "-q", "-f", "--detach", headSha], signal)).ok) return giveUp();
-        if (!(await git(dir, home, ["clean", "-qfd"], signal)).ok) return giveUp();
+        if (hasExternalFilter) return giveUp("external git filter configured in source repository");
+        const checked = await git(dir, home, ["checkout", "-q", "-f", "--detach", headSha], signal, gitOpts);
+        if (!checked.ok) return giveUp(reportGit("checkout", checked));
+        const cleaned = await git(dir, home, ["clean", "-qfd"], signal, gitOpts);
+        if (!cleaned.ok) return giveUp(reportGit("clean", cleaned));
       } else {
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -143,23 +245,29 @@ export function reviewTreePreparer(
         if (gitPrivileges().drop) {
           for (const owned of [root, dir, home]) chownSync(owned, NOBODY.uid, NOBODY.gid);
         }
-        if (!(await git(dir, home, ["init", "-q", "--template="], signal)).ok) return giveUp();
+        const initRes = await git(dir, home, ["init", "-q", "--template="], signal, gitOpts);
+        if (!initRes.ok) return giveUp(reportGit("init", initRes));
         // A server that allows fetching a commit by id needs one round trip; otherwise take the branches and pick
         // the job's head out of them. Either way the checkout is detached at exactly `headSha`.
-        const fetched = (await git(dir, home, ["fetch", "-q", "--no-tags", "--depth", "1", "--", url, headSha], signal)).ok
-          || (await git(dir, home, ["fetch", "-q", "--no-tags", "--", url, "+refs/heads/*:refs/remotes/anima/*"], signal)).ok;
-        if (!fetched) return giveUp();
-        if (!(await git(dir, home, ["checkout", "-q", "--detach", headSha], signal)).ok) return giveUp();
+        const fetched = await fetchHead();
+        if (!fetched.ok) return giveUp(reportGit("fetch", fetched));
+        const checked = await git(dir, home, ["checkout", "-q", "--detach", headSha], signal, gitOpts);
+        if (!checked.ok) {
+          const kind = classifyGitFailure(checked.err);
+          const msg = kind === "git failed" ? `commit not found (checkout: ${checked.err.replace(/\s+/g, " ").trim().slice(0, 240)})` : reportGit("checkout", checked);
+          return giveUp(msg);
+        }
       }
       // The reviewer must read the reviewed revision or nothing: a tree at another commit would be worse than none.
-      if ((await git(dir, home, ["rev-parse", "HEAD"], signal)).out !== headSha) return giveUp();
+      const rev = await git(dir, home, ["rev-parse", "HEAD"], signal, gitOpts);
+      if (rev.out !== headSha) return giveUp("commit not found (HEAD did not match reviewed SHA)");
       // Best-effort base ref fetch so code-map `impact` has a local comparison target when opted in (#278).
       if (baseRef && SAFE_BRANCH_REF.test(baseRef) && !baseRef.includes("..") && !baseRef.startsWith("-") && !baseRef.startsWith("/") && !baseRef.endsWith(".")) {
-        await git(dir, home, ["fetch", "-q", "--no-tags", "--depth", "1", "--", url, `+refs/heads/${baseRef}:refs/remotes/origin/${baseRef}`], signal).catch(() => {});
+        await git(dir, home, ["fetch", "-q", "--no-tags", "--depth", "1", "--", url, `+refs/heads/${baseRef}:refs/remotes/origin/${baseRef}`], signal, fetchOpts).catch(() => {});
       }
       return { dir, dispose };
-    } catch {
-      return giveUp();
+    } catch (err) {
+      return giveUp(redactGit(err instanceof Error ? err.message : String(err), secrets).slice(0, 240));
     }
   };
 }

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { LeaseLostError, type MeshClaim, type MeshJob, type MeshJobReport } from "../../src/mesh-jobs/client";
 import { findReview, MeshJobConsumer, parseReviewText, type GitHubReader, type IssueState, type JobsPort, type PullRequestReview, type TurnRunner } from "../../src/mesh-jobs/consumer";
+import { DIFF_ONLY_NOTE } from "../../src/tools/review-head";
 import { approvalMarker, intentRevision, objectionMarker, revisionMarker } from "../../src/mesh-jobs/intent-quorum";
 
 const CLAIM_AT = Date.parse("2026-10-14T01:00:00.000Z");
@@ -677,7 +678,7 @@ describe("MeshJobConsumer: a written review is posted (#725)", () => {
     return { run, calls: fake.calls };
   }
 
-  test("a well-formed review in the final text is posted unchanged and the job reports done", async () => {
+  test("a well-formed review in the final text is posted with the diff-only note when no checkout was available, and unchanged with a checkout (#725, #1336)", async () => {
     const jobs = new FakeJobs();
     const world = postingGitHub();
     const t = textTurn("Reviewer: jade\nCOMMENT\nNo findings");
@@ -685,9 +686,23 @@ describe("MeshJobConsumer: a written review is posted (#725)", () => {
     await c.tick();
     expect(world.calls).toEqual([{
       agent: "jade", repo: "rfcclub/anima", pr: 80, headSha: "abc1234",
-      event: "COMMENT", body: "Reviewer: jade\nCOMMENT\nNo findings",
+      event: "COMMENT", body: `Reviewer: jade\nCOMMENT\nNo findings\n\n${DIFF_ONLY_NOTE}`,
     }]);
     expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);
+
+    // With a checkout prepared, the body is posted unchanged.
+    const jobs2 = new FakeJobs();
+    const world2 = postingGitHub();
+    const t2 = textTurn("Reviewer: jade\nCOMMENT\nNo findings");
+    const { c: c2 } = consumerWith(jobs2, world2.gh, t2 as unknown as FakeTurn, {
+      postReview: world2.postReview,
+      prepareReviewTree: async () => ({ dir: "/tmp/fake-tree", dispose: () => {} }),
+    });
+    await c2.tick();
+    expect(world2.calls).toEqual([{
+      agent: "jade", repo: "rfcclub/anima", pr: 80, headSha: "abc1234",
+      event: "COMMENT", body: "Reviewer: jade\nCOMMENT\nNo findings",
+    }]);
   });
 
   test("text that does not name the claiming agent is never posted; the job fails review-not-posted", async () => {

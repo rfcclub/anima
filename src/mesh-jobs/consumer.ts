@@ -1,3 +1,4 @@
+import { withDiffOnlyNote } from "../tools/review-head";
 import { redactSecrets } from "../work/publish-secrets";
 import { intentRevision, type IntentTarget } from "../tools/review-budget";
 import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob, type MeshJobReport } from "./client";
@@ -67,6 +68,8 @@ export type TurnRunner = (input: {
   intent?: IntentTarget;
   /** Set for a review turn: a read-only checkout of the repository at the job head the turn may read (#725). */
   reviewTree?: string;
+  /** True when the review has no checkout and sees only the diff (#1336). */
+  diffOnly?: boolean;
   /** Set for a review turn: the pull request reviewed, so its review POST is bound to the right PR (#725). */
   pr?: number;
   /** Set for a review turn: the full commit the claim is for, so the turn's review POST is bound to it (#725). */
@@ -117,7 +120,14 @@ export interface MeshJobConsumerOptions {
    * Prepares a read-only checkout of `repo` at `headSha` for one review turn (#725). Null means the turn gets no
    * tree and must review from the diff alone. The checkout is disposed by the consumer when the turn ends.
    */
-  prepareReviewTree?(input: { repo: string; headSha: string; baseRef?: string; signal?: AbortSignal }): Promise<ReviewTreeHandle | null>;
+  prepareReviewTree?(input: {
+    agent?: string;
+    repo: string;
+    headSha: string;
+    baseRef?: string;
+    signal?: AbortSignal;
+    onError?: (message: string) => void;
+  }): Promise<ReviewTreeHandle | null>;
   /**
    * Caps review load (rfcclub/anima#823): a pool reviewer at its open-review cap, or a pull request that already
    * carries its cap of pool reviewers, has the claim handed back and retried instead of running the review. The
@@ -554,6 +564,7 @@ export class MeshJobConsumer {
     // write, so the checkout is disposed on every exit and every failure is logged with its reason (#725).
     const lease = this.leaseWatch(worker, claim, this.reviewLeaseEvidence(worker, claim, job));
     let tree: ReviewTreeHandle | null = null;
+    let hadTree = false;
     let turn: TurnOutcome = { leaseLost: false, timedOut: false, finalText: "" };
     try {
       try {
@@ -564,14 +575,20 @@ export class MeshJobConsumer {
         }
         // The reviewer needs a readable copy of the code at exactly this head; without one it reviews the diff alone.
         try {
+          let treeError: string | null = null;
           tree = (await this.options.prepareReviewTree?.({
+            agent: worker.agent,
             repo,
             headSha,
             ...(pr.baseRef ? { baseRef: pr.baseRef } : {}),
             signal: lease.signal,
+            onError: (message) => { treeError = message; },
           })) ?? null;
           if (this.options.prepareReviewTree && !tree) {
-            this.log("error", "mesh job review tree unavailable", { agent: worker.agent, claimId: claim.id, repo, error: "the checkout of the reviewed head could not be prepared" });
+            this.log("error", "mesh job review tree unavailable", {
+              agent: worker.agent, claimId: claim.id, repo,
+              error: redactSecrets(treeError ?? "the checkout of the reviewed head could not be prepared"),
+            });
           }
         } catch (error) {
           this.log("error", "mesh job review tree unavailable", { agent: worker.agent, claimId: claim.id, repo, error: redactSecrets(errorText(error)) });
@@ -615,10 +632,11 @@ export class MeshJobConsumer {
         // Ownership of the checkout passes to the helper, which removes it whichever way the turn ends; a tree left
         // unclaimed by an earlier return is removed by this block's own cleanup (#725).
         const checkout = tree;
+        hadTree = Boolean(checkout);
         tree = null;
         turn = await this.runTurnUnderLease(
           worker, claim, message,
-          { profile: "review", repo, pr: number, headSha, ...(checkout ? { reviewTree: checkout.dir } : {}) },
+          { profile: "review", repo, pr: number, headSha, diffOnly: !hadTree, ...(checkout ? { reviewTree: checkout.dir } : {}) },
           { lease, tree: checkout },
         );
       } finally {
@@ -676,7 +694,7 @@ export class MeshJobConsumer {
       }
       try {
         await this.options.postReview({
-          agent: worker.agent, repo, pr: number, headSha, event: written.event, body: written.body,
+          agent: worker.agent, repo, pr: number, headSha, event: written.event, body: withDiffOnlyNote(written.body, !hadTree),
         });
       } catch (error) {
         // A write refused because the claim was taken over meanwhile is a lost lease, not a tool failure: the

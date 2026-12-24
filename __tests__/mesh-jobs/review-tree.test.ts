@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createReviewerImpact, gitPrivileges, reviewPoster, reviewTreePreparer } from "../../src/mesh-jobs/review-tree";
+import { DIFF_ONLY_NOTE, withDiffOnlyNote } from "../../src/tools/review-head";
 
 let dir: string;
 let source: string;
@@ -68,6 +69,133 @@ describe("reviewTreePreparer (#725)", () => {
     expect(await prepare({ repo: "not a repo", headSha: head })).toBeNull();
     expect(await prepare({ repo: "rfcclub/anima", headSha: "abc1234" })).toBeNull();
   }, 20_000);
+
+  test("private HTTP remote succeeds with a token, refuses bad token, reports missing commit, and never leaks token (#1336)", async () => {
+    const bare = join(dir, "private.git");
+    git(dir, ["clone", "--bare", source, bare]);
+    const validToken = "ghs_SUPER_SECRET_REVIEW_TOKEN_1336";
+    const expectedAuth = `Basic ${Buffer.from(`x-access-token:${validToken}`).toString("base64")}`;
+    const rawB64 = Buffer.from(`x-access-token:${validToken}`).toString("base64");
+    const seenAuth: string[] = [];
+
+    // Minimal Git smart-HTTP server backed by `git-upload-pack --stateless-rpc`.
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const u = new URL(req.url);
+        const auth = req.headers.get("authorization") ?? "";
+        seenAuth.push(auth);
+        const isPrivate = u.pathname.startsWith("/rfcclub/private.git");
+        if (isPrivate && auth !== expectedAuth) {
+          return new Response("Authentication failed for private repo", {
+            status: 401,
+            headers: { "WWW-Authenticate": 'Basic realm="GitHub"' },
+          });
+        }
+        if (u.pathname.endsWith("/info/refs") && u.searchParams.get("service") === "git-upload-pack") {
+          const proc = Bun.spawn(["git", "upload-pack", "--stateless-rpc", "--advertise-refs", bare], { stdout: "pipe", stderr: "pipe" });
+          const body = await new Response(proc.stdout).arrayBuffer();
+          await proc.exited;
+          const header = "# service=git-upload-pack\n";
+          const pkt = (header.length + 4).toString(16).padStart(4, "0") + header + "0000";
+          const merged = new Uint8Array(pkt.length + body.byteLength);
+          merged.set(Buffer.from(pkt, "utf8"), 0);
+          merged.set(new Uint8Array(body), pkt.length);
+          return new Response(merged, {
+            status: 200,
+            headers: { "Content-Type": "application/x-git-upload-pack-advertisement" },
+          });
+        }
+        if (u.pathname.endsWith("/git-upload-pack")) {
+          const reqBytes = await req.arrayBuffer();
+          const proc = Bun.spawn(["git", "upload-pack", "--stateless-rpc", bare], {
+            stdin: new Blob([reqBytes]),
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          const body = await new Response(proc.stdout).arrayBuffer();
+          await proc.exited;
+          return new Response(body, {
+            status: 200,
+            headers: { "Content-Type": "application/x-git-upload-pack-result" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    try {
+      const privateUrl = `http://127.0.0.1:${server.port}/rfcclub/private.git`;
+      const publicUrl = `http://127.0.0.1:${server.port}/rfcclub/public.git`;
+
+      // 1. Private repo succeeds with valid token and keeps token out of .git/config and logs.
+      const errorsOk: string[] = [];
+      const preparePrivate = reviewTreePreparer(() => privateUrl, {
+        tokenForRepo: async () => validToken,
+        authUrlMatch: (url) => url.startsWith(`http://127.0.0.1:${server.port}/`),
+        gitAllowProtocol: "https:http:ssh:file",
+      });
+      const tree = await preparePrivate({ agent: "finn", repo: "rfcclub/private", headSha: head, onError: (m) => errorsOk.push(m) });
+      expect(tree).not.toBeNull();
+      try {
+        expect(git(tree!.dir, ["rev-parse", "HEAD"])).toBe(head);
+        const cfg = readFileSync(join(tree!.dir, ".git", "config"), "utf-8");
+        expect(cfg).not.toContain(validToken);
+        expect(cfg).not.toContain(rawB64);
+        expect(cfg).not.toContain("extraheader");
+        expect(errorsOk).toEqual([]);
+      } finally {
+        tree!.dispose();
+      }
+      expect(seenAuth).toContain(expectedAuth);
+
+      // 2. Refused token logs "authentication refused" and redacts both raw token and base64 header.
+      const badToken = "ghs_BAD_SECRET_TOKEN_999";
+      const badB64 = Buffer.from(`x-access-token:${badToken}`).toString("base64");
+      const authErrors: string[] = [];
+      const prepareBad = reviewTreePreparer(() => privateUrl, {
+        tokenForRepo: async () => badToken,
+        authUrlMatch: (url) => url.startsWith(`http://127.0.0.1:${server.port}/`),
+        gitAllowProtocol: "https:http:ssh:file",
+      });
+      expect(await prepareBad({ agent: "finn", repo: "rfcclub/private", headSha: head, onError: (m) => authErrors.push(m) })).toBeNull();
+      expect(authErrors.length).toBeGreaterThan(0);
+      expect(authErrors.join(" ")).toContain("authentication refused");
+      expect(authErrors.join(" ")).not.toContain(badToken);
+      expect(authErrors.join(" ")).not.toContain(badB64);
+
+      // 3. Missing commit logs "commit not found".
+      const missingErrors: string[] = [];
+      expect(await preparePrivate({ agent: "finn", repo: "rfcclub/private", headSha: "0".repeat(40), onError: (m) => missingErrors.push(m) })).toBeNull();
+      expect(missingErrors.join(" ")).toContain("commit not found");
+
+      // 4. Public repo still works without any token.
+      const preparePublic = reviewTreePreparer(() => publicUrl, {
+        gitAllowProtocol: "https:http:ssh:file",
+      });
+      const pubTree = await preparePublic({ repo: "rfcclub/public", headSha: head });
+      expect(pubTree).not.toBeNull();
+      pubTree!.dispose();
+
+      // 5. Default authUrlMatch never sends the GitHub token to a non-github.com URL.
+      const noLeakErrors: string[] = [];
+      const prepareDefaultAuth = reviewTreePreparer(() => privateUrl, {
+        tokenForRepo: async () => validToken,
+        gitAllowProtocol: "https:http:ssh:file",
+      });
+      expect(await prepareDefaultAuth({ agent: "finn", repo: "rfcclub/private", headSha: head, onError: (m) => noLeakErrors.push(m) })).toBeNull();
+      expect(noLeakErrors.join(" ")).toContain("authentication refused");
+    } finally {
+      server.stop(true);
+    }
+  }, 30_000);
+
+  test("withDiffOnlyNote appends the host note once when no checkout is available (#1336)", () => {
+    const body = "Reviewer: finn\nAPPROVE\nNo findings.";
+    expect(withDiffOnlyNote(body, false)).toBe(body);
+    expect(withDiffOnlyNote(body, true)).toBe(`${body}\n\n${DIFF_ONLY_NOTE}`);
+    const already = `${body}\n\nReviewed from the diff only.`;
+    expect(withDiffOnlyNote(already, true)).toBe(already);
+  });
 });
 
 describe("reviewPoster (#725)", () => {

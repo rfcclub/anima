@@ -10,6 +10,19 @@
 /** Set by the consumer on the child it starts for a review turn. */
 export const REVIEW_HEAD_ENV = "ANIMA_REVIEW_HEAD";
 
+/** Set to "1" when the review turn has no checkout and sees only the diff (#1336). */
+export const REVIEW_DIFF_ONLY_ENV = "ANIMA_REVIEW_DIFF_ONLY";
+
+/** Host-appended note when a review is posted without a repository checkout (#1336). */
+export const DIFF_ONLY_NOTE = "Reviewed from the diff only (no checkout available).";
+
+/** Appends [DIFF_ONLY_NOTE] when `diffOnly` is true and the body does not already mention diff-only. */
+export function withDiffOnlyNote(body: string, diffOnly: boolean): string {
+  if (!diffOnly) return body;
+  if (/\bdiff[- ]only\b/i.test(body)) return body;
+  return `${body.trimEnd()}\n\n${DIFF_ONLY_NOTE}`;
+}
+
 export interface ReviewHead {
   repo: string;
   pr: number;

@@ -2,7 +2,8 @@ import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { generateKeyPairSync, verify } from "node:crypto";
-import { _resetGithubTokenCache, handleGithubTool, validateBranch, type GithubDeps } from "../../src/tools/github-app";
+import { _resetGithubTokenCache, handleGithubTool, mintGithubReadToken, validateBranch, type GithubDeps } from "../../src/tools/github-app";
+import { DIFF_ONLY_NOTE, REVIEW_DIFF_ONLY_ENV, REVIEW_HEAD_ENV } from "../../src/tools/review-head";
 import { ReviewBudgets } from "../../src/tools/review-budget";
 import type { ToolPolicy } from "../../src/config/types";
 
@@ -761,6 +762,28 @@ describe("review body and duplicate guard (#1335)", () => {
     const repeat = await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "APPROVE", body: "Reviewer: finn\nAPPROVE\nSecond." });
     expect(repeat).toContain("already posted");
     expect(posts()).toHaveLength(1);
+  });
+
+  test("appends the diff-only note automatically when ANIMA_REVIEW_DIFF_ONLY=1 for the bound PR (#1336)", async () => {
+    route("GET", /\/repos\/rfcclub\/anima\/pulls\/5$/, { user: { login: "bruno-gotako[bot]" }, head: { sha: HEAD_A } });
+    route("POST", /\/repos\/rfcclub\/anima\/pulls\/5\/reviews$/, { id: 10 }, 200);
+    process.env[REVIEW_HEAD_ENV] = `rfcclub/anima#5@${HEAD_A}`;
+    process.env[REVIEW_DIFF_ONLY_ENV] = "1";
+    try {
+      const out = await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "APPROVE", body: "Reviewer: finn\nAPPROVE\nChecked diff." });
+      expect(out).toContain("ok");
+      expect((posts()[0]!.body as { body: string }).body).toBe(`Reviewer: finn\nAPPROVE\nChecked diff.\n\n${DIFF_ONLY_NOTE}`);
+    } finally {
+      delete process.env[REVIEW_HEAD_ENV];
+      delete process.env[REVIEW_DIFF_ONLY_ENV];
+    }
+  });
+
+  test("mintGithubReadToken requests contents: read permission only (#1336)", async () => {
+    const token = await mintGithubReadToken("finn", "rfcclub/anima", deps());
+    expect(token).toBe(TOKEN);
+    const exchange = calls.find((c) => c.method === "POST" && c.url.endsWith("/access_tokens"));
+    expect(exchange?.body).toEqual({ permissions: { contents: "read" } });
   });
 });
 
