@@ -16,6 +16,7 @@
 import type { ReviewInfo } from "./evidence";
 import type { WorkOrder, WorkOrderQueue } from "./order-queue";
 import { agedIssuePriority, REVIEW_CR_PRIORITY } from "./priority";
+import { failedChains, mayOrderImplement } from "./reorder-cap";
 import { standingOnEarlierHeads } from "./rereview";
 
 /** Target cadence (5 minutes) for runtime scheduler wiring in a follow-up slice (#917). */
@@ -39,6 +40,8 @@ export interface ApprovedIssueCandidate {
   hasOpenPr?: boolean;
   /** When the newest comment on the issue was written; an answer to a worker's question lands here. */
   lastCommentAt?: string;
+  /** Who commented on the issue and when; a comment from someone outside the lane lifts the attempt cap (#1326). */
+  comments?: Array<{ author: string; createdAt: string }>;
   /** When the issue was opened; an issue older than the aging threshold is ordered ahead of newer work. */
   createdAt?: string;
 }
@@ -118,6 +121,8 @@ export interface ScanWorkOrdersDeps {
   hasLiveLegacyWork?: (repo: string, issue: number) => boolean;
   /** Reclaim claimed orders inactive past this duration (first timeout requeues; second drops). */
   staleClaimTimeoutMs?: number;
+  /** Further accounts whose comments are not a person answering (agent apps outside the lane, external reviewers). */
+  automationLogins?: readonly string[];
   now?: () => number;
 }
 
@@ -131,6 +136,8 @@ export interface ScanWorkOrdersResult {
   blocked: Array<{ repo: string; prNumber: number; headSha: string }>;
   /** Issues whose last two implement orders were dropped with the same worker question: no new order, flagged for a person (#1130). */
   stalledIssues: Array<{ repo: string; issue: number; question: string }>;
+  /** Issues whose implement attempts kept ending without a pull request: no new order until a person comments (#1326). */
+  cappedIssues: Array<{ repo: string; issue: number }>;
   errors: string[];
 }
 
@@ -213,6 +220,12 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
   let skippedDuplicates = 0;
   const blocked: ScanWorkOrdersResult["blocked"] = [];
   const stalledIssues: ScanWorkOrdersResult["stalledIssues"] = [];
+  const cappedIssues: ScanWorkOrdersResult["cappedIssues"] = [];
+  // Logins that are not a person answering: the lane's authors and reviewers, every agent app and the automation accounts.
+  const actorLogin = (login: string): string => login.trim().toLowerCase().replace(/^app\//, "").replace(/\[bot\]$/, "");
+  const automatedLogins = new Set(
+    [...actorMap.keys(), ...reviewerLogins, ...(deps.automationLogins ?? []), "github-actions", "agora-colony-bot"].map(actorLogin),
+  );
   let skippedLegacy = 0;
   const openPrsByRepo = new Map<string, OpenPrCandidate[]>();
 
@@ -306,6 +319,18 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           if (!stalledIssues.some((s) => s.repo === repo && s.issue === issue.number)) {
             stalledIssues.push({ repo, issue: issue.number, question: stalled });
           }
+          continue;
+        }
+        const settled = deps.queue
+          .list({ state: ["done", "dropped"], kind: "implement", repo })
+          .filter((order) => order.issue === issue.number);
+        // The repository owner always counts as a person, even when a lane author also works through that account.
+        const owner = actorLogin(repo.split("/")[0]!);
+        const answeredAt = (issue.comments ?? [])
+          .filter((comment) => actorLogin(comment.author) === owner || !automatedLogins.has(actorLogin(comment.author)))
+          .map((comment) => comment.createdAt);
+        if (!mayOrderImplement(failedChains(settled, answeredAt))) {
+          cappedIssues.push({ repo, issue: issue.number });
           continue;
         }
         const rawAssignee =
@@ -687,6 +712,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     requeued,
     blocked,
     stalledIssues,
+    cappedIssues,
     errors,
   };
 }
@@ -729,6 +755,14 @@ export function startWorkOrderScanner(options: StartWorkOrderScannerOptions): ()
           reportedBlocked.add(key);
           options.log?.("error", "work order stopped: two orders for this issue were dropped with the same worker question, a person must answer it", {
             repo: item.repo, issue: item.issue, question: item.question,
+          });
+        }
+        for (const item of res.cappedIssues) {
+          const key = `${item.repo}#capped${item.issue}`;
+          if (reportedBlocked.has(key)) continue;
+          reportedBlocked.add(key);
+          options.log?.("error", "work order stopped: attempts on this issue kept ending without a pull request, a person must comment to start it again", {
+            repo: item.repo, issue: item.issue,
           });
         }
         if (res.created.length > 0 || res.dropped.length > 0 || res.requeued.length > 0 || res.skippedLegacy > 0) {

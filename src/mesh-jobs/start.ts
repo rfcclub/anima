@@ -394,6 +394,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
             splitOrderLaneConcurrency,
           } = await import("../work/production");
           const { laneAgents } = await import("../work/lane-agents");
+          const { default: appRegistry } = await import("../../data/github-apps.json");
           const { DEFAULT_CAPS } = await import("../work/config");
           const orderQueue = WorkOrderQueue.open();
           const lane = laneAgents(work);
@@ -420,6 +421,11 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
             knownAgents: new Set(lane.agents),
             labelAgents: lane.authors,
             actorToAgent,
+            automationLogins: [
+              ...Object.values(appRegistry).map((app) => app.slug),
+              ...work.reviewers.map((r) => r.login),
+              ...work.externalReviewers,
+            ],
             // Only pool reviewers are assigned; a reviewer outside the pool is never offered review orders.
             reviewers: work.reviewers.filter((r) => r.pool !== false).map((r) => ({ agent: r.agent, login: r.login })),
             requiredReviews: work.reviewersPerPullRequestCap,
