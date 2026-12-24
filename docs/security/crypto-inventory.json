@@ -3462,6 +3462,29 @@
       ]
     },
     {
+      "id": "tool-surface-fingerprint-src-agents-tool-surface-ts",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Fingerprint of a serialized tool list, to tell whether a pinned tool surface changed",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the in-memory pin for one session",
+      "trustBoundary": "local only: a change detector, never an authorization; authority stays with the live grant set",
+      "retention": "memory only, not stored",
+      "externalConstraints": "none: the value is internal to anima",
+      "rotation": "not applicable: recomputed on every selection",
+      "owner": "src/agents",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/agents/tool-surface.ts",
+      "symbols": [
+        "fingerprint"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
       "id": "evidence-evolution-event-id",
       "category": "non-security-hash",
       "algorithm": "SHA-256 of the canonical event JSON, first 16 hex characters (64 bits)",

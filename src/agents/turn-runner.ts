@@ -41,6 +41,8 @@ export interface TurnContext {
   webChatClient?: ExecuteToolOptions["webChatClient"];
   backgroundJobs?: ExecuteToolOptions["backgroundJobs"];
   skillSession?: SkillSessionManager;
+  /** Opt-in pinned tool surface: grants are rechecked on every call, even for a pinned tool. */
+  toolSurface?: { authorize(name: string): "offered" | "expanded" | "denied"; tools: TurnContext["tools"] };
   guard?: ProviderPermissionHandler;
   mcpManager?: {
     getTools(): ProviderTool[];
@@ -90,6 +92,7 @@ export class TurnRunner {
           ? {
             ...context,
             tools: [],
+            toolSurface: undefined,
             ...(surface?.kind === "stream" ? { surface: { ...surface, disableTools: true } } : {}),
           }
           : context;
@@ -138,6 +141,12 @@ export class TurnRunner {
             const outcome = await executeActivateSkillTool(context.skillSession, call.arguments);
             yield emit({ type: "tool-result", call, result: outcome.text, iteration, blocked: false });
             messages.push({ role: "tool", tool_call_id: call.id, content: outcome.text });
+            continue;
+          }
+          if (context.toolSurface && context.toolSurface.authorize(call.name) === "denied") {
+            const result = "Error: tool blocked — not granted";
+            messages.push({ role: "tool", tool_call_id: call.id, content: result });
+            yield emit({ type: "tool-result", call, result, iteration, blocked: true });
             continue;
           }
           if (context.guard) {
@@ -193,7 +202,7 @@ async function* queryTurn(
     cwd: context.cwd, model: context.model, system: context.system,
     ...(context.reasoningEffort ? { reasoningEffort: context.reasoningEffort } : {}),
     cachePrefix: context.cachePrefix, staticHash: context.staticHash,
-    messages, tools: context.tools.length > 0 ? context.tools : undefined,
+    messages, tools: liveTools(context).length > 0 ? liveTools(context) : undefined,
     canUseTool: context.guard, signal: context.signal,
   });
   if (context.surface?.kind === "stream") {
@@ -241,4 +250,9 @@ function formatMcpToolResult(result: unknown): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The pinned surface can grow mid-turn (a missing granted tool), so read it at query time. */
+function liveTools(context: TurnContext): TurnContext["tools"] {
+  return context.toolSurface?.tools ?? context.tools;
 }
