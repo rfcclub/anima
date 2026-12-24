@@ -1031,6 +1031,7 @@ export function findReview(reviews: PullRequestReview[], agent: string, headSha:
   const agentTrailer = new RegExp(`^Agent:\\s*${name}\\s*$`, "im");
   return reviews.find((review) =>
     review.authorType === "Bot"
+    && review.body.trim().length > 0
     && sameHead(review.commitId, headSha)
     && (reviewerLine.test(review.body) || agentTrailer.test(review.body))
     && Date.parse(review.submittedAt) >= since,
