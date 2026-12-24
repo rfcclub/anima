@@ -105,7 +105,11 @@ export function relay(bundle: string, m: Manifest, cfg: RelayConfig): Result {
     must(["push", "--porcelain", "origin", "refs/relay/incoming:refs/heads/" + m.branch], "push failed");
     checks.push("pushed");
     const pr = run("gh", ["pr", "create", "--draft", "--repo", m.repo, "--base", baseName, "--head", m.branch, "--title", m.title, "--body", m.body, "--assignee", cfg.mergeBot], work);
-    if (pr.code !== 0) throw new Refuse("branch pushed but the pull request failed: " + pr.out.trim().split("\n").slice(-2).join(" | "));
+    if (pr.code !== 0) {
+      const del = git(["push", "origin", "--delete", m.branch]);
+      checks.push(del.code === 0 ? "branch-removed" : "branch-removal-failed");
+      throw new Refuse("the pull request failed, " + (del.code === 0 ? "pushed branch removed: " : "pushed branch could NOT be removed: ") + pr.out.trim().split("\n").slice(-2).join(" | "));
+    }
     const url = pr.out.trim().split("\n").pop() ?? "";
     checks.push("draft-pr");
     const auto = run("gh", ["pr", "merge", "--auto", "--squash", "--repo", m.repo, url], work);
@@ -127,7 +131,7 @@ function configFromEnv(): RelayConfig {
   return {
     botEmail: need("RELAY_BOT_EMAIL"),
     mergeBot: need("RELAY_MERGE_BOT"),
-    identities: idFile ? JSON.parse(readFileSync(idFile, "utf8")) : {},
+    identities: idFile ? (() => { try { return JSON.parse(readFileSync(idFile, "utf8")); } catch { console.error("RELAY_IDENTITIES is not readable JSON"); return process.exit(2); } })() : {},
     logPath: process.env.RELAY_LOG ?? "push-relay.log",
     maxBundleBytes: Number(process.env.RELAY_MAX_BUNDLE_BYTES ?? 20 * 1024 * 1024),
     remoteBase: process.env.RELAY_REMOTE_BASE ?? "https://github.com",

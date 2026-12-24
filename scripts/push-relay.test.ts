@@ -145,3 +145,12 @@ test("a bundle not built on the default branch is refused", () => {
   expect(relay(b, manifest(), cfg()).ok).toBe(false);
   expect(remoteBranches()).toEqual(["main"]);
 });
+
+test("a failed pull request removes the pushed branch from the remote", () => {
+  const failing: Runner = (cmd, args, cwd) =>
+    cmd === "gh" ? { code: 1, out: "boom\n" } : run(cmd, args, cwd);
+  const r = relay(send(), manifest(), { ...cfg(), run: failing });
+  expect(r.ok).toBe(false);
+  expect(r.detail).toContain("removed");
+  expect(remoteBranches()).toEqual(["main"]);
+});
