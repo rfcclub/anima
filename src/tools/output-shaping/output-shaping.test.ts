@@ -45,6 +45,18 @@ describe("spotlight wire", () => {
     expect(() => validateSpotlightResponse(request, { answers: { ...ok.answers, two: { scores: [1, 0, null] } } })).toThrow(/invalid/);
   });
 
+  test("keeps usage.input_tokens only when it is a finite number", () => {
+    const request = { items: ["a"], questions: { one: { probe: "p" } } };
+    const answers = { one: { scores: [0.5] } };
+    const kept = validateSpotlightResponse(request, { answers, usage: { input_tokens: 42 } });
+    expect(kept.usage).toEqual({ input_tokens: 42 });
+    expect(typeof kept.usage!.input_tokens).toBe("number");
+    for (const bad of ["[redacted]", null, "42", Number.NaN, Number.POSITIVE_INFINITY, {}]) {
+      const dropped = validateSpotlightResponse(request, { answers, usage: { input_tokens: bad } });
+      expect(dropped.usage).toBeUndefined();
+    }
+  });
+
   test("bounded score stays in [0,1]", () => {
     for (const delta of [-1e9, -2, 0, 3, 1e9, Number.NaN]) {
       const s = boundedScore(delta);
