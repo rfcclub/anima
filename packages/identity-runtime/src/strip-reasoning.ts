@@ -19,8 +19,14 @@ const ONE_LINE = new RegExp(START + OPEN + String.raw`[^\n]*?</\1>`, "g");
 // Where a block that was cut off ends: the next list entry, heading or speaker.
 const BOUNDARY = String.raw`${ENTRY}|\r?\n#{1,6} |\r?\n(?:User|Assistant|Human):`;
 const NEXT_OPEN = String.raw`${TAG}\r?\n|\r?\n(?:${LABEL}[ \t]*)?${TAG}`;
+// A block opened inside a stored list entry belongs to that entry, so the next entry ends it.
+// A block opened elsewhere may hold memory-shaped lines, because raw text alone cannot tell
+// those from a later entry.
+const OWNED = String.raw`(?<=(?:^|\n)- \[[\w-]{2,}\] (?:${LABEL}[ \t]*)?)`;
 // Closing tag alone on its line: the reasoning may contain headings or speaker lines.
-const CLOSED_OWN_LINE = new RegExp(START + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${NEXT_OPEN})[\s\S])*?(?<=\n[ \t]*)</\1>[ \t]*(?=\r?\n|$)`, "g");
+const OWN_LINE_CLOSE = String.raw`(?<=\n[ \t]*)</\1>[ \t]*(?=\r?\n|$)`;
+const CLOSED_OWN_LINE_OWNED = new RegExp(START + OWNED + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${ENTRY}|${NEXT_OPEN})[\s\S])*?` + OWN_LINE_CLOSE, "g");
+const CLOSED_OWN_LINE = new RegExp(START + String.raw`(?<!${OWNED.slice(4, -1)})` + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${NEXT_OPEN})[\s\S])*?` + OWN_LINE_CLOSE, "g");
 // Closing tag inside a line: only if nothing that could end a cut block lies in between.
 const CLOSED_IN_LINE = new RegExp(START + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${BOUNDARY}|${NEXT_OPEN})[\s\S])*?(?<!\`)</\1>`, "g");
 // Cut off before the closing tag.
@@ -28,7 +34,7 @@ const UNCLOSED = new RegExp(START + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${
 
 export function stripReasoning(text: string): string {
   if (!text.includes("<think")) return text;
-  return text.replace(IN_JSON, "").replace(ONE_LINE, "").replace(CLOSED_OWN_LINE, "").replace(CLOSED_IN_LINE, "").replace(UNCLOSED, "");
+  return text.replace(IN_JSON, "").replace(ONE_LINE, "").replace(CLOSED_OWN_LINE_OWNED, "").replace(CLOSED_OWN_LINE, "").replace(CLOSED_IN_LINE, "").replace(UNCLOSED, "");
 }
 
 /** The same value with every string cleaned; the shape does not change. */
