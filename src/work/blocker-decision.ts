@@ -221,6 +221,8 @@ export async function observeBlockerDecisions(deps: BlockerDecisionDeps): Promis
       for (const e of unresolved) record({ key: d(e).key, outcome: "fallback", reason: "dispatch-unresolved", actionId: null });
       continue;
     }
+    // No gdp-wired law: gdp-wired is declared in package.json but not installed in this tree and no law or seal-gate setup exists to extend,
+    // so a law cannot be proven here. The rule is observe-only (it appends decision events, executes nothing) and is covered by example tests.
     // Same evidence seen again at the bound (a repeated poll or a restart): one bound record, no further call; the #801 raise tells the person.
     if (requested.length >= max) {
       const key = `${decisionKey(snapshot, max)}:bound`;
