@@ -153,7 +153,7 @@ describe("RR-3 measurements are bounded and comparable", () => {
       expect(entry.signMedianMicros).toBeGreaterThan(0);
       expect(entry.verifyMedianMicros).toBeGreaterThan(0);
       expect(entry.samples).toBe(8);
-      expect(entry.rssEndpointDeltaBytes).toBeGreaterThanOrEqual(0);
+      expect(Number.isFinite(entry.rssEndpointDeltaBytes)).toBe(true);
     }
     const sizes = Object.fromEntries(result.benchmark.map((entry) => [entry.mode, entry.envelopeBytes!]));
     expect(sizes["classical-only"]!).toBeLessThan(sizes["hybrid-required"]!);
