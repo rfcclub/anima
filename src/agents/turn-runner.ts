@@ -92,6 +92,7 @@ export class TurnRunner {
           ? {
             ...context,
             tools: [],
+            toolSurface: undefined,
             ...(surface?.kind === "stream" ? { surface: { ...surface, disableTools: true } } : {}),
           }
           : context;

@@ -106,6 +106,10 @@ interface Pin {
   tools: ToolLike[];
 }
 
+/**
+ * No gdp-wired law: a pin caches a derived tool list and holds no budget, lease or
+ * permission. Authority is the grant set, read again on every call by `authorize`.
+ */
 export class ToolSurfaceStore {
   private readonly pins = new Map<string, Pin>();
 
