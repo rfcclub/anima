@@ -7,6 +7,11 @@
  * policy, so replay is deterministic and rollback is a projection over a
  * prefix of the log or a recorded `revert` event. No production wiring.
  *
+ * No gdp-wired law: this is a research spike with no production caller, and
+ * gdp-wired is not installed in this tree. The rules below are covered by
+ * example tests in __tests__/substrate/evidence-evolution.test.ts. Production
+ * wiring needs a proven law first.
+ *
  * Rules enforced by `reduceEvolution`:
  *  - Only `external` evidence counts toward verification; a self-report never
  *    does, however often it is repeated or however confident it is.
