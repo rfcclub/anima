@@ -8,6 +8,6 @@ scenarios:
     assertion: "Mesh tool reports unavailable when the integration cannot resolve"
     status: passing
   - scenario: standalone-installation-enabled-mesh
-    test: src/mesh-a2a/agent-tools.test.ts
-    assertion: "mesh tools by mesh ID (AJ-13, AJ-14) > mesh_send sends as the agent through its socket and returns the per-target status"
+    test: packages/identity-runtime/tests/tenant-http.test.ts
+    assertion: "tenant identity runtime HTTP Mesh send and list > IMS-1/IMS-3 sends and lists for the session's own agent and returns Mesh's answer"
     status: passing

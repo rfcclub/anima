@@ -543,7 +543,7 @@ describe("tenant identity runtime HTTP Mesh send and list", () => {
     runtime.close();
   });
 
-  test("IMS-4 refuses a wrong session token before calling Mesh", async () => {
+  test("IMS-4 refuses an unauthorized session token before calling Mesh", async () => {
     const { calls, port } = sendingPort();
     const { runtime, post } = await started(port);
     expect((await post("send", { target: "bruno-1@mac", content: "x", messageId: "m1" }, "wrong-token")).status).toBe(401);
