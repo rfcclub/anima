@@ -465,3 +465,11 @@ anima/
 - Before anything is copied, the deploy compares the build roster with the runtime roster. If they differ and no overlay is set, it stops and says why. If an overlay roster differs, it stops unless `ANIMA_ALLOW_ROSTER_CHANGE=1`. The previous roster is saved to `backups/colony.json.<version>`.
 - After the health check the deploy prints the deployed commit and the branch head, and appends time, commit, version, why (`DEPLOY_REASON`), evidence and undo to `$ANIMA_WORK_LOG` (default `logs/deploy-work-log.md`).
 - Rollback: check out the previous commit and run `scripts/deploy.sh` again. To restore a roster, copy the file from `backups/`.
+
+## Push relay (agents without a GitHub credential)
+
+A remote agent hands over a git bundle of one branch `agent/<sender>/<topic>` plus a manifest (`sender`, `repo`, `branch`, `title`, `body`). The trusted host runs `bun scripts/push-relay.ts <bundle> <manifest.json>`, or `--dir <exchange-dir>` for every `<name>.manifest.json` beside its `<name>.bundle`.
+
+The relay refuses, and pushes nothing, unless: the bundle updates only that branch, builds on the current default branch, changes no submodule or hook file, stays under the size limit, has only allowed commit identities, and passes the publish guard in public and history mode. It then pushes, opens a draft pull request, assigns the merge bot and arms auto-merge.
+
+Set on the host: `RELAY_BOT_EMAIL`, `RELAY_MERGE_BOT`, optionally `RELAY_IDENTITIES` (JSON `{"<sender>": ["<noreply email>"]}`), `RELAY_LOG`, `RELAY_MAX_BUNDLE_BYTES` (default 20 MiB). Git and `gh` use the host's own credentials. Each hand-over appends one JSON line to the log, refusals included.

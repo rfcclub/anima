@@ -9,6 +9,7 @@ import type {
 import { mappedSubstrateLoader } from "../../../src/identity-runtime/substrate-load.ts";
 import { tenantIdentityRuntimeFetch } from "../src/tenant-http.ts";
 import { TenantIdentityRuntime } from "../src/tenant-runtime.ts";
+import { createDefaultTenantDefinitions } from "../src/default-tenants.ts";
 
 let root: string | undefined;
 
@@ -369,6 +370,53 @@ describe("substrate-load route", () => {
     expect(response.status).toBe(200);
     const mapping = await response.json() as Array<{ id: string }>;
     expect(mapping.map((entry) => entry.id)).toEqual(["join/0_SOUL/axioms.md"]);
+    runtime.close();
+  });
+});
+
+describe("default tenant wiring", () => {
+  test("loads a declared file for a mapped agent and denies an unmapped one", async () => {
+    root = mkdtempSync(join(tmpdir(), "substrate-load-default-"));
+    const eli = makeSubstrate(root, "eli");
+    mkdirSync(join(root, "rooms", "eli"), { recursive: true });
+    writeFileSync(join(root, "rooms", "eli", "substrate.map.yaml"), eli.mapContent);
+    const defs = createDefaultTenantDefinitions({
+      animaOrigin: "http://127.0.0.1:1",
+      agentIds: ["eli", "nomap"],
+      substrateMapRoot: join(root, "rooms"),
+    });
+    expect(defs.get("eli")?.substrateReadScopes).toEqual(["identity_core", "current_state"]);
+    expect(defs.get("eli")?.substrateLoader).toBeDefined();
+    expect(defs.get("nomap")?.substrateReadScopes ?? []).toEqual([]);
+    expect(defs.get("nomap")?.substrateLoader).toBeUndefined();
+
+    const compileInputs: ActiveJoinIntent[] = [];
+    const prompt = `Read ${eli.root}/0_SOUL/axioms.md.`;
+    const tenants = new Map([...defs].map(([id, def]) => [
+      id,
+      { ...def, continuity: continuity(id, (input) => compileInputs.push(input), prompt) },
+    ]));
+    const runtime = new TenantIdentityRuntime({ dbPath: join(root, "runtime.db"), tenants, now: () => 100 });
+    const joined = await runtime.join("eli", joinInput());
+    expect(compileInputs[0]?.substrateLoading).toBe(true);
+    expect(joined.projection).toContain("Read eli/0_SOUL/axioms.md.");
+    expect(joined.projection).not.toContain(eli.root);
+
+    const response = await tenantIdentityRuntimeFetch(runtime)(
+      new Request("http://runtime/identity-runtime/substrate-load/eli", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          leaseId: joined.leaseId, clientId: "cli", sessionToken: joined.sessionToken,
+          stateHash: joined.stateHash, path: "eli/0_SOUL/axioms.md",
+        }),
+      }),
+    );
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ id: "eli/0_SOUL/axioms.md", content: "# Axioms\n" });
+
+    await runtime.join("nomap", joinInput());
+    expect(compileInputs[1]?.substrateLoading).toBe(false);
     runtime.close();
   });
 });
