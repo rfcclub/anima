@@ -1204,7 +1204,7 @@ export class Reconciler {
    */
   private recordRearmRefusal(workId: string, head: string, reason: string, message: string): void {
     const { store } = this.deps;
-    const lastRefusal = store.listEvents(workId).filter((event) => event.kind === "re-arm-refused").at(-1)?.detail as
+    const lastRefusal = store.latestEventOfKind(workId, "re-arm-refused")?.detail as
       { head?: unknown, reason?: unknown } | undefined;
     if (lastRefusal?.head === head && lastRefusal?.reason === reason) return;
     this.log("info", message, { workId, reason });
