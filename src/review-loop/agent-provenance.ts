@@ -31,8 +31,10 @@ export interface CommitFacts {
   signature: "good" | "none" | "bad";
   /** Fingerprint of the key that verified it, when the signature is good. */
   fingerprint: string | null;
-  /** True when the commit reached the branch through a merge (not on its first-parent chain). */
+  /** True when the commit reached the branch through a merge (not on its first-parent chain) or is reachable from a sibling agent ref. */
   viaMerge?: boolean;
+  /** True when a first-parent commit is also reachable from another agent's ref. */
+  viaSiblingRef?: boolean;
 }
 export type CommitProblem = { sha: string | null; reason:
   | "no_commits" | "key_unregistered" | "unsigned" | "bad_signature" | "foreign_key" | "foreign_commit"
@@ -153,11 +155,20 @@ export function auditCommits(agent: string, publicKey: string | null, commits: C
       if (!expected) return "key_unregistered";
       // Keep this check below `!expected` so unprovisioned agents still report `key_unregistered`.
       // Unsigned, badly signed, or missing-trailer merged commits collapse intentionally into `foreign_commit`.
-      if (commit.viaMerge) {
+      // When a first-parent commit is also reachable from a sibling ref (#1286), an owner-signed commit
+      // missing a trailer reports `agent_trailer_missing` and an unsigned commit carrying a single owner
+      // `Agent:` trailer reports `unsigned`; untrailed unsigned commits stay `foreign_commit` because
+      // their git DAG is indistinguishable from a fast-forwarded sibling commit (#1253).
+      if (commit.viaMerge || commit.viaSiblingRef) {
         const { named, count } = trailer(commit.message);
-        return commit.signature === "good" && commit.fingerprint === expected && count === 1 && named === agent
-          ? null
-          : "foreign_commit";
+        if (commit.signature === "good" && commit.fingerprint === expected) {
+          if (count === 1 && named === agent) return null;
+          return commit.viaSiblingRef && count === 0 ? "agent_trailer_missing" : "foreign_commit";
+        }
+        if (commit.viaSiblingRef && commit.signature === "none" && count === 1 && named === agent) {
+          return "unsigned";
+        }
+        return "foreign_commit";
       }
       if (commit.signature === "none") return "unsigned";
       if (commit.signature === "bad" || !commit.fingerprint) return "bad_signature";
