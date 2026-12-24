@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readlinkSync } from "node:fs";
 import { join } from "node:path";
+import { isHostGeneratedStatusPath } from "./generated-excludes";
 import type { TreeRead } from "./stops";
 
 type Entry = { mode: string; oid: string; path: string };
@@ -37,17 +38,27 @@ function entries(output: string, kind: "index" | "head"): Map<string, Entry> {
 /**
  * Compare HEAD, the index and the actual tracked bytes without trusting Git's stat cache or clean filters.
  * Regular-file hashes run through sandboxed Git with --no-filters; symlink contents are read as links.
- * Ignored untracked files also block recovery because the stop record does not establish their contents.
+ * Ignored untracked files also block recovery because the stop record does not establish their contents, except
+ * with `tolerateIgnoredGenerated` (the read-only re-arm check, anima#803): an ignored path that is also host-generated
+ * (`HOST_GENERATED_PATTERNS`: build caches, `node_modules/`, `*.tsbuildinfo`...) is tolerated, never deleted.
  * Explicit operator recovery plans and removes untracked host-generated files first (anima#711); this check
  * itself is unchanged, so what remains is exactly the work plus anything no checkpoint established.
  */
-export function verifyRecoveryTree(tree: string, head: string, read: TreeRead): void {
+export function verifyRecoveryTree(
+  tree: string, head: string, read: TreeRead, options: { tolerateIgnoredGenerated?: boolean } = {},
+): void {
   const flags = records(read(tree, ["ls-files", "-v", "-z"]));
   if (flags.some((entry) => !entry.startsWith("H "))) throw new RecoveryTreeError("Git index flags may hide tracked changes");
   const index = entries(read(tree, ["ls-files", "--stage", "-z"]), "index");
   const committed = entries(read(tree, ["ls-tree", "-r", "-z", "--full-tree", head]), "head");
   if (index.size !== committed.size) throw new RecoveryTreeError("Git index differs from the checkpoint");
-  if (records(read(tree, ["ls-files", "--others", "-z"])).length) {
+  let others = records(read(tree, ["ls-files", "--others", "-z"]));
+  if (options.tolerateIgnoredGenerated && others.length) {
+    // Only a path Git itself ignores AND the host classifier calls generated (generated-excludes.ts) is tolerated.
+    const ignored = new Set(records(read(tree, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])));
+    others = others.filter((path) => !(ignored.has(path) && isHostGeneratedStatusPath(path)));
+  }
+  if (others.length) {
     throw new RecoveryTreeError("work tree has untracked files, including ignored files");
   }
 

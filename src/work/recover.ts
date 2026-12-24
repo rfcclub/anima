@@ -62,7 +62,7 @@ export function checkRecoveryCheckpoint(
         throw new RecoveryTreeError("checkpoint is not the current work branch head");
       }
     }
-    verifyRecoveryTree(tree, head, deps.read);
+    verifyRecoveryTree(tree, head, deps.read, { tolerateIgnoredGenerated: true });
   } catch (error) {
     if (error instanceof RecoveryTreeError) return { ok: false, reason: `recovery refused: ${error.message}` };
     return { ok: false, reason: "recovery refused: work tree, Git index, or checkpoint contents cannot be verified" };
