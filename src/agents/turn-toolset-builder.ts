@@ -4,7 +4,20 @@ import type { SkillSessionManager } from "../skills";
 import { activationToolDefinition, type SkillCatalog } from "../skills/activation";
 import { BACKGROUND_JOB_TOOL_DEFINITIONS, buildToolDefinitions } from "../tools/definitions";
 import type { RunAgentSessionOptions } from "./session";
-import { ACTIVATE_SKILL_DEFINITION } from "./skill-tool";
+import { ACTIVATE_SKILL_DEFINITION, ACTIVATE_SKILL_TOOL_NAME } from "./skill-tool";
+import type { ToolSurfaceHandle, ToolSurfaceMode, ToolSurfaceScope, ToolSurfaceStore } from "./tool-surface";
+
+/** Opt-in (#1140): pin the model-visible tool list across turns. Absent means the full catalog, as before. */
+export interface ToolSurfaceOptions {
+  store: ToolSurfaceStore;
+  mode: ToolSurfaceMode;
+  scope: ToolSurfaceScope;
+  taskId?: string;
+  refresh?: boolean;
+  /** Tools always offered when granted, beside activate_skill and the background job tools. */
+  required?: readonly string[];
+  limit?: number;
+}
 
 export type McpManagerLike = {
   start(signal?: AbortSignal): Promise<void>;
@@ -59,5 +72,21 @@ export async function buildTurnToolset(
   const backgroundJobTools = !options.disableTools && bashAllowed && options.backgroundJobs
     ? BACKGROUND_JOB_TOOL_DEFINITIONS
     : [];
-  return { mcpManager, tools: [...tools, ...mcpTools, ...skillTools, ...catalogTools, ...backgroundJobTools] };
+  const granted = [...tools, ...mcpTools, ...skillTools, ...catalogTools, ...backgroundJobTools];
+  const surfaceOptions = options.toolSurface;
+  if (!surfaceOptions || options.disableTools) return { mcpManager, tools: granted };
+  const surface = surfaceOptions.store.acquire(surfaceOptions.scope, {
+    mode: surfaceOptions.mode,
+    grants: () => granted,
+    intent: options.message,
+    taskId: surfaceOptions.taskId,
+    refresh: surfaceOptions.refresh,
+    limit: surfaceOptions.limit,
+    required: [
+      ACTIVATE_SKILL_TOOL_NAME,
+      ...backgroundJobTools.map((tool) => tool.name),
+      ...(surfaceOptions.required ?? []),
+    ],
+  });
+  return { mcpManager, tools: surface.tools as typeof granted, surface };
 }
