@@ -3459,6 +3459,30 @@
       "apis": [
         "createHash"
       ]
+    },
+    {
+      "id": "evidence-evolution-event-id",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of the canonical event JSON, first 16 hex characters (64 bits)",
+      "purpose": "Names one entry in the evidence evolution log so a replayed event keeps the same id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the evolution log entry",
+      "trustBoundary": "none: a local log entry id in a research prototype, never compared for authorization",
+      "retention": "stored with the log entry it identifies",
+      "externalConstraints": "none: no other service depends on its shape",
+      "rotation": "not a secret; the value changes only if the event content changes",
+      "owner": "src/substrate",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "truncatedDigest": "correlation",
+      "file": "src/substrate/evidence-evolution.ts",
+      "symbols": [
+        "eventId"
+      ],
+      "apis": [
+        "createHash"
+      ]
     }
   ]
 }

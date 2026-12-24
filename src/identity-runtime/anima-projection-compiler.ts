@@ -30,6 +30,9 @@ import { buildCurrentIdentitySummary } from "./current-identity-summary";
 /** Token budget for the substrate section of the compiled prompt when an agent does not set its own. */
 const DEFAULT_SUBSTRATE_VIEW_TOKENS = 2_000;
 
+/** The in-process surface id; every other surface is a remote join. */
+const LOCAL_SURFACE_ID = "anima";
+
 type CartridgeRegistryReader = Pick<CartridgeRegistry, "list" | "expand">;
 
 export interface AnimaProjectionCompilerOptions {
@@ -48,6 +51,14 @@ export interface AnimaProjectionCompilerOptions {
    * compile so freshness is never a stale constant; empty text omits the section.
    */
   sharedKnowledgeCatalog?: () => string;
+  /**
+   * Whether this compile serves the in-process agent (`local`) or a joining
+   * remote client (`remote`). Absent, only the `anima` surface is local, so an
+   * unknown surface is treated as remote (fail closed).
+   */
+  surfaceKind?: "local" | "remote";
+  /** Tools a remote surface exposes; host-only tool names are never listed there. */
+  remoteTools?: readonly string[];
 }
 
 /**
@@ -104,6 +115,9 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
       unverifiedMemories = retrieval.memories.filter((memory) => !memory.trusted);
     }
 
+    const remote = (this.options.surfaceKind ?? (request.surfaceId === LOCAL_SURFACE_ID ? "local" : "remote")) === "remote";
+    const remoteSurface = remote ? { tools: this.options.remoteTools } : undefined;
+
     const prompt = executionPlan
       ? buildSystemPromptFromPlan(agent, executionPlan, {
         mode: request.mode,
@@ -113,12 +127,14 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
         trustedMemories,
         unverifiedMemories,
         sharedKnowledgeCatalog: this.sharedKnowledgeCatalog(),
+        remoteSurface,
       })
       : buildSystemPrompt(agent, {
         mode: request.mode,
         recentEvents: this.options.recentEvents ?? [],
         currentIdentitySummary,
         sharedKnowledgeCatalog: this.sharedKnowledgeCatalog(),
+        remoteSurface,
       });
 
     const substrateView = await this.buildSubstrateView(executionPlan);
