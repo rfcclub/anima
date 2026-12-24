@@ -12,7 +12,7 @@ import { existsSync } from "node:fs";
 import { HIGH_PINNED_REVISE_PRIORITY, HIGH_PRIORITY, PINNED_REVISE_PRIORITY, hasHighPriority } from "./priority";
 import { baseForRepo } from "./config";
 import { DEFAULT_REREVIEW_FIRST_DEADLINE_MS, DEFAULT_REREVIEW_SECOND_DEADLINE_MS, buildExhaustedNotice, buildOfferNotice, isNotifiablePullRequest, notifyStandingReviewers, pickResendReviewer, rereviewMessageId, rereviewNoticeKey, type RereviewNotify } from "./rereview";
-import { anyCurrentChangeRequest, authorActorFor, fallbackHeadNotVisible, fallbackPushedHead, isActorMismatchBlock, isFallbackHeadBlock, checksGreen, decideAcceptance, readReviews, staleChangeRequests, standingChangeRequestLogins, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { anyCurrentChangeRequest, authorActorFor, fallbackHeadNotVisible, fallbackPushedHead, isActorMismatchBlock, isFallbackHeadBlock, isPullRequestNotFound, checksGreen, decideAcceptance, readReviews, staleChangeRequests, standingChangeRequestLogins, verifyPullRequest, type WorkGitHub } from "./evidence";
 import { chooseReviewers, type ReviewerAssignment, type ReviewerChoice } from "./review-assignees";
 import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
@@ -135,6 +135,11 @@ export interface ReconcilerDeps {
   /** Overrides the fallback head-read bound; tests use a short one so a hung read ends quickly. */
   headDeadlineMs?: number;
   /**
+   * Overrides the bound on the repository readability check that confirms a 404 for a pull request number
+   * (rfcclub/anima#1261); tests use a short one so a hung check ends quickly.
+   */
+  repositoryCheckTimeoutMs?: number;
+  /**
    * Send one message to an agent over the mesh (issue 731). Used once per reviewer and head to ask a silent reviewer
    * to look again, and once more to tell the owner a request is being treated as unanswered. Absent: nothing can be
    * delivered, so no change request is ever waived and the standing one keeps blocking (fail closed).
@@ -163,10 +168,24 @@ const FALLBACK_HEAD_REREADS = 4;
 const FALLBACK_HEAD_REREAD_MS = 2_000;
 const FALLBACK_HEAD_DEADLINE_MS = 8_000;
 
+/**
+ * How long the repository readability check that confirms a 404 may take (rfcclub/anima#1261). The check runs on the
+ * tick's hot path, so a port that hangs must not hold the tick: past this bound the check is abandoned and counts as a
+ * failed check, which keeps the retry behaviour instead of stalling every work of the repository.
+ *
+ * No gdp-wired law: gdp-wired is declared in package.json but not installed in this tree and cannot be fetched here,
+ * and no law or seal-gate setup exists to extend, so a law cannot be proven for this bound. The rule is a read bound
+ * with no stored state (a check past the bound is a failed check, never an answer) and is covered by the hung-port
+ * example tests in __tests__/work/missing-pull-request.test.ts.
+ */
+const REPOSITORY_CHECK_TIMEOUT_MS = 10_000;
+
 export class Reconciler {
   private readonly now: () => number;
   /** Head key → earliest time a merge may be attempted again after a failure. */
   private readonly mergeRetry = new Map<string, number>();
+  /** Repository → the readability check made for it during the current tick (rfcclub/anima#1261). */
+  private readonly repositoryChecks = new Map<string, Promise<boolean>>();
 
   constructor(private readonly deps: ReconcilerDeps) {
     this.now = deps.now ?? Date.now;
@@ -263,6 +282,9 @@ export class Reconciler {
 
   /** Watches open pull requests and runs the outbox. Safe to run again at any time. */
   async tick(): Promise<void> {
+    // One repository readability check per repository per tick (rfcclub/anima#1261): a tick's answer is shared by
+    // every work that needs it, and the next tick asks again.
+    this.repositoryChecks.clear();
     for (const work of this.deps.store.listWorks()) {
       if (work.state === "blocked" && isActorMismatchBlock(work.blockedReason)) {
         // An actor-mismatch block is lifted only by re-verifying the pull request against the pinned author's own
@@ -279,7 +301,10 @@ export class Reconciler {
         } catch (error) {
           this.log("error", "work fallback head re-check failed", { workId: work.workId, error: errorText(error) });
         }
-      } else if ((work.state === "in-review" || work.state === "revising" || work.state === "blocked") && work.prNumber !== null) {
+      } else if ((work.state === "in-review" || work.state === "revising" || work.state === "blocked") &&
+          work.prNumber !== null && !this.deps.store.missingPullRequestRecorded(work.workId, work.prNumber)) {
+        // A number already recorded as not a pull request is a final answer: reading it again can only 404 again
+        // (rfcclub/anima#1261). Recording the pull request again re-opens the work for observation.
         try {
           await this.observe(work);
           await this.backfillReview(this.deps.store.getWork(work.workId) ?? work);
@@ -390,10 +415,56 @@ export class Reconciler {
     }
   }
 
+  /**
+   * Reads a recorded pull request number. A number GitHub answers 404 for is a final answer only when the repository
+   * itself is still readable: the same 404 comes from a token that lost access to the repository, which must keep the
+   * retry behaviour (rfcclub/anima#1261). Returns null when the number is recorded as not a pull request, so the
+   * caller stops without asking again.
+   */
+  private async readPullRequest(workId: string, repo: string, number: number): Promise<PullRequestInfo | null> {
+    const { store, github } = this.deps;
+    if (store.missingPullRequestRecorded(workId, number)) return null;
+    try {
+      return await github.pullRequest(repo, number);
+    } catch (error) {
+      if (!isPullRequestNotFound(error) || !(await this.pullRequestGone(repo))) throw error;
+      if (store.recordMissingPullRequest(workId, number)) {
+        this.log("info", "recorded pull request as missing; no longer observed", { workId, number });
+      }
+      return null;
+    }
+  }
+
+  /**
+   * Whether a pull request number GitHub answered 404 for really does not exist: the repository itself must still be
+   * readable, since the same 404 comes from a token that lost access to it (rfcclub/anima#1261). Fails closed: a port
+   * that cannot make the check, or a repository that is not readable either, answers false so the caller keeps its
+   * retry behaviour, and a check that fails throws so the caller retries instead of reading it as an answer.
+   *
+   * The check sits on the tick's hot path, so it is bounded and made once per repository per tick: a port that hangs
+   * cannot stall the tick for every work of that repository, and a repository with many 404 numbers asks GitHub once
+   * instead of once per work.
+   */
+  private async pullRequestGone(repo: string): Promise<boolean> {
+    const { github } = this.deps;
+    if (!github.repositoryReadable) return false;
+    let check = this.repositoryChecks.get(repo);
+    if (!check) {
+      const timeoutMs = this.deps.repositoryCheckTimeoutMs ?? REPOSITORY_CHECK_TIMEOUT_MS;
+      check = this.bounded(github.repositoryReadable(repo), timeoutMs, `repository readability check exceeded ${timeoutMs}ms`);
+      // A check nobody awaits must not surface as an unhandled rejection: every caller of this tick awaits the same
+      // promise, and the ones that never reach it get their answer from the next tick's own check.
+      check.catch(() => {});
+      this.repositoryChecks.set(repo, check);
+    }
+    return await check;
+  }
+
   private async observe(work: WorkRecord): Promise<void> {
     const { store, github } = this.deps;
     const eventSeq = store.latestEventSequence(work.workId);
-    const pr = await github.pullRequest(work.repo, work.prNumber!);
+    const pr = await this.readPullRequest(work.workId, work.repo, work.prNumber!);
+    if (!pr) return;
     if (pr.merged || pr.state !== "open") {
       await this.settle(work, pr, eventSeq);
       return;
@@ -1650,8 +1721,17 @@ export class Reconciler {
         }
         // A pull request that closed, merged or became a draft no longer needs a review; nothing is sent. This is
         // checked before the reported-claim wait: a reported claim on a closed pull request would otherwise keep the
-        // job due and polled on every tick (rfcclub/anima#730).
-        const pr = await github.pullRequest(job.repo, job.number);
+        // job due and polled on every tick (rfcclub/anima#730). A number GitHub answers 404 for, with the repository
+        // itself still readable, is not a pull request at all: the job ends instead of failing on every tick
+        // (rfcclub/anima#1261).
+        let pr: PullRequestInfo;
+        try {
+          pr = await github.pullRequest(job.repo, job.number);
+        } catch (error) {
+          if (!isPullRequestNotFound(error) || !(await this.pullRequestGone(job.repo))) throw error;
+          store.finishRereviewJob(job.jobId);
+          continue;
+        }
         if (pr.merged || pr.state !== "open" || pr.draft === true) {
           store.finishRereviewJob(job.jobId);
           continue;
@@ -1669,45 +1749,45 @@ export class Reconciler {
           // (unreachable alternate) must not suppress it. Past the second deadline the offer is skipped and the
           // owner path below runs (rfcclub/anima#730).
           if (this.now() - job.enqueuedAt < secondDeadline) {
-          if (this.now() - job.enqueuedAt < firstDeadline) continue;
-          const asked = store.rereviewNoticeLogins({ ...job, kinds: ["review", "offer"] });
-          const authorMeshIds = job.authorMeshId ? [...config.authorMeshIds, job.authorMeshId] : config.authorMeshIds;
-          // An offer that was recorded but never delivered is retried to the same reviewer, not handed to another.
-          const pendingOffer = store.rereviewPendingOffer(job);
-          const reviewer = (pendingOffer &&
-            config.reviewers.find((entry) => entry.login.toLowerCase() === pendingOffer.toLowerCase()))
-            ?? pickResendReviewer(config.reviewers, { asked, authorMeshIds, authorActor: job.authorLogin });
-          if (!reviewer) {
-            // Every eligible reviewer was already asked: the owner deadline still runs from now.
-            store.markRereviewJobNoAlternate(job.jobId);
-            continue;
-          }
-          const notice = { ...job, kind: "offer" as const, login: reviewer.login };
-          // An offer the mesh already took is never sent a second time, even if this job row lost its offer mark:
-          // the sent flag is the authority (rfcclub/anima#730).
-          if (store.rereviewNoticeSent(notice)) {
+            if (this.now() - job.enqueuedAt < firstDeadline) continue;
+            const asked = store.rereviewNoticeLogins({ ...job, kinds: ["review", "offer"] });
+            const authorMeshIds = job.authorMeshId ? [...config.authorMeshIds, job.authorMeshId] : config.authorMeshIds;
+            // An offer that was recorded but never delivered is retried to the same reviewer, not handed to another.
+            const pendingOffer = store.rereviewPendingOffer(job);
+            const reviewer = (pendingOffer &&
+              config.reviewers.find((entry) => entry.login.toLowerCase() === pendingOffer.toLowerCase()))
+              ?? pickResendReviewer(config.reviewers, { asked, authorMeshIds, authorActor: job.authorLogin });
+            if (!reviewer) {
+              // Every eligible reviewer was already asked: the owner deadline still runs from now.
+              store.markRereviewJobNoAlternate(job.jobId);
+              continue;
+            }
+            const notice = { ...job, kind: "offer" as const, login: reviewer.login };
+            // An offer the mesh already took is never sent a second time, even if this job row lost its offer mark:
+            // the sent flag is the authority (rfcclub/anima#730).
+            if (store.rereviewNoticeSent(notice)) {
+              store.markRereviewJobOffered(job.jobId);
+              continue;
+            }
+            if (!this.deps.notify) {
+              store.markRereviewJobNoAlternate(job.jobId);
+              continue;
+            }
+            // Recorded before it is sent and marked delivered after the mesh took it, so a failed send is retried.
+            if (!store.rereviewNoticePending(notice) && !store.recordRereviewNotice(notice)) {
+              store.markRereviewJobNoAlternate(job.jobId);
+              continue;
+            }
+            await this.deps.notify({
+              target: reviewer.meshId,
+              text: buildOfferNotice({
+                repo: job.repo, number: job.number, url: `https://github.com/${job.repo}/pull/${job.number}`, head: job.head,
+              }),
+              messageId: rereviewMessageId(rereviewNoticeKey(notice)),
+            });
+            store.markRereviewNoticeSent(notice);
             store.markRereviewJobOffered(job.jobId);
             continue;
-          }
-          if (!this.deps.notify) {
-            store.markRereviewJobNoAlternate(job.jobId);
-            continue;
-          }
-          // Recorded before it is sent and marked delivered after the mesh took it, so a failed send is retried.
-          if (!store.rereviewNoticePending(notice) && !store.recordRereviewNotice(notice)) {
-            store.markRereviewJobNoAlternate(job.jobId);
-            continue;
-          }
-          await this.deps.notify({
-            target: reviewer.meshId,
-            text: buildOfferNotice({
-              repo: job.repo, number: job.number, url: `https://github.com/${job.repo}/pull/${job.number}`, head: job.head,
-            }),
-            messageId: rereviewMessageId(rereviewNoticeKey(notice)),
-          });
-          store.markRereviewNoticeSent(notice);
-          store.markRereviewJobOffered(job.jobId);
-          continue;
           }
         } else if (this.now() - job.offeredAt < secondDeadline) continue;
         const asked = store.rereviewNoticeLogins({ ...job, kinds: ["review", "offer"] });
@@ -2020,8 +2100,8 @@ export class Reconciler {
     if (!mesh.getJob || !read || work.prHead === null) return;
     // A session of this work owns the tree: nothing is queued behind it.
     if (store.listSessions(work.workId).some((session) => session.endedAt === null)) return;
-    const pr = await github.pullRequest(work.repo, work.prNumber!);
-    if (pr.merged || pr.state !== "open") return;
+    const pr = await this.readPullRequest(work.workId, work.repo, work.prNumber!);
+    if (!pr || pr.merged || pr.state !== "open") return;
     if (pr.headSha.toLowerCase() !== work.prHead.toLowerCase()) return; // a moved head is #647's observation
     const authorActor = this.authorActorFor(work);
     if (!authorActor) return;
@@ -2300,15 +2380,22 @@ export class Reconciler {
    * so the whole check stays inside it however slow - or hung - GitHub is.
    */
   private boundedRead<T>(read: Promise<T>, deadline: number): Promise<T> {
-    const remaining = deadline - this.now();
-    // A read the bound cannot cover is never started; the push is decided without it.
-    if (remaining <= 0) {
+    return this.bounded(read, deadline - this.now(), "GitHub read exceeded the fallback deadline");
+  }
+
+  /**
+   * Bounds one GitHub read by `timeoutMs`. A read still pending at the bound is abandoned: it can neither extend the
+   * bound nor become an answer, so the caller stays inside it however slow - or hung - GitHub is.
+   */
+  private bounded<T>(read: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+    // A read the bound cannot cover is never started; the caller decides without it.
+    if (timeoutMs <= 0) {
       read.catch(() => {});
-      return Promise.reject(new Error("GitHub read exceeded the fallback deadline"));
+      return Promise.reject(new Error(message));
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     const bound = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("GitHub read exceeded the fallback deadline")), remaining);
+      timer = setTimeout(() => reject(new Error(message)), timeoutMs);
       // A deadline that only guards a read must never hold the process open.
       (timer as { unref?: () => void }).unref?.();
     });
