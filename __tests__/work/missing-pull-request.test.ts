@@ -56,9 +56,12 @@ class FakeGitHub implements WorkGitHub {
   /** Whether the repository itself is readable, or the error the check fails with. */
   repositoryReadableResult: boolean | Error = true;
   repositoryReadableCalls = 0;
+  /** A port that never answers the repository check: the tick must not wait for it for ever. */
+  repositoryReadableHangs = false;
   /** An own property, so a test can delete it to model a port that cannot answer the repository check. */
   repositoryReadable = async (_repo: string): Promise<boolean> => {
     this.repositoryReadableCalls += 1;
+    if (this.repositoryReadableHangs) return await new Promise<boolean>(() => {});
     if (this.repositoryReadableResult instanceof Error) throw this.repositoryReadableResult;
     return this.repositoryReadableResult;
   };
@@ -93,12 +96,12 @@ class FakeMesh implements MeshEnqueuer {
   jobs(type: string) { return [...this.byKey.values()].filter((job) => job.input.type === type); }
 }
 
-function make() {
+function make(deps: { repositoryCheckTimeoutMs?: number } = {}) {
   const github = new FakeGitHub();
   const mesh = new FakeMesh();
   const logged: Array<{ level: string; message: string; fields?: Record<string, unknown> }> = [];
   const build = () => new Reconciler({
-    store, github, mesh, config, now: () => clock,
+    store, github, mesh, config, now: () => clock, ...deps,
     log: (level, message, fields) => logged.push({ level, message, ...(fields ? { fields } : {}) }),
   });
   return { github, mesh, logged, reconciler: build(), restart: build };
@@ -227,6 +230,72 @@ describe("a 404 that is not proof the pull request is gone", () => {
     await reconciler.tick();
 
     expect(github.pullRequestCalls).toBe(2);
+    expect(store.listEvents(workId).some((event) => event.kind === "pull-request-missing")).toBe(false);
+  });
+
+  test("a repository check that hangs is abandoned at the bound instead of stalling the tick", async () => {
+    blockedWithRecordedNumber();
+    const { github, logged, reconciler } = make({ repositoryCheckTimeoutMs: 25 });
+    github.pullRequestError = notFound();
+    github.repositoryReadableHangs = true;
+
+    // Without a bound around the check itself this tick would never finish.
+    const started = Date.now();
+    await reconciler.tick();
+    expect(Date.now() - started).toBeLessThan(2_000);
+
+    // A check that did not answer is not an answer: the number is not retired and the work keeps retrying.
+    expect(store.listEvents(workId).some((event) => event.kind === "pull-request-missing")).toBe(false);
+    expect(logged.filter((entry) => entry.level === "error" && entry.message === "work observation failed")).toHaveLength(1);
+  });
+
+  test("a hung repository check does not stall the works of another repository in the same tick", async () => {
+    blockedWithRecordedNumber();
+    const otherId = store.createWork({
+      repo: "rfcclub/other", issue: 8, approvedDigest: "d2d2d2d2d2d2", config: loadWorkConfig({}),
+    }).work.workId;
+    store.recordPullRequest(otherId, { number: 21, head: HEAD1, url: "https://github.com/rfcclub/other/pull/21" });
+    store.setState(otherId, "blocked", "no progress in 3 revise rounds");
+    const { github, reconciler } = make({ repositoryCheckTimeoutMs: 25 });
+    github.pullRequestError = notFound();
+    github.repositoryReadableHangs = true;
+
+    await reconciler.tick();
+
+    // The other repository's work was still observed: the hung check bounded its own wait, not the tick.
+    expect(github.pullRequestCalls).toBe(2);
+    expect(store.listEvents(otherId).some((event) => event.kind === "pull-request-missing")).toBe(false);
+  });
+
+  test("one repository check answers every 404 of that repository in a tick", async () => {
+    blockedWithRecordedNumber();
+    const secondId = store.createWork({
+      repo: "rfcclub/anima", issue: 9, approvedDigest: "d3d3d3d3d3d3", config: loadWorkConfig({}),
+    }).work.workId;
+    store.recordPullRequest(secondId, { number: 13, head: HEAD1, url: "https://github.com/rfcclub/anima/pull/13" });
+    store.setState(secondId, "blocked", "no progress in 3 revise rounds");
+    const { github, reconciler } = make();
+    github.pullRequestError = notFound();
+
+    await reconciler.tick();
+
+    // Two works of one repository asked GitHub once for the repository, not once each.
+    expect(github.pullRequestCalls).toBe(2);
+    expect(github.repositoryReadableCalls).toBe(1);
+    expect(store.listEvents(workId).some((event) => event.kind === "pull-request-missing")).toBe(true);
+    expect(store.listEvents(secondId).some((event) => event.kind === "pull-request-missing")).toBe(true);
+  });
+
+  test("the next tick asks the repository again instead of keeping a stale answer", async () => {
+    blockedWithRecordedNumber();
+    const { github, reconciler } = make();
+    github.pullRequestError = notFound();
+    github.repositoryReadableResult = false;
+
+    await reconciler.tick();
+    await reconciler.tick();
+
+    expect(github.repositoryReadableCalls).toBe(2);
     expect(store.listEvents(workId).some((event) => event.kind === "pull-request-missing")).toBe(false);
   });
 

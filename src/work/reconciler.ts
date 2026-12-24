@@ -135,6 +135,11 @@ export interface ReconcilerDeps {
   /** Overrides the fallback head-read bound; tests use a short one so a hung read ends quickly. */
   headDeadlineMs?: number;
   /**
+   * Overrides the bound on the repository readability check that confirms a 404 for a pull request number
+   * (rfcclub/anima#1261); tests use a short one so a hung check ends quickly.
+   */
+  repositoryCheckTimeoutMs?: number;
+  /**
    * Send one message to an agent over the mesh (issue 731). Used once per reviewer and head to ask a silent reviewer
    * to look again, and once more to tell the owner a request is being treated as unanswered. Absent: nothing can be
    * delivered, so no change request is ever waived and the standing one keeps blocking (fail closed).
@@ -163,10 +168,24 @@ const FALLBACK_HEAD_REREADS = 4;
 const FALLBACK_HEAD_REREAD_MS = 2_000;
 const FALLBACK_HEAD_DEADLINE_MS = 8_000;
 
+/**
+ * How long the repository readability check that confirms a 404 may take (rfcclub/anima#1261). The check runs on the
+ * tick's hot path, so a port that hangs must not hold the tick: past this bound the check is abandoned and counts as a
+ * failed check, which keeps the retry behaviour instead of stalling every work of the repository.
+ *
+ * No gdp-wired law: gdp-wired is declared in package.json but not installed in this tree and cannot be fetched here,
+ * and no law or seal-gate setup exists to extend, so a law cannot be proven for this bound. The rule is a read bound
+ * with no stored state (a check past the bound is a failed check, never an answer) and is covered by the hung-port
+ * example tests in __tests__/work/missing-pull-request.test.ts.
+ */
+const REPOSITORY_CHECK_TIMEOUT_MS = 10_000;
+
 export class Reconciler {
   private readonly now: () => number;
   /** Head key → earliest time a merge may be attempted again after a failure. */
   private readonly mergeRetry = new Map<string, number>();
+  /** Repository → the readability check made for it during the current tick (rfcclub/anima#1261). */
+  private readonly repositoryChecks = new Map<string, Promise<boolean>>();
 
   constructor(private readonly deps: ReconcilerDeps) {
     this.now = deps.now ?? Date.now;
@@ -263,6 +282,9 @@ export class Reconciler {
 
   /** Watches open pull requests and runs the outbox. Safe to run again at any time. */
   async tick(): Promise<void> {
+    // One repository readability check per repository per tick (rfcclub/anima#1261): a tick's answer is shared by
+    // every work that needs it, and the next tick asks again.
+    this.repositoryChecks.clear();
     for (const work of this.deps.store.listWorks()) {
       if (work.state === "blocked" && isActorMismatchBlock(work.blockedReason)) {
         // An actor-mismatch block is lifted only by re-verifying the pull request against the pinned author's own
@@ -418,11 +440,24 @@ export class Reconciler {
    * readable, since the same 404 comes from a token that lost access to it (rfcclub/anima#1261). Fails closed: a port
    * that cannot make the check, or a repository that is not readable either, answers false so the caller keeps its
    * retry behaviour, and a check that fails throws so the caller retries instead of reading it as an answer.
+   *
+   * The check sits on the tick's hot path, so it is bounded and made once per repository per tick: a port that hangs
+   * cannot stall the tick for every work of that repository, and a repository with many 404 numbers asks GitHub once
+   * instead of once per work.
    */
   private async pullRequestGone(repo: string): Promise<boolean> {
     const { github } = this.deps;
     if (!github.repositoryReadable) return false;
-    return await github.repositoryReadable(repo);
+    let check = this.repositoryChecks.get(repo);
+    if (!check) {
+      const timeoutMs = this.deps.repositoryCheckTimeoutMs ?? REPOSITORY_CHECK_TIMEOUT_MS;
+      check = this.bounded(github.repositoryReadable(repo), timeoutMs, `repository readability check exceeded ${timeoutMs}ms`);
+      // A check nobody awaits must not surface as an unhandled rejection: every caller of this tick awaits the same
+      // promise, and the ones that never reach it get their answer from the next tick's own check.
+      check.catch(() => {});
+      this.repositoryChecks.set(repo, check);
+    }
+    return await check;
   }
 
   private async observe(work: WorkRecord): Promise<void> {
@@ -2345,15 +2380,22 @@ export class Reconciler {
    * so the whole check stays inside it however slow - or hung - GitHub is.
    */
   private boundedRead<T>(read: Promise<T>, deadline: number): Promise<T> {
-    const remaining = deadline - this.now();
-    // A read the bound cannot cover is never started; the push is decided without it.
-    if (remaining <= 0) {
+    return this.bounded(read, deadline - this.now(), "GitHub read exceeded the fallback deadline");
+  }
+
+  /**
+   * Bounds one GitHub read by `timeoutMs`. A read still pending at the bound is abandoned: it can neither extend the
+   * bound nor become an answer, so the caller stays inside it however slow - or hung - GitHub is.
+   */
+  private bounded<T>(read: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+    // A read the bound cannot cover is never started; the caller decides without it.
+    if (timeoutMs <= 0) {
       read.catch(() => {});
-      return Promise.reject(new Error("GitHub read exceeded the fallback deadline"));
+      return Promise.reject(new Error(message));
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     const bound = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("GitHub read exceeded the fallback deadline")), remaining);
+      timer = setTimeout(() => reject(new Error(message)), timeoutMs);
       // A deadline that only guards a read must never hold the process open.
       (timer as { unref?: () => void }).unref?.();
     });
