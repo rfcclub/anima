@@ -63,6 +63,9 @@ const runtime = new TenantIdentityRuntime({
     agentIds: rosterAgentIds,
     agentPlatform: Bun.env.IDENTITY_RUNTIME_AGENT_PLATFORM ?? "macos",
     serviceTenants,
+    substrateMapRoot: Bun.env.IDENTITY_RUNTIME_SUBSTRATE_MAP_ROOT
+      ?? Bun.env.ANIMA_ROOMS_DIR
+      ?? join(homedir(), ".anima", "rooms"),
   }),
 });
 const serviceSecurity = servicePrincipalTenantSecurity(servicePrincipals, {
