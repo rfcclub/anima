@@ -31,4 +31,26 @@ describe("the recovery tree check and ignored build artifacts", () => {
   test("a tree with no untracked path passes the check", () => {
     expect(() => verifyRecoveryTree("/tree", HEAD, read([]))).not.toThrow();
   });
+
+  /** `others` is every untracked path; `ignored` is the subset Git ignores (the `--ignored --exclude-standard` query). */
+  function readSplit(others: readonly string[], ignored: readonly string[]): TreeRead {
+    return (_tree, args) => {
+      if (args[0] === "ls-files" && args.includes("--others")) {
+        return (args.includes("--ignored") ? ignored : others).map((path) => `${path}\0`).join("");
+      }
+      return "";
+    };
+  }
+  const tolerate = { tolerateIgnoredGenerated: true };
+
+  test("the re-arm check tolerates an ignored host-generated file, and only that", () => {
+    expect(() => verifyRecoveryTree("/tree", HEAD, readSplit(["cache.tsbuildinfo", "node_modules/x/i.js"],
+      ["cache.tsbuildinfo", "node_modules/x/i.js"]), tolerate)).not.toThrow();
+    // An ignored path no host pattern matches (a temporary test directory) still refuses.
+    expect(() => verifyRecoveryTree("/tree", HEAD, readSplit(["cache.tsbuildinfo", "tmp-test-dir/out.bin"],
+      ["cache.tsbuildinfo", "tmp-test-dir/out.bin"]), tolerate)).toThrow("untracked files");
+    // A generated-looking file Git does not ignore is real untracked work and still refuses.
+    expect(() => verifyRecoveryTree("/tree", HEAD, readSplit(["cache.tsbuildinfo"], []), tolerate))
+      .toThrow("untracked files");
+  });
 });

@@ -3682,6 +3682,15 @@ export class WorkStore {
     return this.listLaneEvents().at(-1) ?? null;
   }
 
+  /** The newest event of one kind for a work, read as a single row (rfcclub/anima#803). */
+  latestEventOfKind(workId: string, kind: string): WorkEvent | null {
+    const r = this.db.query("SELECT * FROM work_events WHERE work_id = ? AND kind = ? ORDER BY seq DESC LIMIT 1")
+      .get(workId, kind) as Row | null;
+    if (!r) return null;
+    return { seq: r.seq as number, workId: r.work_id as string, at: r.at as string, kind: r.kind as string,
+      detail: JSON.parse(r.detail_json as string) };
+  }
+
   listEvents(workId: string): WorkEvent[] {
     return (this.db.query("SELECT * FROM work_events WHERE work_id = ? ORDER BY seq").all(workId) as Row[]).map((r) => ({
       seq: r.seq as number,
