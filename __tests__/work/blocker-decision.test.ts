@@ -103,7 +103,7 @@ describe("blocker decisions", () => {
     store.setState(workId, "blocked", "something odd");
     await tickWith({ mode: "observe" }).tick();
     expect(decisions()[0]!.detail.reason).toBe("no-adapter");
-    const adapter = fakeDecisionAdapter((r) => ({ ...validAnswer(r), explanation: "why", probabilities: { a: 0.9 } }),
+    const adapter = fakeDecisionAdapter((r: DecisionRequest) => ({ ...validAnswer(r), explanation: "why", probabilities: { a: 0.9 } }),
       { supportsExplanation: true, supportsProbabilities: true });
     await tickWith({ mode: "observe", adapter }).tick();
     expect(decisions().at(-1)!.detail).toMatchObject({ outcome: "proposed", explanation: "why", probabilities: { a: 0.9 } });
