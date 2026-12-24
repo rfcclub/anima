@@ -17,7 +17,7 @@ const JSON_PLACE = String.raw`(?:(?<=(?::[ \t]*"|\\n(?:${LABEL})?)[ \t]*)|(?=${T
 const IN_JSON = new RegExp(START + JSON_PLACE + OPEN + NOT_PROSE + String.raw`(?:\\.|(?!</\1>)[^"\\\n])*(?:</\1>)?`, "g");
 const ONE_LINE = new RegExp(START + OPEN + String.raw`[^\n]*?</\1>`, "g");
 // Where a block that was cut off ends: the next list entry, heading or speaker.
-const BOUNDARY = String.raw`${ENTRY}|\r?\n#{1,6} |\r?\n${LABEL}`;
+const BOUNDARY = String.raw`${ENTRY}|\r?\n#{1,6} |\r?\n(?:User|Assistant|Human):`;
 const NEXT_OPEN = String.raw`${TAG}\r?\n|\r?\n(?:${LABEL}[ \t]*)?${TAG}`;
 // Closing tag alone on its line: the reasoning may contain headings or speaker lines.
 const CLOSED_OWN_LINE = new RegExp(START + OPEN + NOT_PROSE + String.raw`(?:(?!</\1>|${NEXT_OPEN})[\s\S])*?(?<=\n[ \t]*)</\1>[ \t]*(?=\r?\n|$)`, "g");

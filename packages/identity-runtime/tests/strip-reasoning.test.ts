@@ -101,6 +101,12 @@ describe("stripReasoning", () => {
     }
   });
 
+  test("lowercase role text inside reasoning does not truncate an inline closed block", () => {
+    for (const label of ["user:", "assistant:", "human:"]) {
+      expect(stripReasoning("Assistant: <think>\nnotes\n" + label + " wants a short reply\nso keep it short</think>\nanswer")).toBe("Assistant: \nanswer");
+    }
+  });
+
   test("preserves CRLF before a heading after truncated reasoning", () => {
     expect(stripReasoning("Assistant: <think>\r\nthought\r\n## Kept")).toBe("Assistant: \r\n## Kept");
   });

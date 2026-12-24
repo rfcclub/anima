@@ -18,3 +18,7 @@ The filter MUST remove recognized reasoning while preserving adjacent content.
 #### Scenario: Truncated CRLF boundary
 - WHEN a truncated block precedes a CRLF heading
 - THEN the output equals "Assistant: \r\n## Kept".
+
+#### Scenario: Lowercase role-like reasoning text
+- WHEN an inline closed block contains a lowercase role-like line
+- THEN the output equals the surrounding reply without the reasoning.

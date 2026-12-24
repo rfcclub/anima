@@ -11,3 +11,6 @@ scenarios:
   - scenario: reasoning-block-boundaries-truncated-crlf-boundary
     test: packages/identity-runtime/tests/strip-reasoning.test.ts
     assertion: "stripReasoning > preserves CRLF before a heading after truncated reasoning"
+  - scenario: reasoning-block-boundaries-lowercase-role-like-reasoning-text
+    test: packages/identity-runtime/tests/strip-reasoning.test.ts
+    assertion: "stripReasoning > lowercase role text inside reasoning does not truncate an inline closed block"
