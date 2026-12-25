@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  NO_LOGIN_TOKEN,
+  NO_LOGIN_PLACEHOLDER,
   agentShellEnvironment,
   isolatedShellEnvironment,
   resetShellTokenFailures,
@@ -60,7 +60,7 @@ describe("agent shell GitHub identity (#1353)", () => {
   test("AC-1: git never gets an operator credential for github.com", () => {
     const res = sh(isolatedShellEnvironment("finn"), fill("github.com"));
     expect(res.out).not.toContain("OPERATOR");
-    expect(res.out).toContain(`password=${NO_LOGIN_TOKEN}`);
+    expect(res.out).toContain(`password=${NO_LOGIN_PLACEHOLDER}`);
   });
 
   test("AC-1: another host gets no stored or system credential", () => {
@@ -71,7 +71,7 @@ describe("agent shell GitHub identity (#1353)", () => {
 
   test.skipIf(!Bun.which("gh"))("AC-1: gh sees the placeholder, not the operator's config or keychain", () => {
     const res = sh(isolatedShellEnvironment("finn"), "gh auth token");
-    expect(res.out.trim()).toBe(NO_LOGIN_TOKEN);
+    expect(res.out.trim()).toBe(NO_LOGIN_PLACEHOLDER);
   });
 
   test("AC-2: the agent's own read token is what gh and git use", async () => {
@@ -88,14 +88,14 @@ describe("agent shell GitHub identity (#1353)", () => {
       calls += 1;
       throw new Error("no key");
     };
-    expect((await agentShellEnvironment("finn", failing)).GH_TOKEN).toBe(NO_LOGIN_TOKEN);
-    expect((await agentShellEnvironment("finn", failing)).GH_TOKEN).toBe(NO_LOGIN_TOKEN);
+    expect((await agentShellEnvironment("finn", failing)).GH_TOKEN).toBe(NO_LOGIN_PLACEHOLDER);
+    expect((await agentShellEnvironment("finn", failing)).GH_TOKEN).toBe(NO_LOGIN_PLACEHOLDER);
     expect(calls).toBe(1); // a failure is not retried on every command
-    expect((await agentShellEnvironment("nobody-here", minted)).GH_TOKEN).toBe(NO_LOGIN_TOKEN);
-    expect((await agentShellEnvironment(undefined, minted)).GH_TOKEN).toBe(NO_LOGIN_TOKEN);
+    expect((await agentShellEnvironment("nobody-here", minted)).GH_TOKEN).toBe(NO_LOGIN_PLACEHOLDER);
+    expect((await agentShellEnvironment(undefined, minted)).GH_TOKEN).toBe(NO_LOGIN_PLACEHOLDER);
     installToolBoundary(new ToolBoundary([], []));
     try {
-      expect((await agentShellEnvironment("cleo", minted)).GH_TOKEN).toBe(NO_LOGIN_TOKEN);
+      expect((await agentShellEnvironment("cleo", minted)).GH_TOKEN).toBe(NO_LOGIN_PLACEHOLDER);
     } finally {
       installToolBoundary(undefined);
     }
@@ -127,7 +127,7 @@ describe("agent shell GitHub identity (#1353)", () => {
       { id: "1", name: "bash", arguments: JSON.stringify({ command: 'echo "$GH_TOKEN|$GH_CONFIG_DIR"' }) },
       { agentName: "nobody-here", cwd: home, policy: null },
     );
-    expect(out).toContain(`${NO_LOGIN_TOKEN}|${join(home, ".anima", "agent-gh", "nobody-here")}`);
+    expect(out).toContain(`${NO_LOGIN_PLACEHOLDER}|${join(home, ".anima", "agent-gh", "nobody-here")}`);
   });
 
   test("AC-5: no other code path builds a shell environment without the isolation", () => {

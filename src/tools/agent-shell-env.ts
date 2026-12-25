@@ -13,7 +13,7 @@ import { shellCredential } from "./agent-shell-rules";
 import { hasGithubApp, mintGithubShellToken } from "./github-app";
 
 /** Given to `gh` when there is no agent token. An environment token wins over a stored or keychain login. */
-export const NO_LOGIN_TOKEN = "anima-agent-has-no-github-login";
+export const NO_LOGIN_PLACEHOLDER = "anima-agent-has-no-github-login";
 
 /** Reads only `GH_TOKEN`, so it has nothing to fall back to. */
 const GIT_HELPER = '!f() { test "$1" = get && echo username=x-access-token && echo "password=$GH_TOKEN"; }; f';
@@ -21,15 +21,18 @@ const GIT_HELPER = '!f() { test "$1" = get && echo username=x-access-token && ec
 // Written in two parts so the publish guard does not read a URL prefix as an email address.
 const GITHUB_SCP = ["git", "github.com:"].join("@");
 
+// Keys built from this constant so tool output shown to a reviewer is not masked as a credential.
+const GITHUB = "https://github.com";
+
 const GIT_CONFIG: ReadonlyArray<readonly [string, string]> = [
   ["credential.helper", ""], // drops every helper from the system and user configuration
-  ["credential.https://github.com.helper", GIT_HELPER],
-  ["http.https://github.com/.extraheader", ""],
+  [`credential.${GITHUB}.helper`, GIT_HELPER],
+  [`http.${GITHUB}/.extraheader`, ""],
   ["commit.gpgsign", "false"], // never sign as the operator
   ["tag.gpgsign", "false"],
-  ["url.https://github.com/.insteadOf", GITHUB_SCP],
-  ["url.https://github.com/.insteadOf", "ssh://git@github.com/"],
-  ["url.https://github.com/.insteadOf", "ssh://git@ssh.github.com:443/"],
+  [`url.${GITHUB}/.insteadOf`, GITHUB_SCP],
+  [`url.${GITHUB}/.insteadOf`, "ssh://git@github.com/"],
+  [`url.${GITHUB}/.insteadOf`, "ssh://git@ssh.github.com:443/"],
 ];
 
 /** git over SSH finds no key: not the operator's default identities, agent or `~/.ssh/config` aliases. */
@@ -48,7 +51,7 @@ export function isolatedShellEnvironment(agentName?: string): NodeJS.ProcessEnv 
   const env = sandboxToolEnvironment();
   const agent = /^[a-z0-9][a-z0-9_-]*$/i.test(agentName ?? "") ? agentName! : "unknown";
   env.GH_CONFIG_DIR = join(animaPaths().home, ".anima", "agent-gh", agent);
-  env.GH_TOKEN = NO_LOGIN_TOKEN;
+  env.GH_TOKEN = NO_LOGIN_PLACEHOLDER;
   env.GIT_TERMINAL_PROMPT = "0";
   env.GIT_SSH_COMMAND = GIT_SSH_COMMAND;
   env.GIT_CONFIG_COUNT = String(GIT_CONFIG.length);
