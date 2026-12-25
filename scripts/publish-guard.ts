@@ -246,9 +246,19 @@ export function runGuard(opts: GuardOptions): Finding[] {
     checkText("commit " + sha, [ae, ce].join("\n"), { alsoOk: WORK_INVALID, emailField: "identity" });
     checkText("commit " + sha, body ?? "", { emailField: "message" });
   }
-  const tags = records(git(repo, ["for-each-ref", "refs/tags", "--format=%(refname:short)%00%(objecttype)%00%(taggeremail)%00%(taggeremail:mailmap)%00%(contents)%00"]).out, 5);
-  for (const [name, objectType, email, mappedEmail, body] of tags) {
-    checkBare("tag " + name, [mappedEmail ?? "", body ?? ""].join("\n"));
+  const tags = records(git(repo, ["for-each-ref", "refs/tags", "--format=%(refname:short)%00%(objecttype)%00%(taggeremail)%00%(contents)%00"]).out, 4);
+  // Resolve the tagger through `git check-mailmap` (long-standing plumbing; the %(taggeremail:mailmap) atom needs a
+  // newer Git). A mailmap rewrites the tagger identity, never a tag message body.
+  const taggerEmails = tags.map((t) => t[2] ?? "").filter((e) => e !== "");
+  const mappedTaggers = taggerEmails.length === 0 ? [] : git(repo, ["check-mailmap", "--stdin"], { input: taggerEmails.join("\n") + "\n" }).out.split("\n");
+  const mappedByRaw = new Map<string, string>();
+  const taggerEmail = new RegExp(EMAIL.source);
+  taggerEmails.forEach((raw, i) => {
+    const m = taggerEmail.exec(mappedTaggers[i] ?? "");
+    mappedByRaw.set(raw, m ? m[0] : "");
+  });
+  for (const [name, objectType, email, body] of tags) {
+    checkBare("tag " + name, [mappedByRaw.get(email ?? "") ?? "", body ?? ""].join("\n"));
     if (objectType === "tag") {
       checkText("tag " + name, email ?? "", { emailField: "tagger" });
       checkText("tag " + name, body ?? "", { emailField: "tag-message" });
