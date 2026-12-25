@@ -1,3 +1,4 @@
+import { RETIRED_MESH_TOOLS } from "../tools/definitions";
 import type { LoadedAgent } from "./loader";
 import { frameUntrustedList, frameUntrustedMemory } from "../memory/untrusted";
 import type { PermissionMode } from "../config/types";
@@ -396,7 +397,7 @@ function toolPolicySummary(loadedAgent: LoadedAgent): string {
   const lines = [
     `Allowed roots: ${policy.allowedRoots.join(", ") || "(none)"}`,
     `Read-only roots: ${(policy.readOnlyRoots ?? []).join(", ") || "(none)"}`,
-    `Allowed tools: ${(policy.allowedTools ?? []).join(", ") || "(default provider limits)"}`,
+    `Allowed tools: ${(policy.allowedTools ?? []).filter((t) => !RETIRED_MESH_TOOLS.has(t)).join(", ") || "(default provider limits)"}`,
   ];
 
   if (policy.deniedPatterns && policy.deniedPatterns.length > 0) {

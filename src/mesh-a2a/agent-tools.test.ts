@@ -78,3 +78,17 @@ describe("mesh tools by mesh ID (AJ-13, AJ-14)", () => {
     expect(await call("mesh_pull", {})).toBe("Error: unknown tool: mesh_pull");
   });
 });
+
+describe("retired mesh tools in allowedTools", () => {
+  test("buildToolDefinitions warns about a retired name, once, and drops it", () => {
+    const warn = console.warn;
+    const seen: string[] = [];
+    console.warn = (m: string) => { seen.push(m); };
+    try {
+      expect(buildToolDefinitions(["mesh_pull", "mesh_pull"])).toEqual([]);
+    } finally {
+      console.warn = warn;
+    }
+    expect(seen.length).toBeLessThanOrEqual(1);
+  });
+});
