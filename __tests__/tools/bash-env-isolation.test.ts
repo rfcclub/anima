@@ -12,6 +12,8 @@ import { redactSecrets } from "../../src/work/publish-secrets";
 
 const ALLOW_LISTED_ENV = new Set(["PATH", "HOME", "TMPDIR", "LANG", "TZ"]);
 const SHELL_ADDED_ENV = new Set(["PWD", "SHLVL", "_", "OLDPWD"]);
+// Set by the agent shells themselves so gh and git never pick up the operator's login (rfcclub/anima#1353).
+const IDENTITY_ENV = /^(GH_CONFIG_DIR|GH_TOKEN|GIT_TERMINAL_PROMPT|GIT_SSH_COMMAND|GIT_CONFIG_COUNT|GIT_CONFIG_(KEY|VALUE)_\d+)$/;
 
 const SECRET_ENV_VARS = {
   ANIMA_TELEGRAM_BOT_TOKEN: "tg-bot-secret-value-for-env-test-123456",
@@ -84,7 +86,7 @@ describe("bash environment isolation outside web chat (rfcclub/anima#749)", () =
     const vars = parseEnvLines(output);
     expect(vars.has("PATH")).toBe(true);
     for (const key of vars.keys()) {
-      expect(ALLOW_LISTED_ENV.has(key) || SHELL_ADDED_ENV.has(key)).toBe(true);
+      expect(ALLOW_LISTED_ENV.has(key) || SHELL_ADDED_ENV.has(key) || IDENTITY_ENV.test(key)).toBe(true);
     }
   });
 
@@ -110,7 +112,7 @@ describe("bash environment isolation outside web chat (rfcclub/anima#749)", () =
     const vars = parseEnvLines(envDump);
     expect(vars.has("PATH")).toBe(true);
     for (const key of vars.keys()) {
-      expect(ALLOW_LISTED_ENV.has(key) || SHELL_ADDED_ENV.has(key)).toBe(true);
+      expect(ALLOW_LISTED_ENV.has(key) || SHELL_ADDED_ENV.has(key) || IDENTITY_ENV.test(key)).toBe(true);
     }
   });
 
@@ -148,7 +150,7 @@ describe("bash environment isolation outside web chat (rfcclub/anima#749)", () =
     expect(vars.get("ANIMA_ROOM_DIR")).toBe(roomDir);
     for (const key of vars.keys()) {
       expect(
-        ALLOW_LISTED_ENV.has(key) || SHELL_ADDED_ENV.has(key) || key === "ANIMA_ROOM_DIR",
+        ALLOW_LISTED_ENV.has(key) || SHELL_ADDED_ENV.has(key) || IDENTITY_ENV.test(key) || key === "ANIMA_ROOM_DIR",
       ).toBe(true);
     }
   });

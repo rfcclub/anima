@@ -16,7 +16,7 @@ const TOOL_DEFS: Record<string, ProviderToolDefinition> = {
   },
   bash: {
     name: "bash",
-    description: "Execute a shell command and return combined stdout+stderr. Prefer read/grep/glob for file inspection.",
+    description: "Execute a shell command and return combined stdout+stderr. Prefer read/grep/glob for file inspection. Here gh and git use your own GitHub App with read access only: change anything on GitHub (push, pull request, review, comment) with anima_github.",
     parameters: {
       type: "object",
       properties: {

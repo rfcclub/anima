@@ -404,6 +404,7 @@ export function defaultDenyReadRoots(home = homedir()): string[] {
     join(home, ".anima", "secrets"), join(home, ".anima", "auth"), join(home, ".anima", "providers.d"),
     join(home, ".anima", "work.db"), join(home, ".ssh"), join(home, ".config/gh"), join(home, ".aws"),
     join(home, ".gnupg"), join(home, ".netrc"), join(home, "Library", "Keychains"),
+    join(home, ".git-credentials"), join(home, ".config/git/credentials"),
   ];
   return candidates.filter((path) => existsSync(path));
 }

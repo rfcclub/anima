@@ -21,7 +21,8 @@ import { activateSkill, ACTIVATE_TOOL, type SkillCatalog } from "../skills/activ
 import { checkBroadScan, checkKillByName, checkPolicy, checkSecretsPath, type PolicyRule } from "./policy-enforcer";
 import { handleWebChatTool } from "../web-chat/tool";
 import type { WebChatClient } from "../web-chat/client";
-import { currentToolBoundary, sandboxToolCommand, sandboxToolEnvironment } from "../web-chat/tool-boundary";
+import { currentToolBoundary, sandboxToolCommand } from "../web-chat/tool-boundary";
+import { agentShellEnvironment, isolatedShellEnvironment } from "./agent-shell-env";
 import { handleGithubTool } from "./github-app";
 import { redactSecrets } from "../work/publish-secrets";
 import { codeModeCall } from "./code-mode";
@@ -251,14 +252,15 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
         return await codeModeCall(call, opts);
       case "bash": {
         const command = String(args.command ?? "");
+        const env = await agentShellEnvironment(agentName);
         if (opts.backgroundJobs?.runBash) {
           return await opts.backgroundJobs.runBash({
             command,
-            start: () => spawnBashProcess(command, timeoutMs, cwd, policy),
+            start: () => spawnBashProcess(command, timeoutMs, cwd, policy, env),
             onBackgroundStarted: opts.onBackgroundStarted,
           });
         }
-        return await runBash(command, timeoutMs, cwd, policy);
+        return await runBash(command, timeoutMs, cwd, policy, env);
       }
       case "background_jobs_list":
         if (!opts.backgroundJobs) return `Error: unknown tool: ${call.name}`;
@@ -354,8 +356,9 @@ function spawnCommandProcess(
   wrap?: (argv: string[]) => string[],
   tmpDir?: string,
   dispose?: () => void,
+  shellEnv?: NodeJS.ProcessEnv,
 ): { promise: Promise<RawCommandResult>; kill: () => Promise<void> } {
-  const env = sandboxToolEnvironment();
+  const env = { ...(shellEnv ?? isolatedShellEnvironment()) };
   if (tmpDir) env.TMPDIR = tmpDir;
   let proc: ReturnType<typeof Bun.spawn>;
   try {
@@ -425,6 +428,7 @@ export function spawnBashProcess(
   timeoutMs: number,
   cwd?: string,
   policy?: ToolPolicy | null,
+  env?: NodeJS.ProcessEnv,
 ): BashProcessHandle | { error: string } {
   let spawned: { promise: Promise<RawCommandResult>; kill: () => Promise<void> };
   // At enforce: block bash runs in a real sandbox, or not at all (#755). A web-chat boundary already is one.
@@ -438,9 +442,10 @@ export function spawnBashProcess(
       prepared.sandbox.wrap,
       prepared.sandbox.tmpDir,
       () => prepared.sandbox.dispose(),
+      env,
     );
   } else {
-    spawned = spawnCommandProcess(["bash", "-c", command], timeoutMs, cwd);
+    spawned = spawnCommandProcess(["bash", "-c", command], timeoutMs, cwd, undefined, undefined, undefined, env);
   }
   const promise = spawned.promise.then(({ stdout, stderr, exitCode, timedOut, note }) => {
     const combined = [stdout, stderr].filter(Boolean).join("\n");
@@ -451,8 +456,8 @@ export function spawnBashProcess(
   return { promise, kill: spawned.kill };
 }
 
-async function runBash(command: string, timeoutMs: number, cwd?: string, policy?: ToolPolicy | null): Promise<string> {
-  const spawned = spawnBashProcess(command, timeoutMs, cwd, policy);
+async function runBash(command: string, timeoutMs: number, cwd?: string, policy?: ToolPolicy | null, env?: NodeJS.ProcessEnv): Promise<string> {
+  const spawned = spawnBashProcess(command, timeoutMs, cwd, policy, env);
   if ("error" in spawned) return spawned.error;
   const { output } = await spawned.promise;
   return output;

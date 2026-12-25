@@ -1,0 +1,214 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  NO_LOGIN_TOKEN,
+  agentShellEnvironment,
+  isolatedShellEnvironment,
+  resetShellTokenFailures,
+} from "../../src/tools/agent-shell-env";
+import { _resetGithubTokenCache, mintGithubShellToken } from "../../src/tools/github-app";
+import { ReviewerAgent } from "../../src/agents/reviewer";
+import { executeTool, redactToolOutput } from "../../src/tools/executor";
+import { installToolBoundary, ToolBoundary } from "../../src/web-chat/tool-boundary";
+import { defaultDenyReadRoots } from "../../src/work/sandbox";
+
+// Everything "the operator has" lives in a fake home. No command here may reach the real login.
+let home: string;
+let systemConfig: string;
+let realHome: string | undefined;
+
+beforeAll(() => {
+  home = mkdtempSync(join(tmpdir(), "anima-shell-env-"));
+  mkdirSync(join(home, ".config", "gh"), { recursive: true });
+  writeFileSync(
+    join(home, ".config", "gh", "hosts.yml"),
+    "github.com:\n    oauth_token: OPERATOR_GH_CONFIG\n    user: operator\n",
+  );
+  writeFileSync(join(home, ".gitconfig"), '[credential]\n\thelper = "!f() { echo username=operator; echo password=OPERATOR_GLOBAL; }; f"\n[credential "https://github.com"]\n\thelper = "!f() { echo password=OPERATOR_URL; }; f"\n');
+  writeFileSync(join(home, ".git-credentials"), ["https://operator:OPERATOR_STORE", "github.com\n"].join("@"));
+  systemConfig = join(home, "system.gitconfig");
+  writeFileSync(systemConfig, '[credential]\n\thelper = "!f() { echo password=OPERATOR_SYSTEM; }; f"\n');
+  realHome = process.env.HOME;
+  process.env.HOME = home;
+});
+
+afterAll(() => {
+  if (realHome === undefined) delete process.env.HOME;
+  else process.env.HOME = realHome;
+  rmSync(home, { recursive: true, force: true });
+});
+
+beforeEach(() => resetShellTokenFailures());
+
+function sh(env: NodeJS.ProcessEnv, script: string) {
+  const run = Bun.spawnSync(["bash", "-c", script], {
+    cwd: home,
+    env: { ...env, GIT_CONFIG_SYSTEM: systemConfig },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return { code: run.exitCode, out: run.stdout.toString() + run.stderr.toString() };
+}
+
+const fill = (host: string) => `printf 'protocol=https\\nhost=${host}\\n\\n' | git credential fill`;
+const minted = async () => "ghs_" + "m".repeat(36);
+
+describe("agent shell GitHub identity (#1353)", () => {
+  test("AC-1: git never gets an operator credential for github.com", () => {
+    const res = sh(isolatedShellEnvironment("finn"), fill("github.com"));
+    expect(res.out).not.toContain("OPERATOR");
+    expect(res.out).toContain(`password=${NO_LOGIN_TOKEN}`);
+  });
+
+  test("AC-1: another host gets no stored or system credential", () => {
+    const res = sh(isolatedShellEnvironment("finn"), fill("git.example.test"));
+    expect(res.out).not.toContain("OPERATOR");
+    expect(res.code).not.toBe(0);
+  });
+
+  test.skipIf(!Bun.which("gh"))("AC-1: gh sees the placeholder, not the operator's config or keychain", () => {
+    const res = sh(isolatedShellEnvironment("finn"), "gh auth token");
+    expect(res.out.trim()).toBe(NO_LOGIN_TOKEN);
+  });
+
+  test("AC-2: the agent's own read token is what gh and git use", async () => {
+    const env = await agentShellEnvironment("finn", minted);
+    expect(env.GH_TOKEN).toBe(await minted());
+    const res = sh(env, fill("github.com"));
+    expect(res.out).toContain(`password=${await minted()}`);
+    expect(res.out).not.toContain("OPERATOR");
+  });
+
+  test("AC-3: a failed mint, an agent without an App and a web-chat boundary get the placeholder", async () => {
+    let calls = 0;
+    const failing = async () => {
+      calls += 1;
+      throw new Error("no key");
+    };
+    expect((await agentShellEnvironment("finn", failing)).GH_TOKEN).toBe(NO_LOGIN_TOKEN);
+    expect((await agentShellEnvironment("finn", failing)).GH_TOKEN).toBe(NO_LOGIN_TOKEN);
+    expect(calls).toBe(1); // a failure is not retried on every command
+    expect((await agentShellEnvironment("nobody-here", minted)).GH_TOKEN).toBe(NO_LOGIN_TOKEN);
+    expect((await agentShellEnvironment(undefined, minted)).GH_TOKEN).toBe(NO_LOGIN_TOKEN);
+    installToolBoundary(new ToolBoundary([], []));
+    try {
+      expect((await agentShellEnvironment("cleo", minted)).GH_TOKEN).toBe(NO_LOGIN_TOKEN);
+    } finally {
+      installToolBoundary(undefined);
+    }
+  });
+
+  test("AC-4: GitHub SSH remotes are rewritten to HTTPS", () => {
+    const env = isolatedShellEnvironment("finn");
+    for (const url of ["git@github.com:o/r.git", "ssh://git@github.com/o/r.git", "ssh://git@ssh.github.com:443/o/r.git"]) {
+      expect(sh(env, `git ls-remote --get-url ${url}`).out.trim()).toBe("https://github.com/o/r.git");
+    }
+  });
+
+  test.skipIf(!Bun.which("ssh"))("AC-4: git over SSH is given no operator key, agent or ssh config", () => {
+    const res = sh(isolatedShellEnvironment("finn"), "$GIT_SSH_COMMAND -G github.com 2>/dev/null");
+    const lines = res.out.toLowerCase().split("\n");
+    expect(lines.filter((line) => line.startsWith("identityfile "))).toEqual(["identityfile /dev/null"]);
+    expect(lines).toContain("identitiesonly yes");
+    expect(lines).toContain("identityagent none");
+  });
+
+  test("AC-4: commits and tags are not signed with the operator's key", () => {
+    writeFileSync(systemConfig, '[commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n', { flag: "a" });
+    const res = sh(isolatedShellEnvironment("finn"), "git config --get commit.gpgsign; git config --get tag.gpgsign");
+    expect(res.out.trim().split("\n")).toEqual(["false", "false"]);
+  });
+
+  test("AC-5: the bash tool runs with the agent environment", async () => {
+    const out = await executeTool(
+      { id: "1", name: "bash", arguments: JSON.stringify({ command: 'echo "$GH_TOKEN|$GH_CONFIG_DIR"' }) },
+      { agentName: "nobody-here", cwd: home, policy: null },
+    );
+    expect(out).toContain(`${NO_LOGIN_TOKEN}|${join(home, ".anima", "agent-gh", "nobody-here")}`);
+  });
+
+  test("AC-5: no other code path builds a shell environment without the isolation", () => {
+    const hits = Bun.spawnSync(["grep", "-rl", "sandboxToolEnvironment", "src"], {
+      cwd: join(import.meta.dir, "..", ".."),
+      stdout: "pipe",
+    }).stdout.toString().trim().split("\n").sort();
+    expect(hits).toEqual(["src/tools/agent-shell-env.ts", "src/web-chat/tool-boundary.ts"]);
+  });
+
+  test("AC-5: a token printed by a command is masked in the tool result", () => {
+    expect(redactToolOutput(`token is ghs_${"a".repeat(36)}`)).not.toContain("a".repeat(36));
+  });
+
+  test("AC-5: the reviewer shell and the bash tool mask a token a command prints", async () => {
+    const command = `printf 'ghs_%s' ${"a".repeat(36)}`;
+    const reviewer = new ReviewerAgent({
+      output: "ok", domain: "code", agentId: "tester", roomsDir: join(home, "rooms"), cwd: home,
+      cartridgeLoader: {} as never, cartridgeRegistry: {} as never,
+    });
+    const access = reviewer as unknown as { toolAccess: { bash: (cmd: string) => Promise<{ stdout: string }> } };
+    expect((await access.toolAccess.bash(command)).stdout).not.toContain("a".repeat(36));
+    const out = await executeTool(
+      { id: "2", name: "bash", arguments: JSON.stringify({ command }) },
+      { agentName: "nobody-here", cwd: home, policy: null },
+    );
+    expect(out).not.toContain("a".repeat(36));
+  });
+
+  test("AC-6: the deny-read roots cover git's plain-text credential files", () => {
+    mkdirSync(join(home, ".config", "git"), { recursive: true });
+    writeFileSync(join(home, ".config", "git", "credentials"), "x\n");
+    const roots = defaultDenyReadRoots(home);
+    expect(roots).toContain(join(home, ".git-credentials"));
+    expect(roots).toContain(join(home, ".config", "git", "credentials"));
+  });
+});
+
+describe("shell token scope (#1353)", () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+
+  test("AC-2: asks only for read, and only for permissions the installation has", async () => {
+    _resetGithubTokenCache();
+    let asked: unknown;
+    const fetch = (async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith("/installation")) {
+        return new Response(JSON.stringify({ id: 7, permissions: { contents: "write", pull_requests: "write", issues: "read", metadata: "read", administration: "write", workflows: "write" } }));
+      }
+      asked = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ token: "ghs_scoped", expires_at: new Date(Date.now() + 3_600_000).toISOString() }), { status: 201 });
+    }) as unknown as typeof globalThis.fetch;
+    const token = await mintGithubShellToken("finn", { fetch, readKeyPem: () => pem });
+    expect(token).toBe("ghs_scoped");
+    expect(asked).toEqual({ permissions: { metadata: "read", contents: "read", pull_requests: "read", issues: "read" } });
+  });
+});
+
+describe("shell identity laws (gdp-wired, #1353)", () => {
+  const bin = join("node_modules", ".bin", "gdp-wired");
+  const root = join(import.meta.dir, "..", "..");
+  const check = (file: string) => {
+    const run = Bun.spawnSync([bin, "check", "--no-propose", file], {
+      cwd: root,
+      env: { ...process.env, HOME: realHome ?? "" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    return { code: run.exitCode, out: run.stdout.toString() + run.stderr.toString() };
+  };
+  const installed = existsSync(join(root, bin));
+
+  test.skipIf(!installed)("the real rules prove all six laws", () => {
+    const res = check("src/tools/agent-shell-rules.ts");
+    expect(res.out).toContain("6 of 6 stated laws proven");
+    expect(res.code).toBe(0);
+  }, 60_000);
+
+  test.skipIf(!installed)("negative control: an operator fallback and a write scope are refused", () => {
+    const res = check("test/fixtures/gdp/agent-shell-broken.ts");
+    expect(res.out).toContain("broken");
+    expect(res.code).toBe(1);
+  }, 60_000);
+});

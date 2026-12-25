@@ -1,8 +1,9 @@
-import { currentToolBoundary, sandboxToolCommand, sandboxToolEnvironment } from "../web-chat/tool-boundary";
+import { currentToolBoundary, sandboxToolCommand } from "../web-chat/tool-boundary";
+import { isolatedShellEnvironment } from "../tools/agent-shell-env";
 import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { animaPaths, AnimaPaths } from "../core/paths";
-import { isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { load as loadYaml } from "js-yaml";
 import { fileURLToPath } from "node:url";
 import {
@@ -724,7 +725,7 @@ async function runExtraAction(label: string, run: string, roomDir: string): Prom
   const proc = Bun.spawn(sandboxToolCommand(["bash", "-c", run], roomDir), {
     stdout: "pipe",
     stderr: "pipe",
-    env: { ...sandboxToolEnvironment(), ANIMA_ROOM_DIR: roomDir },
+    env: { ...isolatedShellEnvironment(basename(roomDir)), ANIMA_ROOM_DIR: roomDir },
   });
   let timedOut = false;
   const timeout = setTimeout(() => {
