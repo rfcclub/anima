@@ -1,0 +1,4 @@
+# Correct the attribution of commits made under the bare login address (no account id), which GitHub
+# otherwise credits to whoever owns that login. A force push is refused, so the published commits cannot
+# be rewritten; GitHub honours this file for contributor attribution.
+<338390949+samus-gotako[bot]@users.noreply.github.com> <samus@users.noreply.github.com>
