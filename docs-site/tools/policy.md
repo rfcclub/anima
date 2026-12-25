@@ -64,6 +64,12 @@ These are the names `buildToolDefinitions` knows (`TOOL_DEFS` in `src/tools/defi
 | Work | `task`, `agent` (sends a mesh message to another agent) |
 | Web | `web_search` (Brave Search API), `web_fetch` |
 
+## GitHub identity in agent shells
+
+`bash`, the reviewer's shell and room boot actions do not use the server account's `gh` or `git` login. They get a read-only token of the agent's own GitHub App, or a placeholder that logs in as nobody. Writing to GitHub goes through the `anima_github` tool. Git over SSH is given no key, and commits are not signed.
+
+This is not a sandbox. A command that unsets these variables or reads credential files directly is stopped only by `policy.enforce: block` with the operating-system sandbox.
+
 ## Permission modes and the policy
 
 The permission mode (`plan`, `edit`, `auto`) doesn't add or remove tools. See [Permissions](./permissions.md) for what each mode changes.

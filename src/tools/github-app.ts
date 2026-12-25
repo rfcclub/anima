@@ -11,6 +11,7 @@ import { parseReviewHead, REVIEW_DIFF_ONLY_ENV, REVIEW_HEAD_ENV, withDiffOnlyNot
 import { APPROVAL_BOX_MARKER, approvalMarker, APPROVAL_LABEL, intentRevision, legacyApprovalLogins, noteMarker, objectionMarker, revisionMarker, WORKFLOW_LOGIN } from "../mesh-jobs/intent-quorum";
 import { reviewEventForBody, type ReviewEvent } from "../mesh-jobs/review-text";
 import { decideReviewPost } from "./review-post-rules";
+import { shellPermissionLevel } from "./agent-shell-rules";
 
 export interface GithubDeps {
   fetch: typeof fetch;
@@ -224,6 +225,48 @@ export async function mintGithubReadToken(agentName: string, repoInput: string, 
   };
   const inst = await ghRead("GET", `/repos/${repo}/installation`);
   const tok = await ghRead("POST", `/app/installations/${inst.id}/access_tokens`, { permissions: { contents: "read" } });
+  const token = String(tok.token ?? "");
+  if (!token) throw new Error("GitHub returned an empty installation token");
+  tokenCache.set(key, { token, expiresAt: Date.parse(tok.expires_at) });
+  return token;
+}
+
+const SHELL_PERMISSIONS = ["metadata", "contents", "pull_requests", "issues", "checks", "statuses", "actions"] as const;
+const PERMISSION_LEVELS: Record<string, number> = { read: 1, write: 2, admin: 3 };
+
+/**
+ * Token for the shell of an agent (#1353): read access to what the App's installation already has, nothing more.
+ * Writes go through `anima_github`.
+ */
+export async function mintGithubShellToken(agentName: string, overrides?: Partial<GithubDeps>): Promise<string> {
+  const app = Object.prototype.hasOwnProperty.call(APPS, agentName) ? APPS[agentName] : undefined;
+  if (!app) throw new Error(`unknown agent identity for GitHub token: ${agentName}`);
+  const deps: GithubDeps = { ...defaultDeps(), ...overrides };
+  const key = `${agentName}:shell-read`;
+  const cached = tokenCache.get(key);
+  if (cached && cached.expiresAt - 60_000 > deps.now()) return cached.token;
+  const jwt = signAppJwt(app.appId, deps.readKeyPem(app.slug), deps.now());
+  const call = async (method: string, path: string, body?: unknown) => {
+    const res = await deps.fetch(`${API}${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${jwt}`, Accept: "application/vnd.github+json", "User-Agent": "anima-github-tool", ...(body ? { "Content-Type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(10_000),
+    });
+    const text = await res.text();
+    let json: any = {};
+    try { json = text ? JSON.parse(text) : {}; } catch { json = { message: text }; }
+    if (res.status >= 300) throw new Error(`GitHub token request failed (${res.status}): ${String(json?.message ?? "").slice(0, 200)}`);
+    return json;
+  };
+  const inst = await call("GET", "/repos/rfcclub/anima/installation");
+  const permissions: Record<string, "read"> = {};
+  for (const name of SHELL_PERMISSIONS) {
+    if (shellPermissionLevel(PERMISSION_LEVELS[String(inst.permissions?.[name])] ?? 0) === 1) permissions[name] = "read";
+  }
+  // An empty permission list would mint a token with everything the installation has.
+  if (Object.keys(permissions).length === 0) throw new Error("the App installation grants nothing a shell may read");
+  const tok = await call("POST", `/app/installations/${inst.id}/access_tokens`, { permissions });
   const token = String(tok.token ?? "");
   if (!token) throw new Error("GitHub returned an empty installation token");
   tokenCache.set(key, { token, expiresAt: Date.parse(tok.expires_at) });

@@ -1,4 +1,6 @@
-import { currentToolBoundary, sandboxToolCommand, sandboxToolEnvironment } from "../web-chat/tool-boundary";
+import { currentToolBoundary, sandboxToolCommand } from "../web-chat/tool-boundary";
+import { agentShellEnvironment } from "../tools/agent-shell-env";
+import { redactToolOutput } from "../tools/executor";
 import { existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -650,13 +652,14 @@ export class ReviewerAgent {
     return {
       bash: async (command: string): Promise<ReviewerBashResult> => {
         const proc = Bun.spawnSync(sandboxToolCommand(["bash", "-c", command], this.cwd), {
-          env: sandboxToolEnvironment(),
+          env: await agentShellEnvironment(this.agentId),
           cwd: this.cwd,
           timeout: 30_000, // 30s timeout — prevent hanging reviews
         });
+        // The shell holds the agent's read token, and what a review quotes can be published.
         return {
-          stdout: proc.stdout.toString(),
-          stderr: proc.stderr.toString(),
+          stdout: redactToolOutput(proc.stdout.toString()),
+          stderr: redactToolOutput(proc.stderr.toString()),
           exitCode: proc.exitCode,
         };
       },
