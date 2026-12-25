@@ -15,6 +15,7 @@ import {
   type RunNextWorkOrderDeps,
 } from "./order-runner";
 import type { LaneProvider } from "./lane-providers";
+import { laneSlotKey, nextRunning, slotsForKey } from "./lane-slots";
 import { formatFailingChecksLine } from "./evidence";
 import type { OpenPrCandidate, PrFeedbackSummary } from "./order-scanner";
 import type { OrderWorkspace } from "./order-workspace";
@@ -423,7 +424,8 @@ export interface StartWorkOrderWorkerTickOptions {
   /**
    * Provider slots (#969). When given, `concurrency` is ignored: the lane runs at most the sum of the slots, each
    * running order holds one and its session is told which, so no provider gets more orders than it has slots.
-   * Entries are filled in the order listed.
+   * Entries are filled in the order listed. The list may be replaced at run time (#1334) through the returned
+   * handle's `setLaneProviders`.
    */
   lanes?: readonly LaneProvider[];
   /** How long a claim of another lane process may go unrenewed before it is taken back. Default 90 s (three heartbeats). */
@@ -444,25 +446,58 @@ export interface StartWorkOrderWorkerTickOptions {
   log?: (level: "info" | "error", msg: string, fields?: Record<string, unknown>) => void;
 }
 
+/** The running worker: stops it, or replaces its provider slot list without restarting (#1334). */
+export interface WorkOrderWorkerHandle {
+  (): Promise<void>;
+  /**
+   * Replaces the provider slot list at run time (#1334). Orders already running keep the slot they started on and
+   * finish there; the next claim reads the new list. `undefined` returns to the plain `concurrency` limit.
+   */
+  setLaneProviders(next: readonly LaneProvider[] | undefined): void;
+}
+
 /**
- * Starts the worker poll loop for the configured author agents and returns an async stop function that waits for
- * every order still running. Up to `concurrency` agents run an order at the same time, each agent at most one; a slot
- * freed by a finished order is refilled at once instead of waiting for the next interval (#935). With the default
+ * Starts the worker poll loop for the configured author agents and returns a stop function that waits for every
+ * order still running. Up to `concurrency` agents run an order at the same time, each agent at most one; a slot freed
+ * by a finished order is refilled at once instead of waiting for the next interval (#935). With the default
  * concurrency of 1 the loop is sequential, as before.
+ *
+ * The provider slot list may be replaced while the lane runs (#1334) through the returned handle's
+ * `setLaneProviders`: the next claim uses the new slots, while orders already running finish on the slot they
+ * started on.
  */
-export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOptions): () => Promise<void> {
+export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOptions): WorkOrderWorkerHandle {
   const intervalMs = Math.max(100, options.intervalMs ?? ORDER_WORKER_TICK_MS);
   const orderLane: WorkOrderLane = options.lane ?? "work";
   const agents = [...new Set(options.agents.map((a) => a.trim()).filter(Boolean))];
   const requested = Math.floor(Number(options.concurrency ?? 1));
-  const lanes = options.lanes?.length ? options.lanes : undefined;
+  // The slot list may be replaced while the lane runs (#1334); `lanes` is read at every claim, never captured.
+  let lanes = options.lanes?.length ? options.lanes : undefined;
   const isSlotEligible = (lane: LaneProvider): boolean =>
     lane.kind !== "kiro" || (lane.repos?.length ?? 0) > 0;
-  const concurrency = lanes
-    ? lanes.reduce((sum, lane) => sum + (isSlotEligible(lane) ? lane.slots : 0), 0)
-    : Number.isFinite(requested) && requested >= 1 ? requested : 1;
+  const maxConcurrent = (): number =>
+    lanes
+      ? lanes.reduce((sum, lane) => sum + (isSlotEligible(lane) ? lane.slots : 0), 0)
+      : Number.isFinite(requested) && requested >= 1 ? requested : 1;
   const sharedBudget = options.sharedBudget;
-  const busy = lanes?.map(() => 0) ?? [];
+  // Counted per slot identity, not per list position: a slot-list change moves the entries and keeps the counts of
+  // every slot it still names, so a session running on a slot is never forgotten by an edit to the list (#1334).
+  const busy = new Map<string, number>();
+  const busyFor = (lane: LaneProvider): number => busy.get(laneSlotKey(lane)) ?? 0;
+  // Both transitions go through the proven slot rule in `lane-slots.ts`: a claim takes a slot only below the cap and
+  // a finish frees one and never goes below zero.
+  const setBusy = (key: string, count: number): void => {
+    if (count === 0) busy.delete(key);
+    else busy.set(key, count);
+  };
+  const holdSlot = (lane: LaneProvider): void => {
+    const key = laneSlotKey(lane);
+    setBusy(key, nextRunning(busyFor(lane), slotsForKey(key, lanes ?? []), "claim"));
+  };
+  const releaseSlot = (lane: LaneProvider): void => {
+    const key = laneSlotKey(lane);
+    setBusy(key, nextRunning(busyFor(lane), 0, "finish"));
+  };
   const running = new Map<string, Promise<void>>();
   const laneId = createWorkOpaqueId("lane_");
   let stopped = false;
@@ -493,11 +528,16 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
   };
 
   const findEligibleSlot = (agent: string, exclude: ReadonlySet<number>, skipProvider: boolean): number => {
-    if (!lanes) return -1;
+    const list = lanes;
+    if (!list) return -1;
     // A provider slot is only offered to an agent that has an open order to claim: handing the first provider slots
     // to idle agents in rotation made an agent with work land on a later (kiro) slot, leaving the provider lanes empty.
-    return lanes.findIndex((lane, i) => {
-      if (exclude.has(i) || busy[i]! >= lane.slots) return false;
+    return list.findIndex((lane, i) => {
+      if (exclude.has(i)) return false;
+      // Two entries naming one provider and model share one cap, so the cap is the sum over those entries. The slot
+      // rule decides whether a claim would take the slot; at or above the cap it would not.
+      const key = laneSlotKey(lane);
+      if (nextRunning(busyFor(lane), slotsForKey(key, list), "claim") === busyFor(lane)) return false;
       if (!isSlotEligible(lane)) return false;
       if (lane.kind === "kiro") return hasKiroCandidate(agent, lane.repos ?? []);
       return !skipProvider && hasOpenCandidate(agent);
@@ -511,14 +551,17 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
     if (lanes && firstSlot < 0) return true;
     const releaseBudget = sharedBudget ? sharedBudget.tryAcquire(wakeFromBudget) : null;
     if (sharedBudget && !releaseBudget) return false;
-    if (firstSlot >= 0) busy[firstSlot]! += 1;
+    // The slot is held by the lane entry that started this run, whatever later changes do to the list (#1334).
+    const firstLane = firstSlot >= 0 ? lanes![firstSlot]! : undefined;
+    if (firstLane) holdSlot(firstLane);
     const run = (async (): Promise<boolean> => {
       let currentSlot = firstSlot;
+      let currentLane = firstLane;
       let triedProvider = false;
       const triedSlots = new Set<number>();
       try {
         while (true) {
-          const lane = currentSlot >= 0 ? lanes![currentSlot]! : undefined;
+          const lane = currentLane;
           if (currentSlot >= 0) triedSlots.add(currentSlot);
           let resStatus: string = "error";
           try {
@@ -552,7 +595,7 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
             }
             return true;
           } finally {
-            if (currentSlot >= 0) busy[currentSlot]! -= 1;
+            if (lane) releaseSlot(lane);
           }
 
           if (resStatus !== "empty") return true;
@@ -564,7 +607,8 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
 
           const nextSlot = findEligibleSlot(agent, triedSlots, triedProvider);
           if (nextSlot < 0) return false;
-          busy[nextSlot]! += 1;
+          currentLane = lanes[nextSlot]!;
+          holdSlot(currentLane);
           currentSlot = nextSlot;
         }
       } finally {
@@ -591,7 +635,8 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
     if (stopped || agents.length === 0) return;
     const first = cursor;
     cursor = (cursor + 1) % agents.length;
-    for (let i = 0; i < agents.length && running.size < concurrency; i++) {
+    const limit = maxConcurrent();
+    for (let i = 0; i < agents.length && running.size < limit; i++) {
       const agent = agents[(first + i) % agents.length]!;
       if (!running.has(agent) && !tried.has(agent) && !startAgent(agent, tried)) break;
     }
@@ -613,10 +658,17 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
 
   if (options.runOnStart) pass();
   const timer = setInterval(pass, intervalMs);
-  return async () => {
+  const stop = async (): Promise<void> => {
     stopped = true;
     clearInterval(timer);
     sharedBudget?.unwait(wakeFromBudget);
     while (running.size > 0) await Promise.all([...running.values()]);
   };
+  return Object.assign(stop, {
+    setLaneProviders(next: readonly LaneProvider[] | undefined): void {
+      lanes = next?.length ? next : undefined;
+      // Orders already running keep their slot; the next claim reads the new list.
+      if (!stopped) fill();
+    },
+  });
 }

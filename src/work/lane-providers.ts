@@ -1,3 +1,5 @@
+import { laneSlotKey } from "./lane-slots";
+
 /**
  * Which provider or external adapter each order-lane slot uses. Each entry names a provider (or the `kiro`
  * slot kind), a model, and the number of slots it gets; the lane runs at most the sum of those slots, and several
@@ -28,6 +30,7 @@ export interface KiroSlotConfig {
   budget?: number;
   trust: boolean;
 }
+
 
 export const LANE_PROVIDERS_ENV = "ANIMA_WORK_ORDER_PROVIDERS";
 export const KIRO_BIN_ENV = "ANIMA_WORK_ORDER_KIRO_BIN";
@@ -207,4 +210,76 @@ export async function filterKnownLaneProviders(
     }
   }
   return { lanes: valid, unknown };
+}
+
+/** The env keys that decide the slot list (#1334); a change to any of them is a slot change. */
+export const LANE_SLOT_ENV_KEYS = [
+  LANE_PROVIDERS_ENV,
+  KIRO_BIN_ENV,
+  KIRO_REPOS_ENV,
+  KIRO_BUDGET_ENV,
+  KIRO_TRUST_ENV,
+] as const;
+
+/**
+ * A fingerprint of the slot settings, so a poll that reads the same value as last time does nothing and reports
+ * nothing: the operator sees one log line per change, not one per poll.
+ */
+export function laneSlotEnvFingerprint(env: Readonly<Record<string, string | undefined>>): string {
+  return LANE_SLOT_ENV_KEYS.map((key) => `${key}=${env[key] ?? ""}`).join("\n");
+}
+
+/** Whether two slot lists fill the same slots the same way. */
+export function sameLaneSlots(
+  a: readonly LaneProvider[] | undefined,
+  b: readonly LaneProvider[] | undefined,
+): boolean {
+  if (!a || !b) return !a && !b;
+  if (a.length !== b.length) return false;
+  return a.every((lane, i) => laneSlotKey(lane) === laneSlotKey(b[i]!) && lane.slots === b[i]!.slots);
+}
+
+export interface ResolveLaneSlotsDeps {
+  create: (config: { type: string; model: string }) => Promise<unknown>;
+  /** Whether a repository is public, for the kiro allow-list. Anything but "public" is not public. */
+  repositoryVisibility?: (repo: string) => Promise<string>;
+}
+
+export interface ResolvedLaneSlots {
+  /** Undefined when the value is unset: the lane falls back to the single configured provider. */
+  lanes?: LaneProvider[];
+  kiroConfig?: KiroSlotConfig;
+}
+
+/**
+ * Reads the slot list at run time (#1334), from the same env value the start reads, with the same parsers. Unlike
+ * start-up, which keeps whatever part of the value is usable, a change that cannot be read, names a provider the
+ * host does not have, or has a bad kiro setting is refused as a whole: the operator gets one reported reason and
+ * the slots already in use stay.
+ */
+export async function resolveLaneSlots(
+  env: Readonly<Record<string, string | undefined>>,
+  deps: ResolveLaneSlotsDeps,
+): Promise<ResolvedLaneSlots | { error: string }> {
+  const parsed = parseLaneProviders(env[LANE_PROVIDERS_ENV]);
+  if (parsed && "error" in parsed) return { error: `${LANE_PROVIDERS_ENV}: ${parsed.error}` };
+  if (!parsed) return {};
+  const filtered = await filterKnownLaneProviders(parsed.lanes, deps.create);
+  if (filtered.unknown.length > 0) {
+    return { error: `${LANE_PROVIDERS_ENV}: unknown provider(s) ${filtered.unknown.join(",")}` };
+  }
+  let lanes = filtered.lanes;
+  let kiroConfig: KiroSlotConfig | undefined;
+  if (lanes.some((lane) => lane.kind === "kiro")) {
+    const kiro = parseKiroSlotConfig(env);
+    if ("error" in kiro) return { error: kiro.error };
+    kiroConfig = kiro.config;
+    const publicRepos: string[] = [];
+    for (const repo of kiroConfig.repos) {
+      const visibility = (await deps.repositoryVisibility?.(repo)) ?? "unknown";
+      if (visibility === "public") publicRepos.push(repo);
+    }
+    lanes = lanes.map((lane) => (lane.kind === "kiro" ? { ...lane, repos: publicRepos } : lane));
+  }
+  return { lanes, ...(kiroConfig ? { kiroConfig } : {}) };
 }

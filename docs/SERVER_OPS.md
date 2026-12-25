@@ -225,6 +225,22 @@ agent's state (`ok`, `warn`, `exceeded`) and on each new day, `budget warning`, 
 guard logs `budget spend could not be read` and treats the agent as within budget; an unreadable
 approvals file logs `budget approvals could not be read` and the configured cap applies.
 
+## Work-lane provider slots without a restart
+
+The order lane's provider slots (`ANIMA_WORK_ORDER_PROVIDERS`, and the
+`ANIMA_WORK_ORDER_KIRO_*` settings) are read at start, and again on a poll while the server runs
+(rfcclub/anima#1334). The poll reads the slot keys from the operator's env file when it exists
+(`ANIMA_ENV_FILE`, else `$ANIMA_HOME/anima.env`, else `~/.anima/anima.env`) and otherwise the
+process environment, so editing the file and waiting one poll interval moves the slots:
+
+- The new value is parsed and validated by the same parser as at start. A value that does not
+  parse, names a provider the host does not have, or has a bad kiro setting is refused as a whole
+  and logged as `order lane slot change refused; keeping the current slots`; the slots in use stay.
+- An accepted change is logged as `order lane providers changed` with the resulting slot list.
+- Orders already running finish on the slot they started on. The next claim reads the new list.
+  A shrink carries the running sessions: no further claim starts on that slot until the count is
+  below the new limit, and nothing is killed to make the numbers fit.
+
 ## Health Monitoring
 
 ### Health Endpoint
