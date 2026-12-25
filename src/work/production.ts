@@ -49,6 +49,7 @@ import {
   DEFAULT_ORDER_CONCURRENCY,
   orderConcurrencyFromEnv,
   splitOrderLaneConcurrency,
+  ORDER_WORKER_TICK_MS,
   startWorkOrderWorkerTick,
   type SharedLaneBudget,
 } from "./order-production";
@@ -88,6 +89,7 @@ import {
   type KiroSlotConfig,
 } from "./lane-providers";
 import { buildKiroOrderPrompt, createKiroAdapter } from "./adapter-kiro";
+import { createLaneSlotReloader, laneSlotLogField, laneSlotResolver, readLaneSlotEnv } from "./lane-slot-reload";
 import { hostHandleThreads, publisherThreadActions, THREAD_REPLY_FILE } from "./order-thread-host";
 import type { BudgetEvidence, SessionRecord, StopRecord, WorkRecord } from "./store";
 import { agentActivity } from "../mesh-a2a/agent-activity";
@@ -601,7 +603,10 @@ export async function createProductionOrderWorker(input: {
   const wallMs = config.caps?.sessionWallMs ?? DEFAULT_CAPS.sessionWallMs;
   const maxIterations = config.caps?.maxIterationsPerSession ?? DEFAULT_CAPS.maxIterationsPerSession;
   const { agents, actors } = laneAgents(config);
-  const parsedLanes = parseLaneProviders(process.env[LANE_PROVIDERS_ENV]);
+  // The slot settings are read from the operator's env file when it exists, so the start and a run-time change
+  // (#1334) read the same value and one source of truth decides the slots.
+  const slotEnv = readLaneSlotEnv(process.env);
+  const parsedLanes = parseLaneProviders(slotEnv[LANE_PROVIDERS_ENV]);
   if (parsedLanes && "error" in parsedLanes) {
     log("error", "order lane providers ignored; using the work config provider", { env: LANE_PROVIDERS_ENV, error: parsedLanes.error });
   }
@@ -618,7 +623,7 @@ export async function createProductionOrderWorker(input: {
   }
   let kiroConfig: KiroSlotConfig | undefined;
   if (lanes?.some((l) => l.kind === "kiro")) {
-    const kiroCfg = parseKiroSlotConfig(process.env);
+    const kiroCfg = parseKiroSlotConfig(slotEnv);
     if ("error" in kiroCfg) {
       log("error", "kiro lane slots disabled; invalid kiro slot config", { error: kiroCfg.error });
       const remaining = lanes.filter((l) => l.kind !== "kiro");
@@ -641,7 +646,7 @@ export async function createProductionOrderWorker(input: {
       });
     }
   }
-  if (lanes) log("info", "order lane providers", { slots: lanes.map((l) => `${l.provider}/${l.model}=${l.slots}`).join(",") });
+  if (lanes) log("info", "order lane providers", { slots: laneSlotLogField(lanes) });
   const readOrderFeedback = reviewFeedback(workGithub, config, undefined, actors);
   log("info", "order lane agents", { agents: agents.join(",") });
 
@@ -1059,8 +1064,32 @@ export async function createProductionOrderWorker(input: {
     },
   });
 
+  // The operator may change the slot list while the server runs (#1334): re-read the env file on a timer, apply a
+  // valid change to the next claim, and report a refused one without touching the slots in use.
+  const slotReloader = createLaneSlotReloader({
+    initial: { ...(lanes ? { lanes } : {}), ...(kiroConfig ? { kiroConfig } : {}) },
+    readEnv: () => readLaneSlotEnv(process.env),
+    resolve: laneSlotResolver({
+      create: (cfg) => createProviderForType(cfg as never),
+      repositoryVisibility: (repo) => github.repositoryVisibility?.(repo) ?? Promise.resolve("unknown"),
+    }),
+    apply: (next) => {
+      lanes = next.lanes;
+      kiroConfig = next.kiroConfig;
+      stopTick.setLaneProviders(lanes);
+      log("info", "order lane providers changed", { slots: laneSlotLogField(lanes) });
+    },
+    log,
+  });
+  const slotTimer = setInterval(() => {
+    void slotReloader.poll().catch((error) => {
+      log("error", "order lane slot reload failed", { error: error instanceof Error ? error.message : String(error) });
+    });
+  }, input.intervalMs ?? ORDER_WORKER_TICK_MS);
+
   return async () => {
     try {
+      clearInterval(slotTimer);
       await stopTick();
     } finally {
       sessionStore.close();
