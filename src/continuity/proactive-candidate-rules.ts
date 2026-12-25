@@ -91,6 +91,12 @@ export function recoveryDecision(claimType: number, dispatched: number, expired:
   return 0;
 }
 
+// gdp: law recovery never rewrites a terminal occurrence: state >= 2 and state <= 9 implies result == 0
+// gdp: law recovery rewrites a pending or held occurrence: state >= 0 and state <= 1 implies result == 1
+export function recoveryRewritesCandidate(state: number): number {
+  return state >= 0 && state <= 1 ? 1 : 0;
+}
+
 // gdp: law a preparation claim never settles as delivered: claimType == 0 and outcome == 8 implies result == 0
 // gdp: law a preparation claim never settles as unknown: claimType == 0 and outcome == 9 implies result == 0
 // gdp: law a preparation claim settles any other terminal outcome: claimType == 0 and outcome >= 2 and outcome <= 7 implies result == 1

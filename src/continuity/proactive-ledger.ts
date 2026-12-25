@@ -22,6 +22,7 @@ import {
   admitSettlement,
   nextCandidateState,
   recoveryDecision,
+  recoveryRewritesCandidate,
   type CandidateEvent,
 } from "./proactive-candidate-rules";
 
@@ -258,11 +259,19 @@ export class ProactiveLedger {
       }
       const column = claimType === "preparation" ? "preparation_generation" : "delivery_generation";
       const generation = ((row[column] as number) ?? 0) + 1;
+      try {
+        this.db.run(`
+          INSERT INTO proactive_claims (occurrence_id, claim_type, generation, status, dispatched, lease_expires_at, claimed_at)
+          VALUES (?, ?, ?, 'active', 0, ?, ?)
+        `, [occurrenceKey, CLAIM_CODE[claimType], generation, input.now + input.leaseMs, input.now]);
+      } catch (error) {
+        // The partial unique index is the last line of defence when another connection claimed the same type
+        // between the read above and this insert: report the lost race instead of throwing. The insert runs before
+        // the generation bump so a lost race leaves the record untouched.
+        if (isUniqueConstraint(error)) return { ok: false, reason: "already-claimed" } as const;
+        throw error;
+      }
       this.db.run(`UPDATE proactive_candidates SET ${column} = ?, updated_at = ? WHERE occurrence_key = ?`, [generation, input.now, occurrenceKey]);
-      this.db.run(`
-        INSERT INTO proactive_claims (occurrence_id, claim_type, generation, status, dispatched, lease_expires_at, claimed_at)
-        VALUES (?, ?, ?, 'active', 0, ?, ?)
-      `, [occurrenceKey, CLAIM_CODE[claimType], generation, input.now + input.leaseMs, input.now]);
       const claim = this.activeClaim(occurrenceKey, claimType);
       if (!claim) throw new Error("claim disappeared");
       return { ok: true, claim } as const;
@@ -345,17 +354,23 @@ export class ProactiveLedger {
         const candidate = this.rowByKey(occurrenceKey);
         if (!candidate) continue;
         const decision = recoveryDecision(row.claim_type as number, row.dispatched as number, 1);
+        // A terminal occurrence keeps its recorded state, outcome and terminal time: a leftover active claim on an
+        // already-settled occurrence (both claims were active and one settled before the crash) is closed, never
+        // allowed to overwrite the terminal record.
+        const rewrites = recoveryRewritesCandidate(candidate.state as number) === 1;
         if (decision === 1) {
           this.db.run("UPDATE proactive_claims SET status = 'released', closed_at = ? WHERE occurrence_id = ? AND claim_type = ? AND generation = ?",
             [now, occurrenceKey, row.claim_type as number, generation]);
-          this.db.run("UPDATE proactive_candidates SET updated_at = ? WHERE occurrence_key = ?", [now, occurrenceKey]);
+          if (rewrites) this.db.run("UPDATE proactive_candidates SET updated_at = ? WHERE occurrence_key = ?", [now, occurrenceKey]);
           recovered.push({ occurrenceKey, claimType, generation, action: "released" });
         } else if (decision === 2) {
-          const next = nextCandidateState(candidate.state as number, "unknown" satisfies CandidateEvent);
           this.db.run("UPDATE proactive_claims SET status = 'unknown', closed_at = ? WHERE occurrence_id = ? AND claim_type = ? AND generation = ?",
             [now, occurrenceKey, row.claim_type as number, generation]);
-          this.db.run(`UPDATE proactive_candidates SET state = ?, outcome = 'unknown', updated_at = ?, terminal_at = ? WHERE occurrence_key = ?`,
-            [next, now, now, occurrenceKey]);
+          if (rewrites) {
+            const next = nextCandidateState(candidate.state as number, "unknown" satisfies CandidateEvent);
+            this.db.run(`UPDATE proactive_candidates SET state = ?, outcome = 'unknown', updated_at = ?, terminal_at = ? WHERE occurrence_key = ?`,
+              [next, now, now, occurrenceKey]);
+          }
           recovered.push({ occurrenceKey, claimType, generation, action: "unknown" });
         }
       }
@@ -430,7 +445,10 @@ export class ProactiveLedger {
   }
 
   private transaction<T>(callback: () => T): T {
-    return this.db.transaction(callback)();
+    // BEGIN IMMEDIATE: every transaction here writes, so take the write lock up front and let a concurrent
+    // claimant wait for the winner's commit (busy_timeout) and then see its active claim, instead of both reading
+    // "no active claim" and racing into the partial unique index.
+    return this.db.transaction(callback).immediate();
   }
 
   private ensureSchema(): void {
@@ -494,6 +512,13 @@ function mapCandidate(row: Record<string, unknown>): ProactiveCandidate {
     updatedAt: row.updated_at as number,
     terminalAt: (row.terminal_at as number | null) ?? null,
   };
+}
+
+/** A SQLite unique-constraint violation: the row this statement tried to add already exists. */
+function isUniqueConstraint(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  return code === "SQLITE_CONSTRAINT_UNIQUE" || code === "SQLITE_CONSTRAINT_PRIMARYKEY";
 }
 
 function mapClaim(row: Record<string, unknown>): ProactiveClaim {

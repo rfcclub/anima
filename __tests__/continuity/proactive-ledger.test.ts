@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -16,6 +16,7 @@ import {
   countsAsSilentRest,
   nextCandidateState,
   recoveryDecision,
+  recoveryRewritesCandidate,
 } from "../../src/continuity/proactive-candidate-rules";
 
 const NOW = 1_000_000;
@@ -150,6 +151,35 @@ describe("claims and fencing (#1342)", () => {
     expect(ledger.claimHistory(key, "preparation")).toHaveLength(1);
   });
 
+  test("parallel connections claiming one type yield exactly one active claim and no thrown constraint error", async () => {
+    const key = create({ occurrenceKey: "occ-parallel" });
+    // Separate processes with their own SQLite connections race on the partial unique index: the loser must get
+    // ClaimResult (already-claimed), never a thrown UNIQUE constraint failure.
+    const script = join(dir, "claim-child.ts");
+    writeFileSync(script, [
+      `import { ProactiveLedger } from ${JSON.stringify(join(import.meta.dir, "..", "..", "src", "continuity", "proactive-ledger"))};`,
+      `const [dbPath, occurrenceKey] = process.argv.slice(2);`,
+      `const child = new ProactiveLedger(dbPath!);`,
+      `const res = child.claim(occurrenceKey!, "preparation", { now: ${NOW}, leaseMs: 1000 });`,
+      `child.close();`,
+      `console.log(JSON.stringify(res.ok ? { ok: true, generation: res.claim.generation } : { ok: false, reason: res.reason }));`,
+    ].join("\n"));
+    const procs = Array.from({ length: 6 }, () =>
+      Bun.spawn([process.execPath, script, dbPath, key], { stdout: "pipe", stderr: "pipe" }));
+    const outputs = await Promise.all(procs.map(async (proc) => {
+      const out = await new Response(proc.stdout).text();
+      const err = await new Response(proc.stderr).text();
+      await proc.exited;
+      return { out: out.trim(), err };
+    }));
+    const results = outputs.map((o) => JSON.parse(o.out) as { ok: boolean; reason?: string; generation?: number });
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(results.filter((r) => !r.ok && r.reason === "already-claimed")).toHaveLength(5);
+    for (const o of outputs) expect(o.err).toBe("");
+    expect(ledger.claimHistory(key, "preparation")).toHaveLength(1);
+    expect(ledger.get(key)?.preparationGeneration).toBe(1);
+  });
+
   test("a stale claimant after lease expiry cannot write", () => {
     const key = create();
     const first = ledger.claim(key, "preparation", { now: NOW, leaseMs: 1000 });
@@ -245,6 +275,43 @@ describe("claims and fencing (#1342)", () => {
     expect(candidate?.outcome).toBe("unknown");
     expect(ledger.claim(key, "delivery", { now: NOW + 1001, leaseMs: 1000 })).toEqual({ ok: false, reason: "terminal" });
     expect(ledger.claim(key, "preparation", { now: NOW + 1001, leaseMs: 1000 })).toEqual({ ok: false, reason: "terminal" });
+  });
+
+  test("restart recovery never overwrites a terminal record left with a stale active claim", () => {
+    // Both claims active, the delivery dispatched, the preparation settled as would_deliver before the crash: the
+    // dispatched delivery claim survives the crash and expires on an already-terminal occurrence.
+    const key = create();
+    expect(ledger.claim(key, "preparation", { now: NOW, leaseMs: 1000 }).ok).toBe(true);
+    expect(ledger.claim(key, "delivery", { now: NOW, leaseMs: 1000 }).ok).toBe(true);
+    expect(ledger.markDispatched(key, 1, NOW + 10).ok).toBe(true);
+    expect(ledger.settlePreparation(key, 1, "would_deliver", NOW + 20).ok).toBe(true);
+    const before = ledger.get(key)!;
+    expect(before.state).toBe("would_deliver");
+    expect(before.outcome).toBe("would_deliver");
+    expect(before.terminalAt).toBe(NOW + 20);
+
+    // The leftover delivery claim is closed as unknown, but the terminal record keeps its state, outcome and time.
+    expect(ledger.recoverExpired(NOW + 1000)).toEqual([
+      { occurrenceKey: key, claimType: "delivery", generation: 1, action: "unknown" },
+    ]);
+    const after = ledger.get(key)!;
+    expect(after.state).toBe("would_deliver");
+    expect(after.outcome).toBe("would_deliver");
+    expect(after.terminalAt).toBe(NOW + 20);
+    expect(ledger.activeClaim(key, "delivery")).toBeNull();
+  });
+
+  test("restart recovery never overwrites a silent terminal record", () => {
+    const key = create();
+    expect(ledger.claim(key, "preparation", { now: NOW, leaseMs: 1000 }).ok).toBe(true);
+    expect(ledger.claim(key, "delivery", { now: NOW, leaseMs: 1000 }).ok).toBe(true);
+    expect(ledger.markDispatched(key, 1, NOW + 10).ok).toBe(true);
+    expect(ledger.settlePreparation(key, 1, "silent", NOW + 20).ok).toBe(true);
+    ledger.recoverExpired(NOW + 1000);
+    const after = ledger.get(key)!;
+    expect(after.state).toBe("silent");
+    expect(after.outcome).toBe("silent");
+    expect(after.terminalAt).toBe(NOW + 20);
   });
 
   test("restart recovery: an undispatched expired delivery is released, not unknown", () => {
@@ -371,6 +438,11 @@ describe("pure state machine rules (#1342)", () => {
     expect(recoveryDecision(0, 0, 1)).toBe(1);
     expect(recoveryDecision(1, 1, 0)).toBe(2);
     expect(recoveryDecision(1, 0, 1)).toBe(1);
+    expect(recoveryRewritesCandidate(0)).toBe(1);
+    expect(recoveryRewritesCandidate(1)).toBe(1);
+    expect(recoveryRewritesCandidate(2)).toBe(0);
+    expect(recoveryRewritesCandidate(7)).toBe(0);
+    expect(recoveryRewritesCandidate(9)).toBe(0);
   });
 });
 
@@ -383,15 +455,15 @@ describe("candidate state machine laws (gdp-wired)", () => {
   };
   const installed = existsSync(join(root, bin));
 
-  test.skipIf(!installed)("the real state machine proves all 36 stated laws", () => {
+  test.skipIf(!installed)("the real state machine proves all 38 stated laws", () => {
     const res = check("src/continuity/proactive-candidate-rules.ts");
-    expect(res.out).toContain("36 of 36 stated laws proven");
+    expect(res.out).toContain("38 of 38 stated laws proven");
     expect(res.code).toBe(0);
   }, 120_000);
 
-  test.skipIf(!installed)("negative control: a terminal change, a stale write and a lost unknown are refused", () => {
+  test.skipIf(!installed)("negative control: a terminal change, a stale write, a lost unknown and a rewritten terminal record are refused", () => {
     const res = check("test/fixtures/gdp/proactive-candidate-broken.ts");
-    expect(res.out).toContain("3 broken");
+    expect(res.out).toContain("4 broken");
     expect(res.code).toBe(1);
   }, 120_000);
 });

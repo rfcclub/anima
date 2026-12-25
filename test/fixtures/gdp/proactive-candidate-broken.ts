@@ -1,5 +1,6 @@
 // Negative control for src/continuity/proactive-candidate-rules.ts: a terminal record changes state, a stale
-// generation writes, and a possibly dispatched delivery stays active, so gdp-wired must refuse these laws.
+// generation writes, a possibly dispatched delivery stays active, and recovery rewrites a terminal record, so
+// gdp-wired must refuse these laws.
 export type CandidateEvent = "hold" | "revalidate" | "silent" | "delivered";
 
 // gdp: law a terminal state never changes: state >= 2 and state <= 9 implies result == state
@@ -18,4 +19,9 @@ export function admitFencedWrite(currentGeneration: number, writeGeneration: num
 export function recoveryDecision(claimType: number, dispatched: number, expired: number): number {
   if (expired === 1) return 1;
   return 0;
+}
+
+// gdp: law recovery never rewrites a terminal occurrence: state >= 2 and state <= 9 implies result == 0
+export function recoveryRewritesCandidate(state: number): number {
+  return 1;
 }

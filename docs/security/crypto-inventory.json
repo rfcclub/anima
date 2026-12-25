@@ -3507,6 +3507,52 @@
       "apis": [
         "createHash"
       ]
+    },
+    {
+      "id": "proactive-occurrence-key",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of the canonical scope and origin JSON, first 32 hex characters (128 bits)",
+      "purpose": "Name one proactive candidate occurrence once and for all, so a renewed lease or a reclaimed claim lands on the same ledger row",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the ledger row it names",
+      "trustBoundary": "local only: a correlation id inside the local ledger, never an authorization or an unguessable secret",
+      "retention": "stored with the candidate row and dropped with it by retention",
+      "externalConstraints": "none: the value is internal to anima",
+      "rotation": "not applicable: a deterministic key, not a credential",
+      "owner": "src/continuity",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/continuity/proactive-ledger.ts",
+      "symbols": [
+        "occurrenceKeyFor"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "proactive-candidate-row-id",
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "The primary-key id of one proactive candidate row",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the ledger row that carries it",
+      "trustBoundary": "local only: a row identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the candidate row and dropped with it by retention",
+      "externalConstraints": "none: the value is internal to anima",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "src/continuity",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/continuity/proactive-ledger.ts",
+      "symbols": [
+        "ProactiveLedger.createOrGet"
+      ],
+      "apis": [
+        "randomUUID"
+      ]
     }
   ]
 }
