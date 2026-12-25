@@ -124,6 +124,39 @@ describe("changing provider slots at run time (#1334)", () => {
     expect(used.filter((u) => u.endsWith("p2/m2"))).toHaveLength(2);
   });
 
+  test("a slot change after stop has begun starts no new order", async () => {
+    queue.enqueue({ kind: "implement", repo: "org/anima", issue: 70, assignee: "a1" });
+    queue.enqueue({ kind: "implement", repo: "org/anima", issue: 71, assignee: "a2" });
+    const started: string[] = [];
+    const releases: Array<() => void> = [];
+    const stop = startWorkOrderWorkerTick({
+      queue,
+      agents: ["a1", "a2"],
+      lanes: [{ provider: "p1", model: "m1", slots: 1 }],
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      runOnStart: true,
+      intervalMs: 60_000,
+      runSession: async ({ order }) => {
+        started.push(order.orderId);
+        await new Promise<void>((r) => releases.push(r));
+        return { status: "done", prNumber: 92, prHead: "f".repeat(40) };
+      },
+    });
+    await until(() => started.length >= 1);
+    expect(started).toHaveLength(1);
+
+    // A reloader poll that lands after shutdown began must not start a second order: `stop` waits for it to end.
+    const stopping = stop();
+    stop.setLaneProviders([{ provider: "p1", model: "m1", slots: 2 }]);
+    await Bun.sleep(50);
+    expect(started).toHaveLength(1);
+
+    releases.splice(0).forEach((r) => r());
+    await stopping;
+    expect(started).toHaveLength(1);
+  });
+
   test("a shrink keeps the running sessions counted and starts no claim above the new cap", async () => {
     const agents = ["a1", "a2", "a3"];
     agents.forEach((agent, i) => queue.enqueue({ kind: "implement", repo: "org/anima", issue: 40 + i, assignee: agent }));
@@ -216,6 +249,36 @@ describe("changing provider slots at run time (#1334)", () => {
     env = { ANIMA_WORK_ORDER_PROVIDERS: "p2:m2:2" };
     expect(await reloader.poll()).toBe("applied");
     expect(applied).toEqual([{ provider: "p2", model: "m2", slots: 2 }]);
+  });
+
+  test("a cosmetic edit of the slot value keeps the slots and reports once that nothing moved", async () => {
+    const logs: Array<{ level: string; msg: string; fields?: Record<string, unknown> }> = [];
+    let applied = 0;
+    let env: Record<string, string | undefined> = { ANIMA_WORK_ORDER_PROVIDERS: "p1:m1:1" };
+    const reloader = createLaneSlotReloader({
+      initial: { lanes: [{ provider: "p1", model: "m1", slots: 1 }] },
+      readEnv: () => env,
+      resolve: (values) => resolveLaneSlots(values, { create: async () => ({}) }),
+      apply: () => {
+        applied += 1;
+      },
+      log: (level, msg, fields) => logs.push({ level, msg, ...(fields ? { fields } : {}) }),
+    });
+
+    // Spacing around the same entry: the fingerprint advances, the slots do not change, and the edit is not dropped
+    // without a word.
+    env = { ANIMA_WORK_ORDER_PROVIDERS: " p1:m1:1 " };
+    expect(await reloader.poll()).toBe("unchanged");
+    expect(applied).toBe(0);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatchObject({
+      level: "info",
+      msg: "order lane slot change resolved to the same slots",
+      fields: { slots: "p1/m1=1" },
+    });
+    // The same value again is not reported a second time.
+    expect(await reloader.poll()).toBe("unchanged");
+    expect(logs).toHaveLength(1);
   });
 
   test("the parser at run time is the same parser as at start", () => {

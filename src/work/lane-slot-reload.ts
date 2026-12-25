@@ -86,6 +86,9 @@ export function createLaneSlotReloader(options: LaneSlotReloaderOptions): LaneSl
       ...(resolved.kiroConfig ? { kiroConfig: resolved.kiroConfig } : {}),
     };
     if (sameLaneSlots(current.lanes, next.lanes) && sameKiroConfig(current.kiroConfig, next.kiroConfig)) {
+      // The env value changed but names the same slots (formatting, spacing, a reordered entry): the fingerprint
+      // advanced, so say once that nothing moved instead of dropping the edit silently.
+      options.log?.("info", "order lane slot change resolved to the same slots", { slots: laneSlotLogField(current.lanes) });
       return "unchanged";
     }
     current = next;
