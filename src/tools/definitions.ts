@@ -507,9 +507,28 @@ export const BACKGROUND_JOB_TOOL_DEFINITIONS: ProviderToolDefinition[] = [
 ];
 
 /** Build tool definitions for a given allowedTools list. Unknown names are skipped. */
+/** Mesh verbs retired with the mailbox (rfcclub/anima#103); the runtime has no handler for them. */
+export const RETIRED_MESH_TOOLS: ReadonlySet<string> = new Set([
+  "mesh_pull",
+  "mesh_peek",
+  "mesh_ack",
+  "mesh_status",
+  "mesh_thread",
+  "mesh_subscribe",
+  "mesh_unsubscribe",
+  "mesh_register_recipient",
+  "mesh_unregister_recipient",
+]);
+
+const warnedRetired = new Set<string>();
+
 export function buildToolDefinitions(allowedTools: string[]): ProviderToolDefinition[] {
   return allowedTools.flatMap((name) => {
     const def = TOOL_DEFS[name];
+    if (!def && RETIRED_MESH_TOOLS.has(name) && !warnedRetired.has(name)) {
+      warnedRetired.add(name);
+      console.warn(`allowedTools lists retired tool "${name}"; remove it from the room config`);
+    }
     return def ? [def] : [];
   });
 }
