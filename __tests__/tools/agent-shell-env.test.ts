@@ -142,6 +142,13 @@ describe("agent shell GitHub identity (#1353)", () => {
     expect(redactToolOutput(`token is ghs_${"a".repeat(36)}`)).not.toContain("a".repeat(36));
   });
 
+  test("AC-5: an installation token with dot-separated parts is masked whole", () => {
+    const parts = ["ghs_123456_eyJhbGciOiJSUzI1NiJ9abcdefgh", "eyJpc3MiOiIxMjM0NTYiLCJleHAiOjF9", "c2lnbmF0dXJlc2lnbmF0dXJlc2ln-_x"];
+    const out = redactToolOutput(`token is ${parts.join(".")} end.`);
+    for (const part of parts) expect(out).not.toContain(part);
+    expect(out).toEndWith(" end.");
+  });
+
   test("AC-5: the reviewer shell and the bash tool mask a token a command prints", async () => {
     const command = `printf 'ghs_%s' ${"a".repeat(36)}`;
     const reviewer = new ReviewerAgent({

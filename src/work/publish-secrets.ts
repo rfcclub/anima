@@ -165,7 +165,8 @@ function findMatches(text: string, options?: RedactSecretsOptions): SecretMatch[
   // Whole PEM blocks redact their body; the second pattern retains detection of incomplete headers.
   addRegexMatches(text, matches, /-----BEGIN ([^\r\n]*PRIVATE KEY)-----[\s\S]*?-----END \1-----/g, "private-key");
   addRegexMatches(text, matches, /-----BEGIN [^\r\n]*PRIVATE KEY-----/g, "private-key");
-  addRegexMatches(text, matches, /\b(?:ghp_|ghs_|gho_|github_pat_)[A-Za-z0-9_]{20,}/g, "github-token");
+  // An installation token may carry dot-separated parts after the prefix; all of them are the token.
+  addRegexMatches(text, matches, /\b(?:ghp_|ghs_|gho_|github_pat_)[A-Za-z0-9_]{20,}(?:\.[A-Za-z0-9_-]+){0,2}/g, "github-token");
   addRegexMatches(text, matches, /\bsk-[A-Za-z0-9_-]{20,}/g, "sk-key");
   addRegexMatches(text, matches, /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, "aws-access-key-id");
   addRegexMatches(text, matches, /\baws_secret_access_key\s*(?:[=:]\s*|(?=["']))["']?\s*([A-Za-z0-9+/]{40})(?![A-Za-z0-9+/])/gi, "aws-secret-access-key", 1);
