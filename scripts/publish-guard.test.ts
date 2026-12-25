@@ -69,6 +69,37 @@ describe("publish guard", () => {
     expect(rules(tagged, { history: true })).toContain("email");
   });
 
+  // A `.mailmap` is the Git-native way to correct the attribution of an already-published commit whose author email
+  // lacks an account id (a force push is refused, so the history cannot be rewritten). GitHub credits the mapped
+  // identity, so the account id rule judges the mapped author and committer, never the raw address.
+  test("a mailmap mapping a bare users.noreply address to an id-carrying one passes the account id rule", () => {
+    const dir = repo({
+      "a.txt": "x\n",
+      ".mailmap": "<338390949+samus-gotako[bot]@users.noreply.github.com> <samus@users.noreply.github.com>\n",
+    }, "samus@users.noreply.github.com");
+    expect(rules(dir, { publicMode: true, history: true })).not.toContain("email");
+  });
+
+  test("a mailmap that maps a bare address to another bare one does not excuse it", () => {
+    const dir = repo({
+      "a.txt": "x\n",
+      ".mailmap": "<other@users.noreply.github.com> <samus@users.noreply.github.com>\n",
+    }, "samus@users.noreply.github.com");
+    expect(rules(dir, { history: true })).toContain("email");
+  });
+
+  test("a mailmap does not rewrite a commit message trailer: the bare address there still fails", () => {
+    const dir = repo({ ".mailmap": "<338390949+samus-gotako[bot]@users.noreply.github.com> <samus@users.noreply.github.com>\n" });
+    git(dir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "c\n\nCo-authored-by: samus <samus@users.noreply.github.com>");
+    expect(rules(dir, { history: true })).toContain("email");
+  });
+
+  test("a mailmap fixes the tagger of an annotated tag too", () => {
+    const dir = repo({ ".mailmap": "<338390949+samus-gotako[bot]@users.noreply.github.com> <samus@users.noreply.github.com>\n" });
+    git(dir, "-c", "user.name=t", "-c", "user.email=samus@users.noreply.github.com", "tag", "-a", "v1", "-m", "release");
+    expect(rules(dir, { history: true })).not.toContain("email");
+  });
+
   test("trailers with an account id pass, and the remedy placeholder in prose is not an address", () => {
     const dir = repo({ "a.txt": "x\n" });
     git(dir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "set user.email=12345+t@users.noreply.github.com or '<id>+<login>@users.noreply.github.com'\n\nCo-authored-by: app <7+zorblax-app[bot]@users.noreply.github.com>");

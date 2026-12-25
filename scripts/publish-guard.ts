@@ -206,7 +206,10 @@ export function runGuard(opts: GuardOptions): Finding[] {
     for (let i = 0; i < parts.length; i += fields) rows.push(parts.slice(i, i + fields).map((p) => p.trim()));
     return rows;
   };
-  const log = records(git(repo, ["log", ...range, "--format=%h%x00%ae%x00%ce%x00%B%x00"]).out, 4);
+  // The raw %ae/%ce drive the privacy checks (a real address stays in the commit object), while the mailmapped
+  // %aE/%cE drive the account-id check: GitHub credits the mapped identity, so a repository .mailmap that points a
+  // bare <login>@users.noreply address at an id-carrying one corrects attribution without a history rewrite.
+  const log = records(git(repo, ["log", ...range, "--format=%h%x00%ae%x00%ce%x00%aE%x00%cE%x00%B%x00"]).out, 6);
   const seenEmail = new Set<string>();
   const checkText = (where: string, text: string, options: { alsoOk?: RegExp; emailField?: ColonyLocalField } = {}): void => {
     for (const m of text.matchAll(EMAIL)) {
@@ -237,14 +240,15 @@ export function runGuard(opts: GuardOptions): Finding[] {
       add("error", "email", where, "address " + m[0].replace(/^(.).*@/, "$1***@") + " has no account id, so GitHub credits it to whoever owns that login; use '<id>+<login>@users.noreply.github.com', or an address at anima.invalid for an identity without an account");
     }
   };
-  for (const [sha, ae, ce, body] of log) {
-    checkBare("commit " + sha, [ae, ce, body ?? ""].join("\n"));
+  for (const [sha, ae, ce, aE, cE, body] of log) {
+    // A mailmap rewrites the author and committer identity only, never a commit message trailer.
+    checkBare("commit " + sha, [aE ?? "", cE ?? "", body ?? ""].join("\n"));
     checkText("commit " + sha, [ae, ce].join("\n"), { alsoOk: WORK_INVALID, emailField: "identity" });
     checkText("commit " + sha, body ?? "", { emailField: "message" });
   }
-  const tags = records(git(repo, ["for-each-ref", "refs/tags", "--format=%(refname:short)%00%(objecttype)%00%(taggeremail)%00%(contents)%00"]).out, 4);
-  for (const [name, objectType, email, body] of tags) {
-    checkBare("tag " + name, [email ?? "", body ?? ""].join("\n"));
+  const tags = records(git(repo, ["for-each-ref", "refs/tags", "--format=%(refname:short)%00%(objecttype)%00%(taggeremail)%00%(taggeremail:mailmap)%00%(contents)%00"]).out, 5);
+  for (const [name, objectType, email, mappedEmail, body] of tags) {
+    checkBare("tag " + name, [mappedEmail ?? "", body ?? ""].join("\n"));
     if (objectType === "tag") {
       checkText("tag " + name, email ?? "", { emailField: "tagger" });
       checkText("tag " + name, body ?? "", { emailField: "tag-message" });
