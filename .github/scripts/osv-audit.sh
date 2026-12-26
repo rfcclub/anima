@@ -25,6 +25,13 @@ scan() {
 }
 
 case "$mode" in
+  delta)
+    base="${2:?base lockfile required}"
+    scan "$base" >/dev/null || exit 2
+    cp "$work/result.json" "$work/base.json" || exit 2
+    scan bun.lock >/dev/null || exit 2
+    python3 "$(dirname "$0")/security-delta.py" osv "$work/base.json" "$work/result.json"
+    ;;
   audit)
     count="$(scan bun.lock)" || exit 2
     if [ "$count" -gt 0 ]; then echo "dependency audit: FAIL ($count vulnerable packages; details are in code scanning alerts)"; exit 1; fi

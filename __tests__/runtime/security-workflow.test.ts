@@ -21,7 +21,10 @@ test("only trusted runs may write security events with the dependency alerts", (
 });
 test("pull request analysis never uploads and never prints findings", () => {
   const analyze = wf.jobs.codeql.steps.find((s: any) => s.uses?.includes("codeql-action/analyze"));
-  expect(analyze.with.upload).toContain("'never'");
+  expect(analyze.if).toBe("github.event_name != 'pull_request'");
+  const delta = wf.jobs.codeql.steps.find((s: any) => s.run?.includes("codeql-delta.sh"));
+  expect(delta.if).toBe("github.event_name == 'pull_request'");
+  expect(delta.env.BASE_SHA).toContain("github.event.pull_request.base.sha");
 });
 test("dependency audit runs the negative control before the audit and prints counts only", () => {
   const runs = wf.jobs["dependency-audit"].steps.map((s: any) => s.run ?? "");
