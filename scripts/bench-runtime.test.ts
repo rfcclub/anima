@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { flatMetrics, measureTurns, overBudget, percentile, summarize, type BenchReport } from "./bench-runtime";
+import { flatMetrics, measureTurns, overBudget, parseBudget, percentile, summarize, type BenchReport } from "./bench-runtime";
 
 test("percentile uses nearest rank", () => {
   const v = [5, 1, 4, 2, 3, 10, 9, 8, 7, 6];
@@ -34,4 +34,10 @@ test("the scripted run is identical every time and runs the tool loop", async ()
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("parseBudget rejects non-numeric values", () => {
+  expect(parseBudget({ startupMs: 5 })).toEqual({ startupMs: 5 });
+  expect(() => parseBudget({ startupMs: "5" })).toThrow();
+  expect(() => parseBudget([])).toThrow();
 });

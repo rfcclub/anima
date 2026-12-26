@@ -145,7 +145,11 @@ export async function measureStartup(root: string, timeoutMs = 60_000): Promise<
     return { startupMs: null, serverRssMb: null, note: `server was not healthy within ${timeoutMs} ms` };
   } finally {
     child.kill();
-    await child.exited;
+    const gone = await Promise.race([child.exited.then(() => true), Bun.sleep(3000).then(() => false)]);
+    if (!gone) {
+      child.kill("SIGKILL");
+      await Promise.race([child.exited, Bun.sleep(2000)]);
+    }
   }
 }
 
@@ -257,6 +261,15 @@ export async function measureTurns(root: string, turns: number): Promise<BenchRe
   return { count: turns, overheadMs: summarize(overhead), recallMs: summarize(recall), totalMs: summarize(total), toolTurns, afterSetupMb, afterRunMb };
 }
 
+/** Rejects a budget file whose values are not finite numbers, so a typo cannot silently disable a limit. */
+export function parseBudget(raw: unknown): Budget {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new Error("budget must be a JSON object");
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`budget value ${key} must be a finite number`);
+  }
+  return raw as Budget;
+}
+
 function arg(name: string): string | undefined {
   const i = process.argv.indexOf(name);
   return i >= 0 ? process.argv[i + 1] : undefined;
@@ -272,7 +285,7 @@ export async function main(): Promise<number> {
     const report: BenchReport = { turnsScripted: turns, startup, turns: turnStats, memory: { afterSetupMb, afterRunMb } };
     const metrics = flatMetrics(report);
     const budgetPath = arg("--budget") ?? join(import.meta.dir, "bench-runtime-budget.json");
-    const budget: Budget = existsSync(budgetPath) ? JSON.parse(readFileSync(budgetPath, "utf-8")) : {};
+    const budget: Budget = existsSync(budgetPath) ? parseBudget(JSON.parse(readFileSync(budgetPath, "utf-8"))) : {};
     const violations = overBudget(metrics, budget);
     console.log(JSON.stringify({ ...report, metrics, budget, overBudget: violations }, null, 2));
     return process.argv.includes("--check") && violations.length > 0 ? 1 : 0;
