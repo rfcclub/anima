@@ -34,6 +34,13 @@ export interface PublishFallbackDeps {
    * A revise that stops `done` with a dirty tree uses it too (rfcclub/anima#841): it made edits it never committed,
    * so letting the round finish as done would leave them unpublished and the pull request head unchanged.
    */
+  /**
+   * Host-derived verification of the exact branch diff (allowlisted tests, no shell, bounded timeout). A clean
+   * committed branch at a terminal time or session limit is published only after it passes, and then as a marked
+   * draft. Absent, throwing or failing means nothing is pushed: the work stays blocked (rfcclub/anima#1293).
+   */
+  verify?: (work: WorkRecord, issue: { title: string; body: string }) =>
+    Promise<{ ok: true; summary: string } | { ok: false; reason: string }>;
   hostPublish?: (input: {
     work: WorkRecord;
     stopCause: "deadline" | "max_reached" | "done";
@@ -172,6 +179,25 @@ export async function publishCommittedWork(
     if (!Number.isInteger(ahead) || ahead <= 0) return { published: false, reason: "no commit ahead of base" };
   }
 
+  // A terminal limit publishes a verified change as a marked draft; any other stop keeps the ordinary path.
+  const terminalDraft = kind === "start-work" && input.limitTerminal === true &&
+    (input.stopCause === "deadline" || input.stopCause === "max_reached");
+  let issueText: { title: string; body: string } | undefined;
+  let verified = "";
+  if (terminalDraft) {
+    issueText = await deps.issue(work.repo, work.issue);
+    if (typeof deps.publish.openDraftPr !== "function") return { published: false, reason: "draft-unavailable: the publisher cannot open a draft" };
+    if (!deps.verify) return { published: false, reason: "verification-unavailable: no host verification is configured" };
+    let outcome: Awaited<ReturnType<NonNullable<PublishFallbackDeps["verify"]>>>;
+    try {
+      outcome = await deps.verify(work, issueText);
+    } catch {
+      return { published: false, reason: "verification-failed: the check could not run" };
+    }
+    if (!outcome.ok) return { published: false, reason: `verification-failed: ${outcome.reason.slice(0, 300)}` };
+    verified = outcome.summary.slice(0, 300);
+  }
+
   await beforeWrite();
   // The publisher stages the branch itself and knows the commit it staged; that commit is what the push landed, so
   // evidence is collected against it rather than against a second read of the branch (#726).
@@ -182,11 +208,22 @@ export async function publishCommittedWork(
   if (!isOk(pushed.output)) return { published: false, reason: `push failed: ${pushed.output.slice(0, 300)}` };
 
   if (kind === "start-work") {
-    const issue = await deps.issue(work.repo, work.issue);
-    const title = issue.title.trim().slice(0, 200) || `Work for issue #${work.issue}`;
-    const body = `Closes #${work.issue}\n\nAutomated publish fallback: the session committed the change but did not call publish.`;
+    const issue = issueText ?? await deps.issue(work.repo, work.issue);
+    const issueTitle = issue.title.trim();
+    let title: string;
+    let body: string;
+    if (terminalDraft) {
+      title = `[Host-published draft] ${issueTitle}`.trim().slice(0, 200) || `Host-published draft for issue #${work.issue}`;
+      body = `Closes #${work.issue}\n\nPublished by the work host as a draft, not by the author agent. The session stopped at its ${input.stopCause} limit. Work id: ${work.workId}\n\nVerification: ${verified}\n\nReview this draft before marking it ready.`;
+    } else {
+      title = issueTitle.slice(0, 200) || `Work for issue #${work.issue}`;
+      body = `Closes #${work.issue}\n\nAutomated publish fallback: the session committed the change but did not call publish.`;
+    }
     await beforeWrite();
-    const prOut = await deps.publish(work, { action: "open_pr", title, body }, beforeWrite);
+    // The draft flag is host-only: the model's open_pr ignores it, so the draft goes through the host's own method.
+    const prOut = terminalDraft
+      ? await deps.publish.openDraftPr(work, { title, body }, beforeWrite)
+      : await deps.publish(work, { action: "open_pr", title, body }, beforeWrite);
     if (!isOk(prOut)) return { published: false, reason: `open_pr failed: ${prOut.slice(0, 300)}` };
   }
   // The commit the push staged is the one the evidence check waits for: never what GitHub reports (rfcclub/anima#726).
