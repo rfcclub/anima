@@ -22,7 +22,7 @@
   },
   "dependencies": {
     "@anima/continuity-core": "workspace:*",
-    "glob": "^13.0.6",
+    "glob": "^14.0.9",
     "js-yaml": "^4.1.0"
   },
   "peerDependencies": {
