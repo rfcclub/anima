@@ -241,6 +241,32 @@ process environment, so editing the file and waiting one poll interval moves the
   A shrink carries the running sessions: no further claim starts on that slot until the count is
   below the new limit, and nothing is killed to make the numbers fit.
 
+### Lane file (work and review lanes)
+
+One operator-only file sets the providers, the slot count of each and the priority between them
+for both lanes (rfcclub/anima#1358). The path is `ANIMA_LANES_FILE`, else `$ANIMA_HOME/lanes.json`,
+else `~/.anima/lanes.json`. Agents and workers have no tool that writes it.
+
+```json
+{
+  "work":   [{ "provider": "claude", "model": "opus", "slots": 2, "priority": 10 }],
+  "review": [{ "provider": "claude", "model": "sonnet", "slots": 2 },
+             { "provider": "gemini", "model": "pro", "slots": 1, "priority": 5 }]
+}
+```
+
+- `priority` is a number, higher first, default 0; equal priorities keep the file order. The first
+  provider with a free slot takes the next order. A review turn runs on the provider and model of
+  its slot.
+- A lane the file does not name keeps its other source: `ANIMA_WORK_ORDER_PROVIDERS` for work, the
+  reviewer's own provider for review. With no file, nothing changes. The file's `work` list replaces
+  the env list, including any `kiro` slots.
+- The server re-reads the file on each poll. A change is logged as `work lane providers changed` or
+  `review lane providers changed`. A file that does not parse, names an unknown provider or breaks a
+  limit is refused as a whole, logged once as `... lane file change refused; keeping the current
+  slots`, and the settings in use stay.
+- Lowering a count stops no running session. Only new claims follow the new numbers.
+
 ## Health Monitoring
 
 ### Health Endpoint

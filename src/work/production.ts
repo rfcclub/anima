@@ -89,6 +89,7 @@ import {
   type KiroSlotConfig,
 } from "./lane-providers";
 import { buildKiroOrderPrompt, createKiroAdapter } from "./adapter-kiro";
+import { createLaneConfigReloader, loadLaneConfig, resolveLaneConfigFile } from "./lane-config-file";
 import { createLaneSlotReloader, laneSlotLogField, laneSlotResolver, readLaneSlotEnv } from "./lane-slot-reload";
 import { hostHandleThreads, publisherThreadActions, THREAD_REPLY_FILE } from "./order-thread-host";
 import type { BudgetEvidence, SessionRecord, StopRecord, WorkRecord } from "./store";
@@ -646,6 +647,16 @@ export async function createProductionOrderWorker(input: {
       });
     }
   }
+  // The operator's lane file (#1358), when it names the work lane, replaces the env slot list.
+  const laneFilePath = resolveLaneConfigFile(process.env);
+  const laneFile = await loadLaneConfig(laneFilePath, { create: (cfg) => createProviderForType(cfg as never) });
+  if (laneFile && "error" in laneFile) {
+    log("error", "lane file ignored at start", { path: laneFilePath, error: laneFile.error });
+  } else if (laneFile?.work) {
+    lanes = laneFile.work;
+    kiroConfig = undefined;
+  }
+  let laneFileOwnsWork = Boolean(laneFile && !("error" in laneFile) && laneFile.work);
   if (lanes) log("info", "order lane providers", { slots: laneSlotLogField(lanes) });
   const readOrderFeedback = reviewFeedback(workGithub, config, undefined, actors);
   log("info", "order lane agents", { agents: agents.join(",") });
@@ -1085,6 +1096,8 @@ export async function createProductionOrderWorker(input: {
       repositoryVisibility: (repo) => github.repositoryVisibility?.(repo) ?? Promise.resolve("unknown"),
     }),
     apply: (next) => {
+      // While the lane file names the work lane it is the source; the env list does not override it.
+      if (laneFileOwnsWork) return;
       lanes = next.lanes;
       kiroConfig = next.kiroConfig;
       stopTick.setLaneProviders(lanes);
@@ -1092,9 +1105,25 @@ export async function createProductionOrderWorker(input: {
     },
     log,
   });
+  const laneFileReloader = createLaneConfigReloader({
+    lane: "work",
+    path: laneFilePath,
+    initial: laneFileOwnsWork ? lanes : undefined,
+    create: (cfg) => createProviderForType(cfg as never),
+    apply: (next) => {
+      laneFileOwnsWork = true;
+      lanes = next;
+      kiroConfig = undefined;
+      stopTick.setLaneProviders(next);
+    },
+    log,
+  });
   const slotTimer = setInterval(() => {
     void slotReloader.poll().catch((error) => {
       log("error", "order lane slot reload failed", { error: error instanceof Error ? error.message : String(error) });
+    });
+    void laneFileReloader.poll().catch((error) => {
+      log("error", "work lane file reload failed", { error: error instanceof Error ? error.message : String(error) });
     });
   }, input.intervalMs ?? ORDER_WORKER_TICK_MS);
 
@@ -1175,5 +1204,31 @@ export async function createProductionReviewOrderWorker(
         }
       : {}),
   };
-  return createReviewOrderWorkerTick(deps);
+  // The operator's lane file (#1358) sets the review lane's providers, slot counts and priority, and is re-read while
+  // the server runs. Without a review list in it the reviewers keep their own provider chain.
+  const create = (cfg: { type: string; model: string }) => createProviderForType(cfg as never);
+  const laneFilePath = resolveLaneConfigFile(process.env);
+  const laneFile = await loadLaneConfig(laneFilePath, { create });
+  if (laneFile && "error" in laneFile) {
+    log("error", "lane file ignored at start", { path: laneFilePath, error: laneFile.error });
+  }
+  const initial = laneFile && !("error" in laneFile) ? laneFile.review : undefined;
+  const stop = await createReviewOrderWorkerTick({ ...deps, ...(initial ? { lanes: initial } : {}) });
+  const reloader = createLaneConfigReloader({
+    lane: "review",
+    path: laneFilePath,
+    initial,
+    create,
+    apply: (next) => stop.setLaneProviders(next),
+    log,
+  });
+  const timer = setInterval(() => {
+    void reloader.poll().catch((error) => {
+      log("error", "review lane file reload failed", { error: error instanceof Error ? error.message : String(error) });
+    });
+  }, input.intervalMs ?? ORDER_WORKER_TICK_MS);
+  return async () => {
+    clearInterval(timer);
+    await stop();
+  };
 }
