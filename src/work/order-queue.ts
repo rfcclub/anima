@@ -56,6 +56,20 @@ function laneKindsSql(lane: WorkOrderLane): { sql: string; params: string[] } {
 export const DEFAULT_MAX_HANDOFF_DEPTH = 5;
 /** Highest review-order round reached by transient-failure retries on one head (rounds 0..4 = five attempts). */
 export const REVIEW_RETRY_MAX_ROUND = 4;
+/** Drops of a resolve-review order on one head, for one failed-verification reason, after which no further order is made (#1380). */
+export const RESOLVE_STALL_CAP = 5;
+
+/**
+ * The reason a resolve-review order was dropped by a failed done verification, without the parts that vary between
+ * orders (head and file list of the handoff header, the agent's own note); null for any other drop.
+ */
+export function stallKeyFromNote(note: string | null | undefined): string | null {
+  const first = (note ?? "").split("\n", 1)[0] ?? "";
+  const at = first.indexOf("done verification failed:");
+  if (at < 0) return null;
+  return first.slice(at).replace(/\s+head=\S+.*$/, "").trim();
+}
+
 /** Structured `drop_reason` recorded when `handoff()` stops a chain at `maxDepth` (#1106). */
 export const DROP_REASON_HANDOFF_DEPTH_CAP = "handoff-depth-cap";
 /** Default lease duration for a claimed work-order attempt (#1255). */
@@ -1007,6 +1021,32 @@ export class WorkOrderQueue {
            LIMIT 1`,
         ).get(target.repo, target.prNumber, head, DROP_REASON_HANDOFF_DEPTH_CAP);
     return { count: row.count, latestAt: row.at, droppedOnHead: droppedRow !== null };
+  }
+
+  /**
+   * The newest run of resolve-review orders on this head that were dropped for a failed done verification with one
+   * and the same reason. A finished order, a drop for another reason, or another head ends the run, so the count
+   * restarts when the head or the reason changes. It reads stored orders only, so it survives a restart (#1380).
+   */
+  resolveReviewStall(target: { repo: string; prNumber: number; prHead: string | null }): { count: number; key: string | null } {
+    const head = normalizeOptionalHead(target.prHead);
+    if (typeof target.repo !== "string" || !REPO_RE.test(target.repo) || head === null) return { count: 0, key: null };
+    const rows = this.db.query(
+      `SELECT state, handoff_note FROM work_orders
+       WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ? AND lower(pr_head) = ?
+         AND state IN ('done', 'dropped')
+       ORDER BY updated_at DESC, rowid DESC`,
+    ).all(target.repo, target.prNumber, head) as Array<{ state: string; handoff_note: string | null }>;
+    let key: string | null = null;
+    let count = 0;
+    for (const row of rows) {
+      if (row.state !== "dropped") break;
+      const rowKey = stallKeyFromNote(row.handoff_note);
+      if (rowKey === null || (key !== null && rowKey !== key)) break;
+      key = rowKey;
+      count += 1;
+    }
+    return { count, key };
   }
 
   /**

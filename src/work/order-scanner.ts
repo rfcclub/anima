@@ -14,7 +14,7 @@
  */
 
 import type { ReviewInfo } from "./evidence";
-import type { WorkOrder, WorkOrderQueue } from "./order-queue";
+import { RESOLVE_STALL_CAP, type WorkOrder, type WorkOrderQueue } from "./order-queue";
 import { agedIssuePriority, REVIEW_CR_PRIORITY } from "./priority";
 import { failedChains, mayOrderImplement } from "./reorder-cap";
 import { standingOnEarlierHeads } from "./rereview";
@@ -411,6 +411,13 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         // a crashed or dropped order).
         if (deps.queue.hasActiveOrder({ kind: "resolve-review", repo, prNumber: pr.number })) {
           skippedDuplicates += 1;
+          continue;
+        }
+
+        // The same failed verification on this head, over and over: no further order, flag the pull request (#1380).
+        const stall = deps.queue.resolveReviewStall({ repo, prNumber: pr.number, prHead: feedback.headSha });
+        if (stall.count >= RESOLVE_STALL_CAP) {
+          blocked.push({ repo, prNumber: pr.number, headSha: feedback.headSha });
           continue;
         }
 

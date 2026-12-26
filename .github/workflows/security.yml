@@ -1,0 +1,85 @@
+name: Security
+on:
+  pull_request:
+  push:
+    branches: [master]
+  schedule:
+    - cron: "17 5 * * 1"
+permissions:
+  contents: read
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Negative control (known bad sample must fail the audit)
+        run: bash .github/scripts/osv-audit.sh control
+      - name: Checkout exact base for comparison
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .security-base
+          persist-credentials: false
+      - name: Audit Bun lockfile (prints pass or fail and a count only)
+        if: github.event_name != 'pull_request'
+        run: bash .github/scripts/osv-audit.sh audit
+      - name: Audit new dependency findings
+        if: github.event_name == 'pull_request'
+        run: bash .github/scripts/osv-audit.sh delta .security-base/bun.lock
+  dependency-alerts:
+    # Findings go to private code scanning alerts, only from trusted runs (default branch and schedule).
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Write SARIF privately
+        run: bash .github/scripts/osv-audit.sh sarif "$RUNNER_TEMP/osv.sarif"
+      - uses: github/codeql-action/upload-sarif@48ab28a6f5dbc2a99bf1e0131198dd8f1df78169 # v3.28.0
+        with:
+          sarif_file: ${{ runner.temp }}/osv.sarif
+          category: osv-scanner
+  codeql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # Upload is allowed only outside pull requests; fork pull requests get a read-only token anyway.
+      security-events: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: codeql-init
+        uses: github/codeql-action/init@48ab28a6f5dbc2a99bf1e0131198dd8f1df78169 # v3.28.0
+        with:
+          languages: javascript-typescript
+          build-mode: none
+      - if: github.event_name != 'pull_request'
+        uses: github/codeql-action/analyze@48ab28a6f5dbc2a99bf1e0131198dd8f1df78169 # v3.28.0
+        with:
+          category: codeql-typescript
+          # Trusted runs upload findings; pull requests use the private comparison below.
+          upload: always
+          output: ${{ runner.temp }}/codeql-results
+      - name: Compare exact base and merge tree privately
+        if: github.event_name == 'pull_request'
+        env:
+          CODEQL: ${{ steps.codeql-init.outputs.codeql-path }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: bash .github/scripts/codeql-delta.sh
