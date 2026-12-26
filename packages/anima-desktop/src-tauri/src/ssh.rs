@@ -109,7 +109,7 @@ impl russh::client::Handler for ClientHandler {
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKey,
+        _server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         // Hosts are user-configured (typically Tailscale peers); accept.
         Ok(true)
@@ -173,7 +173,11 @@ async fn authenticate(
             .request_identities()
             .await
             .map_err(|e| SshError::Auth(format!("ssh-agent identities: {e}")))?;
-        for key in identities {
+        for identity in identities {
+            // Certificate identities were never offered; keep plain keys only.
+            let russh::keys::agent::AgentIdentity::PublicKey { key, .. } = identity else {
+                continue;
+            };
             let result = session
                 .authenticate_publickey_with(
                     &profile.user,
