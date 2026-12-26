@@ -652,6 +652,7 @@ export async function createProductionOrderWorker(input: {
 
   // Threads the host left open for the reviewer after a declined reply, per order; the verifier does not count them.
   const leftOpenThreads = new Map<string, number>();
+  const threadSnapshots = new Map<string, { ids: readonly string[]; at: string }>();
   const stopTick = startWorkOrderWorkerTick({
     queue,
     agents,
@@ -671,6 +672,10 @@ export async function createProductionOrderWorker(input: {
       authorActorByAgent: actors,
       git: defaultGitRunner,
       leftOpenThreads: (orderId) => leftOpenThreads.get(orderId) ?? 0,
+      threadSnapshot: (orderId) => threadSnapshots.get(orderId),
+      ...(workGithub.unresolvedThreadTexts
+        ? { unresolvedThreads: (repo: string, number: number) => workGithub.unresolvedThreadTexts!(repo, number) }
+        : {}),
       // Everything on the head must be green before the merge: pending checks and a failed check read are not green.
       checksGreen: async (repo, number) => {
         try {
@@ -724,8 +729,14 @@ export async function createProductionOrderWorker(input: {
         // An order made for unresolved threads has no standing change request: put the threads in the prompt.
         let threadText = "";
         try {
+          const readAt = new Date().toISOString();
           const threads = workGithub.unresolvedThreadTexts ? await workGithub.unresolvedThreadTexts(order.repo, order.prNumber) : [];
           threadText = formatUnresolvedThreads(threads);
+          // What the order starts with: the verifier accepts a no-commit finish once the author replied to all of it.
+          threadSnapshots.set(order.orderId, {
+            ids: threads.flatMap((t) => (t.id ? [t.id] : [])),
+            at: readAt,
+          });
         } catch (error) {
           log("error", "work order could not read review threads for the prompt", {
             orderId: order.orderId, error: error instanceof Error ? error.message : String(error),
