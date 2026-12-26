@@ -42,6 +42,7 @@ import {
   recoveryRewritesCandidate,
   type CandidateEvent,
 } from "./proactive-candidate-rules";
+import { admitShadow, revalidationHolds, shadowOutcome } from "./proactive-shadow-rules";
 
 export type CandidateStateName =
   | "pending"
@@ -249,6 +250,66 @@ export function boundText(value: string, field: string): string {
 }
 
 const SECRET_SHAPE = /(sk-[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|Bearer\s+[A-Za-z0-9._-]{8,}|(?:password|passwd|secret|api[_-]?key|token)\s*[:=]\s*\S{4,})/i;
+
+export type ShadowResult = "would_deliver" | "held" | "suppressed" | "silent";
+
+/** What the ledger needs of the configured policy to revalidate: the feature switch, the scope and the allowed hours. */
+export interface ShadowPolicy {
+  enabled: boolean;
+  agentId: string;
+  channel: string;
+  allowedHours: ProactiveTriggerConfig["allowedHours"];
+  timezone: string;
+}
+
+/** Facts read fresh from outside the ledger. `null` means unknown, and unknown always ends held. */
+export interface ShadowFacts {
+  /** The owner channel and agent are authorized for proactive shadow work. */
+  authorized: boolean;
+  /** The owner's current preference: may the agent raise things unprompted. */
+  proactiveAllowed: boolean | null;
+  /** Moves up whenever the owner changes a preference, so a change during the recheck is seen. */
+  preferenceVersion: number | null;
+  /** The version the candidate's source has now. It must equal the source version the candidate was prepared from. */
+  sourceVersion: number | null;
+  /** Whether the owner already dealt with the thing the candidate is about. */
+  handling: "open" | "handled" | "declined" | "unknown";
+}
+
+export interface ShadowClaim {
+  occurrenceKey: string;
+  generation: number;
+  leaseExpiresAt: number;
+}
+
+export interface ShadowRecord {
+  occurrenceKey: string;
+  agentId: string;
+  channel: string;
+  generation: number;
+  result: ShadowResult;
+  /** A fixed reason code, never owner text. */
+  detail: string;
+  recordedAt: number;
+}
+
+export interface ShadowAggregates {
+  total: number;
+  counts: Record<ShadowResult, number>;
+  /** Tokens the preparation runs of the counted occurrences spent. */
+  tokenCost: number;
+}
+
+type ShadowRefusal = "not-found" | "disabled" | "scope-mismatch" | "not-prepared" | "unauthorized" | "already-recorded";
+
+export type ShadowClaimResult =
+  | { ok: true; kind: "claimed"; claim: ShadowClaim }
+  | { ok: true; kind: "recorded"; record: ShadowRecord }
+  | { ok: false; reason: ShadowRefusal | "already-claimed" };
+
+export type ShadowRecordResult =
+  | { ok: true; record: ShadowRecord }
+  | { ok: false; reason: ShadowRefusal | "stale-claim" };
 
 export class ProactiveLedger {
   private readonly db: Database;
@@ -711,8 +772,192 @@ export class ProactiveLedger {
     });
   }
 
+  /**
+   * Shadow delivery, step one: the handoff. In one serialized transaction it checks the configured scope, the
+   * authorization, the candidate (it must be a prepared `would_deliver` record), the owner-activity generation read
+   * from this same store (the store `recordOwnerActivity` writes), the allowed hours and the facts handed in, and
+   * it takes the single shadow claim. A candidate that fails revalidation is recorded as held, suppressed or silent
+   * right here; one that passes gets a leased claim that `recordShadow` must fence again. Nothing here sends, and
+   * the candidate row is never touched: a shadow result cannot become `delivered`.
+   */
+  claimShadow(occurrenceKey: string, policy: ShadowPolicy, facts: ShadowFacts, input: { now: number; leaseMs: number }): ShadowClaimResult {
+    return this.transaction(() => {
+      const row = this.rowByKey(occurrenceKey);
+      const gate = this.shadowGate(row, policy, facts);
+      if (!gate.ok) return gate;
+      const existing = this.shadowRow(occurrenceKey);
+      if (existing?.status === "recorded") return { ok: false, reason: "already-recorded" } as const;
+      if (existing && (existing.lease_expires_at as number) > input.now) return { ok: false, reason: "already-claimed" } as const;
+      const generation = existing ? (existing.generation as number) + 1 : 1;
+      const verdict = this.shadowVerdict(row!, policy, facts, input.now, null, false);
+      const base = { generation, leaseExpiresAt: input.now + input.leaseMs, claimedAt: input.now, ownerGeneration: row!.owner_generation as number };
+      if (verdict.result !== "would_deliver") {
+        this.writeShadow(occurrenceKey, policy, base, "recorded", facts.preferenceVersion, verdict, input.now, existing != null);
+        return { ok: true, kind: "recorded", record: this.requireShadow(occurrenceKey) } as const;
+      }
+      this.writeShadow(occurrenceKey, policy, base, "claimed", facts.preferenceVersion, null, null, existing != null);
+      return { ok: true, kind: "claimed", claim: { occurrenceKey, generation, leaseExpiresAt: input.now + input.leaseMs } } as const;
+    });
+  }
+
+  /**
+   * Shadow delivery, step two: the fence immediately before recording. The claim generation must be the current,
+   * unexpired one. The owner generation is read again inside the transaction, so owner activity that arrived after
+   * the handoff suppresses the record. A preference version that moved since the claim also suppresses it.
+   */
+  recordShadow(
+    occurrenceKey: string,
+    generation: number,
+    policy: ShadowPolicy,
+    facts: ShadowFacts,
+    input: { now: number; cancelled?: boolean },
+  ): ShadowRecordResult {
+    return this.transaction(() => {
+      const row = this.rowByKey(occurrenceKey);
+      const gate = this.shadowGate(row, policy, facts);
+      if (!gate.ok) return gate;
+      const existing = this.shadowRow(occurrenceKey);
+      if (!existing) return { ok: false, reason: "stale-claim" } as const;
+      if (existing.status === "recorded") return { ok: false, reason: "already-recorded" } as const;
+      if ((existing.generation as number) !== generation || (existing.lease_expires_at as number) <= input.now) {
+        return { ok: false, reason: "stale-claim" } as const;
+      }
+      const verdict = this.shadowVerdict(row!, policy, facts, input.now, (existing.preference_version as number | null) ?? null, input.cancelled === true);
+      this.db.run("UPDATE proactive_shadow SET status = 'recorded', result = ?, detail = ?, recorded_at = ? WHERE occurrence_key = ?",
+        [verdict.result, verdict.detail, input.now, occurrenceKey]);
+      return { ok: true, record: this.requireShadow(occurrenceKey) } as const;
+    });
+  }
+
+  /** One recorded shadow result, or null when none was recorded (a claim still in flight is not a record). */
+  shadowRecord(occurrenceKey: string): ShadowRecord | null {
+    const row = this.shadowRow(occurrenceKey);
+    return row && row.status === "recorded" ? mapShadow(row) : null;
+  }
+
+  /** The active shadow claim of one occurrence, or null. */
+  shadowClaim(occurrenceKey: string, now: number): ShadowClaim | null {
+    const row = this.shadowRow(occurrenceKey);
+    if (!row || row.status !== "claimed" || (row.lease_expires_at as number) <= now) return null;
+    return { occurrenceKey, generation: row.generation as number, leaseExpiresAt: row.lease_expires_at as number };
+  }
+
+  /** Counts of recorded shadow results and the spend of their preparation runs. No candidate text. */
+  shadowAggregates(scope?: { agentId?: string; channel?: string }): ShadowAggregates {
+    const where = ["s.status = 'recorded'"];
+    const args: string[] = [];
+    if (scope?.agentId !== undefined) { where.push("s.agent_id = ?"); args.push(scope.agentId); }
+    if (scope?.channel !== undefined) { where.push("s.channel = ?"); args.push(scope.channel); }
+    const rows = this.db.query(`SELECT s.result AS result, COUNT(*) AS count, COALESCE(SUM(b.spent_tokens), 0) AS spent
+      FROM proactive_shadow s LEFT JOIN proactive_budget b ON b.occurrence_key = s.occurrence_key AND b.status = 'settled'
+      WHERE ${where.join(" AND ")} GROUP BY s.result`).all(...args) as Array<{ result: ShadowResult; count: number; spent: number }>;
+    const counts: Record<ShadowResult, number> = { would_deliver: 0, held: 0, suppressed: 0, silent: 0 };
+    let total = 0;
+    let spent = 0;
+    for (const row of rows) {
+      counts[row.result] = row.count;
+      total += row.count;
+      spent += row.spent;
+    }
+    return { total, counts, tokenCost: spent };
+  }
+
+  /** Recorded shadow results, newest first, with keys, results and reason codes only. */
+  shadowRecords(limit: number): ShadowRecord[] {
+    const rows = this.db.query("SELECT * FROM proactive_shadow WHERE status = 'recorded' ORDER BY recorded_at DESC, occurrence_key LIMIT ?")
+      .all(Math.max(0, Math.min(limit, 1000))) as Array<Record<string, unknown>>;
+    return rows.map(mapShadow);
+  }
+
+  private shadowRow(occurrenceKey: string): Record<string, unknown> | null {
+    return this.db.query("SELECT * FROM proactive_shadow WHERE occurrence_key = ?").get(occurrenceKey) as Record<string, unknown> | null;
+  }
+
+  private requireShadow(occurrenceKey: string): ShadowRecord {
+    const row = this.shadowRow(occurrenceKey);
+    if (!row) throw new Error(`shadow record disappeared: ${occurrenceKey}`);
+    return mapShadow(row);
+  }
+
+  private writeShadow(
+    occurrenceKey: string,
+    policy: ShadowPolicy,
+    base: { generation: number; leaseExpiresAt: number; claimedAt: number; ownerGeneration: number },
+    status: "claimed" | "recorded",
+    preferenceVersion: number | null,
+    verdict: { result: ShadowResult; detail: string } | null,
+    recordedAt: number | null,
+    replace: boolean,
+  ): void {
+    const result = verdict?.result ?? null;
+    const detail = verdict?.detail ?? null;
+    if (replace) {
+      this.db.run(`UPDATE proactive_shadow SET generation = ?, status = ?, lease_expires_at = ?, claimed_at = ?, owner_generation = ?,
+        preference_version = ?, result = ?, detail = ?, recorded_at = ? WHERE occurrence_key = ?`,
+      [base.generation, status, base.leaseExpiresAt, base.claimedAt, base.ownerGeneration, preferenceVersion, result, detail, recordedAt, occurrenceKey]);
+      return;
+    }
+    this.db.run(`INSERT INTO proactive_shadow (occurrence_key, agent_id, channel, generation, status, lease_expires_at, claimed_at,
+      owner_generation, preference_version, result, detail, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [occurrenceKey, policy.agentId, policy.channel, base.generation, status, base.leaseExpiresAt, base.claimedAt, base.ownerGeneration,
+      preferenceVersion, result, detail, recordedAt]);
+  }
+
+  /** The refusals that record nothing: feature off, wrong scope, a candidate never prepared, no authorization. */
+  private shadowGate(row: Record<string, unknown> | null, policy: ShadowPolicy, facts: ShadowFacts):
+    { ok: true } | { ok: false; reason: "not-found" | "disabled" | "scope-mismatch" | "not-prepared" | "unauthorized" } {
+    if (!row) return { ok: false, reason: "not-found" };
+    if (!policy.enabled) return { ok: false, reason: "disabled" };
+    const scopeMatch = row.agent_id === policy.agentId && row.channel === policy.channel && row.trigger_kind === IDLE_TRIGGER_KIND;
+    if (!scopeMatch) return { ok: false, reason: "scope-mismatch" };
+    if ((row.state as number) !== STATE_CODE.would_deliver) return { ok: false, reason: "not-prepared" };
+    if (!facts.authorized) return { ok: false, reason: "unauthorized" };
+    return { ok: true };
+  }
+
+  /** Revalidates one prepared candidate against the current state and returns the shadow result with a reason code. */
+  private shadowVerdict(
+    row: Record<string, unknown>,
+    policy: ShadowPolicy,
+    facts: ShadowFacts,
+    now: number,
+    baselinePreference: number | null,
+    cancelled: boolean,
+  ): { result: ShadowResult; detail: string } {
+    const activity = this.ownerActivityRow(row.agent_id as string, row.channel as string);
+    const historyKnown = activity && activity.generation >= 1 && Number.isFinite(activity.lastActivityAt) ? 1 : 0;
+    const generationCurrent = activity ? generationIsCurrent(row.owner_generation as number, activity.generation) : 0;
+    const factsKnown = facts.proactiveAllowed !== null && facts.preferenceVersion !== null && facts.handling !== "unknown" ? 1 : 0;
+    const preferenceOff = facts.proactiveAllowed === false;
+    const preferenceMoved = baselinePreference !== null && facts.preferenceVersion !== null && facts.preferenceVersion !== baselinePreference;
+    const preferenceCurrent = preferenceOff || preferenceMoved ? 0 : 1;
+    const handled = facts.handling === "handled" || facts.handling === "declined";
+    const notHandled = handled ? 0 : 1;
+    const insideHours = insideAllowedHours(now, policy) ? 1 : 0;
+    const sourceFresh = facts.sourceVersion !== null && facts.sourceVersion === (row.source_version as number) ? 1 : 0;
+    const hasContent = String(row.prepared_summary ?? "").trim().length > 0 ? 1 : 0;
+    const notCancelled = cancelled ? 0 : 1;
+    const code = shadowOutcome(historyKnown, generationCurrent, preferenceCurrent, notHandled, notCancelled, factsKnown, insideHours, sourceFresh, hasContent);
+    const revalidated = revalidationHolds(historyKnown, generationCurrent, sourceFresh, preferenceCurrent, notHandled, notCancelled);
+    // The admission rule is the last word on a would-deliver result: anything it refuses stays held.
+    if (code === 7 && admitShadow(1, 1, 1, revalidated, insideHours, 1, 1) !== 1) return { result: "held", detail: "admission_refused" };
+    if (code === 7) return { result: "would_deliver", detail: "would_deliver" };
+    if (code === 3) return { result: "silent", detail: "no_content" };
+    const result: ShadowResult = code === 2 ? "suppressed" : "held";
+    if (historyKnown !== 1) return { result, detail: "history_unknown" };
+    if (notCancelled !== 1) return { result, detail: "cancelled" };
+    if (generationCurrent !== 1) return { result, detail: "stale_generation" };
+    if (preferenceOff) return { result, detail: "preference_off" };
+    if (preferenceMoved) return { result, detail: "preference_changed" };
+    if (handled) return { result, detail: facts.handling === "declined" ? "declined" : "handled" };
+    if (factsKnown !== 1) return { result, detail: "facts_unknown" };
+    if (insideHours !== 1) return { result, detail: "outside_hours" };
+    return { result, detail: facts.sourceVersion === null ? "source_missing" : "source_stale" };
+  }
+
   private deleteOccurrence(occurrenceKey: string): void {
     this.db.run("DELETE FROM proactive_claims WHERE occurrence_id = ?", [occurrenceKey]);
+    this.db.run("DELETE FROM proactive_shadow WHERE occurrence_key = ?", [occurrenceKey]);
     this.db.run("DELETE FROM proactive_candidates WHERE occurrence_key = ?", [occurrenceKey]);
   }
 
@@ -829,6 +1074,22 @@ export class ProactiveLedger {
       settled_at INTEGER
     )`);
     this.db.run("CREATE INDEX IF NOT EXISTS idx_proactive_budget_scope ON proactive_budget(agent_id, channel)");
+    // Shadow delivery records (#1345). One row per occurrence: the primary key is the atomic claim. This table never
+    // feeds the candidate state, so a shadow result cannot become a delivery.
+    this.db.run(`CREATE TABLE IF NOT EXISTS proactive_shadow (
+      occurrence_key TEXT PRIMARY KEY,
+      agent_id TEXT NOT NULL,
+      channel TEXT NOT NULL,
+      generation INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      lease_expires_at INTEGER NOT NULL,
+      claimed_at INTEGER NOT NULL,
+      owner_generation INTEGER NOT NULL,
+      preference_version INTEGER,
+      result TEXT,
+      detail TEXT,
+      recorded_at INTEGER
+    )`);
   }
 }
 
@@ -873,6 +1134,18 @@ function mapReservation(row: Record<string, unknown>): BudgetReservation {
     status: row.status as "reserved" | "settled",
     spent: { calls: row.spent_calls as number, tokens: row.spent_tokens as number, timeMs: row.spent_time_ms as number },
     settleReason: (row.settle_reason as string | null) ?? null,
+  };
+}
+
+function mapShadow(row: Record<string, unknown>): ShadowRecord {
+  return {
+    occurrenceKey: row.occurrence_key as string,
+    agentId: row.agent_id as string,
+    channel: row.channel as string,
+    generation: row.generation as number,
+    result: row.result as ShadowResult,
+    detail: (row.detail as string | null) ?? "",
+    recordedAt: (row.recorded_at as number | null) ?? 0,
   };
 }
 
