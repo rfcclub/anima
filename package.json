@@ -11,6 +11,7 @@
     "dev": "bun --watch src/server.ts",
     "dev:ui": "ANIMA_UI_ENABLED=true bun --watch src/server.ts",
     "cli": "bun src/cli.ts",
+    "bench:runtime": "bun scripts/bench-runtime.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "lint": "bun scripts/lint.ts",

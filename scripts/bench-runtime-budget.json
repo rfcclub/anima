@@ -1,0 +1,6 @@
+{
+  "turnOverheadMsP50": 3,
+  "turnOverheadMsP95": 6,
+  "harnessRssMbAfterSetup": 120,
+  "harnessRssMbAfterRun": 140
+}
