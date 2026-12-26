@@ -1,5 +1,8 @@
 # anima
 
+[![CI](https://github.com/rfcclub/anima/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/rfcclub/anima/actions/workflows/ci.yml)
+[![Security](https://github.com/rfcclub/anima/actions/workflows/security.yml/badge.svg?branch=master)](https://github.com/rfcclub/anima/actions/workflows/security.yml)
+
 Colony agent runtime — run persistent, identity-grounded AI agents with full tool access.
 
 ## What is anima?
