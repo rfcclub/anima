@@ -1,5 +1,5 @@
 /**
- * Slot accounting for the order lane (#1334), kept alone in this file so gdp-wired can read it. Its laws are
+ * Slot accounting for the work lane and the review lane (#1334, #1358), kept alone in this file so gdp-wired can read it. Its laws are
  * checked by `__tests__/work/lane-slots.test.ts`.
  *
  * A slot is one provider/model pair with a count of how many sessions it may run at once. `running` is how many
@@ -10,7 +10,8 @@
  * is already at its configured count. A change of the slot list carries `running` as it is — sessions already
  * running finish on the slot they started on and are never killed to make the numbers fit — and a shrink takes
  * effect at once for new claims: while `running` is at or above the new count no further claim starts there, and a
- * grow opens the new slots at once.
+ * grow opens the new slots at once. Both lanes run the same worker, so the rule holds for each: a lane never runs more
+ * sessions on a slot than its configured count, including while the operator's lane file shrinks it.
  */
 export type SlotEvent = "claim" | "finish";
 

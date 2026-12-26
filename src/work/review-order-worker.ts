@@ -13,11 +13,13 @@ import type { ReviewVerdict } from "../mesh-jobs/verdict-retain";
 import { baseForRepo } from "./config";
 import type { ReviewInfo } from "./evidence";
 import { laneAgents } from "./lane-agents";
+import type { LaneProvider } from "./lane-providers";
 import {
   createOrderDoneVerifier,
   orderConcurrencyFromEnv,
   startWorkOrderWorkerTick,
   type SharedLaneBudget,
+  type WorkOrderWorkerHandle,
 } from "./order-production";
 import type { WorkOrderQueue } from "./order-queue";
 import type { OrderSessionOutcome } from "./order-runner";
@@ -69,6 +71,11 @@ export interface ReviewOrderWorkerDeps {
   intervalMs?: number;
   concurrency?: number;
   sharedBudget?: SharedLaneBudget;
+  /**
+   * Provider slots of the review lane (#1358), in priority order. When given, `concurrency` is ignored: the lane
+   * runs at most the sum of the slots, and a review turn runs on the provider and model of the slot it holds.
+   */
+  lanes?: readonly LaneProvider[];
   runOnStart?: boolean;
   signal?: AbortSignal;
   log: ConsumerLog;
@@ -109,7 +116,7 @@ export interface ReviewOrderWorkerDeps {
  */
 export async function createReviewOrderWorkerTick(
   input: ReviewOrderWorkerDeps,
-): Promise<() => Promise<void>> {
+): Promise<WorkOrderWorkerHandle> {
   const { config, queue, log, github, listOpenPrs, readPrFeedback, readPrReviews, postReview, prepareReviewTree, reviewImpact, markReviewed, retainReviewVerdict } = input;
 
   const workerModel = new Map<string, { provider: string; model: string }>();
@@ -177,6 +184,7 @@ export async function createReviewOrderWorkerTick(
     ...(input.signal ? { signal: input.signal } : {}),
     concurrency: input.concurrency ?? Math.max(1, Math.min(Math.max(1, reviewAgents.length), orderConcurrencyFromEnv())),
     ...(input.sharedBudget ? { sharedBudget: input.sharedBudget } : {}),
+    ...(input.lanes?.length ? { lanes: input.lanes } : {}),
     verifyDone: createOrderDoneVerifier({
       listOpenPrs,
       readPrFeedback,
@@ -198,7 +206,7 @@ export async function createReviewOrderWorkerTick(
       }
       return { base: baseRef || baseForRepo(config.repoBases, config.base, order.repo) };
     },
-    runSession: async ({ order, signal, markRunning }): Promise<OrderSessionOutcome> => {
+    runSession: async ({ order, signal, markRunning, lane }): Promise<OrderSessionOutcome> => {
       const agentName = order.assignee?.trim() ?? "";
       const targetHead = order.prHead?.trim() ?? "";
       if (!agentName || order.prNumber === null || !FULL_SHA.test(targetHead)) {
@@ -283,7 +291,8 @@ export async function createReviewOrderWorkerTick(
         });
         // No forced provider/model: without an explicit per-worker override the turn runs through the reviewer's
         // own configured provider chain (the work config's default provider timed out on real review prompts).
-        const useModel = workerModel.get(agentName) ?? {};
+        // A review lane slot (#1358) names the provider and model of the turn; it wins over the reviewer's own entry.
+        const useModel = lane ? { provider: lane.provider, model: lane.model } : workerModel.get(agentName) ?? {};
         const turnAc = new AbortController();
         const onOuterAbort = () => turnAc.abort();
         if (signal.aborted) turnAc.abort();
