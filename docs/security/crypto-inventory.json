@@ -3548,7 +3548,7 @@
       "unknowns": [],
       "file": "src/continuity/proactive-ledger.ts",
       "symbols": [
-        "ProactiveLedger.createOrGet"
+        "ProactiveLedger.createOrGetInner"
       ],
       "apis": [
         "randomUUID"
