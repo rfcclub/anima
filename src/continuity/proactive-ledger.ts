@@ -125,6 +125,8 @@ export interface ProactiveCandidate {
   origin: OriginRef;
   decisionNeeded: string | null;
   outcome: CandidateStateName | null;
+  /** Why a terminal outcome happened (for example `provider_error` or `parse_failure`), apart from the state. */
+  outcomeDetail: string | null;
   createdAt: number;
   updatedAt: number;
   terminalAt: number | null;
@@ -163,6 +165,21 @@ export type PreparationOutcome =
   | "cancelled";
 
 export type DeliveryOutcome = "delivered" | "unknown";
+
+/** A revised candidate: the content a preparation run wrote. Revision and source version are bumped on write. */
+export interface CandidateRevision {
+  preparedSummary: string;
+  whyNow: string;
+  decisionNeeded?: string | null;
+  sourceVersion: number;
+}
+
+export interface SettleExtras {
+  /** Short machine reason kept next to the outcome, so two failures stay apart. */
+  detail?: string;
+  /** A revised candidate written in the same step as the settlement. Only a `would_deliver` outcome takes it. */
+  revision?: CandidateRevision;
+}
 
 export interface RecoveryRecord {
   occurrenceKey: string;
@@ -355,21 +372,54 @@ export class ProactiveLedger {
    * occurrence holds a budget reservation it is settled in the same step: a reported `usage` is charged (capped at
    * the reservation) and the rest is released; without a report the whole reservation counts as spent.
    */
-  settlePreparation(occurrenceKey: string, generation: number, outcome: PreparationOutcome, now: number, usage?: BudgetAmounts): WriteResult {
+  settlePreparation(
+    occurrenceKey: string,
+    generation: number,
+    outcome: PreparationOutcome,
+    now: number,
+    usage?: BudgetAmounts,
+    extras: SettleExtras = {},
+  ): WriteResult {
     return this.transaction(() => {
       const fence = this.checkFence(occurrenceKey, "preparation", generation);
       if (!fence.ok) return fence;
+      if (extras.revision && outcome !== "would_deliver") return { ok: false, reason: "illegal-transition" } as const;
+      const detail = extras.detail === undefined ? null : boundText(extras.detail, "detail");
+      if (extras.revision) this.writeRevision(occurrenceKey, extras.revision, now);
       if (admitSettlement(0, 0, STATE_CODE[outcome]) !== 1) return { ok: false, reason: "illegal-transition" } as const;
       const row = this.rowByKey(occurrenceKey)!;
       const next = nextCandidateState(row.state as number, outcome satisfies CandidateEvent);
       if (next !== STATE_CODE[outcome]) return { ok: false, reason: "illegal-transition" } as const;
       this.db.run("UPDATE proactive_claims SET status = 'completed', closed_at = ? WHERE occurrence_id = ? AND claim_type = 0 AND generation = ?",
         [now, occurrenceKey, generation]);
-      this.db.run(`UPDATE proactive_candidates SET state = ?, outcome = ?, updated_at = ?, terminal_at = ? WHERE occurrence_key = ?`,
-        [next, outcome, now, now, occurrenceKey]);
+      this.db.run(`UPDATE proactive_candidates SET state = ?, outcome = ?, outcome_detail = ?, updated_at = ?, terminal_at = ? WHERE occurrence_key = ?`,
+        [next, outcome, detail, now, now, occurrenceKey]);
       this.settleReservation(occurrenceKey, usage, now, outcome);
       return { ok: true, candidate: this.requireCandidate(occurrenceKey) } as const;
     });
+  }
+
+  /**
+   * Writes a revised candidate under the preparation claim: the summary, the reason, the decision needed and the
+   * source version change, and the candidate revision goes up by one. A fenced write: a stale or missing claim and
+   * a terminal occurrence are refused, and the record stays as it was.
+   */
+  reviseCandidate(occurrenceKey: string, generation: number, revision: CandidateRevision, now: number): WriteResult {
+    return this.transaction(() => {
+      const fence = this.checkFence(occurrenceKey, "preparation", generation);
+      if (!fence.ok) return fence;
+      this.writeRevision(occurrenceKey, revision, now);
+      return { ok: true, candidate: this.requireCandidate(occurrenceKey) } as const;
+    });
+  }
+
+  private writeRevision(occurrenceKey: string, revision: CandidateRevision, now: number): void {
+    const preparedSummary = boundText(revision.preparedSummary, "preparedSummary");
+    const whyNow = boundText(revision.whyNow, "whyNow");
+    const decisionNeeded = revision.decisionNeeded == null ? null : boundText(revision.decisionNeeded, "decisionNeeded");
+    this.db.run(`UPDATE proactive_candidates SET prepared_summary = ?, why_now = ?, decision_needed = ?, source_version = ?,
+      candidate_revision = candidate_revision + 1, updated_at = ? WHERE occurrence_key = ?`,
+    [preparedSummary, whyNow, decisionNeeded, revision.sourceVersion, now, occurrenceKey]);
   }
 
   /**
@@ -738,6 +788,8 @@ export class ProactiveLedger {
       updated_at INTEGER NOT NULL,
       terminal_at INTEGER
     )`);
+    const columns = this.db.query("PRAGMA table_info(proactive_candidates)").all() as Array<{ name: string }>;
+    if (!columns.some((column) => column.name === "outcome_detail")) this.db.run("ALTER TABLE proactive_candidates ADD COLUMN outcome_detail TEXT");
     this.db.run("CREATE INDEX IF NOT EXISTS idx_proactive_terminal ON proactive_candidates(terminal_at)");
     this.db.run(`CREATE TABLE IF NOT EXISTS proactive_claims (
       occurrence_id TEXT NOT NULL,
@@ -798,6 +850,7 @@ function mapCandidate(row: Record<string, unknown>): ProactiveCandidate {
     origin: { kind: row.origin_kind as "message" | "job", ref: row.origin_ref as string },
     decisionNeeded: (row.decision_needed as string | null) ?? null,
     outcome: (row.outcome as CandidateStateName | null) ?? null,
+    outcomeDetail: (row.outcome_detail as string | null) ?? null,
     createdAt: row.created_at as number,
     updatedAt: row.updated_at as number,
     terminalAt: (row.terminal_at as number | null) ?? null,
