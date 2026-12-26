@@ -163,8 +163,8 @@ function findMatches(text: string, options?: RedactSecretsOptions): SecretMatch[
   const matches: SecretMatch[] = [];
 
   // Whole PEM blocks redact their body; the second pattern retains detection of incomplete headers.
-  addRegexMatches(text, matches, /-----BEGIN ([^\r\n]*PRIVATE KEY)-----[\s\S]*?-----END \1-----/g, "private-key");
-  addRegexMatches(text, matches, /-----BEGIN [^\r\n]*PRIVATE KEY-----/g, "private-key");
+  addRegexMatches(text, matches, /-----BEGIN ([^\r\n]*PRIVATE KEY(?: BLOCK)?)-----[\s\S]*?-----END \1-----/g, "private-key");
+  addRegexMatches(text, matches, /-----BEGIN [^\r\n]*PRIVATE KEY(?: BLOCK)?-----/g, "private-key");
   // An installation token may carry dot-separated parts after the prefix; all of them are the token.
   addRegexMatches(text, matches, /\b(?:ghp_|ghs_|gho_|github_pat_)[A-Za-z0-9_]{20,}(?:\.[A-Za-z0-9_-]+){0,2}/g, "github-token");
   addRegexMatches(text, matches, /\bsk-[A-Za-z0-9_-]{20,}/g, "sk-key");
