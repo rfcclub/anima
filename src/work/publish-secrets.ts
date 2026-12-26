@@ -159,12 +159,26 @@ function isWholeCode(line: string): boolean {
   return false;
 }
 
+/**
+ * Private-key headers and whole PEM blocks. A header whose label (between BEGIN and PRIVATE KEY) holds regular-expression
+ * metacharacters describes a header, as in a secret scanner's source, and is left alone. The decision is made per span.
+ */
+function addPrivateKeyMatches(text: string, matches: SecretMatch[]): void {
+  for (const header of text.matchAll(/-----BEGIN ([^\r\n]*?)PRIVATE KEY-----/g)) {
+    const label = header[1]!;
+    if (/[()|?*+[\]{}\\^$]/.test(label)) continue;
+    const start = header.index!;
+    const headerEnd = start + header[0].length;
+    const endMarker = `-----END ${label}PRIVATE KEY-----`;
+    const endAt = text.indexOf(endMarker, headerEnd);
+    matches.push({ start, end: endAt === -1 ? headerEnd : endAt + endMarker.length, kind: "private-key" });
+  }
+}
+
 function findMatches(text: string, options?: RedactSecretsOptions): SecretMatch[] {
   const matches: SecretMatch[] = [];
 
-  // Whole PEM blocks redact their body; the second pattern retains detection of incomplete headers.
-  addRegexMatches(text, matches, /-----BEGIN ([^\r\n]*PRIVATE KEY)-----[\s\S]*?-----END \1-----/g, "private-key");
-  addRegexMatches(text, matches, /-----BEGIN [^\r\n]*PRIVATE KEY-----/g, "private-key");
+  addPrivateKeyMatches(text, matches);
   // An installation token may carry dot-separated parts after the prefix; all of them are the token.
   addRegexMatches(text, matches, /\b(?:ghp_|ghs_|gho_|github_pat_)[A-Za-z0-9_]{20,}(?:\.[A-Za-z0-9_-]+){0,2}/g, "github-token");
   addRegexMatches(text, matches, /\bsk-[A-Za-z0-9_-]{20,}/g, "sk-key");
