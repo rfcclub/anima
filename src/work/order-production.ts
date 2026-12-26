@@ -196,6 +196,14 @@ export function createOrderDoneVerifier(deps: {
   sleep?: (ms: number) => Promise<void>;
   /** Unresolved threads the host knowingly left open for the reviewer (a declined reply, #1130); they do not fail the order. */
   leftOpenThreads?: (orderId: string) => number;
+  /**
+   * The unresolved threads an order started with (their ids) and when it started. With this and `unresolvedThreads`,
+   * an order whose threads need no commit finishes once the pull request author has replied to every one of them
+   * after that moment (#1380). Absent means a pushed head is always required for unresolved threads.
+   */
+  threadSnapshot?: (orderId: string) => { ids: readonly string[]; at: string } | undefined;
+  /** Reads the unresolved threads of a pull request now, with their latest comments. */
+  unresolvedThreads?: (repo: string, number: number) => Promise<import("./order-threads").UnresolvedThread[]>;
   /** Merges the pull request under the merge rule once the head is approved and clean; returns whether it merged. */
   mergePullRequest?: (repo: string, number: number, headSha: string) => Promise<{ merged: boolean; reason?: string }>;
   /** True only when every check on the head is green (pending and unreadable checks are not green). */
@@ -286,11 +294,29 @@ export function createOrderDoneVerifier(deps: {
       // thread, no conflict, no failing check) does not: the worker changed nothing because there is nothing it can
       // change, and the loop keeps polling (the change request still blocks the merge) instead of handing off forever
       // (#1138).
-      const needsPushedHead = unresolved || fb.conflicting === true || failingChecks.length > 0;
+      // Threads that need no commit end with a reply: every thread of the order's snapshot that is still open must
+      // carry a reply from the pull request author written after the order began. An older reply does not count, and a
+      // conflict or a failing check still needs a pushed head, so this never hides them.
+      let threadsAnswered = false;
+      const snapshot = unresolved ? deps.threadSnapshot?.(order.orderId) : undefined;
+      if (unresolved && snapshot && deps.unresolvedThreads) {
+        const sinceMs = Date.parse(snapshot.at);
+        const normalize = (login: string): string => login.trim().toLowerCase().replace(/^app\//, "").replace(/\[bot\]$/, "");
+        const authorNow = normalize(fb.authorLogin);
+        try {
+          const open = await deps.unresolvedThreads(order.repo, order.prNumber);
+          const mine = open.filter((t) => t.id !== undefined && snapshot.ids.includes(t.id));
+          threadsAnswered = Number.isFinite(sinceMs) && snapshot.ids.length > 0 && mine.every((t) =>
+            (t.latest ?? []).some((c) => normalize(c.author) === authorNow && Date.parse(c.createdAt) > sinceMs));
+        } catch {
+          threadsAnswered = false;
+        }
+      }
+      const needsPushedHead = (unresolved && !threadsAnswered) || fb.conflicting === true || failingChecks.length > 0;
       if (needsPushedHead && order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
         return { ok: false, reason: `PR #${order.prNumber} head unchanged (${fb.headSha}); push a new commit` };
       }
-      if (unresolved) {
+      if (unresolved && !threadsAnswered) {
         return {
           ok: false,
           reason: `PR #${order.prNumber} still has ${fb.unresolvedComments} unresolved review thread(s); reply to each one and resolve it`,

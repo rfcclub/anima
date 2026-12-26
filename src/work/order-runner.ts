@@ -16,7 +16,7 @@
 import { rmSync } from "node:fs";
 import type { OrderActivitySink } from "../mesh-a2a/agent-activity";
 import { isKiroRepoAllowed } from "./lane-providers";
-import { DEFAULT_CLAIM_LEASE_MS, DEFAULT_MAX_HANDOFF_DEPTH, REVIEW_RETRY_MAX_ROUND, type WorkOrder, type WorkOrderCredits, type WorkOrderLane, type WorkOrderQueue } from "./order-queue";
+import { DEFAULT_CLAIM_LEASE_MS, DEFAULT_MAX_HANDOFF_DEPTH, REVIEW_RETRY_MAX_ROUND, RESOLVE_STALL_CAP, stallKeyFromNote, type WorkOrder, type WorkOrderCredits, type WorkOrderLane, type WorkOrderQueue } from "./order-queue";
 import {
   cleanupFinishedOrderWorktrees,
   orderWorktreeRoot,
@@ -585,6 +585,32 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
         changedFiles: checkpoint.changedFiles,
       });
       if (takenOver()) return superseded();
+      // The same failed verification on the same head, again and again, will not fix itself: stop the chain and leave
+      // the pull request flagged for a person instead of making another order (#1380).
+      const stallKey = order.kind === "resolve-review" && order.prNumber !== null ? stallKeyFromNote(note) : null;
+      if (stallKey !== null && order.prNumber !== null) {
+        const prior = deps.queue.resolveReviewStall({ repo: order.repo, prNumber: order.prNumber, prHead: order.prHead });
+        if (prior.key === stallKey && prior.count + 1 >= RESOLVE_STALL_CAP) {
+          const stopped = deps.queue.drop(order.orderId, note, {
+            ...(credits !== undefined ? { credits } : {}),
+            attempt,
+            source: deps.claimSource,
+            reasonCode: "released",
+          });
+          if (!stopped.ok && stopped.reason === "stale-attempt") return superseded();
+          const cleanup =
+            deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
+          deps.log?.("error", "work order stopped: the same verification failure repeated on this head, a person must look", {
+            orderId: order.orderId, prNumber: order.prNumber, head: order.prHead, reason: stallKey,
+          });
+          return {
+            status: "dropped",
+            order: stopped.ok ? (stopped.order ?? order) : (stopped.order ?? order),
+            reason: stallKey,
+            ...(cleanup ? { cleanup } : {}),
+          };
+        }
+      }
       const handed = deps.queue.handoff(order.orderId, deps.agent, note, {
         // The check loop continues through a HANDOFF until the pull request merges (#1135); only implement chains
         // keep the depth cap.
