@@ -49,6 +49,24 @@ describe("scanSecrets", () => {
     expect(scanSecrets("-----BEGIN " + "PRIVATE KEY-----\npartial body")).toBe("private-key");
   });
 
+  test("redacts a complete PGP secret key block", () => {
+    const pgp = "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----\nlQdGBF-body\n-----END PGP " + "PRIVATE KEY BLOCK-----";
+    expect(scanSecrets(pgp)).toBe("private-key");
+    expect(redactSecrets(`before\n${pgp}\nafter`)).toBe("before\n[redacted]\nafter");
+  });
+
+  test("redacts a cut-off PGP secret key block", () => {
+    const cut = "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----\nlQdGBF-body";
+    expect(scanSecrets(cut)).toBe("private-key");
+    expect(redactSecrets(cut)).not.toContain("BEGIN PGP");
+  });
+
+  test("ignores a PGP public key block", () => {
+    const pub = "-----BEGIN PGP " + "PUBLIC KEY BLOCK-----\nmQENBF-body\n-----END PGP " + "PUBLIC KEY BLOCK-----";
+    expect(scanSecrets(pub)).toBeNull();
+    expect(redactSecrets(pub)).toBe(pub);
+  });
+
   test("redacts the entire PEM block, including its body", () => {
     expect(redactSecrets(`before\n${pem}\nafter`)).toBe("before\n[redacted]\nafter");
   });

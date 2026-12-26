@@ -51,3 +51,14 @@ describe("private-key header patterns", () => {
     expect(redactToolOutput(text)).toBe(text);
   });
 });
+
+describe("a PGP block next to a regex exemption", () => {
+  test("the PGP block is still redacted", () => {
+    const pgp = `${dashes}BEGIN PGP PRIVATE KEY BLOCK${dashes}\nlQdGBF-body\n${dashes}END PGP PRIVATE KEY BLOCK${dashes}`;
+    const out = redactToolOutput(`${regexLine}\n${pgp}`);
+    expect(out).toContain("(?:RSA |EC |OPENSSH )?");
+    expect(out).not.toContain("lQdGBF-body");
+    expect(out).not.toContain("BEGIN PGP");
+    expect(scanSecrets(pgp)).toBe("private-key");
+  });
+});
