@@ -35,6 +35,8 @@ export interface ProactiveTriggerConfig {
   caps: BudgetAmounts;
   /** What one admitted occurrence reserves. */
   perOccurrence: BudgetAmounts;
+  /** Opt-in for shadow delivery recording (#1345). Off unless `shadowDelivery: true`. Never sends anything. */
+  shadowDelivery: boolean;
 }
 
 export type ProactiveConfigResult =
@@ -84,6 +86,7 @@ export function parseProactiveTriggerConfig(raw: unknown): ProactiveConfigResult
       slot: value.slot,
       caps,
       perOccurrence,
+      shadowDelivery: value.shadowDelivery === true,
     },
   };
 }
