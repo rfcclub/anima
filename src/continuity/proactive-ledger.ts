@@ -17,6 +17,23 @@ import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
+  IDLE_TRIGGER_KIND,
+  insideAllowedHours,
+  slotFor,
+  type BudgetAmounts,
+  type ProactiveTriggerConfig,
+} from "./proactive-trigger-config";
+import {
+  admitOccurrence,
+  admitReservation,
+  cancelsOnGeneration,
+  fitsCap,
+  generationIsCurrent,
+  isDue,
+  pastCooldown,
+  settledAmount,
+} from "./proactive-trigger-rules";
+import {
   admitClaim,
   admitFencedWrite,
   admitSettlement,
@@ -36,7 +53,8 @@ export type CandidateStateName =
   | "budget_blocked"
   | "would_deliver"
   | "delivered"
-  | "unknown";
+  | "unknown"
+  | "cancelled";
 
 export type ClaimType = "preparation" | "delivery";
 
@@ -51,6 +69,7 @@ const STATE_CODE: Record<CandidateStateName, number> = {
   would_deliver: 7,
   delivered: 8,
   unknown: 9,
+  cancelled: 10,
 };
 
 const STATE_NAME: Record<number, CandidateStateName> = Object.fromEntries(
@@ -140,7 +159,8 @@ export type PreparationOutcome =
   | "refused"
   | "failed"
   | "budget_blocked"
-  | "would_deliver";
+  | "would_deliver"
+  | "cancelled";
 
 export type DeliveryOutcome = "delivered" | "unknown";
 
@@ -150,6 +170,44 @@ export interface RecoveryRecord {
   generation: number;
   action: "released" | "unknown";
 }
+
+export interface OwnerActivity {
+  agentId: string;
+  channel: string;
+  generation: number;
+  lastActivityAt: number;
+  cooldownUntil: number;
+}
+
+export interface BudgetReservation extends BudgetAmounts {
+  occurrenceKey: string;
+  status: "reserved" | "settled";
+  spent: BudgetAmounts;
+  settleReason: string | null;
+}
+
+export interface BudgetTotals {
+  spent: BudgetAmounts;
+  reserved: BudgetAmounts;
+  /** Spent plus still reserved: what the caps are checked against. */
+  committed: BudgetAmounts;
+}
+
+export type AdmitReason =
+  | "scope-mismatch"
+  | "history-unknown"
+  | "stale-generation"
+  | "invalid-timezone"
+  | "duplicate"
+  | "cancelled"
+  | "not-due"
+  | "cooldown"
+  | "outside-hours"
+  | "budget-exhausted";
+
+export type AdmitResult =
+  | { admitted: true; candidate: ProactiveCandidate; reservation: BudgetAmounts }
+  | { admitted: false; reason: AdmitReason; candidate?: ProactiveCandidate };
 
 export interface LedgerOptions {
   retentionMs?: number;
@@ -201,28 +259,32 @@ export class ProactiveLedger {
 
   /** Creates the occurrence or returns the existing one. The same key with a different scope is refused. */
   createOrGet(input: CandidateInput): CreateOrGetResult {
+    return this.transaction(() => this.createOrGetInner(input));
+  }
+
+  private createOrGetInner(input: CandidateInput, initialState = 0): CreateOrGetResult {
     const occurrenceKey = input.occurrenceKey ?? occurrenceKeyFor({ ...input, slot: `${input.origin.kind}:${input.origin.ref}` });
     const preparedSummary = boundText(input.preparedSummary, "preparedSummary");
     const whyNow = boundText(input.whyNow, "whyNow");
     const decisionNeeded = input.decisionNeeded == null ? null : boundText(input.decisionNeeded, "decisionNeeded");
-    return this.transaction(() => {
-      const existing = this.rowByKey(occurrenceKey);
-      if (existing) {
-        if (existing.agent_id !== input.agentId || existing.channel !== input.channel || existing.trigger_kind !== input.triggerKind) {
-          return { ok: false, reason: "scope-conflict" } as const;
-        }
-        return { ok: true, candidate: mapCandidate(existing), created: false } as const;
+    const existing = this.rowByKey(occurrenceKey);
+    if (existing) {
+      if (existing.agent_id !== input.agentId || existing.channel !== input.channel || existing.trigger_kind !== input.triggerKind) {
+        return { ok: false, reason: "scope-conflict" } as const;
       }
-      const id = crypto.randomUUID();
-      this.db.run(`
-        INSERT INTO proactive_candidates (
-          id, occurrence_key, agent_id, channel, trigger_kind, owner_generation, candidate_revision, source_version,
-          state, prepared_summary, why_now, origin_kind, origin_ref, decision_needed, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
-      `, [id, occurrenceKey, input.agentId, input.channel, input.triggerKind, input.ownerGeneration, input.candidateRevision,
-        input.sourceVersion, preparedSummary, whyNow, input.origin.kind, input.origin.ref, decisionNeeded, input.now, input.now]);
-      return { ok: true, candidate: this.requireCandidate(occurrenceKey), created: true } as const;
-    });
+      return { ok: true, candidate: mapCandidate(existing), created: false } as const;
+    }
+    const id = crypto.randomUUID();
+    const terminal = initialState >= 2;
+    this.db.run(`
+      INSERT INTO proactive_candidates (
+        id, occurrence_key, agent_id, channel, trigger_kind, owner_generation, candidate_revision, source_version,
+        state, prepared_summary, why_now, origin_kind, origin_ref, decision_needed, outcome, created_at, updated_at, terminal_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, [id, occurrenceKey, input.agentId, input.channel, input.triggerKind, input.ownerGeneration, input.candidateRevision,
+      input.sourceVersion, initialState, preparedSummary, whyNow, input.origin.kind, input.origin.ref, decisionNeeded,
+      terminal ? STATE_NAME[initialState] : null, input.now, input.now, terminal ? input.now : null]);
+    return { ok: true, candidate: this.requireCandidate(occurrenceKey), created: true } as const;
   }
 
   get(occurrenceKey: string): ProactiveCandidate | null {
@@ -288,8 +350,12 @@ export class ProactiveLedger {
     return this.fencedPreparationWrite(occurrenceKey, generation, "revalidate", now);
   }
 
-  /** Settles a preparation claim with a terminal outcome. `would_deliver` is the terminal shadow outcome. */
-  settlePreparation(occurrenceKey: string, generation: number, outcome: PreparationOutcome, now: number): WriteResult {
+  /**
+   * Settles a preparation claim with a terminal outcome. `would_deliver` is the terminal shadow outcome. When the
+   * occurrence holds a budget reservation it is settled in the same step: a reported `usage` is charged (capped at
+   * the reservation) and the rest is released; without a report the whole reservation counts as spent.
+   */
+  settlePreparation(occurrenceKey: string, generation: number, outcome: PreparationOutcome, now: number, usage?: BudgetAmounts): WriteResult {
     return this.transaction(() => {
       const fence = this.checkFence(occurrenceKey, "preparation", generation);
       if (!fence.ok) return fence;
@@ -301,8 +367,197 @@ export class ProactiveLedger {
         [now, occurrenceKey, generation]);
       this.db.run(`UPDATE proactive_candidates SET state = ?, outcome = ?, updated_at = ?, terminal_at = ? WHERE occurrence_key = ?`,
         [next, outcome, now, now, occurrenceKey]);
+      this.settleReservation(occurrenceKey, usage, now, outcome);
       return { ok: true, candidate: this.requireCandidate(occurrenceKey) } as const;
     });
+  }
+
+  /**
+   * Records an authenticated owner activity (a message or an owner-initiated callback) for one agent and channel:
+   * the generation moves up by one, and every pending or held occurrence of an older generation is cancelled in the
+   * same step, so a new generation never leaves a stale pending row behind. Never call it for anything the ingress
+   * boundary did not authenticate as the owner.
+   */
+  recordOwnerActivity(scope: { agentId: string; channel: string }, now: number): { generation: number; cancelled: string[] } {
+    return this.transaction(() => {
+      const previous = this.ownerActivityRow(scope.agentId, scope.channel);
+      const generation = (previous?.generation ?? 0) + 1;
+      const lastActivityAt = Math.max(now, previous?.lastActivityAt ?? now);
+      this.db.run(`
+        INSERT INTO proactive_owner_activity (agent_id, channel, generation, last_activity_at, cooldown_until)
+        VALUES (?, ?, ?, ?, 0)
+        ON CONFLICT(agent_id, channel) DO UPDATE SET generation = excluded.generation, last_activity_at = excluded.last_activity_at
+      `, [scope.agentId, scope.channel, generation, lastActivityAt]);
+      const open = this.db.query("SELECT occurrence_key, state, owner_generation FROM proactive_candidates WHERE agent_id = ? AND channel = ? AND state <= 1")
+        .all(scope.agentId, scope.channel) as Array<{ occurrence_key: string; state: number; owner_generation: number }>;
+      const cancelled: string[] = [];
+      for (const row of open) {
+        if (cancelsOnGeneration(row.state, row.owner_generation, generation) !== 1) continue;
+        this.cancelInner(row.occurrence_key, now, undefined);
+        cancelled.push(row.occurrence_key);
+      }
+      return { generation, cancelled };
+    });
+  }
+
+  /** The persisted owner activity of one agent and channel, or null before the first recorded event. */
+  ownerActivity(agentId: string, channel: string): OwnerActivity | null {
+    return this.ownerActivityRow(agentId, channel);
+  }
+
+  /**
+   * Cancels a pending or held occurrence and settles its budget. Without a `usage` report the reservation counts as
+   * spent in full when any run was ever claimed for the occurrence (the run may have used it), and is released in
+   * full when none was.
+   */
+  cancelOccurrence(occurrenceKey: string, now: number, usage?: BudgetAmounts): WriteResult {
+    return this.transaction(() => {
+      const row = this.rowByKey(occurrenceKey);
+      if (!row) return { ok: false, reason: "not-found" } as const;
+      if ((row.state as number) >= 2) return { ok: false, reason: "terminal" } as const;
+      this.cancelInner(occurrenceKey, now, usage);
+      return { ok: true, candidate: this.requireCandidate(occurrenceKey) } as const;
+    });
+  }
+
+  /** The budget reservation of one occurrence, or null when it never held one. */
+  reservation(occurrenceKey: string): BudgetReservation | null {
+    const row = this.db.query("SELECT * FROM proactive_budget WHERE occurrence_key = ?").get(occurrenceKey) as Record<string, unknown> | null;
+    return row ? mapReservation(row) : null;
+  }
+
+  /** Lifetime budget of one agent and channel: what is spent, what is still reserved, and both together. */
+  budgetTotals(agentId: string, channel: string): BudgetTotals {
+    const row = this.db.query(`
+      SELECT
+        COALESCE(SUM(CASE WHEN status = 'settled' THEN spent_calls ELSE 0 END), 0) AS spent_calls,
+        COALESCE(SUM(CASE WHEN status = 'settled' THEN spent_tokens ELSE 0 END), 0) AS spent_tokens,
+        COALESCE(SUM(CASE WHEN status = 'settled' THEN spent_time_ms ELSE 0 END), 0) AS spent_time_ms,
+        COALESCE(SUM(CASE WHEN status = 'reserved' THEN calls ELSE 0 END), 0) AS held_calls,
+        COALESCE(SUM(CASE WHEN status = 'reserved' THEN tokens ELSE 0 END), 0) AS held_tokens,
+        COALESCE(SUM(CASE WHEN status = 'reserved' THEN time_ms ELSE 0 END), 0) AS held_time_ms
+      FROM proactive_budget WHERE agent_id = ? AND channel = ?
+    `).get(agentId, channel) as Record<string, number>;
+    const spent = { calls: row.spent_calls, tokens: row.spent_tokens, timeMs: row.spent_time_ms };
+    const reserved = { calls: row.held_calls, tokens: row.held_tokens, timeMs: row.held_time_ms };
+    return {
+      spent,
+      reserved,
+      committed: { calls: spent.calls + reserved.calls, tokens: spent.tokens + reserved.tokens, timeMs: spent.timeMs + reserved.timeMs },
+    };
+  }
+
+  /**
+   * Decides, in one transaction, whether the idle trigger admits an occurrence now. The decision is
+   * `admitOccurrence` over flags read from the persisted owner activity, the cooldown and the budget; on admission
+   * the occurrence, its budget reservation and the cooldown are written in the same step, so no reservation exists
+   * without an admission and none is made after cancellation or exhaustion. A duplicate tick reuses the key.
+   */
+  admitIdle(config: ProactiveTriggerConfig, input: { agentId: string; channel: string; observedGeneration: number; now: number }): AdmitResult {
+    return this.transaction(() => {
+      const { now } = input;
+      const scopeMatch = input.agentId === config.agentId && input.channel === config.channel ? 1 : 0;
+      if (scopeMatch !== 1) return { admitted: false, reason: "scope-mismatch" } as const;
+      const activity = this.ownerActivityRow(config.agentId, config.channel);
+      const historyKnown = activity && activity.generation >= 1 && Number.isFinite(activity.lastActivityAt) ? 1 : 0;
+      if (!activity || historyKnown !== 1) return { admitted: false, reason: "history-unknown" } as const;
+      const generationCurrent = generationIsCurrent(input.observedGeneration, activity.generation);
+      if (generationCurrent !== 1) return { admitted: false, reason: "stale-generation" } as const;
+      const slot = slotFor(now, config);
+      if (slot === null) return { admitted: false, reason: "invalid-timezone" } as const;
+      const origin = { kind: "job", ref: `owner-generation:${activity.generation}` } as const;
+      const occurrenceKey = occurrenceKeyFor({
+        agentId: config.agentId,
+        channel: config.channel,
+        triggerKind: IDLE_TRIGGER_KIND,
+        origin,
+        slot,
+      });
+      const existing = this.rowByKey(occurrenceKey);
+      const cancelled = existing && (existing.state as number) === STATE_CODE.cancelled ? 1 : 0;
+      if (existing) {
+        return { admitted: false, reason: cancelled ? "cancelled" : "duplicate", candidate: mapCandidate(existing) } as const;
+      }
+      const due = isDue(historyKnown, now, activity.lastActivityAt, config.idleMs);
+      const cooldownPast = pastCooldown(now, activity.cooldownUntil);
+      const hours = insideAllowedHours(now, config) ? 1 : 0;
+      const totals = this.budgetTotals(config.agentId, config.channel).committed;
+      const fits = admitReservation(
+        fitsCap(totals.calls, config.perOccurrence.calls, config.caps.calls),
+        fitsCap(totals.tokens, config.perOccurrence.tokens, config.caps.tokens),
+        fitsCap(totals.timeMs, config.perOccurrence.timeMs, config.caps.timeMs),
+      );
+      const decide = (budgetFits: number) =>
+        admitOccurrence(1, scopeMatch, generationCurrent, due, cooldownPast, hours, budgetFits, cancelled);
+      const candidateInput: CandidateInput = {
+        agentId: config.agentId,
+        channel: config.channel,
+        triggerKind: IDLE_TRIGGER_KIND,
+        occurrenceKey,
+        ownerGeneration: activity.generation,
+        candidateRevision: 1,
+        sourceVersion: 1,
+        preparedSummary: "",
+        whyNow: `the owner has been silent for the configured idle interval since generation ${activity.generation}`,
+        origin,
+        now,
+      };
+      if (decide(fits) !== 1) {
+        if (decide(1) === 1) {
+          // Everything but the budget held: record the refusal once, so a repeated tick in this slot reuses it.
+          const created = this.createOrGetInner(candidateInput, STATE_CODE.budget_blocked);
+          return { admitted: false, reason: "budget-exhausted", ...(created.ok ? { candidate: created.candidate } : {}) } as const;
+        }
+        if (due !== 1) return { admitted: false, reason: "not-due" } as const;
+        if (cooldownPast !== 1) return { admitted: false, reason: "cooldown" } as const;
+        return { admitted: false, reason: "outside-hours" } as const;
+      }
+      const created = this.createOrGetInner(candidateInput);
+      if (!created.ok) return { admitted: false, reason: "duplicate" } as const;
+      this.db.run(`
+        INSERT INTO proactive_budget (occurrence_key, agent_id, channel, calls, tokens, time_ms, status, reserved_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'reserved', ?)
+      `, [occurrenceKey, config.agentId, config.channel, config.perOccurrence.calls, config.perOccurrence.tokens,
+        config.perOccurrence.timeMs, now]);
+      this.db.run("UPDATE proactive_owner_activity SET cooldown_until = ? WHERE agent_id = ? AND channel = ?",
+        [now + config.cooldownMs, config.agentId, config.channel]);
+      return { admitted: true, candidate: created.candidate, reservation: { ...config.perOccurrence } } as const;
+    });
+  }
+
+  private ownerActivityRow(agentId: string, channel: string): OwnerActivity | null {
+    const row = this.db.query("SELECT * FROM proactive_owner_activity WHERE agent_id = ? AND channel = ?")
+      .get(agentId, channel) as Record<string, unknown> | null;
+    if (!row) return null;
+    return {
+      agentId: row.agent_id as string,
+      channel: row.channel as string,
+      generation: row.generation as number,
+      lastActivityAt: row.last_activity_at as number,
+      cooldownUntil: row.cooldown_until as number,
+    };
+  }
+
+  private cancelInner(occurrenceKey: string, now: number, usage: BudgetAmounts | undefined): void {
+    const everClaimed = (this.db.query("SELECT COUNT(*) AS count FROM proactive_claims WHERE occurrence_id = ?").get(occurrenceKey) as { count: number }).count > 0;
+    this.db.run("UPDATE proactive_claims SET status = 'released', closed_at = ? WHERE occurrence_id = ? AND status = 'active'", [now, occurrenceKey]);
+    this.db.run("UPDATE proactive_candidates SET state = ?, outcome = 'cancelled', updated_at = ?, terminal_at = ? WHERE occurrence_key = ?",
+      [nextCandidateState(0, "cancelled"), now, now, occurrenceKey]);
+    this.settleReservation(occurrenceKey, usage ?? (everClaimed ? undefined : { calls: 0, tokens: 0, timeMs: 0 }), now, "cancelled");
+  }
+
+  /** Settles an open reservation once. Unknown usage (undefined) counts as spent in full. */
+  private settleReservation(occurrenceKey: string, usage: BudgetAmounts | undefined, now: number, reason: string): void {
+    const row = this.db.query("SELECT * FROM proactive_budget WHERE occurrence_key = ? AND status = 'reserved'").get(occurrenceKey) as Record<string, unknown> | null;
+    if (!row) return;
+    const known = usage ? 1 : 0;
+    const spent = {
+      calls: settledAmount(row.calls as number, usage?.calls ?? 0, known),
+      tokens: settledAmount(row.tokens as number, usage?.tokens ?? 0, known),
+      timeMs: settledAmount(row.time_ms as number, usage?.timeMs ?? 0, known),
+    };
+    this.db.run(`UPDATE proactive_budget SET status = 'settled', spent_calls = ?, spent_tokens = ?, spent_time_ms = ?, settle_reason = ?, settled_at = ?
+      WHERE occurrence_key = ?`, [spent.calls, spent.tokens, spent.timeMs, reason, now, occurrenceKey]);
   }
 
   /** Marks a delivery claim as possibly dispatched. After this, a crash makes the occurrence `unknown`. */
@@ -361,7 +616,16 @@ export class ProactiveLedger {
         if (decision === 1) {
           this.db.run("UPDATE proactive_claims SET status = 'released', closed_at = ? WHERE occurrence_id = ? AND claim_type = ? AND generation = ?",
             [now, occurrenceKey, row.claim_type as number, generation]);
-          if (rewrites) this.db.run("UPDATE proactive_candidates SET updated_at = ? WHERE occurrence_key = ?", [now, occurrenceKey]);
+          const holdsBudget = this.db.query("SELECT 1 AS held FROM proactive_budget WHERE occurrence_key = ? AND status = 'reserved'").get(occurrenceKey) != null;
+          if (rewrites && holdsBudget && (row.claim_type as number) === 0) {
+            // A crashed preparation run that held a budget reservation: its usage is unknown, so the reservation
+            // counts as spent in full, and the occurrence ends failed instead of being reclaimed without budget.
+            this.db.run("UPDATE proactive_candidates SET state = ?, outcome = 'failed', updated_at = ?, terminal_at = ? WHERE occurrence_key = ?",
+              [nextCandidateState(candidate.state as number, "failed" satisfies CandidateEvent), now, now, occurrenceKey]);
+            this.settleReservation(occurrenceKey, undefined, now, "crashed");
+          } else if (rewrites) {
+            this.db.run("UPDATE proactive_candidates SET updated_at = ? WHERE occurrence_key = ?", [now, occurrenceKey]);
+          }
           recovered.push({ occurrenceKey, claimType, generation, action: "released" });
         } else if (decision === 2) {
           this.db.run("UPDATE proactive_claims SET status = 'unknown', closed_at = ? WHERE occurrence_id = ? AND claim_type = ? AND generation = ?",
@@ -487,6 +751,32 @@ export class ProactiveLedger {
       PRIMARY KEY(occurrence_id, claim_type, generation)
     )`);
     this.db.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_proactive_active_claim ON proactive_claims(occurrence_id, claim_type) WHERE status = 'active'");
+    this.db.run(`CREATE TABLE IF NOT EXISTS proactive_owner_activity (
+      agent_id TEXT NOT NULL,
+      channel TEXT NOT NULL,
+      generation INTEGER NOT NULL,
+      last_activity_at INTEGER NOT NULL,
+      cooldown_until INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(agent_id, channel)
+    )`);
+    // Budget rows outlive their occurrence on purpose: retention drops terminal candidates but a lifetime cap
+    // must keep counting what they spent. The cap bounds the row count, since every reservation holds at least one call.
+    this.db.run(`CREATE TABLE IF NOT EXISTS proactive_budget (
+      occurrence_key TEXT PRIMARY KEY,
+      agent_id TEXT NOT NULL,
+      channel TEXT NOT NULL,
+      calls INTEGER NOT NULL,
+      tokens INTEGER NOT NULL,
+      time_ms INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      spent_calls INTEGER NOT NULL DEFAULT 0,
+      spent_tokens INTEGER NOT NULL DEFAULT 0,
+      spent_time_ms INTEGER NOT NULL DEFAULT 0,
+      settle_reason TEXT,
+      reserved_at INTEGER NOT NULL,
+      settled_at INTEGER
+    )`);
+    this.db.run("CREATE INDEX IF NOT EXISTS idx_proactive_budget_scope ON proactive_budget(agent_id, channel)");
   }
 }
 
@@ -519,6 +809,18 @@ function isUniqueConstraint(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const code = (error as { code?: unknown }).code;
   return code === "SQLITE_CONSTRAINT_UNIQUE" || code === "SQLITE_CONSTRAINT_PRIMARYKEY";
+}
+
+function mapReservation(row: Record<string, unknown>): BudgetReservation {
+  return {
+    occurrenceKey: row.occurrence_key as string,
+    calls: row.calls as number,
+    tokens: row.tokens as number,
+    timeMs: row.time_ms as number,
+    status: row.status as "reserved" | "settled",
+    spent: { calls: row.spent_calls as number, tokens: row.spent_tokens as number, timeMs: row.spent_time_ms as number },
+    settleReason: (row.settle_reason as string | null) ?? null,
+  };
 }
 
 function mapClaim(row: Record<string, unknown>): ProactiveClaim {

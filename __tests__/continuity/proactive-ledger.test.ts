@@ -455,9 +455,9 @@ describe("candidate state machine laws (gdp-wired)", () => {
   };
   const installed = existsSync(join(root, bin));
 
-  test.skipIf(!installed)("the real state machine proves all 38 stated laws", () => {
+  test.skipIf(!installed)("the real state machine proves all 40 stated laws", () => {
     const res = check("src/continuity/proactive-candidate-rules.ts");
-    expect(res.out).toContain("38 of 38 stated laws proven");
+    expect(res.out).toContain("40 of 40 stated laws proven");
     expect(res.code).toBe(0);
   }, 120_000);
 
