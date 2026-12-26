@@ -50,6 +50,12 @@ export interface TelegramGatewayOptions {
    */
   ownerSenderIds?: string[];
   /**
+   * Called for each authenticated owner activity: a message from an allowlisted sender (not forwarded content) or a
+   * button press by one. Agent output, background job results and other senders never reach it, and it is never
+   * called while the owner allowlist is empty. Unset by default (#1343).
+   */
+  onOwnerActivity?: (event: { chatId: string; senderId: string; kind: "message" | "callback" }) => void;
+  /**
    * Test seam: the channel a meeting session talks to. Production leaves this unset and
    * the session builds the real TelegramChannel.
    */
@@ -127,6 +133,7 @@ export class TelegramGateway {
   private readonly backgroundJobs?: ChatBackgroundJobRegistry;
   private readonly log: LogFn;
   private readonly allowedChatIds: Set<string>;
+  private readonly onOwnerActivity?: (event: { chatId: string; senderId: string; kind: "message" | "callback" }) => void;
   private readonly processedUpdateIds = new Set<number>();
   /** Per-chat message queue + active processor so users can send continuous messages while an agent thinks. */
   private readonly chatQueues = new Map<string, ChatQueueItem[]>();
@@ -141,6 +148,7 @@ export class TelegramGateway {
     this.webhookUrl = options.webhookUrl;
     this.polling = options.polling ?? false;
     this.allowedChatIds = new Set(options.allowedChatIds ?? []);
+    this.onOwnerActivity = options.onOwnerActivity;
     this.log = options.log ?? (() => {});
     if (options.backgroundCommands?.enabled) {
       this.backgroundJobs = new ChatBackgroundJobRegistry({
@@ -271,6 +279,7 @@ export class TelegramGateway {
     const userId = String(msg.from?.id ?? "unknown");
     const text = msg.text;
     const messageId = msg.message_id;
+    this.noteOwnerMessage(chatId, msg);
 
     // Return 200 immediately so Telegram doesn't retry — queue and process async.
     // Structured provenance (forward/quote) and the update id travel with the message
@@ -282,6 +291,34 @@ export class TelegramGateway {
     });
 
     return new Response("ok");
+  }
+
+  /**
+   * Reports an authenticated owner message to the owner-activity hook. Trust comes from the channel's own sender id
+   * and structured provenance, as for every other ingress decision: a sender off the allowlist, a forwarded update
+   * and an empty allowlist never count. Hook failures never reach the chat.
+   */
+  private noteOwnerMessage(chatId: string, msg: TelegramMessage): void {
+    if (!this.onOwnerActivity) return;
+    const ownerSenderIds = this.sessionOptions.ownerSenderIds ?? [];
+    if (ownerSenderIds.length === 0 || msg.from === undefined) return;
+    const decision = classifyIngress({
+      channel: "telegram",
+      senderId: String(msg.from.id),
+      ownerSenderIds,
+      addressedTo: true,
+      origin: telegramContentOrigin(msg),
+    });
+    if (decision.trust !== "owner") return;
+    this.reportOwnerActivity({ chatId, senderId: decision.senderId, kind: "message" });
+  }
+
+  private reportOwnerActivity(event: { chatId: string; senderId: string; kind: "message" | "callback" }): void {
+    try {
+      this.onOwnerActivity?.(event);
+    } catch (err) {
+      this.log("error", "owner activity hook failed", { type: "owner_activity_hook_error", chatId: event.chatId, error: String(err) });
+    }
   }
 
   /** Enqueue a message for a chat and start a drainer if none is running. */
@@ -402,6 +439,7 @@ export class TelegramGateway {
               if (this.allowedChatIds.size > 0 && !this.allowedChatIds.has(chatId)) continue;
               const userId = String(msg.from?.id ?? "unknown");
               const replyTo = msg.message_id;
+              this.noteOwnerMessage(chatId, msg);
               // Queue message per chat so the poll loop is never blocked by a slow agent.
               // Messages in the same chat are processed sequentially to preserve order.
               this.enqueueMessage(chatId, msg.text, userId, replyTo, {
@@ -606,6 +644,10 @@ export class TelegramGateway {
     if (gate.refusal !== undefined) {
       await this.answerCallbackQuery(cq.id, gate.refusal);
       return;
+    }
+
+    if (this.onOwnerActivity && gate.decision?.trust === "owner") {
+      this.reportOwnerActivity({ chatId, senderId: gate.decision.senderId, kind: "callback" });
     }
 
     try {
