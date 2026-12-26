@@ -34,3 +34,12 @@ test("dependency audit runs the negative control before the audit and prints cou
   expect(script).toContain("sha256sum -c");
   expect(script).not.toMatch(/cat "\$out"|cat "\$work\/result/);
 });
+
+test("OSV audit uses Bun-compatible CLI and exercises the same lockfile format", () => {
+  const script = readFileSync(resolve(root, ".github/scripts/osv-audit.sh"), "utf8");
+  expect(script).toMatch(/^VERSION=2\./m);
+  expect(script).toContain('scan source --format');
+  expect(script).toContain('sample="$work/bun.lock"');
+  expect(script).not.toContain("package-lock.json");
+  expect(script).toMatch(/could not run \(exit \$code\).*>&2/);
+});
