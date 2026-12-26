@@ -319,7 +319,7 @@ describe("no send or write capability", () => {
     const key = admitOne();
     const results: unknown[] = [];
     const runner = fakeRunner(async (input) => {
-      for (const name of ["send_message", "write_file", "memory_write", "run_shell"]) results.push(await input.tools.call(name, { text: "hi" }));
+      for (const name of ["send_message", "write_file", "memory_write", "run_shell"]) results.push(await input.tools.call(name, { text: "hi" } as { source?: string }));
       results.push(await input.tools.call("read_source", { source: "identity" }));
       results.push(await input.tools.call("read_source", { source: "other_agents_diary" }));
       return out('{"result":"candidate","summary":"x","whyNow":"y"}');
