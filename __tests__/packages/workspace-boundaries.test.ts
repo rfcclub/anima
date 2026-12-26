@@ -100,3 +100,51 @@ test("WP-3: deployment stages an installable bundle manifest without source work
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("WP-4: the Vitest family stays at or above the patched release", () => {
+  // blame: vitest 3.x pins tinypool 1.x, which carries two critical advisories
+  // (GHSA-5gmw-xhrv-c9v3, GHSA-85c8-ppgw-ccpr); vitest and @vitest/mocker carry
+  // moderate advisories below 4.1.12. A range may only admit patched releases.
+  const floor = [4, 1, 12];
+  const atLeastFloor = (version: number[]) => {
+    for (let i = 0; i < floor.length; i++) {
+      if ((version[i] ?? 0) !== floor[i]!) return (version[i] ?? 0) > floor[i]!;
+    }
+    return true;
+  };
+  const manifests: string[] = [];
+  function walk(dir: string) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
+        walk(path);
+      } else if (entry.name === "package.json") {
+        manifests.push(path);
+      }
+    }
+  }
+  walk(root);
+  const declared = manifests.flatMap(path => {
+    const pkg = JSON.parse(readFileSync(path, "utf8"));
+    const range = pkg.devDependencies?.vitest ?? pkg.dependencies?.vitest;
+    return range === undefined ? [] : [{ path: relative(root, path), range: String(range) }];
+  });
+  expect(declared.length).toBeGreaterThan(0);
+  for (const { path, range } of declared) {
+    const version = /^[\^~>=v\s]*(\d+)\.(\d+)\.(\d+)/.exec(range);
+    expect(version, `${path} declares an exact-enough vitest range: ${range}`).not.toBeNull();
+    const parts = version!.slice(1, 4).map(Number);
+    expect(atLeastFloor(parts), `${path} declares vitest ${range}`).toBe(true);
+  }
+  const lock = readFileSync(join(root, "bun.lock"), "utf8");
+  expect(lock).not.toContain('"tinypool": [');
+  for (const name of ["vitest", "@vitest/mocker"]) {
+    const resolved = [...lock.matchAll(new RegExp(`"${name}": \\["${name}@([0-9.]+)"`, "g"))]
+      .map(match => match[1]!);
+    expect(resolved.length, `${name} is resolved in bun.lock`).toBeGreaterThan(0);
+    for (const version of resolved) {
+      expect(atLeastFloor(version.split(".").map(Number)), `${name}@${version}`).toBe(true);
+    }
+  }
+});
