@@ -183,6 +183,11 @@ function findMatches(text: string, options?: RedactSecretsOptions): SecretMatch[
     const name = match[1]!;
     const value = (match[2] ?? match[3] ?? match[4] ?? match[5])!;
     if (!sensitiveName.test(name)) continue;
+    // `credential.https://host/...` is a configuration key followed by a URL, not name `:` value.
+    if (match[0].slice(match[1]!.length).match(/^["']?\s*:\s*\/\//) && match[5] !== undefined) continue;
+    // A value made of words (`a-fixed-public-string`) or a bare property path of word-shaped names (`scan.allowed`) is code, not a credential.
+    if (identifierShape(value)) continue;
+    if (match[5] !== undefined && /^[A-Za-z_$][A-Za-z_$.]*$/.test(value) && /[A-Z]/.test(value) && value.split(".").every((part) => part !== "" && (identifierShape(part) || wordPart(part)))) continue;
     const before = text.slice(Math.max(0, match.index! - 20), match.index!);
     if (/\b(?:process\.env\.|options\.|this\.|config\.|env\.)$/i.test(before)) continue;
     if (/^(?:process\.env\.|options\.|this\.|config\.|env\.)/i.test(value)) continue;

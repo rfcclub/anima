@@ -142,6 +142,23 @@ describe("agent shell GitHub identity (#1353)", () => {
     expect(redactToolOutput(`token is ghs_${"a".repeat(36)}`)).not.toContain("a".repeat(36));
   });
 
+  test("ordinary source lines and git config keys stay readable in tool output", () => {
+    for (const line of [
+      'git config credential.https://github.com.helper "!gh auth git-credential"',
+      "git config --get-all credential.https://github.com/.helper",
+      'export const SOME_TOKEN = "a-fixed-public-string";',
+      "const secrets = scanDecision.allowed ? checkKillByName({ tool }) : scanDecision;",
+      "const secretName = someObject.someLongPropertyName;",
+    ]) {
+      expect(redactToolOutput(line)).toBe(line);
+    }
+  });
+
+  test("real secret values are still masked in assignments", () => {
+    expect(redactToolOutput('password: "hunter2hunter2hunter2"')).toBe('password: "[redacted]"');
+    expect(redactToolOutput("token = abcdEFGH1234abcdEFGH1234")).toBe("token = [redacted]");
+  });
+
   test("AC-5: an installation token with dot-separated parts is masked whole", () => {
     const parts = ["ghs_123456_eyJhbGciOiJSUzI1NiJ9abcdefgh", "eyJpc3MiOiIxMjM0NTYiLCJleHAiOjF9", "c2lnbmF0dXJlc2lnbmF0dXJlc2ln-_x"];
     const out = redactToolOutput(`token is ${parts.join(".")} end.`);
