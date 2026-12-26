@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Dependency audit of the Bun lockfile with a pinned osv-scanner.
 # Findings never reach stdout or stderr: the scanner output goes to a private temp file and only a count is printed.
-#   osv-audit.sh audit            exit 1 when any vulnerable package is found; prints pass/fail and a count
+#   osv-audit.sh audit            exit 1 when a finding is not covered by a current entry in .github/security-exceptions.json; prints counts
 #   osv-audit.sh sarif <file>     write SARIF for private code scanning upload; prints nothing about findings
 #   osv-audit.sh control          negative control: a bad sample made at run time must fail the audit
 set -uo pipefail
 VERSION=2.8.1
 SHA256=57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f
 mode="${1:-audit}"
+exceptions="$(dirname "$0")/../security-exceptions.json"
 work="$(mktemp -d)" || exit 2
 trap 'rm -rf "$work"' EXIT
 bin="$work/osv-scanner"
@@ -30,12 +31,11 @@ case "$mode" in
     scan "$base" >/dev/null || exit 2
     cp "$work/result.json" "$work/base.json" || exit 2
     scan bun.lock >/dev/null || exit 2
-    python3 "$(dirname "$0")/security-delta.py" osv "$work/base.json" "$work/result.json"
+    python3 "$(dirname "$0")/security-delta.py" osv "$work/base.json" "$work/result.json" "$exceptions"
     ;;
   audit)
-    count="$(scan bun.lock)" || exit 2
-    if [ "$count" -gt 0 ]; then echo "dependency audit: FAIL ($count vulnerable packages; details are in code scanning alerts)"; exit 1; fi
-    echo "dependency audit: pass (0 vulnerable packages)"
+    scan bun.lock >/dev/null || exit 2
+    python3 "$(dirname "$0")/security-delta.py" osv-audit "$exceptions" "$work/result.json"
     ;;
   sarif)
     dest="${2:?sarif output path required}"
