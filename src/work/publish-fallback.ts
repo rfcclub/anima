@@ -28,19 +28,19 @@ export interface PublishFallbackDeps {
   /** Apply the low worker's host-owned generated-file exclusions when checking cleanliness. */
   excludeGenerated?: boolean;
   /**
-   * Publishes an uncommitted tree: the host judges it, commits it from its own repository and opens a draft pull
-   * request (publish-host.ts). Absent means a dirty tree is declined, as before. A limit-terminal session in
-   * `deadline` or `max_reached` may use it: a start-work opens the pull request, a revise pushes onto the open one.
-   * A revise that stops `done` with a dirty tree uses it too (rfcclub/anima#841): it made edits it never committed,
-   * so letting the round finish as done would leave them unpublished and the pull request head unchanged.
-   */
-  /**
    * Host-derived verification of the exact branch diff (allowlisted tests, no shell, bounded timeout). A clean
    * committed branch at a terminal time or session limit is published only after it passes, and then as a marked
    * draft. Absent, throwing or failing means nothing is pushed: the work stays blocked (rfcclub/anima#1293).
    */
   verify?: (work: WorkRecord, issue: { title: string; body: string }) =>
     Promise<{ ok: true; summary: string } | { ok: false; reason: string }>;
+  /**
+   * Publishes an uncommitted tree: the host judges it, commits it from its own repository and opens a draft pull
+   * request (publish-host.ts). Absent means a dirty tree is declined, as before. A limit-terminal session in
+   * `deadline` or `max_reached` may use it: a start-work opens the pull request, a revise pushes onto the open one.
+   * A revise that stops `done` with a dirty tree uses it too (rfcclub/anima#841): it made edits it never committed,
+   * so letting the round finish as done would leave them unpublished and the pull request head unchanged.
+   */
   hostPublish?: (input: {
     work: WorkRecord;
     stopCause: "deadline" | "max_reached" | "done";
