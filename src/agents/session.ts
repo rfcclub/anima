@@ -502,7 +502,9 @@ export class AgentSession {
     // even when evaluation pipeline holds memory writes.
     if (options.channelId && options.threadStore) {
       options.threadStore.add(options.channelId, options.agent.name, "user", options.message);
-      options.threadStore.add(options.channelId, options.agent.name, "assistant", responseText);
+      if (responseText.trim().length > 0) {
+        options.threadStore.add(options.channelId, options.agent.name, "assistant", responseText);
+      }
     }
 
     const animaCallEvents = this.sessionEvents.filter(
