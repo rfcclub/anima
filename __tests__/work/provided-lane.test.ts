@@ -125,7 +125,7 @@ function build(over: {
   caps?: { maxSilentMs?: number; maxSessionsPerWork?: number };
   executor?: UnusedExecutor;
   /** The host-side checkpoint: returns the head it pushed and verified, or refuses. Defaults to a verified push. */
-  publish?: (note: string) => Promise<ProvidedCheckpointResult>;
+  publish?: (note: string, signal: AbortSignal) => Promise<ProvidedCheckpointResult>;
   stopGraceMs?: number;
 } = {}) {
   const jobs = over.jobs ?? new FakeJobs();
@@ -144,7 +144,7 @@ function build(over: {
     }),
     providedSession: over.runner ?? fakeClaimer([]).runner,
     providedCapability: async () => capability(),
-    providedCheckpoint: async (input) => publish(input.note),
+    providedCheckpoint: async (input) => publish(input.note, input.signal),
     providedStopGraceMs: over.stopGraceMs ?? 60,
     collectEvidence: over.evidence ?? (async () => ({ ok: true, url: "https://github.com/rfcclub/anima/pull/12" })),
     config: loadWorkConfig({}),
@@ -271,20 +271,27 @@ describe("a provided claimer carries the work", () => {
 
   test("a head pushed while the session is aborted mid-push is still recorded, so the next claimer resumes from it", async () => {
     providedWork();
-    const { jobs, consumer } = build({
-      caps: { maxSilentMs: 20 },
-      publish: async () => {
-        await new Promise((resolve) => setTimeout(resolve, 80));
+    const jobs = new FakeJobs();
+    // No timers decide the order: the publisher loses the lease while its push is in flight, waits until the host has
+    // aborted the session, and only then reports the head it pushed. The grace is long so it never races the push.
+    const built = build({
+      jobs,
+      stopGraceMs: 30_000,
+      publish: async (_note, signal) => {
+        jobs.heartbeatError = new LeaseLostError(409, "lease lost");
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) resolve();
+          else signal.addEventListener("abort", () => resolve(), { once: true });
+        });
         return { ok: true as const, head: HEAD_1 };
       },
       runner: async (input) => {
         await input.checkpoint("pushed during abort");
-        await new Promise<void>((resolve) => input.signal.addEventListener("abort", () => resolve(), { once: true }));
         return { cause: "blocked" };
       },
     });
     jobs.queued.push(workJob());
-    await consumer.tick();
+    await built.consumer.tick();
     expect(store.listCheckpoints("wabc1234ef0").map((c) => c.head)).toEqual([HEAD_1]);
   });
 
