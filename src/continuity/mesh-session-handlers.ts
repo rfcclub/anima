@@ -7,7 +7,7 @@ export const NO_ANSWER = "(the agent finished without an answer)";
 /** Sent when a turn ended with no text, so the model writes the answer it owes. */
 export const ANSWER_NUDGE = "[mesh] Your last turn ended without any text. Reply to the request above now, in plain text.";
 /** Sent to the requester when the retry is also empty; the finish reason is not exposed by the turn port. */
-export const NO_ANSWER_AFTER_RETRY = `${NO_ANSWER} after one retry: both turns returned no text and no error. The model gave no reason; this is not a budget or timeout failure.`;
+export const NO_ANSWER_AFTER_RETRY = `${NO_ANSWER} after one retry: both turns returned no text and no error. The turn port does not report why it ended, so the cause (including a token or limit stop) is unknown.`;
 
 /** The agent's side of one A2A conversation. Mesh forwards `replied` to the sender. */
 export interface MeshConversationPort {
