@@ -135,6 +135,7 @@ export class AgentSessionChannel implements ChannelHandler {
       agent,
       message: msg.message,
       signal: msg.signal,
+      ...(msg.disableTools ? { disableTools: true } : {}),
       mode: agent.config.session.defaultMode,
       modelOverride: this.modelOverride,
       sessionId,
