@@ -50,7 +50,25 @@ test("AJ-7 an answered request finishes its own conversation with the answer and
 test("AJ-7 an empty answer still finishes the conversation", async () => {
   const t = harness(async () => "");
   await t.handlers.executeSession({ candidate, grant, source: source(), signal: live() });
-  expect(t.finished).toEqual([{ conversationId: "conv-9", content: "(the agent finished without an answer)" }]);
+  expect(t.turns).toHaveLength(2);
+  expect(t.finished[0]!.content).toStartWith("(the agent finished without an answer) after one retry");
+});
+
+test("an empty turn is retried once and the retry's text is the answer", async () => {
+  let n = 0;
+  const t = harness(async () => (++n === 1 ? "" : "done"));
+  await t.handlers.executeSession({ candidate, grant, source: source(), signal: live() });
+  expect(t.turns).toHaveLength(2);
+  expect(t.finished).toEqual([{ conversationId: "conv-9", content: "done" }]);
+});
+
+test("the empty-turn retry stays on the one grant's channel and never runs a third turn", async () => {
+  const channels: string[] = [];
+  const t = harness(async (_agent, _message, channelId) => { channels.push(channelId); return ""; });
+  await t.handlers.executeSession({ candidate, grant, source: source(), signal: live() });
+  expect(channels).toHaveLength(2);
+  expect(new Set(channels).size).toBe(1);
+  expect(channels[0]).toBe(`mesh:${grant.leaseId}`);
 });
 
 test("AJ-8 a locally replied request is not run again and finishes nothing", async () => {

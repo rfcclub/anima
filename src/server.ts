@@ -1436,6 +1436,7 @@ if (import.meta.main) {
                   runTurn: createMeshChannelTurn(meshChannels),
                   conversation: conversationFor,
                   markReplied: (agentId, sourceRef) => activationStore.markMeshReplied(agentId, sourceRef, Date.now()),
+                  log: (level, message, fields) => log(level, message, fields),
                 })),
               });
               layer.setDispatchRunner(() => runtime.dispatchNext());
