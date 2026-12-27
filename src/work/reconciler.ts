@@ -2093,16 +2093,32 @@ export class Reconciler {
    * active, `work recover` takes only blocked works, and nothing queued another revision. One replacement revise job is
    * queued per head, through the outbox and under a key bound to the failed job. When that replacement ends without a
    * session too, or the work's caps leave no session, the work is blocked so operator recovery applies. A moved head,
-   * a merged or closed pull request, and the review and merge paths are left to the observation rfcclub/anima#647 added.
+   * a merged or closed pull request, and a moved head, go through the same fenced settle and head-record paths the
+   * observation of an in-review work uses; the review and merge paths stay with that observation once the head is
+   * recorded and the work is back in review.
    */
   private async reconcileCheckpointedRevision(work: WorkRecord): Promise<void> {
     const { store, github, mesh, config, read } = this.deps;
-    if (!mesh.getJob || !read || work.prHead === null) return;
-    // A session of this work owns the tree: nothing is queued behind it.
+    if (work.prHead === null) return;
+    // A session of this work owns the tree: nothing is queued or settled behind it.
     if (store.listSessions(work.workId).some((session) => session.endedAt === null)) return;
+    const eventSeq = store.latestEventSequence(work.workId);
     const pr = await this.readPullRequest(work.workId, work.repo, work.prNumber!);
-    if (!pr || pr.merged || pr.state !== "open") return;
-    if (pr.headSha.toLowerCase() !== work.prHead.toLowerCase()) return; // a moved head is #647's observation
+    if (!pr) return;
+    if (pr.merged || pr.state !== "open") {
+      await this.settle(work, pr, eventSeq);
+      return;
+    }
+    if (pr.headSha.toLowerCase() !== work.prHead.toLowerCase()) {
+      // The review key names the head, so a repeated tick cannot queue a second review for it; the fence drops the
+      // record when the work changed since the read.
+      store.recordObservedHead({
+        expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha, url: pr.url },
+        review: reviewOperation(work, pr.number, pr.headSha),
+      });
+      return;
+    }
+    if (!mesh.getJob || !read) return;
     const authorActor = this.authorActorFor(work);
     if (!authorActor) return;
     const reviews = await github.reviews(work.repo, work.prNumber!);
