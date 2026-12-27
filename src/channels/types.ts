@@ -4,6 +4,8 @@ export interface ChannelMessage {
   userId?: string;
   channelId: string;
   signal?: AbortSignal;
+  /** Answer from the conversation alone: the turn may not call any tool. */
+  disableTools?: boolean;
 }
 
 export interface ChannelHandler {
