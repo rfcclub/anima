@@ -203,6 +203,21 @@ test("a legacy mesh: source has no reply transport any more: it runs and nothing
   expect(t.finished).toEqual([]);
 });
 
+test("both empty turns log the finish reason each turn reported", async () => {
+  const logs: Array<{ message: string; fields: Record<string, unknown> }> = [];
+  const reasons = [{ text: "", finishReason: "length", outputTokens: 4096 }, { text: "", finishReason: "stop", toolCallCount: 0 }];
+  const handlers = createMeshSessionHandlers({
+    runTurn: async () => reasons.shift()!,
+    conversation: () => ({ answered: async () => false, finish: async () => "replied" }),
+    markReplied: () => {},
+    log: (_level, message, fields) => logs.push({ message, fields }),
+  });
+  await handlers.executeSession({ candidate, grant, source: source(), signal: live() });
+  expect(logs).toHaveLength(2);
+  expect(logs[0]!.fields).toMatchObject({ finishReason: "length", outputTokens: 4096 });
+  expect(logs[1]!.fields).toMatchObject({ finishReason: "stop", toolCallCount: 0 });
+});
+
 test("the first turn keeps its tools and the empty-turn retry runs with tools off", async () => {
   let n = 0;
   const t = harness(async () => (++n === 1 ? "" : "done"));
