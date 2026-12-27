@@ -2093,7 +2093,7 @@ export class Reconciler {
    * active, `work recover` takes only blocked works, and nothing queued another revision. One replacement revise job is
    * queued per head, through the outbox and under a key bound to the failed job. When that replacement ends without a
    * session too, or the work's caps leave no session, the work is blocked so operator recovery applies. A moved head,
-   * a merged or closed pull request, and a moved head, go through the same fenced settle and head-record paths the
+   * a merged or closed pull request and a moved head go through the same fenced settle and head-record paths the
    * observation of an in-review work uses; the review and merge paths stay with that observation once the head is
    * recorded and the work is back in review.
    */
