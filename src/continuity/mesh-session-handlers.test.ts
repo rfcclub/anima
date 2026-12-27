@@ -62,6 +62,15 @@ test("an empty turn is retried once and the retry's text is the answer", async (
   expect(t.finished).toEqual([{ conversationId: "conv-9", content: "done" }]);
 });
 
+test("the empty-turn retry stays on the one grant's channel and never runs a third turn", async () => {
+  const channels: string[] = [];
+  const t = harness(async (_agent, _message, channelId) => { channels.push(channelId); return ""; });
+  await t.handlers.executeSession({ candidate, grant, source: source(), signal: live() });
+  expect(channels).toHaveLength(2);
+  expect(new Set(channels).size).toBe(1);
+  expect(channels[0]).toBe(`mesh:${grant.leaseId}`);
+});
+
 test("AJ-8 a locally replied request is not run again and finishes nothing", async () => {
   const t = harness(async () => { throw new Error("must not run"); });
   expect(await t.handlers.executeSession({ candidate, grant, source: source({ repliedAt: 5 }), signal: live() })).toBe("mesh-session:a2a:conv-9:replayed");
