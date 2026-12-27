@@ -156,7 +156,14 @@ export class AgentSessionChannel implements ChannelHandler {
       this.sessionManager?.appendTurn(persistedSession.id, "assistant", text);
     }
 
-    return { text, channelId: msg.channelId };
+    const { finish_reason: finishReason, tool_calls: toolCalls, usage } = result.response;
+    return {
+      text,
+      channelId: msg.channelId,
+      ...(finishReason ? { finishReason } : {}),
+      ...(toolCalls ? { toolCallCount: toolCalls.length } : {}),
+      ...(usage?.output_reported === false ? {} : usage ? { outputTokens: usage.output_tokens } : {}),
+    };
   }
 
   /** Same rule as `anima talk`: the room's fallback chain applies unless a provider type or model is overridden. */

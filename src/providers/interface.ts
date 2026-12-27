@@ -158,6 +158,8 @@ export interface ProviderResponse {
   message: ProviderMessage;
   tool_calls?: ProviderToolCall[];
   usage?: ProviderUsage;
+  /** Why the model stopped, as the wire reports it (for example "stop", "length"). Absent when the wire does not say. */
+  finish_reason?: string;
 }
 
 /** A single streaming chunk from a provider. */

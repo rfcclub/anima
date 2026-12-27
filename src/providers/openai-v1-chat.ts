@@ -187,6 +187,7 @@ export class OpenAIv1ChatProvider implements Provider {
     return {
       message: { role: message.role ?? "assistant", content: message.content ?? "" },
       tool_calls: tool_calls,
+      ...(typeof parsed.choices?.[0]?.finish_reason === "string" ? { finish_reason: parsed.choices[0].finish_reason } : {}),
       usage: parsed.usage
         ? {
             input_tokens: parsed.usage.prompt_tokens ?? 0,
@@ -571,6 +572,7 @@ interface OpenAIChatResponse {
         };
       }>;
     };
+    finish_reason?: string | null;
   }>;
   /** The model that served the request, when the API says so. */
   model?: string;
@@ -632,6 +634,7 @@ async function parseOpenAISSEStream(response: Response): Promise<OpenAIChatRespo
   let content = "";
   const toolCalls = new Map<number, { id?: string; name?: string; arguments: string }>();
   let usage: OpenAIChatResponse["usage"];
+  let finishReason: string | undefined;
   let servedModel: string | undefined;
 
   const consumeEvent = (raw: string) => {
@@ -648,6 +651,7 @@ async function parseOpenAISSEStream(response: Response): Promise<OpenAIChatRespo
 
       if (typeof parsed.model === "string") servedModel = parsed.model;
       const choice = (parsed.choices as any[])?.[0];
+      if (typeof choice?.finish_reason === "string") finishReason = choice.finish_reason;
       const delta = choice?.delta as Record<string, unknown> | undefined;
       if (typeof delta?.role === "string") role = delta.role;
       if (typeof delta?.content === "string") content += delta.content;
@@ -696,6 +700,7 @@ async function parseOpenAISSEStream(response: Response): Promise<OpenAIChatRespo
           content: content || null,
           tool_calls: sortedToolCalls.length > 0 ? sortedToolCalls : undefined,
         },
+        ...(finishReason ? { finish_reason: finishReason } : {}),
       },
     ],
     model: servedModel,
