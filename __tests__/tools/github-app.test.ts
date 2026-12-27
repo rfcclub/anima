@@ -392,6 +392,29 @@ describe("review threads", () => {
     expect(calls.length).toBe(0);
   });
 
+  test("pr_edit: the PR author's App patches title and body", async () => {
+    route("GET", /\/pulls\/5$/, { user: { login: "bruno-gotako[bot]" } });
+    route("PATCH", /\/pulls\/5$/, { html_url: "https://github.com/rfcclub/anima/pull/5" });
+    const out = await run("bruno", { action: "pr_edit", repo: "rfcclub/anima", pr: 5, title: "New", body: "Why there is no law" });
+    expect(out).toContain("ok");
+    const patch = calls.find((c) => c.method === "PATCH")!;
+    expect(patch.body).toEqual({ title: "New", body: "Why there is no law" });
+  });
+
+  test("pr_edit four-eyes: another App is refused, 0 writes", async () => {
+    route("GET", /\/pulls\/5$/, { user: { login: "bruno-gotako[bot]" } });
+    const out = await run("finn", { action: "pr_edit", repo: "rfcclub/anima", pr: 5, body: "x" });
+    expect(out).toContain("four-eyes");
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+  });
+
+  test("pr_edit: nothing to change or an empty text is refused, 0 network calls", async () => {
+    for (const args of [{ pr: 5 }, { pr: 5, body: "  " }, { pr: 0, body: "x" }]) {
+      expect(await run("bruno", { action: "pr_edit", repo: "rfcclub/anima", ...args })).toContain("Error");
+    }
+    expect(calls.length).toBe(0);
+  });
+
   test("SC resolve four-eyes: only the PR author's App may resolve, 0 mutations otherwise", async () => {
     route("GET", /\/pulls\/5$/, { user: { login: "bruno-gotako[bot]" } });
     const out = await run("finn", { action: "review_resolve", repo: "rfcclub/anima", pr: 5, thread: "PRRT_1" });

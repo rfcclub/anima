@@ -91,20 +91,20 @@ const TOOL_DEFS: Record<string, ProviderToolDefinition> = {
   anima_github: {
     name: "anima_github",
     description:
-      "Act on GitHub as your own agent App (never as anyone else). Actions: issue_create, issue_comment (comment on an issue, e.g. your review of an intent), pr_create, push (current HEAD to a non-master/dev branch), review (verdict plus optional inline comments; every file you cite must exist at the PR head), review_threads (list unresolved threads of a PR), review_reply (reply in a thread), review_resolve (resolve a thread: only the PR author), approve_intent. You cannot review or approve what your own App authored. Write all GitHub text in English.",
+      "Act on GitHub as your own agent App (never as anyone else). Actions: issue_create, issue_comment (comment on an issue, e.g. your review of an intent), pr_create, pr_edit (change the title or body of your own PR; pr, title and/or body), push (current HEAD to a non-master/dev branch), review (verdict plus optional inline comments; every file you cite must exist at the PR head), review_threads (list unresolved threads of a PR), review_reply (reply in a thread), review_resolve (resolve a thread: only the PR author), approve_intent. You cannot review or approve what your own App authored. Write all GitHub text in English.",
     parameters: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["issue_create", "issue_comment", "pr_create", "push", "review", "review_threads", "review_reply", "review_resolve", "approve_intent"], description: "What to do" },
+        action: { type: "string", enum: ["issue_create", "issue_comment", "pr_create", "pr_edit", "push", "review", "review_threads", "review_reply", "review_resolve", "approve_intent"], description: "What to do" },
         repo: { type: "string", description: "rfcclub/<name> (default rfcclub/anima)" },
-        title: { type: "string", description: "issue_create / pr_create: title" },
-        body: { type: "string", description: "issue_create / issue_comment / pr_create / review / review_reply: body" },
+        title: { type: "string", description: "issue_create / pr_create / pr_edit: title" },
+        body: { type: "string", description: "issue_create / issue_comment / pr_create / pr_edit / review / review_reply: body" },
         labels: { type: "array", items: { type: "string" }, description: "issue_create: labels" },
         head: { type: "string", description: "pr_create: branch to merge (not master/dev)" },
         base: { type: "string", description: "pr_create: target branch (default master)" },
         branch: { type: "string", description: "push: destination branch name (not master/dev)" },
         dir: { type: "string", description: "push: working copy directory (default: your cwd)" },
-        pr: { type: "number", description: "review / review_threads / review_reply / review_resolve: PR number" },
+        pr: { type: "number", description: "review / review_threads / review_reply / review_resolve / pr_edit: PR number" },
         comments: { type: "array", items: { type: "object", properties: { path: { type: "string" }, line: { type: "number" }, body: { type: "string" } }, required: ["path", "line", "body"] }, description: "review: inline comments on the diff (right side, single line)" },
         comment: { type: "number", description: "review_reply: id of the comment to reply to" },
         thread: { type: "string", description: "review_resolve: thread id from review_threads" },

@@ -12,7 +12,7 @@ import { handleGithubTool, hasGithubApp, type GithubDeps } from "./github-app";
  */
 
 const TOOL = "anima_github";
-const BASE_ACTIONS = ["issue_create", "issue_comment", "pr_create", "review", "review_threads", "review_reply", "review_resolve"];
+const BASE_ACTIONS = ["issue_create", "issue_comment", "pr_create", "pr_edit", "review", "review_threads", "review_reply", "review_resolve"];
 export const OPT_IN_ACTIONS = ["push", "approve_intent"] as const;
 export type OptInAction = (typeof OPT_IN_ACTIONS)[number];
 const DEFAULT_PROTOCOL = "2024-11-05";

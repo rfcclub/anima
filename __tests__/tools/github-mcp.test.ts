@@ -67,7 +67,7 @@ describe("github MCP server", () => {
     expect(tool.name).toBe("anima_github");
     expect(tool.inputSchema.type).toBe("object");
     expect(tool.inputSchema.properties.action.enum).toEqual(
-      ["issue_create", "issue_comment", "pr_create", "review", "review_threads", "review_reply", "review_resolve"],
+      ["issue_create", "issue_comment", "pr_create", "pr_edit", "review", "review_threads", "review_reply", "review_resolve"],
     );
     expect(tool.inputSchema.properties.comment.type).toBe("integer");
     expect(tool.inputSchema.properties.dir).toBeUndefined();

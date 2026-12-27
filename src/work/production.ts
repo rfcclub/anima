@@ -528,11 +528,11 @@ export function meshSendTargetStatus(reply: unknown, meshId: string): string | n
 
 const ORDER_PUBLISH_DEFINITION: ProviderToolDefinition = {
   name: "publish",
-  description: "Publish your work. action 'push' pushes the order branch; 'open_pr' opens the pull request. On your pull request, 'review_threads' lists unresolved threads with their thread and comment ids, 'review_reply' answers a comment (comment, body) and 'review_resolve' resolves a thread (thread).",
+  description: "Publish your work. action 'push' pushes the order branch; 'open_pr' opens the pull request. On your pull request, 'review_threads' lists unresolved threads with their thread and comment ids, 'review_reply' answers a comment (comment, body) and 'review_resolve' resolves a thread (thread). 'edit_pr' changes the title or body (title, body) of your own pull request, for a finding about its description.",
   parameters: {
     type: "object",
     properties: {
-      action: { type: "string", enum: ["push", "open_pr", "review_threads", "review_reply", "review_resolve"] },
+      action: { type: "string", enum: ["push", "open_pr", "review_threads", "review_reply", "review_resolve", "edit_pr"] },
       title: { type: "string" },
       body: { type: "string" },
       comment: { type: "integer" },

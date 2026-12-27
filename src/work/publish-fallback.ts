@@ -217,7 +217,15 @@ export async function publishCommittedWork(
       body = `Closes #${work.issue}\n\nPublished by the work host as a draft, not by the author agent. The session stopped at its ${input.stopCause} limit. Work id: ${work.workId}\n\nVerification: ${verified}\n\nReview this draft before marking it ready.`;
     } else {
       title = issueTitle.slice(0, 200) || `Work for issue #${work.issue}`;
-      body = `Closes #${work.issue}\n\nAutomated publish fallback: the session committed the change but did not call publish.`;
+      const base = baseForRepo(deps.repoBases, deps.base, work.repo);
+      let subjects = "";
+      try {
+        const log = deps.git(tree, ["log", "--format=%s", "--max-count=20", ref, "--not", base]).trim();
+        subjects = log.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => `- ${l}`).join("\n");
+      } catch { /* the description still names the issue */ }
+      body = `Closes #${work.issue}\n\nAutomated publish fallback: the session committed the change but did not call publish.`
+        + (subjects ? `\n\nCommits:\n${subjects}` : "")
+        + "\n\nThe author can replace this text with the pr_edit action.";
     }
     await beforeWrite();
     // The draft flag is host-only: the model's open_pr ignores it, so the draft goes through the host's own method.
