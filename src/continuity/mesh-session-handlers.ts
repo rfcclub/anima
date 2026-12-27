@@ -76,8 +76,9 @@ export function createMeshSessionHandlers(deps: MeshSessionHandlerDeps) {
       let text = await deps.runTurn(agentId, request, channelId, signal);
       if (signal.aborted) return `mesh-session:${sourceRef}:late`;
       let retried = false;
-      // The retry is one fixed extra turn under the same grant and lease. It adds no state, counter or
-      // transition, so there is no budget rule to prove with a gdp-wired law.
+      // The retry is one fixed extra turn under the same grant and lease. The lease reserves and settles
+      // one budget unit, so an empty first turn makes that unit cover two provider turns. The retry adds no
+      // budget state of its own, so no gdp-wired law is added; the budget accounting is unchanged.
       if (text.trim().length === 0) {
         retried = true;
         deps.log?.("warn", "mesh turn ended with no text; asking once for the answer", { agent: agentId, sourceRef });
