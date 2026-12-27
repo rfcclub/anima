@@ -68,8 +68,8 @@ import { createWorkTools } from "./tools";
 import { createHostPublish, sandboxedFetchSpawn } from "./publish-host";
 import { defaultDenyReadRoots } from "./sandbox";
 import { createHostCheckpoint } from "./publish-checkpoint-host";
+import { deriveTestCommand, spawnRun } from "./publish-tests";
 import { createHostTestRunner } from "./publish-test-runner";
-import { spawnRun } from "./publish-tests";
 import { publishCommittedWork, type PublishFallbackInput, type PublishFallbackResult } from "./publish-fallback";
 import { meshRereviewNotify } from "./rereview-notify";
 import { buildWorkRuntime, reviewFeedback, type WorkRuntime } from "./runtime";
@@ -419,6 +419,20 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
 
   const hostPublish = buildHostPublish(config, publisher);
   const checkpointCommit = buildHostCheckpoint();
+  const runHostTests = createHostTestRunner({ run: spawnRun, denyReadRoots: defaultDenyReadRoots(), parentEnv: process.env });
+  const hostVerify = async (work: WorkRecord, issue: { title: string; body: string }) => {
+    const tree = `${work.root}/tree`;
+    const base = baseForRepo(config.repoBases, config.base, work.repo);
+    const names = gitInTree(tree, ["diff", "--name-only", "-z", `${base}...refs/heads/${work.branch}`])
+      .split("\0").filter(Boolean);
+    if (names.length === 0) return { ok: false as const, reason: "the branch diff is empty" };
+    if (names.length > 200) return { ok: false as const, reason: "the branch diff is too large to verify" };
+    const argv = deriveTestCommand(issue.body, names, (path) => existsSync(`${tree}/${path}`));
+    if (!argv) return { ok: false as const, reason: "no allowlisted test could be derived for the diff" };
+    const outcome = await runHostTests(argv, tree);
+    if (!outcome.ok) return { ok: false as const, reason: outcome.check };
+    return { ok: true as const, summary: `tests passed (${argv.slice(2).length} file(s))` };
+  };
   const publishFallback = (fallbackInput: PublishFallbackInput) =>
     shouldContinueAfterLimit(store, fallbackInput)
       ? Promise.resolve({ published: false as const })
@@ -431,6 +445,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
           ...(config.repoBases ? { repoBases: config.repoBases } : {}),
           git: gitInTree,
           excludeGenerated: config.externalAdapter === "low",
+          verify: hostVerify,
         }, fallbackInput);
 
   const notify = meshRereviewNotify({

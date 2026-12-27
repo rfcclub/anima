@@ -52,6 +52,70 @@ describe("publishCommittedWork", () => {
     expect(calls).toEqual(["push", "open_pr"]);
   });
 
+  describe("terminal limit draft", () => {
+    function capture() {
+      const { deps: d, calls } = deps();
+      const requests: Record<string, unknown>[] = [];
+      const publish = (async (_w: unknown, args: Record<string, unknown>) => {
+        calls.push(String(args.action));
+        requests.push(args);
+        return JSON.stringify({ status: "ok", url: "https://github.com/rfcclub/anima/pull/12" });
+      }) as unknown as PublishFallbackDeps["publish"];
+      publish.openDraftPr = async (_w, args) => {
+        calls.push("draft_pr");
+        requests.push({ ...args, draft: true });
+        return JSON.stringify({ status: "ok", url: "https://github.com/rfcclub/anima/pull/12" });
+      };
+      d.publish = publish;
+      return { d, calls, requests };
+    }
+    const limit = { work: work(), kind: "start-work" as const, stopCause: "deadline" as const, limitTerminal: true };
+
+    test("a verified change is published as a marked draft", async () => {
+      const { d, calls, requests } = capture();
+      d.verify = async () => ({ ok: true, summary: "tests passed (1 file(s))" });
+      const result = await publishCommittedWork(d, limit);
+      expect(result.published).toBe(true);
+      expect(calls).toEqual(["push", "draft_pr"]);
+      expect(requests[1]).toMatchObject({ draft: true });
+      expect(String(requests[1]!.title)).toContain("[Host-published draft]");
+      expect(String(requests[1]!.body)).toContain("Closes #7");
+      expect(String(requests[1]!.body)).toContain("deadline");
+      expect(String(requests[1]!.body)).toContain("Work id: w1");
+    });
+
+    test("no verification hook fails closed", async () => {
+      const { d, calls } = capture();
+      const result = await publishCommittedWork(d, limit);
+      expect(result.published).toBe(false);
+      expect(result.reason).toContain("verification-unavailable");
+      expect(calls).toEqual([]);
+    });
+
+    test("a failing or throwing check publishes nothing", async () => {
+      for (const verify of [
+        async () => ({ ok: false as const, reason: "tests-failed" }),
+        async () => { throw new Error("boom"); },
+      ]) {
+        const { d, calls } = capture();
+        d.verify = verify;
+        const result = await publishCommittedWork(d, limit);
+        expect(result.published).toBe(false);
+        expect(result.reason).toContain("verification-failed");
+        expect(calls).toEqual([]);
+      }
+    });
+
+    test("a stop that is not a terminal limit stays an ordinary non-draft PR", async () => {
+      const { d, requests } = capture();
+      let verified = false;
+      d.verify = async () => { verified = true; return { ok: true, summary: "x" }; };
+      await publishCommittedWork(d, { ...limit, limitTerminal: false });
+      expect(verified).toBe(false);
+      expect(requests[1]).not.toHaveProperty("draft");
+    });
+  });
+
   test("a dirty tree is never published", async () => {
     const { deps: d, calls } = deps({ git: (_c, args) => args[0] === "status" ? " M file\n" : "" });
     const result = await publishCommittedWork(d, { work: work(), kind: "start-work", stopCause: "max_reached" });
@@ -314,8 +378,9 @@ describe("publishCommittedWork: host publish of an uncommitted tree", () => {
     const h = host({ published: true, sha: "c".repeat(40), prOutput: "{}", checks: [] });
     const { deps: d, calls } = deps({ hostPublish: h.hostPublish });
     const result = await publishCommittedWork(d, hostInput);
-    expect(result.published).toBe(true);
+    // A clean tree at a limit has no verification hook here, so it fails closed instead of publishing.
+    expect(result.published).toBe(false);
     expect(h.calls).toHaveLength(0);
-    expect(calls).toEqual(["push", "open_pr"]);
+    expect(calls).toEqual([]);
   });
 });
