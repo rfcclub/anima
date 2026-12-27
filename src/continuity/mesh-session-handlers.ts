@@ -5,7 +5,7 @@ import type { ChannelHandler } from "../channels/types";
 
 export const NO_ANSWER = "(the agent finished without an answer)";
 /** Sent when a turn ended with no text, so the model writes the answer it owes. */
-export const ANSWER_NUDGE = "[mesh] Your last turn ended without any text. Reply to the request above now, in plain text. Do not repeat any tool call you already made.";
+export const ANSWER_NUDGE = "[mesh] Your last turn ended without any text. Reply to the request above now, in plain text. Tools are off for this turn, because the first turn may already have acted and its tool calls are not in your history.";
 /** Sent to the requester when the retry is also empty. The reason for each turn is in the agent log. */
 export const NO_ANSWER_AFTER_RETRY = `${NO_ANSWER} after one retry: both turns returned no text and no error. The finish reason of each turn is in the agent log.`;
 
@@ -29,7 +29,7 @@ export interface MeshConversationPort {
 }
 
 export interface MeshSessionHandlerDeps {
-  runTurn(agentId: string, message: string, channelId: string, signal: AbortSignal): Promise<string | MeshTurnResult>;
+  runTurn(agentId: string, message: string, channelId: string, signal: AbortSignal, options?: { disableTools?: boolean }): Promise<string | MeshTurnResult>;
   /** The agent's own conversations: each agent answers with its own registration credential. */
   conversation(agentId: string): MeshConversationPort;
   markReplied(agentId: string, sourceRef: string): void;
@@ -38,10 +38,10 @@ export interface MeshSessionHandlerDeps {
 
 /** The shared adapter used by the server and the cancellation integration test. */
 export function createMeshChannelTurn(channels: ReadonlyMap<string, ChannelHandler>): MeshSessionHandlerDeps["runTurn"] {
-  return async (agentId, message, channelId, signal) => {
+  return async (agentId, message, channelId, signal, options) => {
     const channel = channels.get(agentId);
     if (!channel) throw new Error(`no mesh session channel for ${agentId}`);
-    const { text, finishReason, toolCallCount, outputTokens } = await channel.handleMessage({ agentName: agentId, message, channelId, signal });
+    const { text, finishReason, toolCallCount, outputTokens } = await channel.handleMessage({ agentName: agentId, message, channelId, signal, ...(options?.disableTools ? { disableTools: true } : {}) });
     return { text, ...(finishReason ? { finishReason } : {}), ...(toolCallCount !== undefined ? { toolCallCount } : {}), ...(outputTokens !== undefined ? { outputTokens } : {}) };
   };
 }
@@ -100,7 +100,7 @@ export function createMeshSessionHandlers(deps: MeshSessionHandlerDeps) {
       if (text.trim().length === 0) {
         retried = true;
         deps.log?.("warn", "mesh turn ended with no text; asking once for the answer", { agent: agentId, sourceRef, ...endFields(first) });
-        const second = asResult(await deps.runTurn(agentId, ANSWER_NUDGE, channelId, signal));
+        const second = asResult(await deps.runTurn(agentId, ANSWER_NUDGE, channelId, signal, { disableTools: true }));
         text = second.text;
         if (signal.aborted) return `mesh-session:${sourceRef}:late`;
         if (text.trim().length === 0) deps.log?.("warn", "mesh turn ended with no text after one retry", { agent: agentId, sourceRef, ...endFields(second) });

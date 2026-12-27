@@ -20,6 +20,7 @@ function harness(runTurn: (agentId: string, message: string, channelId: string) 
   const finished: Array<{ conversationId: string; content: string }> = [];
   const replied: string[] = [];
   const turns: string[] = [];
+  const toolsOff: boolean[] = [];
   const conversation: MeshConversationPort = {
     answered: port.answered ?? (async () => false),
     finish: port.finish ?? (async (conversationId, content, fence) => {
@@ -29,11 +30,11 @@ function harness(runTurn: (agentId: string, message: string, channelId: string) 
     }),
   };
   const handlers = createMeshSessionHandlers({
-    runTurn: async (agentId, message, channelId) => { turns.push(message); return runTurn(agentId, message, channelId); },
+    runTurn: async (agentId, message, channelId, _signal, options) => { turns.push(message); toolsOff.push(options?.disableTools === true); return runTurn(agentId, message, channelId); },
     conversation: () => conversation,
     markReplied: (agentId, sourceRef) => replied.push(`${agentId}:${sourceRef}`),
   });
-  return { handlers, finished, replied, turns };
+  return { handlers, finished, replied, turns, toolsOff };
 }
 
 const live = () => new AbortController().signal;
@@ -215,4 +216,11 @@ test("both empty turns log the finish reason each turn reported", async () => {
   expect(logs).toHaveLength(2);
   expect(logs[0]!.fields).toMatchObject({ finishReason: "length", outputTokens: 4096 });
   expect(logs[1]!.fields).toMatchObject({ finishReason: "stop", toolCallCount: 0 });
+});
+
+test("the first turn keeps its tools and the empty-turn retry runs with tools off", async () => {
+  let n = 0;
+  const t = harness(async () => (++n === 1 ? "" : "done"));
+  await t.handlers.executeSession({ candidate, grant, source: source(), signal: live() });
+  expect(t.toolsOff).toEqual([false, true]);
 });

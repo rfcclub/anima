@@ -371,3 +371,96 @@ describe("a checkpointed work with an unchanged head and a standing change reque
     expect(store.getWork(workId)!.state).toBe("checkpointed");
   });
 });
+
+// rfcclub/anima#1407: a checkpointed work with a recorded pull request follows the same fenced settle and head
+// record paths as an in-review work when GitHub shows the pull request ended or moved.
+describe("a checkpointed work whose pull request ended or moved", () => {
+  const NEW_HEAD = "c".repeat(40);
+  const approval = () => changeRequest({ state: "APPROVED", authorLogin: "cleo-gotako[bot]" });
+
+  test("a merge with a qualifying approval accepts the work", async () => {
+    checkpointedWork();
+    const github = new FakeGitHub();
+    github.current = pullRequest({ state: "closed", merged: true });
+    github.reviewList = [approval()];
+    const { reconciler } = make(github);
+
+    await reconciler.tick();
+
+    expect(store.getWork(workId)!.state).toBe("accepted");
+  });
+
+  test("a merge without a qualifying approval is flagged, not accepted", async () => {
+    checkpointedWork();
+    const github = new FakeGitHub();
+    github.current = pullRequest({ state: "closed", merged: true });
+    github.reviewList = [];
+    const { reconciler } = make(github);
+
+    await reconciler.tick();
+
+    const work = store.getWork(workId)!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toContain("reconciliation");
+  });
+
+  test("a pull request closed without merge blocks the work and records a closed outcome", async () => {
+    checkpointedWork();
+    const github = new FakeGitHub();
+    github.current = pullRequest({ state: "closed", merged: false });
+    const { reconciler } = make(github);
+
+    await reconciler.tick();
+    await reconciler.tick();
+
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(store.getOutcomeTelemetry(workId)?.state).toBe("closed");
+  });
+
+  test("a moved head is recorded and queues one review for it, even over repeated ticks", async () => {
+    checkpointedWork();
+    const github = new FakeGitHub();
+    github.current = pullRequest({ headSha: NEW_HEAD });
+    const { reconciler } = make(github);
+
+    await reconciler.tick();
+    await reconciler.tick();
+
+    const work = store.getWork(workId)!;
+    expect(work.state).toBe("in-review");
+    expect(work.prHead).toBe(NEW_HEAD);
+    const reviews = store.listOutbox(workId).filter((entry) => entry.purpose === "review");
+    expect(reviews).toHaveLength(1);
+    expect((reviews[0]!.payload as { head: string }).head).toBe(NEW_HEAD);
+  });
+
+  test("a work that changed during the GitHub read keeps its own state", async () => {
+    checkpointedWork();
+    const github = new FakeGitHub();
+    github.current = pullRequest({ headSha: NEW_HEAD });
+    const { reconciler } = make(github);
+    github.pullRequest = async () => {
+      store.appendEvent(workId, "operator-note", {});
+      return github.current;
+    };
+
+    await reconciler.tick();
+
+    const work = store.getWork(workId)!;
+    expect(work.state).toBe("checkpointed");
+    expect(work.prHead).toBe(HEAD);
+    expect(store.listOutbox(workId).filter((entry) => entry.purpose === "review")).toHaveLength(0);
+  });
+
+  test("a work with a running session is left alone", async () => {
+    checkpointedWork();
+    const github = new FakeGitHub();
+    github.current = pullRequest({ state: "closed", merged: true });
+    const { reconciler } = make(github);
+    expect(store.reserveSession(workId, { jobId: "live-job", claimId: "live-claim" }, undefined, 0, "revise").ok).toBe(true);
+
+    await reconciler.tick();
+
+    expect(store.getWork(workId)!.state).not.toBe("accepted");
+  });
+});
