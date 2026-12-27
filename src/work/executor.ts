@@ -119,11 +119,11 @@ export interface ExecutorDeps {
 
 const PUBLISH_DEFINITION: ProviderToolDefinition = {
   name: "publish",
-  description: "Publish your work. action 'push' pushes your work branch (again after a revision, which updates the pull request); action 'open_pr' opens the pull request (title and body; the body must contain 'Closes #<issue>'). You cannot merge or approve.",
+  description: "Publish your work. action 'push' pushes your work branch (again after a revision, which updates the pull request); action 'open_pr' opens the pull request (title and body; the body must contain 'Closes #<issue>'); action 'edit_pr' changes the title or body of your own pull request (the body must still contain 'Closes #<issue>'). You cannot merge or approve.",
   parameters: {
     type: "object",
     properties: {
-      action: { type: "string", enum: ["push", "open_pr"] },
+      action: { type: "string", enum: ["push", "open_pr", "edit_pr"] },
       title: { type: "string" },
       body: { type: "string" },
     },

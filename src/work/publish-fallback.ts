@@ -225,7 +225,7 @@ export async function publishCommittedWork(
       } catch { /* the description still names the issue */ }
       body = `Closes #${work.issue}\n\nAutomated publish fallback: the session committed the change but did not call publish.`
         + (subjects ? `\n\nCommits:\n${subjects}` : "")
-        + "\n\nThe author can replace this text with the pr_edit action.";
+        + "\n\nThe author can replace this text with the publish edit_pr action (keep the Closes #<issue> line).";
     }
     await beforeWrite();
     // The draft flag is host-only: the model's open_pr ignores it, so the draft goes through the host's own method.

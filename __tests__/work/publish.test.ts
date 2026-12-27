@@ -119,6 +119,19 @@ describe("publisher", () => {
   });
 });
 
+describe("publisher: edit_pr on the default lane", () => {
+  test("edit_pr works without reviewThreads and targets the record's own pull request", async () => {
+    const { calls, publish } = rig();
+    expect(await publish({ ...work, prNumber: 12 } as WorkRecord, { action: "edit_pr", title: "T", body: "Closes #7", pr: 99, repo: "x/y" })).toContain("ok");
+    expect(calls[0]!.args).toEqual({ action: "pr_edit", repo: "rfcclub/anima", pr: 12, title: "T", body: "Closes #7" });
+  });
+  test("edit_pr without a pull request is refused", async () => {
+    const { calls, publish } = rig();
+    expect(await publish({ ...work, prNumber: null } as WorkRecord, { action: "edit_pr", body: "Closes #7" })).toMatch(/no pull request/);
+    expect(calls.length).toBe(0);
+  });
+});
+
 describe("publisher: host push of the staging repository as it is", () => {
   test("pushHostStaged pushes the staging repository as it is, without staging the author's branch", async () => {
     const r = rig();
