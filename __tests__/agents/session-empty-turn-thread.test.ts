@@ -35,6 +35,7 @@ function agent(): LoadedAgent {
     soulContent: "You are Jade.",
     sessionContextFiles: [],
     additionalContent: [],
+    memoryAdapter: { store: async () => {}, recall: async () => [] },
     config: {
       identity: { name: "jade", label: "Jade" },
       provider: { type: "claude" },
