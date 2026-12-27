@@ -206,7 +206,11 @@ describe("operator retry of a recovered revision", () => {
     const sent: Record<string, unknown>[] = [];
     const mesh = { getJob: async () => priorJob(), enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; }, confirm: async () => {} };
     await new Reconciler({ store, github: github(), mesh, config, now: () => 1_000_000 }).tick();
-    expect(sent).toHaveLength(0);
+    // The pending retry names the old head, so the head record retires it; the only job is the review for the new
+    // head rfcclub/anima#1407 queues through recordObservedHead.
+    expect(sent.filter((job) => job.type === "revise")).toHaveLength(0);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ type: "review", target: { repo: "test/anima", kind: "pr", number: 12, headSha: "b".repeat(40) } });
   });
 
   test("a withdrawn operator-selected review does not enqueue a retry", async () => {
