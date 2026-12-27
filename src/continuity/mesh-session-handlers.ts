@@ -5,7 +5,7 @@ import type { ChannelHandler } from "../channels/types";
 
 export const NO_ANSWER = "(the agent finished without an answer)";
 /** Sent when a turn ended with no text, so the model writes the answer it owes. */
-export const ANSWER_NUDGE = "[mesh] Your last turn ended without any text. Reply to the request above now, in plain text.";
+export const ANSWER_NUDGE = "[mesh] Your last turn ended without any text. Reply to the request above now, in plain text. Do not repeat any tool call you already made.";
 /** Sent to the requester when the retry is also empty; the finish reason is not exposed by the turn port. */
 export const NO_ANSWER_AFTER_RETRY = `${NO_ANSWER} after one retry: both turns returned no text and no error. The turn port does not report why it ended, so the cause (including a token or limit stop) is unknown.`;
 
