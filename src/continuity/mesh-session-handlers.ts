@@ -4,6 +4,10 @@ import type { MeshFailureInput, MeshSessionInput } from "./mesh-activation-runti
 import type { ChannelHandler } from "../channels/types";
 
 export const NO_ANSWER = "(the agent finished without an answer)";
+/** Sent when a turn ended with no text, so the model writes the answer it owes. */
+export const ANSWER_NUDGE = "[mesh] Your last turn ended without any text. Reply to the request above now, in plain text.";
+/** Sent to the requester when the retry is also empty; the finish reason is not exposed by the turn port. */
+export const NO_ANSWER_AFTER_RETRY = `${NO_ANSWER} after one retry: both turns returned no text and no error. The model gave no reason; this is not a budget or timeout failure.`;
 
 /** The agent's side of one A2A conversation. Mesh forwards `replied` to the sender. */
 export interface MeshConversationPort {
@@ -21,6 +25,7 @@ export interface MeshSessionHandlerDeps {
   /** The agent's own conversations: each agent answers with its own registration credential. */
   conversation(agentId: string): MeshConversationPort;
   markReplied(agentId: string, sourceRef: string): void;
+  log?(level: "info" | "warn", message: string, fields: Record<string, unknown>): void;
 }
 
 /** The shared adapter used by the server and the cancellation integration test. */
@@ -66,10 +71,20 @@ export function createMeshSessionHandlers(deps: MeshSessionHandlerDeps) {
         return `mesh-session:${sourceRef}:replayed`;
       }
       if (signal.aborted) return `mesh-session:${sourceRef}:late`;
-      const text = await deps.runTurn(agentId, source ? formatMeshRequest(source) : candidate.summary, `mesh:${grant.leaseId}`, signal);
+      const request = source ? formatMeshRequest(source) : candidate.summary;
+      const channelId = `mesh:${grant.leaseId}`;
+      let text = await deps.runTurn(agentId, request, channelId, signal);
       if (signal.aborted) return `mesh-session:${sourceRef}:late`;
+      let retried = false;
+      if (text.trim().length === 0) {
+        retried = true;
+        deps.log?.("warn", "mesh turn ended with no text; asking once for the answer", { agent: agentId, sourceRef });
+        text = await deps.runTurn(agentId, ANSWER_NUDGE, channelId, signal);
+        if (signal.aborted) return `mesh-session:${sourceRef}:late`;
+        if (text.trim().length === 0) deps.log?.("warn", "mesh turn ended with no text after one retry", { agent: agentId, sourceRef });
+      }
       if (conversationId) {
-        const outcome = await serialized(sourceRef, () => deps.conversation(agentId).finish(conversationId, text.length > 0 ? text : NO_ANSWER, signal));
+        const outcome = await serialized(sourceRef, () => deps.conversation(agentId).finish(conversationId, text.trim().length > 0 ? text : retried ? NO_ANSWER_AFTER_RETRY : NO_ANSWER, signal));
         if (outcome === "fenced") return `mesh-session:${sourceRef}:late`;
         deps.markReplied(agentId, sourceRef);
       }
