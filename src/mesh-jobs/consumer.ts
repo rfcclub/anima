@@ -187,6 +187,9 @@ interface LeaseWatch {
   stop(): void;
 }
 
+/** How many times a job whose read keeps timing out is handed back before its claim is failed. */
+const MAX_FETCH_TIMEOUT_RELEASES = 5;
+
 /**
  * Pull-based job consumer for ANIMA agents (rfcclub/anima#76, slice 3).
  * Each tick, an idle worker checks its pending count and claims at most one
@@ -196,6 +199,8 @@ interface LeaseWatch {
 export class MeshJobConsumer {
   private readonly busy = new Set<string>();
   private readonly cooldownUntil = new Map<string, number>();
+  /** Timeout releases per `agent:jobId`; a successful job read clears the count. */
+  private readonly fetchTimeoutReleases = new Map<string, number>();
   private readonly now: () => number;
   private readonly log: ConsumerLog;
 
@@ -255,7 +260,7 @@ export class MeshJobConsumer {
       try {
         if (worker.jobs.release) await worker.jobs.release(c.id);
         else await worker.jobs.report(c.id, { outcome: "failed" });
-        this.log("info", "mesh job claim handed back", { agent: worker.agent, claimId: c.id });
+        this.log("info", worker.jobs.release ? "mesh job claim handed back" : "mesh job claim reported failed (port has no release)", { agent: worker.agent, claimId: c.id });
       } catch (error) {
         if (error instanceof LeaseLostError) return;
         this.log("error", "mesh job release failed", { agent: worker.agent, claimId: c.id, error: errorText(error) });
@@ -321,6 +326,7 @@ export class MeshJobConsumer {
             return;
           }
           job = jobRes.value;
+          this.fetchTimeoutReleases.delete(`${worker.agent}:${claim.jobId}`);
         } catch (error) {
           inFlightClaim = null;
           await releaseDeferred(false);
@@ -329,8 +335,23 @@ export class MeshJobConsumer {
             return;
           }
           if (error instanceof MeshJobsTimeoutError) {
-            // A timed-out read says nothing about the job, so hand the claim back instead of failing it for good.
-            this.log("error", "mesh job fetch timed out; handing claim back", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
+            // A timed-out read says nothing about the job, so hand the claim back instead of failing it for good,
+            // but only a bounded number of times per job: a permanently stalled gateway ends as a clear failure.
+            const key = `${worker.agent}:${claim.jobId}`;
+            const tries = (this.fetchTimeoutReleases.get(key) ?? 0) + 1;
+            if (tries > MAX_FETCH_TIMEOUT_RELEASES) {
+              this.fetchTimeoutReleases.delete(key);
+              this.log("error", "mesh job fetch kept timing out; failing the claim", { agent: worker.agent, claimId: claim.id, tries, error: errorText(error) });
+              try {
+                await worker.jobs.report(claim.id, { outcome: "failed" });
+                this.log("info", "mesh job reported", { agent: worker.agent, claimId: claim.id, outcome: "failed" });
+              } catch (reportError) {
+                this.log("error", "mesh job report failed", { agent: worker.agent, claimId: claim.id, error: errorText(reportError) });
+              }
+              return;
+            }
+            this.fetchTimeoutReleases.set(key, tries);
+            this.log("error", "mesh job fetch timed out; handing claim back", { agent: worker.agent, claimId: claim.id, tries, error: errorText(error) });
             deferred.push(claim);
             await releaseDeferred(true);
             return;

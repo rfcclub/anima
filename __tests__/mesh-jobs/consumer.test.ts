@@ -110,6 +110,36 @@ describe("MeshJobConsumer: pull path", () => {
     expect(t.calls.length).toBe(0);
   });
 
+  test("a job read that keeps timing out is handed back a bounded number of times, then fails naming the timeout", async () => {
+    const jobs = new ReleasingJobs();
+    jobs.getJob = async () => { throw new MeshJobsTimeoutError(10_000); };
+    const t = turn();
+    let clock = CLAIM_AT;
+    const lines: string[] = [];
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }],
+      github: github(),
+      runTurn: t.run,
+      heartbeatMs: 60_000,
+      turnTimeoutMs: 600_000,
+      releaseBackoffMs: 10,
+      now: () => clock,
+      log: (level, message, fields) => lines.push(`${level} ${message} ${JSON.stringify(fields ?? {})}`),
+    });
+    for (let i = 0; i < 5; i++) {
+      await c.tick();
+      clock += 1_000;
+      expect(jobs.released.length).toBe(i + 1);
+      expect(jobs.reports).toEqual([]);
+    }
+    await c.tick();
+    expect(jobs.released.length).toBe(5);
+    expect(jobs.reports.length).toBe(1);
+    expect(jobs.reports[0]).toEqual({ outcome: "failed" });
+    expect(lines.some((l) => l.includes("kept timing out"))).toBe(true);
+    expect(t.calls.length).toBe(0);
+  });
+
   test("nothing pending → no claim, no turn", async () => {
     const jobs = new FakeJobs(); jobs.pendingCount = 0;
     const t = turn();
