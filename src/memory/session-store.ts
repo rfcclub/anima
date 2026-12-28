@@ -10,6 +10,7 @@ import type {
   SharedUtteranceRecord,
 } from "../conversation/types";
 import { randomUUID } from "node:crypto";
+import { nextNapMarker, type NapOutcome } from "../session/nap-marker";
 import type { NewRunCheckpoint, RunCheckpoint, RunCheckpointStatus } from "../agents/run-checkpoint";
 import { configureMemoryWal } from "./sqlite-wal";
 import { addColumnIfMissing, applyMigrations } from "./schema-version";
@@ -114,7 +115,8 @@ export class SessionStore {
 
   private lacksLaterSchema(): boolean {
     return !this.db.query("SELECT 1 FROM pragma_table_info('turns') WHERE name = 'deleted_at'").get()
-      || !this.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_context_breakdowns'").get();
+      || !this.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_context_breakdowns'").get()
+      || !this.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_nap_marks'").get();
   }
 
   /** Idempotent. Anything added to the schema after version 1 was first stamped belongs here. */
@@ -140,6 +142,16 @@ export class SessionStore {
         sections    TEXT NOT NULL,
         model       TEXT,
         recorded_at TEXT NOT NULL
+      )
+    `);
+    // Highest turn id already napped (beams classified) per agent, session and channel (#1427).
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS session_nap_marks (
+        agent                  TEXT NOT NULL,
+        session_id             TEXT NOT NULL,
+        channel                TEXT NOT NULL,
+        napped_through_turn_id INTEGER NOT NULL,
+        PRIMARY KEY (agent, session_id, channel)
       )
     `);
   }
@@ -870,6 +882,32 @@ export class SessionStore {
       "DELETE FROM session_summary_writes WHERE summary_key = ? AND claim_token = ? AND state = 'claiming'",
       [summaryKey, token],
     );
+  }
+
+  /** The highest turn id already napped for this agent, session and channel; 0 when none (#1427). */
+  getNapMarker(agent: string, sessionId: string, channel: string): number {
+    const row = this.db
+      .query("SELECT napped_through_turn_id AS v FROM session_nap_marks WHERE agent = ? AND session_id = ? AND channel = ?")
+      .get(agent, sessionId, channel) as { v: number } | undefined;
+    return row?.v ?? 0;
+  }
+
+  /**
+   * Replace the nap marker in one write after a pass, by the rule in `nextNapMarker`: a failed pass and a pass over
+   * older turns leave it as it is, so it never moves backward. Returns the marker now stored (#1427).
+   */
+  recordNapPass(agent: string, sessionId: string, channel: string, lastTurnId: number, outcome: NapOutcome): number {
+    return this.transaction(() => {
+      const current = this.getNapMarker(agent, sessionId, channel);
+      const next = nextNapMarker(current, lastTurnId, outcome);
+      if (next !== current) {
+        this.db.run(`
+          INSERT INTO session_nap_marks (agent, session_id, channel, napped_through_turn_id) VALUES (?, ?, ?, ?)
+          ON CONFLICT(agent, session_id, channel) DO UPDATE SET napped_through_turn_id = excluded.napped_through_turn_id
+        `, [agent, sessionId, channel, next]);
+      }
+      return next;
+    });
   }
 
   /** End a claimed session, provided the claim is still ours and nothing was admitted since. */

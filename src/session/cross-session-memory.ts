@@ -15,7 +15,7 @@ import { newClaimToken, type SessionStore, type TurnRecord } from "../memory/ses
 import type { Provider } from "../providers/interface";
 import { Compactor } from "./compactor";
 import type { SessionTurn } from "./types";
-import { LightNap } from "../dream/light-nap";
+import { LightNap, type NapResult } from "../dream/light-nap";
 import { frameUntrustedMemory } from "../memory/untrusted";
 
 /**
@@ -151,7 +151,10 @@ async function lightNapOnce(
   }, renewInterval);
 
   try {
-    await lightNapFromTurns(roomDir, agentName, sessionId, turns);
+    await napOnce({
+      store: claimStore, roomDir, agentName, sessionId,
+      channel: claimStore.getSession(sessionId)?.channel ?? "",
+    });
     if (lostClaim || !claimStore.renewSummaryWrite(effectKey, token)) {
       // A peer took the claim over while this pass ran, so it may be appending the same beams. Not
       // durable under our ownership: report it unfinished so a rotation keeps the session and a
@@ -181,12 +184,12 @@ export async function lightNapFromTurns(
   agentName: string,
   sessionId: string,
   turns: TurnRecord[],
-): Promise<void> {
+): Promise<NapResult> {
   const lightNap = new LightNap();
   // {@link LightNap.run} swallows append failures; that is fine for the fire-and-forget
   // lifecycle path, but a session-end handler must learn that its beams did not land so it can
   // report the summary unfinished and a rotation keeps the session (#631 review).
-  await lightNap.runChecked({
+  return lightNap.runChecked({
     roomDir,
     agentName,
     sessionId,
@@ -195,8 +198,56 @@ export async function lightNapFromTurns(
       type: `turn_${t.role}`,
       sessionId,
       body: t.content,
+      turnId: t.id,
     })),
   });
+}
+
+/** The session a nap pass covers: the marker is kept per agent, session and channel (#1427). */
+export interface NapSession {
+  store: SessionStore;
+  roomDir: string;
+  agentName: string;
+  sessionId: string;
+  channel: string;
+}
+
+const napLocks = new Map<string, Promise<unknown>>();
+
+/**
+ * The one way a session is napped (#1427): the noon flush, the session-end handler and the session close all call
+ * it. Under a per-session lock it reads the marker, classifies only the turns after it, appends their beams, and then
+ * replaces the marker in one write. A failed append leaves the marker alone and throws, so a later pass retries the
+ * same turns; a crash between the append and the marker write repeats the append, and the stable beam key (agent,
+ * session, turn id) keeps it from duplicating a beam. A pass with nothing newer, or no keyword match, writes nothing.
+ */
+export async function napOnce(session: NapSession): Promise<Exclude<NapResult, "failed">> {
+  const lockKey = `${session.agentName}\u0000${session.sessionId}\u0000${session.channel}`;
+  const previous = napLocks.get(lockKey) ?? Promise.resolve();
+  const queued = previous.then(() => napPass(session), () => napPass(session));
+  napLocks.set(lockKey, queued);
+  try {
+    return await queued;
+  } finally {
+    if (napLocks.get(lockKey) === queued) napLocks.delete(lockKey);
+  }
+}
+
+async function napPass(session: NapSession): Promise<Exclude<NapResult, "failed">> {
+  const { store, roomDir, agentName, sessionId, channel } = session;
+  const marker = store.getNapMarker(agentName, sessionId, channel);
+  const turns = store.getTurns(sessionId).filter((t) => t.id > marker);
+  if (turns.length === 0) return "nothing";
+  const lastTurnId = turns[turns.length - 1]!.id;
+  let result: NapResult;
+  try {
+    result = await lightNapFromTurns(roomDir, agentName, sessionId, turns);
+  } catch (err) {
+    store.recordNapPass(agentName, sessionId, channel, lastTurnId, "failed");
+    throw err;
+  }
+  store.recordNapPass(agentName, sessionId, channel, lastTurnId, result);
+  return result as Exclude<NapResult, "failed">;
 }
 
 /** A write claim older than this is presumed dead (the summarizing process crashed). */

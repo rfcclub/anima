@@ -37,7 +37,7 @@ import type { LegioDescriptor, LegioType } from "./agora/types";
 import { SessionStore } from "./memory/session-store";
 import { acquireSharedWriterLock, type SharedWriterLock } from "./conversation/writer-lock";
 import { detectReboot } from "./session/boot-id";
-import { buildSessionEndHandler, lightNapFromTurns, type SessionEndResult } from "./session/cross-session-memory";
+import { buildSessionEndHandler, napOnce, type SessionEndResult } from "./session/cross-session-memory";
 import { MemoryHealthRegistry } from "./memory/health-registry";
 import { drainBackgroundWrites, trackBackgroundWrite } from "./session/background-writes";
 import { beginShutdown, isShuttingDown, onShutdown, stopIndependently } from "./session/shutdown";
@@ -1199,9 +1199,13 @@ if (import.meta.main) {
           try {
             const session = townSessionStore.getLatestSession(agent.name, "ui");
             if (!session || session.ended) continue;
-            const turns = townSessionStore.getTurns(session.id);
-            if (turns.length === 0) continue;
-            await lightNapFromTurns(join(roomsDir(), agent.name), agent.name, session.id, turns);
+            await napOnce({
+              store: townSessionStore,
+              roomDir: join(roomsDir(), agent.name),
+              agentName: agent.name,
+              sessionId: session.id,
+              channel: session.channel,
+            });
           } catch (err) {
             log("error", "town noon flush failed for agent", { agent: agent.name, error: String(err) });
           }

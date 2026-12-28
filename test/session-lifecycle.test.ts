@@ -59,8 +59,9 @@ test("onClose triggers LightNap exactly once and writes crossing ledger", async 
     store,
     crossingManager: new CrossingManager(),
     lightNap: {
-      async run(options: unknown) {
+      async runChecked(options: unknown) {
         lightNapCalls.push(options);
+        return "wrote";
       },
     } as any,
   });
@@ -131,10 +132,11 @@ test("drain awaits pending LightNap before resolving", async () => {
     store,
     crossingManager: new CrossingManager(),
     lightNap: {
-      async run() {
+      async runChecked() {
         // Simulate async work
         await new Promise((r) => setTimeout(r, 50));
         lightNapResolved = true;
+        return "wrote";
       },
     } as any,
   });
