@@ -174,6 +174,30 @@ describe("a held issue", () => {
   });
 });
 
+describe("the retry after a no-change session", () => {
+  hostTest("is the only order of the issue: a scan after the backoff makes no second chain", async () => {
+    queue.enqueue({ kind: "implement", repo: REPO, issue: 5, assignee: "finn" });
+    const res = await runNextWorkOrder(saysNothingDone());
+    expect(res.status).toBe("handed-off");
+    clock += NO_CHANGE_BACKOFF_MS + 60_000;
+    const scanned = await scanWorkOrders({
+      queue,
+      github: {
+        listApprovedIssues: async () => [{ repo: REPO, number: 5, labels: ["orca:approved"], comments: [], body: BODY }],
+        listOpenPrs: async () => [],
+        readPrFeedback: async () => { throw new Error("no pull request"); },
+        readPrReviews: async () => [],
+      } as OrderScannerGitHub,
+      repos: [REPO],
+      knownAgents: new Set(["finn"]),
+      actorToAgent: { "finn-bot": "finn" },
+      now: () => clock,
+    });
+    expect(scanned.created).toHaveLength(0);
+    expect(queue.list({ state: ["open", "claimed"], kind: "implement", repo: REPO })).toHaveLength(1);
+  }, 60_000);
+});
+
 describe("no-change rule laws (gdp-wired)", () => {
   const check = (file: string) => {
     const run = Bun.spawnSync([join("node_modules", ".bin", "gdp-wired"), "check", "--no-propose", file], {
