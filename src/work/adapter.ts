@@ -30,6 +30,8 @@ export interface WorkerAdapterResult {
   cessation: "proven" | "unproven";
   cessationCheck?: string;
   blockedReason?: string;
+  /** What the worker said when it ended, scrubbed and bounded, when its runtime reports one. */
+  finalAnswer?: string;
   credits?: WorkOrderCredits;
 }
 

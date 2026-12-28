@@ -14,6 +14,7 @@
  */
 
 import type { ReviewInfo } from "./evidence";
+import { heldForNoChange } from "./no-change-hold";
 import { RESOLVE_STALL_CAP, type WorkOrder, type WorkOrderQueue } from "./order-queue";
 import { agedIssuePriority, REVIEW_CR_PRIORITY } from "./priority";
 import { failedChains, mayOrderImplement } from "./reorder-cap";
@@ -34,6 +35,8 @@ export interface ApprovedIssueCandidate {
   number: number;
   title?: string;
   labels: string[];
+  /** The issue body; a changed body lifts a hold after a session that changed nothing (#1444). */
+  body?: string;
   /** Optional assignee pre-resolved from claim/assignment labels or config. */
   assignee?: string | null;
   /** True when an open PR already exists for this issue (no `implement` order needed). */
@@ -138,6 +141,8 @@ export interface ScanWorkOrdersResult {
   stalledIssues: Array<{ repo: string; issue: number; question: string }>;
   /** Issues whose implement attempts kept ending without a pull request: no new order until a person comments (#1326). */
   cappedIssues: Array<{ repo: string; issue: number }>;
+  /** Issues held after two sessions that changed nothing: no new order until the issue body or a person's comment changes (#1444). */
+  heldIssues: Array<{ repo: string; issue: number }>;
   errors: string[];
 }
 
@@ -221,6 +226,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
   const blocked: ScanWorkOrdersResult["blocked"] = [];
   const stalledIssues: ScanWorkOrdersResult["stalledIssues"] = [];
   const cappedIssues: ScanWorkOrdersResult["cappedIssues"] = [];
+  const heldIssues: ScanWorkOrdersResult["heldIssues"] = [];
   // Logins that are not a person answering: the lane's authors and reviewers, every agent app and the automation accounts.
   const actorLogin = (login: string): string => login.trim().toLowerCase().replace(/^app\//, "").replace(/\[bot\]$/, "");
   const automatedLogins = new Set(
@@ -329,6 +335,10 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         const answeredAt = (issue.comments ?? [])
           .filter((comment) => actorLogin(comment.author) === owner || !automatedLogins.has(actorLogin(comment.author)))
           .map((comment) => comment.createdAt);
+        if (heldForNoChange(settled.filter((order) => order.state === "dropped"), issue.number, { body: issue.body, personCommentTimes: answeredAt })) {
+          heldIssues.push({ repo, issue: issue.number });
+          continue;
+        }
         if (!mayOrderImplement(failedChains(settled, answeredAt))) {
           cappedIssues.push({ repo, issue: issue.number });
           continue;
@@ -720,6 +730,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     blocked,
     stalledIssues,
     cappedIssues,
+    heldIssues,
     errors,
   };
 }
@@ -762,6 +773,14 @@ export function startWorkOrderScanner(options: StartWorkOrderScannerOptions): ()
           reportedBlocked.add(key);
           options.log?.("error", "work order stopped: two orders for this issue were dropped with the same worker question, a person must answer it", {
             repo: item.repo, issue: item.issue, question: item.question,
+          });
+        }
+        for (const item of res.heldIssues) {
+          const key = `${item.repo}#held${item.issue}`;
+          if (reportedBlocked.has(key)) continue;
+          reportedBlocked.add(key);
+          options.log?.("info", "work order held: two sessions on this issue changed nothing, no new order until the issue body or a comment changes", {
+            repo: item.repo, issue: item.issue,
           });
         }
         for (const item of res.cappedIssues) {
