@@ -152,7 +152,12 @@ export class LucidDreamSweep {
                 const outcome = await runReflectionTurn({ roomDir, agentName: agent, provider, memoryStore, backupRoot });
                 if (outcome.error) throw new Error(outcome.error);
                 if (proposalInbox && pendingProposals.length > 0) {
-                  proposalInbox.markReviewed(agent, pendingProposals.map((item) => item.proposalId));
+                  // Only what the agent explicitly judged is retired; omitted and deferred rows stay pending.
+                  const terminal = new Map<string, "keep" | "revise" | "reject">();
+                  for (const [id, disposition] of outcome.dispositions) {
+                    if (disposition !== "defer") terminal.set(id, disposition);
+                  }
+                  proposalInbox.recordDispositions(agent, terminal);
                 }
                 // The judged turn ends with the same `## Conclusion` the free reflection asks for:
                 // that section — never the note as a whole — is what may leave the process.

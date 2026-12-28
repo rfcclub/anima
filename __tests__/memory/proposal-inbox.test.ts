@@ -44,6 +44,38 @@ describe("ProposalInbox", () => {
     box.close();
   });
 
+  test("a recorded disposition retires only that row, survives reopen, and a replay is a no-op", () => {
+    root = mkdtempSync(join(tmpdir(), "proposal-inbox-"));
+    const path = join(root, "memory.db");
+    const box = new ProposalInbox(path, () => 1_000);
+    const meta = { kind: "remote-session" as const, source: "codex" };
+    const a = box.append("eli", "claim one", meta).proposalId;
+    const b = box.append("eli", "claim two", meta).proposalId;
+
+    expect(box.recordDispositions("eli", new Map([[a, "reject" as const]]))).toBe(1);
+    expect(box.recordDispositions("eli", new Map([[a, "keep" as const]]))).toBe(0);
+    box.close();
+
+    const reopened = new ProposalInbox(path);
+    const rows = reopened.list("eli", "all");
+    expect(rows.find((p) => p.proposalId === a)).toMatchObject({ status: "reviewed", disposition: "reject" });
+    expect(rows.find((p) => p.proposalId === b)).toMatchObject({ status: "pending", disposition: null });
+    expect(reopened.recordDispositions("eli", new Map([["unknown", "keep" as const]]))).toBe(0);
+    reopened.close();
+  });
+
+  test("a row reviewed before dispositions existed keeps its state with a null disposition", () => {
+    root = mkdtempSync(join(tmpdir(), "proposal-inbox-"));
+    const path = join(root, "memory.db");
+    const box = new ProposalInbox(path, () => 1_000);
+    const id = box.append("eli", "legacy claim", { kind: "remote-session", source: "codex" }).proposalId;
+    box.markReviewed("eli", [id]);
+    box.close();
+    const reopened = new ProposalInbox(path);
+    expect(reopened.list("eli", "all")[0]).toMatchObject({ status: "reviewed", disposition: null });
+    reopened.close();
+  });
+
   test("one agent's claims never leak into another agent's inbox", () => {
     const box = inbox();
     box.append("eli", "shared claim", { kind: "remote-session", source: "codex" });
