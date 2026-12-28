@@ -43,7 +43,12 @@ export function heldForNoChange(
   const note = (newest.handoffNote ?? "").trim();
   if (!note.startsWith(NO_CHANGE_HOLD_PREFIX)) return false;
   const heldAt = Date.parse(newest.updatedAt);
-  if (state.personCommentTimes.some((at) => Date.parse(at) > heldAt)) return false;
+  if (Number.isNaN(heldAt)) return true;
+  const later = state.personCommentTimes.some((at) => {
+    const time = Date.parse(at);
+    return !Number.isNaN(time) && time > heldAt;
+  });
+  if (later) return false;
   const seen = noteBodyDigest(note.slice(NO_CHANGE_HOLD_PREFIX.length).trim());
   if (seen !== null && state.body !== undefined && issueBodyDigest(state.body) !== seen) return false;
   return true;

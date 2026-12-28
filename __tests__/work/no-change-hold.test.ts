@@ -220,3 +220,20 @@ describe("no-change rule laws (gdp-wired)", () => {
     expect(res.code).toBe(1);
   }, 60_000);
 });
+
+describe("heldForNoChange invalid timestamps", () => {
+  const order = {
+    issue: 7,
+    updatedAt: "not-a-date",
+    handoffNote: "dropped: held, no change: x",
+  } as unknown as import("../../src/work/order-queue").WorkOrder;
+  test("an unparseable hold time keeps the issue held", async () => {
+    const { heldForNoChange } = await import("../../src/work/no-change-hold");
+    expect(heldForNoChange([order], 7, { personCommentTimes: ["2026-12-28T00:00:00Z"] })).toBe(true);
+  });
+  test("an unparseable comment time does not release the hold", async () => {
+    const { heldForNoChange } = await import("../../src/work/no-change-hold");
+    const good = { ...order, updatedAt: "2026-12-28T00:00:00Z" };
+    expect(heldForNoChange([good], 7, { personCommentTimes: ["garbage"] })).toBe(true);
+  });
+});
