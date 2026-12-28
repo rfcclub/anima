@@ -354,7 +354,9 @@ export class AnimaEntityStore implements AgentMemoryStore {
 
   async recall(query: string, options?: RecallOptions): Promise<AgentMemoryEntry[]> {
     const topK = options?.topK ?? 10;
-    const results = await this.search(query, topK * 2);
+    // Omitted filter: rows invalidated to confidence 0 stay out of default
+    // recall. An explicit minConfidence (0 included) is applied as given.
+    const results = await this.search(query, topK * 2, { minConfidence: options?.minConfidence });
 
     let entries = results
       .map((r) => {
@@ -366,11 +368,6 @@ export class AnimaEntityStore implements AgentMemoryStore {
     // Filter by scope if specified
     if (options?.scopes && options.scopes.length > 0) {
       entries = entries.filter((e) => options.scopes!.includes(e.scope as MemoryScope));
-    }
-
-    // Filter by minimum confidence
-    if (options?.minConfidence !== undefined) {
-      entries = entries.filter((e) => e.confidence >= options.minConfidence!);
     }
 
     // Apply offset
@@ -386,12 +383,12 @@ export class AnimaEntityStore implements AgentMemoryStore {
 
     // 1. Most recent entries
     const recent = this.stmt(
-      "SELECT * FROM neurons ORDER BY created_at DESC LIMIT ?",
+      "SELECT * FROM neurons WHERE confidence > 0 ORDER BY created_at DESC LIMIT ?",
     ).all(maxEntries) as Row[];
 
     // 2. Top accessed entries
     const topAccessed = this.stmt(
-      "SELECT * FROM neurons ORDER BY access_count DESC, created_at DESC LIMIT ?",
+      "SELECT * FROM neurons WHERE confidence > 0 ORDER BY access_count DESC, created_at DESC LIMIT ?",
     ).all(maxEntries) as Row[];
 
     // Deduplicate by id
@@ -737,8 +734,16 @@ export class AnimaEntityStore implements AgentMemoryStore {
   /*  Search — RRF hybrid (async for embedding generation)              */
   /* ------------------------------------------------------------------ */
 
-  async search(query: string, topK = 10): Promise<SearchResult[]> {
-    const ftsResults = this.ftsSearch(query, topK * 3);
+  async search(
+    query: string,
+    topK = 10,
+    filter?: { minConfidence?: number },
+  ): Promise<SearchResult[]> {
+    // The confidence filter runs on candidates before the topK cut, in both legs.
+    // With a filter object and no floor, invalidated (confidence 0) rows are excluded.
+    const floor = filter?.minConfidence;
+    const exclude = filter !== undefined && floor === undefined;
+    const ftsResults = this.ftsSearch(query, topK * 3, floor, exclude);
 
     // Build FTS rank map (1-based rank)
     const ftsRanks = new Map<string, number>();
@@ -752,7 +757,7 @@ export class AnimaEntityStore implements AgentMemoryStore {
     if (this.embeddingsAvailable) {
       try {
         const queryEmbedding = await this.generateEmbedding(query);
-        const vecResults = this.vectorSearchWithEmbedding(queryEmbedding, topK * 3);
+        const vecResults = this.vectorSearchWithEmbedding(queryEmbedding, topK * 3, floor, exclude);
         for (let i = 0; i < vecResults.length; i++) {
           vecRanks.set(vecResults[i], i + 1);
         }
@@ -1175,7 +1180,14 @@ export class AnimaEntityStore implements AgentMemoryStore {
   /*  Internal — FTS search                                              */
   /* ------------------------------------------------------------------ */
 
-  private ftsSearch(query: string, limit: number): Row[] {
+  private confidenceSql(floor: number | undefined, exclude: boolean): { sql: string; params: number[] } {
+    if (floor !== undefined) return { sql: " AND n.confidence >= ?", params: [floor] };
+    if (exclude) return { sql: " AND n.confidence > 0", params: [] };
+    return { sql: "", params: [] };
+  }
+
+  private ftsSearch(query: string, limit: number, floor?: number, exclude = false): Row[] {
+    const conf = this.confidenceSql(floor, exclude);
     const safe = query.replace(/["'*+^:~()-]/g, " ").trim();
     if (!safe) return [];
 
@@ -1183,10 +1195,10 @@ export class AnimaEntityStore implements AgentMemoryStore {
       return this.stmt(
         `SELECT n.* FROM neurons n
          JOIN neurons_fts f ON n.rowid = f.rowid
-         WHERE neurons_fts MATCH ?
+         WHERE neurons_fts MATCH ?${conf.sql}
          ORDER BY rank
          LIMIT ?`,
-      ).all(safe, limit) as Row[];
+      ).all(safe, ...conf.params, limit) as Row[];
     } catch {
       return [];
     }
@@ -1196,10 +1208,12 @@ export class AnimaEntityStore implements AgentMemoryStore {
   /*  Internal — Vector search with precomputed query embedding          */
   /* ------------------------------------------------------------------ */
 
-  private vectorSearchWithEmbedding(queryEmbedding: number[], limit: number): string[] {
+  private vectorSearchWithEmbedding(queryEmbedding: number[], limit: number, floor?: number, exclude = false): string[] {
+    const conf = this.confidenceSql(floor, exclude);
     const rows = this.stmt(
-      "SELECT neuron_id, embedding FROM embeddings WHERE model = ?",
-    ).all(EMBEDDING_MODEL) as Row[];
+      `SELECT e.neuron_id AS neuron_id, e.embedding AS embedding FROM embeddings e
+       JOIN neurons n ON n.id = e.neuron_id WHERE e.model = ?${conf.sql}`,
+    ).all(EMBEDDING_MODEL, ...conf.params) as Row[];
 
     if (rows.length === 0) return [];
 
