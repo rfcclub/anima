@@ -600,14 +600,18 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
       // A worker that claimed it was done but left no pull request, with a clean tree on the head it started on, changed
       // nothing. Running it again at once only repeats its answer: retry once after a backoff, then hold (#1444).
       const headNow = checkpoint.sha?.trim().toLowerCase() ?? (deps.treeHead ?? orderTreeHead)(workspace);
-      const changedNothing = order.kind === "implement"
+      const noChangeCandidate = order.kind === "implement"
         && (outcome.reason ?? "").includes("no verified open PR")
         && !checkpoint.committed
-        && !checkpointThrew
-        && startHead !== null
-        && headNow === startHead;
+        && !checkpointThrew;
+      // A head git could not give us says nothing either way: keep the count (#1455).
+      const headUnreadable = startHead === null || headNow === null;
+      const changedNothing = noChangeCandidate && !headUnreadable && headNow === startHead;
       const noChangeCount = order.kind === "implement"
-        ? countNoChange(noChangeCountFromNote(order.handoffNote), changedNothing ? "unchanged" : "changed")
+        ? countNoChange(
+          noChangeCountFromNote(order.handoffNote),
+          changedNothing ? "unchanged" : headUnreadable && noChangeCandidate ? "unknown" : "changed",
+        )
         : 0;
       const noteInput = {
         reason: reasonParts.join("; "),
