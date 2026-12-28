@@ -1047,7 +1047,7 @@ export class WorkOrderQueue {
     let count = 0;
     const newestFp = rows[0]?.feedback_fp ?? null;
     // Feedback that differs from what the newest drop saw (a review, a comment, a check result) lifts the hold (#1450).
-    if (target.feedbackFp != null && newestFp !== null && target.feedbackFp !== newestFp) return { count: stallStep(1, "feedback-changed"), key: null };
+    if (target.feedbackFp != null && rows.length > 0 && target.feedbackFp !== newestFp) return { count: stallStep(0, "feedback-changed"), key: null };
     for (const row of rows) {
       if (row.state !== "dropped") break;
       if ((row.feedback_fp ?? null) !== newestFp) break;

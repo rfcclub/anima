@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createOrderDoneVerifier } from "../../src/work/order-production";
 import { RESOLVE_STALL_CAP, RESOLVE_STALL_RETRY_DELAY_MS, WorkOrderQueue, stallKeyFromNote } from "../../src/work/order-queue";
 import { runNextWorkOrder } from "../../src/work/order-runner";
-import { scanWorkOrders, type OrderScannerGitHub, type PrFeedbackSummary } from "../../src/work/order-scanner";
+import { feedbackFingerprint, scanWorkOrders, type OrderScannerGitHub, type PrFeedbackSummary } from "../../src/work/order-scanner";
 import { SANDBOX_BINARY } from "../../src/work/sandbox";
 
 // #1380: a resolve-review order whose threads need no commit used to be dropped as "head unchanged" and continued
@@ -32,10 +32,10 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function dropOne(prHead: string, reason: string): void {
+function dropOne(prHead: string, reason: string, feedbackFp: string | null = null): void {
   // Like the runner: the open continuation order of the last drop is the next one to fail.
   const existing = queue.list({ kind: "resolve-review", state: "open" })[0];
-  const order = existing ?? queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 5, prHead, assignee: "finn", reviewRound: queue.nextResolveRound({ repo: "org/anima", prNumber: 5 }) }).order;
+  const order = existing ?? queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 5, prHead, assignee: "finn", feedbackFp, reviewRound: queue.nextResolveRound({ repo: "org/anima", prNumber: 5 }) }).order;
   queue.claim(order.orderId, "finn");
   const handed = queue.handoff(order.orderId, "finn", `[host] stop=${reason} head=${"c".repeat(40)}\nagent text`, { maxDepth: Infinity });
   if (!handed.ok) throw new Error(handed.reason);
@@ -121,7 +121,7 @@ describe("repeated drops on one head (#1380)", () => {
       readPrFeedback: async () => feedback(),
     };
     const scan = () => scanWorkOrders({ queue, github: gh, repos: ["org/anima"], knownAgents: new Set(["finn"]), actorToAgent: { "finn-bot": "finn" } });
-    for (let i = 0; i < RESOLVE_STALL_CAP - 1; i++) dropOne(HEAD, STALL_REASON);
+    for (let i = 0; i < RESOLVE_STALL_CAP - 1; i++) dropOne(HEAD, STALL_REASON, feedbackFingerprint(feedback()));
     // One drop short of the cap: the lane still has its continuation order and makes no second one.
     expect((await scan()).created).toEqual([]);
     const last = queue.list({ kind: "resolve-review", state: "open" })[0]!;
@@ -170,6 +170,14 @@ describe("the hold follows the feedback (#1450)", () => {
     const res = await scan(() => feedback(over as Partial<PrFeedbackSummary>));
     expect(res.blocked).toEqual([]);
     expect(res.created.length).toBe(1);
+  });
+
+  test("old drops without a stored fingerprint are lifted by any current fingerprint", () => {
+    dropOne(HEAD, STALL_REASON);
+    dropOne(HEAD, STALL_REASON);
+    const target = { repo: "org/anima", prNumber: 5, prHead: HEAD };
+    expect(queue.resolveReviewStall(target).count).toBe(2);
+    expect(queue.resolveReviewStall({ ...target, feedbackFp: "fp-new" }).count).toBe(0);
   });
 
   test("a new head lifts the hold", async () => {
