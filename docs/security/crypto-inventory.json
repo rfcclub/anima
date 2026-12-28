@@ -3553,6 +3553,30 @@
       "apis": [
         "randomUUID"
       ]
+    },
+    {
+      "id": "work-no-change-issue-body-digest",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of the issue body, first 12 hex characters",
+      "purpose": "Notice that an issue body changed since a lane session changed nothing, so a held issue can be ordered again",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the work order note that carries it",
+      "trustBoundary": "local work queue; it detects a changed body, it authorizes nothing",
+      "retention": "stored in the handoff note of the dropped order",
+      "externalConstraints": "none: the value is internal to anima",
+      "rotation": "not applicable: a fingerprint of the input, not a credential",
+      "owner": "src/work",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "truncatedDigest": "change-detector",
+      "file": "src/work/no-change-hold.ts",
+      "symbols": [
+        "issueBodyDigest"
+      ],
+      "apis": [
+        "createHash"
+      ]
     }
   ]
 }
