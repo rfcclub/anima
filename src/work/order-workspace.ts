@@ -156,6 +156,11 @@ export function ensureSharedObjectStore(input: {
   mkdirSync(home, { recursive: true, mode: 0o700 });
 
   if (!existsSync(join(storePath, "HEAD"))) {
+    if (isAbsolute(input.source) && !existsSync(input.source)) {
+      throw new Error(
+        `no local clone of ${input.repo} at the configured source ${input.source}; clone it there or remove the repository from the work sources`,
+      );
+    }
     const cloned = runGit(dirname(storePath), home, ["clone", "--bare", input.source, storePath]);
     if (!cloned.ok) {
       throw new Error(`failed to initialize shared object store for ${input.repo}: ${cloned.err || cloned.out}`);
