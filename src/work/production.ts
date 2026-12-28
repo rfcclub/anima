@@ -949,7 +949,7 @@ export async function createProductionOrderWorker(input: {
               }
             }
           }
-          return { status: "done", ...(prHead ? { prHead } : {}), credits };
+          return { status: "done", ...(prHead ? { prHead } : {}), ...(res.finalAnswer ? { agentNote: res.finalAnswer } : {}), credits };
         }
         if (res.stopCause === "deadline" || res.stopCause === "max_reached") {
           return {
@@ -1088,7 +1088,7 @@ export async function createProductionOrderWorker(input: {
           onWorkConversationStarted: (id) => { conversationSessionId = id; },
           onTurn: (_i, output) => { lastNote = output; },
         });
-        if (res.exitReason === "done") return { status: "done" };
+        if (res.exitReason === "done") return { status: "done", ...(lastNote ? { agentNote: lastNote } : {}) };
         if (res.exitReason === "max_reached" || res.exitReason === "deadline" || res.exitReason === "interrupted") {
           return { status: "limit", reason: res.exitReason, ...(lastNote ? { agentNote: lastNote } : {}) };
         }

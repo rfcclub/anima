@@ -319,6 +319,18 @@ export function orderTreeContains(workspace: Pick<OrderWorkspace, "root" | "home
   return treeGit(workspace.root, workspace.home, ["merge-base", "--is-ancestor", sha, "HEAD"], defaultDenyReadRoots()).ok;
 }
 
+/** The commit the order's tree is on now, or null when git cannot say. */
+export function orderTreeHead(workspace: Pick<OrderWorkspace, "root" | "home">): string | null {
+  try {
+    const res = treeGit(workspace.root, workspace.home, ["rev-parse", "--verify", "HEAD^{commit}"], defaultDenyReadRoots());
+    const sha = res.ok ? res.out.trim().toLowerCase() : "";
+    return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
+  } catch {
+    // The sandboxed git could not be started at all (no sandbox binary, missing tree): git cannot say.
+    return null;
+  }
+}
+
 /**
  * Creates (or reuses) a lightweight git worktree backed by the repo's shared object store
  * and configured with a shared package store path/symlink (#917).

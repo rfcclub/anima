@@ -7,6 +7,7 @@ import { WorkOrderQueue } from "../../src/work/order-queue";
 import {
   cleanupFinishedOrderWorktrees,
   ensureSharedObjectStore,
+  orderTreeHead,
   prepareOrderWorkspace,
   saveOrderCommit,
   sharedObjectStorePath,
@@ -321,6 +322,17 @@ test("a missing local clone is named in the error instead of a bare git failure"
     expect(() =>
       ensureSharedObjectStore({ workRootBase: base, repo: "rfcclub/seal", source: join(base, "no-such-clone") }),
     ).toThrow(/no local clone of rfcclub\/seal/);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("orderTreeHead answers null when the sandboxed git cannot run at all", () => {
+  // The sandboxed git throws instead of reporting a failed exit when it cannot start (no sandbox binary on Linux,
+  // no tree on disk). Reading the tree head is a question, not a claim: the answer is null, never an exception.
+  const base = mkdtempSync(join(tmpdir(), "ows-head-"));
+  try {
+    expect(orderTreeHead({ root: join(base, "no-such-order"), home: join(base, "no-such-home") })).toBeNull();
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

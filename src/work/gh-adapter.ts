@@ -326,14 +326,14 @@ export function ghOrderScannerGitHub(
       const [rawIssues, rawPrs] = await Promise.all([
         run([
           "issue", "list", "--repo", repo, "--state", "open", "--label", approvalLabel,
-          "--json", "number,title,labels,comments,createdAt", "--limit", String(GH_LIST_LIMIT),
+          "--json", "number,title,body,labels,comments,createdAt", "--limit", String(GH_LIST_LIMIT),
         ]),
         run([
           "pr", "list", "--repo", repo, "--state", "open",
           "--json", "number,headRefName,closingIssuesReferences", "--limit", String(GH_LIST_LIMIT),
         ]),
       ]);
-      const issues = JSON.parse(rawIssues) as Array<{ number: number; title?: string; labels?: Array<{ name?: string }>; comments?: Array<{ createdAt?: string; author?: { login?: string } }>; createdAt?: string }>;
+      const issues = JSON.parse(rawIssues) as Array<{ number: number; title?: string; body?: string; labels?: Array<{ name?: string }>; comments?: Array<{ createdAt?: string; author?: { login?: string } }>; createdAt?: string }>;
       const prs = JSON.parse(rawPrs) as Array<{
         number: number; headRefName?: string;
         closingIssuesReferences?: Array<{ number?: number }>;
@@ -363,6 +363,7 @@ export function ghOrderScannerGitHub(
           number: item.number,
           title: item.title,
           labels,
+          ...(typeof item.body === "string" ? { body: item.body } : {}),
           ...(lastCommentAt ? { lastCommentAt } : {}),
           comments: (item.comments ?? []).map((c) => ({ author: String(c?.author?.login ?? ""), createdAt: String(c?.createdAt ?? "") })),
           ...(typeof item.createdAt === "string" && item.createdAt.trim() ? { createdAt: item.createdAt.trim() } : {}),
