@@ -97,6 +97,17 @@ describe("a session that changes nothing (#1444)", () => {
     expect(queue.list({ state: ["open", "claimed"], kind: "implement", repo: REPO })).toHaveLength(0);
   }, 60_000);
 
+  hostTest("a session whose head cannot be read keeps the count (#1455)", async () => {
+    queue.enqueue({ kind: "implement", repo: REPO, issue: 5, assignee: "finn" });
+    const first = await runNextWorkOrder(saysNothingDone());
+    expect(first.status).toBe("handed-off");
+    clock += NO_CHANGE_BACKOFF_MS + 60_000;
+    const second = await runNextWorkOrder({ ...saysNothingDone(), treeHead: () => null });
+    expect(second.status).toBe("handed-off");
+    if (second.status !== "handed-off") throw new Error("expected handed-off");
+    expect(second.next.handoffNote).toContain("no-change=1");
+  }, 60_000);
+
   hostTest("a session that leaves a commit behaves as before", async () => {
     queue.enqueue({ kind: "implement", repo: REPO, issue: 5, assignee: "finn" });
     const res = await runNextWorkOrder({
@@ -208,15 +219,15 @@ describe("no-change rule laws (gdp-wired)", () => {
     return { code: run.exitCode, out: run.stdout.toString() + run.stderr.toString() };
   };
 
-  test("the real counting function proves all five laws", () => {
+  test("the real counting function proves all six laws", () => {
     const res = check("src/work/no-change-rule.ts");
-    expect(res.out).toContain("5 of 5 stated laws proven");
+    expect(res.out).toContain("6 of 6 stated laws proven");
     expect(res.code).toBe(0);
   }, 60_000);
 
   test("negative control: a count that never holds or never clears is refused", () => {
     const res = check("test/fixtures/gdp/no-change-broken.ts");
-    expect(res.out).toContain("2 broken");
+    expect(res.out).toContain("3 broken");
     expect(res.code).toBe(1);
   }, 60_000);
 });
