@@ -328,6 +328,13 @@ export class MeshJobConsumer {
             this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
             return;
           }
+          if (error instanceof MeshJobsTimeoutError) {
+            // A timed-out read says nothing about the job, so hand the claim back instead of failing it for good.
+            this.log("error", "mesh job fetch timed out; handing claim back", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
+            deferred.push(claim);
+            await releaseDeferred(true);
+            return;
+          }
           this.log("error", "mesh job failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
           try {
             await worker.jobs.report(claim.id, { outcome: "failed" });

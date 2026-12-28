@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { LeaseLostError, type MeshClaim, type MeshJob, type MeshJobReport } from "../../src/mesh-jobs/client";
+import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob, type MeshJobReport } from "../../src/mesh-jobs/client";
 import { findReview, MeshJobConsumer, parseReviewText, type GitHubReader, type IssueState, type JobsPort, type PullRequestReview, type TurnRunner } from "../../src/mesh-jobs/consumer";
 import { DIFF_ONLY_NOTE } from "../../src/tools/review-head";
 import { approvalMarker, intentRevision, objectionMarker, revisionMarker } from "../../src/mesh-jobs/intent-quorum";
@@ -100,6 +100,16 @@ const untilAborted = (signal: AbortSignal) => new Promise<void>((resolve) => {
 });
 
 describe("MeshJobConsumer: pull path", () => {
+  test("a timed-out job read hands the claim back instead of failing the job", async () => {
+    const jobs = new ReleasingJobs();
+    jobs.getJob = async () => { throw new MeshJobsTimeoutError(10_000); };
+    const t = turn();
+    await consumer(jobs, github(), t).c.tick();
+    expect(jobs.released).toEqual(["claim-1"]);
+    expect(jobs.reports).toEqual([]);
+    expect(t.calls.length).toBe(0);
+  });
+
   test("nothing pending → no claim, no turn", async () => {
     const jobs = new FakeJobs(); jobs.pendingCount = 0;
     const t = turn();
