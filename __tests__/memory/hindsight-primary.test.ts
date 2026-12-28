@@ -749,3 +749,103 @@ memory:
     expect(recalled[0]?.content).toBe("Colony Hindsight hit");
   });
 });
+
+describe("Hindsight-primary rememberOnce (#1429)", () => {
+  const base = { content: "Synthetic summary", scope: "fact" as const, tags: [] as string[], confidence: 0.9, source: "test" };
+
+  function setup(dir: string, ok: { value: boolean }, calls: string[]) {
+    const configPath = writeHindsightConfig(dir);
+    const fetchFn = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { items?: Array<{ document_id?: string }> };
+      calls.push(body.items?.[0]?.document_id ?? "");
+      if (!ok.value) return new Response("{}", { status: 500 });
+      return new Response(JSON.stringify({ success: true, items_count: 1, async: false }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const open = async () => {
+      const inner = new AnimaEntityStore(join(dir, "entity.db"));
+      await inner.initialize();
+      cleanups.push(() => inner.close());
+      return wrapStoreWithHindsightPrimary(inner, {
+        agent: "alpha",
+        bank: "anima-alpha",
+        configPath,
+        fetchFn,
+        statePath: join(dir, "state.json"),
+        recallAdapter: makeMemoryAdapter([]),
+      });
+    };
+    return open;
+  }
+
+  test("first write retains once and replay after confirmed retain sends nothing", async () => {
+    const dir = makeTempDir("anima-hp-once1-");
+    const calls: string[] = [];
+    const open = setup(dir, { value: true }, calls);
+    const store = await open();
+    const first = await store.rememberOnce!("tag:a", base);
+    expect(first.wrote).toBe(true);
+    expect(calls).toEqual([memoryDocumentId(first.entry.id)]);
+    const again = await store.rememberOnce!("tag:a", base);
+    expect(again.wrote).toBe(false);
+    expect(again.entry.id).toBe(first.entry.id);
+    expect(calls.length).toBe(1);
+  });
+
+  test("failed retain is retried on reopen and replay with the same document key", async () => {
+    const dir = makeTempDir("anima-hp-once2-");
+    const calls: string[] = [];
+    const ok = { value: false };
+    const open = setup(dir, ok, calls);
+    const store = await open();
+    const first = await store.rememberOnce!("tag:b", base);
+    expect(first.wrote).toBe(true);
+    expect(store.hindsightStateStore.listFailures("anima-alpha").length).toBe(1);
+    ok.value = true;
+    const reopened = await open();
+    const again = await reopened.rememberOnce!("tag:b", base);
+    expect(again.wrote).toBe(false);
+    expect(again.entry.id).toBe(first.entry.id);
+    expect(calls).toEqual([memoryDocumentId(first.entry.id), memoryDocumentId(first.entry.id)]);
+    expect(reopened.hindsightStateStore.isRetained(first.entry.id, "anima-alpha")).toBe(true);
+  });
+
+  test("refused write makes zero requests", async () => {
+    const dir = makeTempDir("anima-hp-once3-");
+    const calls: string[] = [];
+    const open = setup(dir, { value: true }, calls);
+    const store = await open();
+    const res = await store.rememberOnce!("tag:c", { ...base, content: "[auto] assistant: noise" });
+    expect(res.refused).toBe(true);
+    expect(calls.length).toBe(0);
+  });
+
+  test("concurrent duplicates keep one local record and one document key", async () => {
+    const dir = makeTempDir("anima-hp-once4-");
+    const calls: string[] = [];
+    const open = setup(dir, { value: true }, calls);
+    const store = await open();
+    const results = await Promise.all([store.rememberOnce!("tag:d", base), store.rememberOnce!("tag:d", base)]);
+    expect(results.filter((r) => r.wrote).length).toBe(1);
+    expect(results[0]!.entry.id).toBe(results[1]!.entry.id);
+    expect(new Set(calls)).toEqual(new Set([memoryDocumentId(results[0]!.entry.id)]));
+  });
+
+  test("is not exposed when the inner store lacks rememberOnce, and opted-out stores stay local", async () => {
+    const dir = makeTempDir("anima-hp-once5-");
+    const inner: AgentMemoryStore = {
+      async initialize() {},
+      async remember(e: any) { return { ...e, id: "x", createdAt: "2026-12-10T00:00:00Z" }; },
+      async recall() { return []; },
+    } as unknown as AgentMemoryStore;
+    const wrapped = wrapStoreWithHindsightPrimary(inner, {
+      agent: "alpha", bank: "b", recallAdapter: makeMemoryAdapter([]), statePath: join(dir, "s.json"),
+    });
+    expect(wrapped.rememberOnce).toBeUndefined();
+
+    const entity = new AnimaEntityStore(join(dir, "plain.db"));
+    await entity.initialize();
+    cleanups.push(() => entity.close());
+    const res = await entity.rememberOnce!("tag:e", base);
+    expect(res.wrote).toBe(true);
+  });
+});

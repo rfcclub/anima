@@ -439,8 +439,7 @@ export function wrapStoreWithHindsightPrimary<T extends AgentMemoryStore>(
     return merged;
   };
 
-  const remember = async (entry: Omit<AgentMemoryEntry, "id" | "createdAt">): Promise<AgentMemoryEntry> => {
-    const saved = await inner.remember(entry);
+  const retainSaved = async (saved: AgentMemoryEntry): Promise<void> => {
     const res = await retainMemoryEntry({
       agent: options.agent,
       bank: options.bank,
@@ -455,8 +454,28 @@ export function wrapStoreWithHindsightPrimary<T extends AgentMemoryStore>(
     } else {
       stateStore.recordFailure(saved, options.bank, res.reason ?? res.outcome);
     }
+  };
+
+  const remember = async (entry: Omit<AgentMemoryEntry, "id" | "createdAt">): Promise<AgentMemoryEntry> => {
+    const saved = await inner.remember(entry);
+    await retainSaved(saved);
     return saved;
   };
+
+  type RememberOnceResult = { entry: AgentMemoryEntry; wrote: boolean; refused?: boolean };
+  const rememberOnce = inner.rememberOnce
+    ? async (
+        tag: string,
+        entry: Omit<AgentMemoryEntry, "id" | "createdAt">,
+      ): Promise<RememberOnceResult> => {
+        const result: RememberOnceResult = await inner.rememberOnce!(tag, entry);
+        // A refused write persisted nothing: no retain request.
+        if (result.refused) return result;
+        // Replay of a confirmed retain sends nothing; otherwise retry with the same document ID.
+        if (!stateStore.isRetained(result.entry.id, options.bank)) await retainSaved(result.entry);
+        return result;
+      }
+    : undefined;
 
   const retryFailedRetains = async (): Promise<RetryFailedRetainsResult> => {
     const failures = stateStore.listFailures(options.bank);
@@ -490,6 +509,7 @@ export function wrapStoreWithHindsightPrimary<T extends AgentMemoryStore>(
     get(target, prop, receiver) {
       if (prop === "recall") return recall;
       if (prop === "remember") return remember;
+      if (prop === "rememberOnce") return rememberOnce;
       if (prop === "retryFailedRetains") return retryFailedRetains;
       if (prop === "hindsightStateStore") return stateStore;
       const value = Reflect.get(target, prop, receiver);
