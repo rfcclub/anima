@@ -79,7 +79,7 @@ function rank(name: string): number {
  * source and tests first, then change documents, then Orca evidence. A reviewer must not approve code it
  * could not see, so any file omitted to fit the budget makes the review incomplete.
  */
-export function filterDiff(diff: string): { diff: string; note: string } {
+export function filterDiff(diff: string): { diff: string; note: string; missing: string[] } {
   const parts = diff.split(/(?=^diff --git )/m).filter((part) => part.trim());
   const skipped: string[] = [];
   const files: Array<{ name: string; part: string; rank: number }> = [];
@@ -106,7 +106,26 @@ export function filterDiff(diff: string): { diff: string; note: string } {
     note = `WARNING, INCOMPLETE: the diff is limited to ${MAX_DIFF_CHARS} chars and you cannot see these files: ${[...missing, ...omittedEvidence].join(", ")}. `
       + `Your review is incomplete: do NOT APPROVE. Use event=COMMENT, say the review is incomplete and list the files you could not see.`;
   }
-  return { diff: text, note };
+  return { diff: text, note, missing };
+}
+
+/** Marker phrase of the send-back body; a head that already has a review with it is not sent back again. */
+export const SPLIT_REQUEST_MARKER = "Please split this pull request";
+
+/**
+ * When a source, test or document file does not fit under the diff cap, the pull request is sent back to be split
+ * instead of being reviewed in part. Omitting only Orca evidence files does not count. Null means it fits.
+ */
+export function splitRequestBody(agent: string, diff: string): string | null {
+  const { missing } = filterDiff(diff);
+  if (missing.length === 0) return null;
+  const sizes = diff.split(/(?=^diff --git )/m).filter((part) => part.trim())
+    .map((part) => ({ name: part.split("\n")[0]!.split(" b/").pop() ?? "", size: part.length }))
+    .filter((file) => !file.name.startsWith("orca/archive/") && !file.name.endsWith("package-lock.json"))
+    .sort((a, b) => b.size - a.size)
+    .slice(0, 5);
+  const largest = sizes.map((file) => `- ${file.name} (${file.size} chars)`).join("\n");
+  return `Reviewer: ${agent}\nREQUEST_CHANGES\n\n${SPLIT_REQUEST_MARKER} into smaller ones. The diff is ${diff.length} characters and the review reads at most ${MAX_DIFF_CHARS}, so part of it cannot be reviewed. Each smaller pull request should fit under that size.\n\nLargest files:\n${largest}`;
 }
 
 export function buildReviewMessage(input: ReviewMessageInput): string {

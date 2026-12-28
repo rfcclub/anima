@@ -2,7 +2,7 @@ import { withDiffOnlyNote } from "../tools/review-head";
 import { redactSecrets } from "../work/publish-secrets";
 import { intentRevision, type IntentTarget } from "../tools/review-budget";
 import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob, type MeshJobReport } from "./client";
-import { buildIntentReviewMessage, buildReviewMessage } from "./review-message";
+import { buildIntentReviewMessage, buildReviewMessage, splitRequestBody, SPLIT_REQUEST_MARKER } from "./review-message";
 import { reviewerDecision } from "./intent-quorum";
 import { parseReviewText, reviewConclusion, type ReviewEvent } from "./review-text";
 import type { ReviewLoadGuard } from "./review-limits";
@@ -603,6 +603,19 @@ export class MeshJobConsumer {
         if (!sameHead(atDiff.headSha, headSha)) {
           this.log("info", "mesh job head is stale", { agent: worker.agent, claimId: claim.id, jobHead: headSha, prHead: atDiff.headSha, after: "diff" });
           return failed("stale-head", { jobHead: headSha, prHead: atDiff.headSha, after: "diff" });
+        }
+        // A diff that does not fit the review is sent back to be split, with no model turn (rfcclub/anima#1420).
+        const splitBody = this.options.postReview ? splitRequestBody(worker.agent, diff) : null;
+        if (splitBody && this.options.postReview) {
+          const reviewsNow = () => untilAborted(lease.signal, this.options.github.reviews(repo, number));
+          const sentBefore = (await reviewsNow()).find((r) => r.body.includes(SPLIT_REQUEST_MARKER) && findReview([r], worker.agent, headSha, 0));
+          if (sentBefore) return { outcome: "done", evidenceRef: sentBefore.url };
+          if (!(await lease.alive())) return "lease-lost";
+          await this.options.postReview({ agent: worker.agent, repo, pr: number, headSha, event: "REQUEST_CHANGES", body: splitBody });
+          const landed = (await reviewsNow()).find((r) => r.body.includes(SPLIT_REQUEST_MARKER) && findReview([r], worker.agent, headSha, 0));
+          if (!landed) return failed("review-not-posted", { posted: "the split request was accepted but no review is on the head" });
+          await this.markLanded(worker, repo, number);
+          return { outcome: "done", evidenceRef: landed.url };
         }
         let impact: string | null = null;
         if (tree && this.options.reviewImpact) {
