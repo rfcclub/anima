@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createReviewerImpact, gitPrivileges, reviewPoster, reviewTreePreparer } from "../../src/mesh-jobs/review-tree";
+import { classifyGitFailure, createReviewerImpact, gitPrivileges, reviewPoster, reviewTreePreparer } from "../../src/mesh-jobs/review-tree";
 import { DIFF_ONLY_NOTE, withDiffOnlyNote } from "../../src/tools/review-head";
 
 let dir: string;
@@ -285,4 +285,10 @@ describe("createReviewerImpact (#278)", () => {
       rmSync(fxRoot, { recursive: true, force: true });
     }
   }, 20_000);
+});
+
+describe("classifyGitFailure unreadable tree", () => {
+  test("a checkout that cannot read the head's tree is reported as a missing commit", () => {
+    expect(classifyGitFailure("fatal: unable to read tree (abc123)")).toBe("commit not found");
+  });
 });
