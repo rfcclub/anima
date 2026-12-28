@@ -43,10 +43,10 @@ export function heldForNoChange(
   const note = (newest.handoffNote ?? "").trim();
   if (!note.startsWith(NO_CHANGE_HOLD_PREFIX)) return false;
   const heldAt = Date.parse(newest.updatedAt);
-  if (Number.isNaN(heldAt)) return true;
+  // An unparseable hold time cannot be compared, so any person comment counts as later; the body check still runs.
   const later = state.personCommentTimes.some((at) => {
     const time = Date.parse(at);
-    return !Number.isNaN(time) && time > heldAt;
+    return !Number.isNaN(time) && (Number.isNaN(heldAt) || time > heldAt);
   });
   if (later) return false;
   const seen = noteBodyDigest(note.slice(NO_CHANGE_HOLD_PREFIX.length).trim());
