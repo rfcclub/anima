@@ -319,11 +319,8 @@ export class MeshJobConsumer {
             ? await withDeadline(() => worker.jobs.getJob(claim.jobId), scanDeadline - monoNow())
             : { ok: true as const, value: await worker.jobs.getJob(claim.jobId) };
           if (!jobRes.ok) {
-            inFlightClaim = null;
-            deferred.push(claim);
-            this.log("info", "mesh job defer scan timed out on getJob", { agent: worker.agent, deferred: deferred.length });
-            await releaseDeferred(true);
-            return;
+            // Same bounded handback as a client-side read timeout (handled in the catch below).
+            throw new MeshJobsTimeoutError(Math.max(0, scanDeadline - scanStart));
           }
           job = jobRes.value;
           this.fetchTimeoutReleases.delete(`${worker.agent}:${claim.jobId}`);
