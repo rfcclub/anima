@@ -313,10 +313,19 @@ export function saveOrderCommit(input: { sharedObjectStore: string; root: string
   return saved;
 }
 
+/** `treeGit` that answers a failed result when the sandboxed git cannot start (no sandbox binary, missing tree). */
+function safeTreeGit(root: string, home: string, args: string[], denyReadRoots: string[]) {
+  try {
+    return treeGit(root, home, args, denyReadRoots);
+  } catch (e) {
+    return { ok: false, out: "", err: e instanceof Error ? e.message : String(e) };
+  }
+}
+
 /** Whether the commit `sha` is in the history of the order tree's HEAD. An unreadable or unknown commit is not. */
 export function orderTreeContains(workspace: Pick<OrderWorkspace, "root" | "home">, sha: string): boolean {
   if (!/^[0-9a-f]{40}$/i.test(sha)) return false;
-  return treeGit(workspace.root, workspace.home, ["merge-base", "--is-ancestor", sha, "HEAD"], defaultDenyReadRoots()).ok;
+  return safeTreeGit(workspace.root, workspace.home, ["merge-base", "--is-ancestor", sha, "HEAD"], defaultDenyReadRoots()).ok;
 }
 
 /** The commit the order's tree is on now, or null when git cannot say. */
@@ -361,19 +370,19 @@ export function prepareOrderWorkspace(input: PrepareOrderWorkspaceInput): OrderW
 
   if (existsSync(tree)) {
     // The author has had this tree, so the host only looks at it from inside the sandbox.
-    const headBranch = treeGit(root, home, ["rev-parse", "--abbrev-ref", "HEAD"], defaultDenyReadRoots());
+    const headBranch = safeTreeGit(root, home, ["rev-parse", "--abbrev-ref", "HEAD"], defaultDenyReadRoots());
     if (!headBranch.ok || headBranch.out !== input.branch) {
       throw new Error(
         `existing worktree ${tree} is on "${headBranch.out || "unknown"}", expected "${input.branch}"`,
       );
     }
-    if (!treeGit(root, home, ["rev-parse", "--verify", "HEAD^{commit}"], defaultDenyReadRoots()).ok) {
+    if (!safeTreeGit(root, home, ["rev-parse", "--verify", "HEAD^{commit}"], defaultDenyReadRoots()).ok) {
       throw new Error(`existing worktree ${tree} has an unreadable HEAD commit`);
     }
     // The base has moved since the tree was made. Best effort: the tree stays usable with older refs.
     const denied = defaultDenyReadRoots();
-    if (isWorkingClone(input.source)) treeGit(root, home, ["config", "--replace-all", "remote.origin.fetch", TRACKING_REFSPEC], denied);
-    treeGit(root, home, ["-c", "protocol.file.allow=always", "fetch", "-q", "--no-tags", sharedObjectStore, TRACKING_REFSPEC], denied);
+    if (isWorkingClone(input.source)) safeTreeGit(root, home, ["config", "--replace-all", "remote.origin.fetch", TRACKING_REFSPEC], denied);
+    safeTreeGit(root, home, ["-c", "protocol.file.allow=always", "fetch", "-q", "--no-tags", sharedObjectStore, TRACKING_REFSPEC], denied);
   } else {
     createOrderTree({ input, base, root, tree, home, sharedObjectStore });
   }

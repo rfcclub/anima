@@ -7,6 +7,7 @@ import { WorkOrderQueue } from "../../src/work/order-queue";
 import {
   cleanupFinishedOrderWorktrees,
   ensureSharedObjectStore,
+  orderTreeContains,
   orderTreeHead,
   prepareOrderWorkspace,
   saveOrderCommit,
@@ -333,6 +334,36 @@ test("orderTreeHead answers null when the sandboxed git cannot run at all", () =
   const base = mkdtempSync(join(tmpdir(), "ows-head-"));
   try {
     expect(orderTreeHead({ root: join(base, "no-such-order"), home: join(base, "no-such-home") })).toBeNull();
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("orderTreeContains answers false when the sandboxed git cannot run at all", () => {
+  const base = mkdtempSync(join(tmpdir(), "ows-contains-"));
+  try {
+    expect(orderTreeContains({ root: join(base, "no-such-order"), home: join(base, "no-such-home") }, "a".repeat(40))).toBe(false);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("an existing tree that git cannot read fails with the named error, not a spawn throw", () => {
+  const base = mkdtempSync(join(tmpdir(), "ows-existing-"));
+  try {
+    const src = join(base, "src");
+    mkdirSync(src);
+    Bun.spawnSync(["git", "init", "-q", src]);
+    const workRootBase = join(base, "work");
+    const root = join(workRootBase, "orders", "ord_x1");
+    mkdirSync(join(root, "tree"), { recursive: true });
+    let msg = "";
+    try {
+      prepareOrderWorkspace({ workRootBase, orderId: "ord_x1", repo: "org/anima", source: src, branch: "b1" });
+    } catch (e) {
+      msg = String(e);
+    }
+    expect(msg).not.toMatch(/posix_spawn|ENOENT|RangeError/);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
