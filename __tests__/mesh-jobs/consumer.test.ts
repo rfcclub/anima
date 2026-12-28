@@ -1217,3 +1217,57 @@ describe("MeshJobConsumer: handing a work claim back (#426)", () => {
     expect(lines.some((line) => line.includes("mesh job claim handed back"))).toBe(false);
   });
 });
+
+describe("MeshJobConsumer: a diff that does not fit is sent back (#1420)", () => {
+  const big = `diff --git a/src/big.ts b/src/big.ts\n+${"x".repeat(150_000)}\n`
+    + `diff --git a/src/big2.ts b/src/big2.ts\n+${"y".repeat(150_000)}\n`;
+
+  function world(diff: string, prior: PullRequestReview[] = []) {
+    const posted: PullRequestReview[] = [...prior];
+    const calls: Array<{ event: string; body: string; headSha: string }> = [];
+    const gh = { ...github([]), diff: async () => diff, reviews: async () => [...posted] };
+    const postReview = async (input: { event: string; body: string; headSha: string }) => {
+      calls.push(input);
+      posted.push(review({ body: input.body }));
+    };
+    return { gh, postReview, calls };
+  }
+
+  test("posts one REQUEST_CHANGES naming size, cap and largest files, with no model turn", async () => {
+    const jobs = new FakeJobs();
+    const w = world(big);
+    const t = turn();
+    await consumer(jobs, w.gh, t, { postReview: w.postReview }).c.tick();
+    expect(t.calls.length).toBe(0);
+    expect(w.calls.length).toBe(1);
+    expect(w.calls[0]!.event).toBe("REQUEST_CHANGES");
+    expect(w.calls[0]!.headSha).toBe("abc1234");
+    expect(w.calls[0]!.body).toContain("split");
+    expect(w.calls[0]!.body).toContain(String(big.length));
+    expect(w.calls[0]!.body).toContain("250000");
+    expect(w.calls[0]!.body).toContain("src/big.ts");
+    expect(jobs.reports[0]!.outcome).toBe("done");
+  });
+
+  test("a head already sent back is not sent back twice", async () => {
+    const jobs = new FakeJobs();
+    const first = world(big);
+    await consumer(jobs, first.gh, turn(), { postReview: first.postReview }).c.tick();
+    const again = world(big, [review({ body: first.calls[0]!.body })]);
+    const jobs2 = new FakeJobs();
+    const t = turn();
+    await consumer(jobs2, again.gh, t, { postReview: again.postReview }).c.tick();
+    expect(again.calls.length).toBe(0);
+    expect(t.calls.length).toBe(0);
+    expect(jobs2.reports[0]!.outcome).toBe("done");
+  });
+
+  test("a diff under the cap is reviewed as usual", async () => {
+    const jobs = new FakeJobs();
+    const w = world("diff --git a/src/a.ts b/src/a.ts\n+x\n");
+    const t = turn();
+    await consumer(jobs, w.gh, t, { postReview: w.postReview }).c.tick();
+    expect(t.calls.length).toBe(1);
+    expect(w.calls.length).toBe(0);
+  });
+});
