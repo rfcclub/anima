@@ -4,7 +4,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { AgentLoader } from "../agents/loader";
 import { CrossingManager } from "../continuity/crossing";
-import { LightNap, parseBeamEntries } from "../dream/light-nap";
+import { LightNap, parseBeamEntries, type NapResult } from "../dream/light-nap";
 import type { JsonlEvent, Store } from "../memory/jsonl-store";
 import { NullMemoryAdapter } from "../memory/null-adapter";
 import type { MemoryAdapter } from "../memory/adapter";
@@ -23,6 +23,11 @@ export interface SessionLifecycleOptions {
   store: Store;
   crossingManager?: CrossingManager;
   lightNap?: LightNap;
+  /**
+   * Nap the closing session through the shared `napOnce` path and its per-session marker (#1427). Without it the close
+   * classifies the session's recent events, which carry no turn ids and so no marker.
+   */
+  nap?: (session: { agentId: string; channelId: string; sessionId: string; roomDir: string }) => Promise<NapResult>;
   memoryAdapter?: MemoryAdapter;
   trustInitializer?: TrustContextInitializer;
   log?: LogFn;
@@ -45,6 +50,7 @@ export class SessionLifecycle {
   private readonly store: Store;
   private readonly crossingManager: CrossingManager;
   private readonly lightNap: LightNap;
+  private readonly nap?: SessionLifecycleOptions["nap"];
   private readonly memoryAdapter: MemoryAdapter;
   private readonly trustInitializer?: TrustContextInitializer;
   private readonly log: LogFn;
@@ -57,6 +63,7 @@ export class SessionLifecycle {
     this.store = options.store;
     this.crossingManager = options.crossingManager ?? new CrossingManager();
     this.lightNap = options.lightNap ?? new LightNap();
+    this.nap = options.nap;
     this.memoryAdapter = options.memoryAdapter ?? new NullMemoryAdapter();
     this.trustInitializer = options.trustInitializer;
     this.log = options.log ?? (() => {});
@@ -189,10 +196,11 @@ export class SessionLifecycle {
     return this.toContext(session);
   }
 
-  async onClose(agentId: string, channelId: string): Promise<void> {
+  /** Closes the session. Reports how the nap went: a failed nap is logged and returned, not thrown, so the close finishes. */
+  async onClose(agentId: string, channelId: string): Promise<NapResult> {
     const key = this.key(agentId, channelId);
     const session = this.active.get(key);
-    if (!session) return;
+    if (!session) return "nothing";
     this.active.delete(key);
 
     const closedAt = new Date().toISOString();
@@ -207,13 +215,18 @@ export class SessionLifecycle {
 
     // Run LightNap after a microtask gap (avoids blocking onClose), but track
     // the promise so drain() can await it before process shutdown.
-    const lightNapDone = Promise.resolve().then(() =>
-      this.lightNap.run({
-        roomDir: session.roomDir,
-        agentName: agentId,
-        sessionId: session.sessionId,
-        sessionEvents: events,
-      }).catch((err) => {
+    const napResult = Promise.resolve().then(async (): Promise<NapResult> => {
+      try {
+        if (this.nap) {
+          return await this.nap({ agentId, channelId, sessionId: session.sessionId, roomDir: session.roomDir });
+        }
+        return await this.lightNap.runChecked({
+          roomDir: session.roomDir,
+          agentName: agentId,
+          sessionId: session.sessionId,
+          sessionEvents: events,
+        });
+      } catch (err) {
         this.log("error", "light nap failed", {
           type: "light_nap_error",
           agent: agentId,
@@ -221,8 +234,10 @@ export class SessionLifecycle {
           sessionId: session.sessionId,
           error: String(err),
         });
-      }),
-    );
+        return "failed";
+      }
+    });
+    const lightNapDone = napResult.then(() => {});
     this.pendingLightNaps.add(lightNapDone);
     lightNapDone.finally(() => this.pendingLightNaps.delete(lightNapDone));
     // Process-wide as well: this lifecycle belongs to one chat, but a restart
@@ -264,6 +279,7 @@ export class SessionLifecycle {
       },
     );
     trackBackgroundWrite(child.exited.catch(() => {}));
+    return napResult;
   }
 
   getContext(agentId: string, channelId: string): SessionLifecycleContext | null {
