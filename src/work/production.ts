@@ -105,6 +105,8 @@ export interface ProductionWorkInput {
   config: MeshJobsWorkConfig;
   gatewayUrl: string;
   heartbeatMs: number;
+  /** True when a work order holds the pull request; the loop then sends it no revise round (rfcclub/anima#983). */
+  orderHoldsPr?: (repo: string, prNumber: number) => boolean;
   presence: MeshJobsPresence;
   /**
    * The agents this process records as working right now (rfcclub/anima#736). Production supplies the consumer's own
@@ -474,6 +476,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     store, executor, github, workGithub, enqueuer, heartbeatMs: input.heartbeatMs, log,
     issueClaims,
     ...(config.orderMode === "active" ? { skipLegacyRecovery: true } : {}),
+    ...(input.orderHoldsPr ? { orderHoldsPr: input.orderHoldsPr } : {}),
     // The evidence a refused session's budget request carries: the handoff note and the head its agent stopped on.
     budgetEvidence: (work) => budgetEvidenceFromHandoff(store, work),
     ...(input.busyAgents ? { busyAgents: input.busyAgents } : {}),

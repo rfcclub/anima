@@ -316,6 +316,9 @@ function dirtyBeyondGenerated(stop: StopRecord | null): boolean {
  * (rfcclub/anima#841). Unlike a missing evidence check this is honest about what happened: the session made edits and
  * left them uncommitted, so the tree — not the pull request — is what an operator has to look at.
  */
+/** A worker's report that its own push was refused (the sandbox gives it no write access to the remote). */
+export const OWN_PUSH_REFUSED = /unpacker error|unable to create temporary object directory|remote unpack failed/i;
+
 const DIRTY_DONE_BLOCK_REASON = "dirty tree at done: the revise session left uncommitted edits and published no new head";
 
 /** The checkpoint sha this session already recorded, when the host wrote the event itself inside the adoption. */
@@ -1689,6 +1692,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       case "blocked":
         try {
           await settledGuard();
+          // The worker's own push is refused by the sandbox by design; the host publishes. A revise round that
+          // only reports that refusal is not blocked: the work is released for another round (rfcclub/anima#983).
+          if (isRevise && OWN_PUSH_REFUSED.test(result.blockedReason ?? "")) {
+            store.appendEvent(work.workId, "own-push-refused", { sessionId: reserved.session.sessionId, number: work.prNumber });
+            return { kind: "release" };
+          }
           return blockWork(work.workId, `worker reported blocked: ${result.blockedReason || "unspecified blocker"}`);
         } catch (error) {
           return fenced(error) ?? failed;
