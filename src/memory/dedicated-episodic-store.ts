@@ -884,6 +884,9 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
       confidence: row.confidence,
       created_at: row.created_at,
       updated_at: row.updated_at,
+      ...(parseParentIds(row.parent_ids) !== undefined
+        ? { parentIds: parseParentIds(row.parent_ids) }
+        : {}),
     }));
   }
 

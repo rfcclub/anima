@@ -535,6 +535,18 @@ describe("DedicatedEpisodicStore parent provenance", () => {
     for (const parent of parents) expect(parent.parentIds ?? []).toEqual([]);
   });
 
+  test("listAll keeps parent ids", async () => {
+    const parentA = await store.remember(makeEntry({ content: "synthetic list root" }));
+    await store.remember(
+      makeEntry({ content: "synthetic list child", parentIds: [parentA.id] }),
+    );
+    const rows = store.listAll() as Array<{ content: string; parentIds?: string[] }>;
+    expect(rows.find((r) => r.content === "synthetic list child")!.parentIds).toEqual([
+      parentA.id,
+    ]);
+    expect(rows.find((r) => r.content === "synthetic list root")!.parentIds ?? []).toEqual([]);
+  });
+
   test("rememberOnce persists parents and a duplicate replay returns them", async () => {
     const parentA = await store.remember(makeEntry({ content: "synthetic delta root" }));
     const parentB = await store.remember(makeEntry({ content: "synthetic echo root" }));
