@@ -14,8 +14,9 @@
  */
 
 import type { ReviewInfo } from "./evidence";
+import { resolveStallHeld } from "./resolve-stall-rule";
 import { heldForNoChange } from "./no-change-hold";
-import { RESOLVE_STALL_CAP, type WorkOrder, type WorkOrderQueue } from "./order-queue";
+import { type WorkOrder, type WorkOrderQueue } from "./order-queue";
 import { agedIssuePriority, REVIEW_CR_PRIORITY } from "./priority";
 import { failedChains, mayOrderImplement } from "./reorder-cap";
 import { standingOnEarlierHeads } from "./rereview";
@@ -104,6 +105,14 @@ export interface PrFeedbackSummary {
   newestFeedbackAt?: string;
   /** Deterministic counter distinguishing separate review rounds on the same head. */
   reviewRound: number;
+}
+
+/** A stable summary of what a pull request's feedback shows, so a change in it can lift a stall hold (#1450). */
+export function feedbackFingerprint(f: PrFeedbackSummary): string {
+  return JSON.stringify([
+    f.headSha.toLowerCase(), f.changeRequests, f.unresolvedComments, f.conflicting === true,
+    [...(f.failingChecks ?? [])].sort(), f.newestFeedbackAt ?? null,
+  ]);
 }
 
 export interface OrderScannerGitHub {
@@ -450,8 +459,9 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         }
 
         // The same failed verification on this head, over and over: no further order, flag the pull request (#1380).
-        const stall = deps.queue.resolveReviewStall({ repo, prNumber: pr.number, prHead: feedback.headSha });
-        if (stall.count >= RESOLVE_STALL_CAP) {
+        const feedbackFp = feedbackFingerprint(feedback);
+        const stall = deps.queue.resolveReviewStall({ repo, prNumber: pr.number, prHead: feedback.headSha, feedbackFp });
+        if (resolveStallHeld(stall.count)) {
           blocked.push({ repo, prNumber: pr.number, headSha: feedback.headSha });
           continue;
         }
@@ -463,6 +473,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           prHead: feedback.headSha,
           reviewRound: deps.queue.nextResolveRound({ repo, prNumber: pr.number }),
           assignee,
+          feedbackFp,
           priority: priorityFromLabels(pr.labels, basePriority + 10),
         });
         if (enq.created) created.push(enq.order);
