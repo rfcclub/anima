@@ -834,7 +834,7 @@ describe("Hindsight-primary rememberOnce (#1429)", () => {
     const dir = makeTempDir("anima-hp-once5-");
     const inner: AgentMemoryStore = {
       async initialize() {},
-      async remember(e) { return { ...e, id: "x", createdAt: "2026-12-10T00:00:00Z" }; },
+      async remember(e: any) { return { ...e, id: "x", createdAt: "2026-12-10T00:00:00Z" }; },
       async recall() { return []; },
     } as unknown as AgentMemoryStore;
     const wrapped = wrapStoreWithHindsightPrimary(inner, {
