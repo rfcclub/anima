@@ -217,7 +217,10 @@ export function prReviewHandover(input: PrReviewTeamInput, silent: string, asked
   const since = Math.max(askedAt, rows.find((row) => row.meshId === silent)?.waitingSince ?? 0);
   if (input.now - since < PR_REVIEW_HANDOVER_MS) return null;
   // One approval merges, so a head that has one needs nobody else.
-  if (input.reviews.some((review) => review.state === "APPROVED" && review.commitId.toLowerCase() === head.toLowerCase())) return null;
+  // An approval from an excluded (not independent) reviewer does not count.
+  const notIndependent = new Set(input.excluded.map((id) => reviewerOf(input.work, id)?.login.toLowerCase()));
+  if (input.reviews.some((review) => review.state === "APPROVED" && review.commitId.toLowerCase() === head.toLowerCase()
+    && !notIndependent.has(review.authorLogin.toLowerCase()))) return null;
   if (rows.filter((row) => row.offeredHead === head).length >= MAX_STAND_INS_PER_HEAD) return null;
   // Someone reviewing something else would only sit on it, so they are passed over while anyone else is there.
   const taken = rows.map((row) => row.meshId);

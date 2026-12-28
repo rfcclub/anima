@@ -1707,10 +1707,20 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
   const inputs: Array<{ repo: string; pr: GitHubPullRequest; team: PrReviewTeamInput }> = [];
   for (const { repo, pr } of labelledFirst(polled, (entry) => entry.pr.labels)) {
     const authorLogin = String(pr.author?.login ?? "").toLowerCase();
+    // A reviewer that wrote any commit of the head is not independent; an unreadable commit list excludes everyone.
+    let commitLogins: Set<string> | null = null;
+    try {
+      commitLogins = await prCommitLogins(gh, repo, pr.number);
+    } catch (error) {
+      log("error", "PR review dispatch could not read the commits", { repo, pr: pr.number, error: errorText(error) });
+    }
     const excluded = [...new Set([
       work.authorMeshId,
       // A reviewer never reviews its own pull request.
-      ...work.reviewers.filter((reviewer) => reviewer.login.toLowerCase() === authorLogin).map((reviewer) => reviewer.meshId),
+      ...work.reviewers
+        .filter((reviewer) => reviewer.login.toLowerCase() === authorLogin
+          || commitLogins === null || commitLogins.has(reviewer.login.toLowerCase()))
+        .map((reviewer) => reviewer.meshId),
     ])];
     let reviews: ReviewInfo[] = [];
     try {
@@ -1790,6 +1800,25 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
     if (asked.length > 0 && !taken && prReviewOverdue(team)) await tellOwnerUnclaimed(deps, repo, pr.number, pr.headRefOid!);
   }
   return dispatched;
+}
+
+/**
+ * Lower-cased GitHub logins that authored or co-authored a commit of the pull request: the commit author, the
+ * committer, and any `Co-authored-by` trailer with a GitHub noreply address. Throws when the list cannot be read.
+ */
+export async function prCommitLogins(gh: GhRunner, repo: string, number: number): Promise<Set<string>> {
+  const out = await gh(["api", `repos/${repo}/pulls/${number}/commits?per_page=100`, "--paginate", "--jq", ".[]"]);
+  const logins = new Set<string>();
+  for (const value of parseJsonValues(out)) {
+    const commit = value as { author?: { login?: string } | null; committer?: { login?: string } | null; commit?: { message?: string } };
+    for (const login of [commit.author?.login, commit.committer?.login]) {
+      if (typeof login === "string" && login) logins.add(login.toLowerCase());
+    }
+    for (const match of String(commit.commit?.message ?? "").matchAll(/^co-authored-by:.*<(?:\d+\+)?([^@<>\s]+)@users\.noreply\.github\.com>/gim)) {
+      logins.add(match[1]!.toLowerCase());
+    }
+  }
+  return logins;
 }
 
 /**
