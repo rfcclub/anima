@@ -10,6 +10,7 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { stallStep } from "./resolve-stall-rule";
 import { createWorkOpaqueId, resolveWorkDbPath } from "./store";
 import { HANDOFF_MAX_CHARS } from "./work-order";
 
@@ -57,7 +58,9 @@ export const DEFAULT_MAX_HANDOFF_DEPTH = 5;
 /** Highest review-order round reached by transient-failure retries on one head (rounds 0..4 = five attempts). */
 export const REVIEW_RETRY_MAX_ROUND = 4;
 /** Drops of a resolve-review order on one head, for one failed-verification reason, after which no further order is made (#1380). */
-export const RESOLVE_STALL_CAP = 5;
+export const RESOLVE_STALL_CAP = 2; // keep equal to the literal in resolve-stall-rule.ts
+/** Pause before the retry that follows the first unchanged-head drop, so a check that is still running can settle (#1450). */
+export const RESOLVE_STALL_RETRY_DELAY_MS = 10 * 60_000;
 
 /**
  * The reason a resolve-review order was dropped by a failed done verification, without the parts that vary between
@@ -183,6 +186,8 @@ export interface EnqueueWorkOrderInput {
   handoffNote?: string | null;
   /** ISO instant before which a pull will not take this order; defaults to due now. */
   notBefore?: string | null;
+  /** What the pull request's feedback looked like when the order was made; a change lifts a stall hold (#1450). */
+  feedbackFp?: string | null;
 }
 
 export interface EnqueueWorkOrderResult {
@@ -649,6 +654,7 @@ export function ensureWorkOrdersSchema(db: Database): void {
   if (!cols.has("claimed_at")) db.run("ALTER TABLE work_orders ADD COLUMN claimed_at TEXT");
   if (!cols.has("done_at")) db.run("ALTER TABLE work_orders ADD COLUMN done_at TEXT");
   if (!cols.has("not_before")) db.run("ALTER TABLE work_orders ADD COLUMN not_before TEXT");
+  if (!cols.has("feedback_fp")) db.run("ALTER TABLE work_orders ADD COLUMN feedback_fp TEXT");
   if (!cols.has("claim_reclaims")) db.run("ALTER TABLE work_orders ADD COLUMN claim_reclaims INTEGER NOT NULL DEFAULT 0");
   // Which lane process holds a claim; NULL for a claim taken by hand (no heartbeat).
   if (!cols.has("claim_source")) db.run("ALTER TABLE work_orders ADD COLUMN claim_source TEXT");
@@ -1028,23 +1034,27 @@ export class WorkOrderQueue {
    * and the same reason. A finished order, a drop for another reason, or another head ends the run, so the count
    * restarts when the head or the reason changes. It reads stored orders only, so it survives a restart (#1380).
    */
-  resolveReviewStall(target: { repo: string; prNumber: number; prHead: string | null }): { count: number; key: string | null } {
+  resolveReviewStall(target: { repo: string; prNumber: number; prHead: string | null; feedbackFp?: string | null }): { count: number; key: string | null } {
     const head = normalizeOptionalHead(target.prHead);
     if (typeof target.repo !== "string" || !REPO_RE.test(target.repo) || head === null) return { count: 0, key: null };
     const rows = this.db.query(
-      `SELECT state, handoff_note FROM work_orders
+      `SELECT state, handoff_note, feedback_fp FROM work_orders
        WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ? AND lower(pr_head) = ?
          AND state IN ('done', 'dropped')
        ORDER BY updated_at DESC, rowid DESC`,
-    ).all(target.repo, target.prNumber, head) as Array<{ state: string; handoff_note: string | null }>;
+    ).all(target.repo, target.prNumber, head) as Array<{ state: string; handoff_note: string | null; feedback_fp: string | null }>;
     let key: string | null = null;
     let count = 0;
+    const newestFp = rows[0]?.feedback_fp ?? null;
+    // Feedback that differs from what the newest drop saw (a review, a comment, a check result) lifts the hold (#1450).
+    if (target.feedbackFp != null && newestFp !== null && target.feedbackFp !== newestFp) return { count: stallStep(1, "feedback-changed"), key: null };
     for (const row of rows) {
       if (row.state !== "dropped") break;
+      if ((row.feedback_fp ?? null) !== newestFp) break;
       const rowKey = stallKeyFromNote(row.handoff_note);
       if (rowKey === null || (key !== null && rowKey !== key)) break;
       key = rowKey;
-      count += 1;
+      count = stallStep(count, "dropped");
     }
     return { count, key };
   }
@@ -1157,12 +1167,12 @@ export class WorkOrderQueue {
       this.db.run(
         `INSERT INTO work_orders (
           order_id, unique_key, kind, repo, issue, pr_number, pr_head,
-          review_round, assignee, excluded_agents, priority, state, handoff_note, not_before, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`,
+          review_round, assignee, excluded_agents, priority, state, handoff_note, not_before, feedback_fp, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)`,
         [
           orderId, norm.uniqueKey, norm.kind, norm.repo, norm.issue, norm.prNumber, norm.prHead,
           norm.reviewRound, norm.assignee, serializeExcludedAgents(norm.excludedAgents),
-          norm.priority, norm.handoffNote, norm.notBefore, ts, ts,
+          norm.priority, norm.handoffNote, norm.notBefore, input.feedbackFp ?? null, ts, ts,
         ],
       );
       return { created: true, order: this.get(orderId)! };
@@ -1416,6 +1426,8 @@ export class WorkOrderQueue {
       attempt?: number;
       source?: string;
       reasonCode?: WorkOrderAttemptReasonCode;
+      /** ISO instant before which the continuation order is not pullable. */
+      notBefore?: string | null;
     } = {},
   ): HandoffWorkOrderResult {
     const actor = normalizeRequiredAgent(agent);
@@ -1515,15 +1527,16 @@ export class WorkOrderQueue {
         assignee: nextAssignee,
       });
       const nextId = createWorkOpaqueId("ord_");
+      const existingFp = (this.db.query("SELECT feedback_fp FROM work_orders WHERE order_id = ?").get(orderId) as { feedback_fp: string | null } | null)?.feedback_fp ?? null;
       this.db.run(
         `INSERT INTO work_orders (
           order_id, unique_key, kind, repo, issue, pr_number, pr_head,
-          review_round, assignee, excluded_agents, priority, state, handoff_note, parent_order_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`,
+          review_round, assignee, excluded_agents, priority, state, handoff_note, parent_order_id, not_before, feedback_fp, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)`,
         [
           nextId, nextKey, existing.kind, existing.repo, existing.issue, existing.prNumber,
           existing.prHead, nextRound, nextAssignee, serializeExcludedAgents(existing.excludedAgents),
-          existing.priority, cleanNote, existing.orderId, ts, ts,
+          existing.priority, cleanNote, existing.orderId, normalizeOptionalNotBefore(opts.notBefore), existingFp, ts, ts,
         ],
       );
       return { ok: true, previous: this.get(orderId)!, next: this.get(nextId)! };

@@ -16,7 +16,8 @@
 import { rmSync } from "node:fs";
 import type { OrderActivitySink } from "../mesh-a2a/agent-activity";
 import { isKiroRepoAllowed } from "./lane-providers";
-import { DEFAULT_CLAIM_LEASE_MS, DEFAULT_MAX_HANDOFF_DEPTH, REVIEW_RETRY_MAX_ROUND, RESOLVE_STALL_CAP, stallKeyFromNote, type WorkOrder, type WorkOrderCredits, type WorkOrderLane, type WorkOrderQueue } from "./order-queue";
+import { resolveStallHeld } from "./resolve-stall-rule";
+import { DEFAULT_CLAIM_LEASE_MS, DEFAULT_MAX_HANDOFF_DEPTH, REVIEW_RETRY_MAX_ROUND, RESOLVE_STALL_RETRY_DELAY_MS, stallKeyFromNote, type WorkOrder, type WorkOrderCredits, type WorkOrderLane, type WorkOrderQueue } from "./order-queue";
 import {
   cleanupFinishedOrderWorktrees,
   orderWorktreeRoot,
@@ -587,10 +588,11 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
       if (takenOver()) return superseded();
       // The same failed verification on the same head, again and again, will not fix itself: stop the chain and leave
       // the pull request flagged for a person instead of making another order (#1380).
+      let retryNotBefore: string | null = null;
       const stallKey = order.kind === "resolve-review" && order.prNumber !== null ? stallKeyFromNote(note) : null;
       if (stallKey !== null && order.prNumber !== null) {
         const prior = deps.queue.resolveReviewStall({ repo: order.repo, prNumber: order.prNumber, prHead: order.prHead });
-        if (prior.key === stallKey && prior.count + 1 >= RESOLVE_STALL_CAP) {
+        if (prior.key === stallKey && resolveStallHeld(prior.count + 1)) {
           const stopped = deps.queue.drop(order.orderId, note, {
             ...(credits !== undefined ? { credits } : {}),
             attempt,
@@ -610,8 +612,11 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
             ...(cleanup ? { cleanup } : {}),
           };
         }
+        // A retry of the same failure waits, and carries this session's answer in the handoff note.
+        retryNotBefore = new Date(Date.now() + RESOLVE_STALL_RETRY_DELAY_MS).toISOString();
       }
       const handed = deps.queue.handoff(order.orderId, deps.agent, note, {
+        ...(retryNotBefore !== null ? { notBefore: retryNotBefore } : {}),
         // The check loop continues through a HANDOFF until the pull request merges (#1135); only implement chains
         // keep the depth cap.
         maxDepth: order.kind === "resolve-review" ? Infinity : (deps.maxHandoffDepth ?? DEFAULT_MAX_HANDOFF_DEPTH),

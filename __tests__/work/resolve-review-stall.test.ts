@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createOrderDoneVerifier } from "../../src/work/order-production";
-import { RESOLVE_STALL_CAP, WorkOrderQueue, stallKeyFromNote } from "../../src/work/order-queue";
+import { RESOLVE_STALL_CAP, RESOLVE_STALL_RETRY_DELAY_MS, WorkOrderQueue, stallKeyFromNote } from "../../src/work/order-queue";
 import { runNextWorkOrder } from "../../src/work/order-runner";
 import { scanWorkOrders, type OrderScannerGitHub, type PrFeedbackSummary } from "../../src/work/order-scanner";
 import { SANDBOX_BINARY } from "../../src/work/sandbox";
@@ -105,7 +105,7 @@ describe("repeated drops on one head (#1380)", () => {
 
   test("the count grows with each drop, resets on another reason or head, and is read from stored orders", () => {
     for (let i = 0; i < 3; i++) dropOne(HEAD, STALL_REASON);
-    expect(queue.resolveReviewStall({ repo: "org/anima", prNumber: 5, prHead: HEAD })).toEqual({ count: 3, key: STALL_REASON });
+    expect(queue.resolveReviewStall({ repo: "org/anima", prNumber: 5, prHead: HEAD })).toEqual({ count: RESOLVE_STALL_CAP, key: STALL_REASON });
     expect(queue.resolveReviewStall({ repo: "org/anima", prNumber: 5, prHead: HEAD2 }).count).toBe(0);
     dropOne(HEAD, "done verification failed: PR #5 still has failing check(s): test");
     expect(queue.resolveReviewStall({ repo: "org/anima", prNumber: 5, prHead: HEAD }).count).toBe(1);
@@ -130,6 +130,51 @@ describe("repeated drops on one head (#1380)", () => {
     const capped = await scan();
     expect(capped.created).toEqual([]);
     expect(capped.blocked).toEqual([{ repo: "org/anima", prNumber: 5, headSha: HEAD }]);
+  });
+});
+
+describe("the hold follows the feedback (#1450)", () => {
+  const gh = (fb: () => PrFeedbackSummary): OrderScannerGitHub => ({
+    listApprovedIssues: async () => [],
+    listOpenPrs: async () => [{ repo: "org/anima", number: 5, headSha: HEAD, authorLogin: "finn-bot", state: "open", merged: false }],
+    readPrFeedback: async () => fb(),
+  });
+  const scan = (fb: () => PrFeedbackSummary) =>
+    scanWorkOrders({ queue, github: gh(fb), repos: ["org/anima"], knownAgents: new Set(["finn"]), actorToAgent: { "finn-bot": "finn" } });
+
+  async function holdAt(fb: () => PrFeedbackSummary): Promise<void> {
+    expect((await scan(fb)).created.length).toBe(1);
+    for (let i = 0; i < RESOLVE_STALL_CAP; i++) {
+      const open = queue.list({ kind: "resolve-review", state: "open" })[0]!;
+      queue.claim(open.orderId, "finn");
+      if (i < RESOLVE_STALL_CAP - 1) queue.handoff(open.orderId, "finn", `[host] stop=${STALL_REASON}`, { maxDepth: Infinity });
+      else queue.drop(open.orderId, `[host] stop=${STALL_REASON}`);
+    }
+  }
+
+  test("two drops hold the pull request, also after a restart", async () => {
+    await holdAt(() => feedback());
+    queue.close();
+    queue = WorkOrderQueue.open(join(dir, "work.db"));
+    const res = await scan(() => feedback());
+    expect(res.created).toEqual([]);
+    expect(res.blocked.length).toBe(1);
+  });
+
+  test.each([
+    ["a new comment", { unresolvedComments: 2 }],
+    ["a new review", { changeRequests: 1, newestFeedbackAt: AFTER }],
+    ["a changed check result", { failingChecks: ["test"] }],
+  ])("%s lifts the hold", async (_name, over) => {
+    await holdAt(() => feedback());
+    const res = await scan(() => feedback(over as Partial<PrFeedbackSummary>));
+    expect(res.blocked).toEqual([]);
+    expect(res.created.length).toBe(1);
+  });
+
+  test("a new head lifts the hold", async () => {
+    await holdAt(() => feedback());
+    expect(queue.resolveReviewStall({ repo: "org/anima", prNumber: 5, prHead: HEAD2 }).count).toBe(0);
   });
 });
 
@@ -175,7 +220,17 @@ describe("the loop itself (#1380)", () => {
       readPrFeedback: async () => feedback({ headSha: head }),
     };
     let ran = 0;
+    let skew = 0;
+    queue.close();
+    queue = WorkOrderQueue.open(join(dir, "work.db"), { now: () => Date.now() + skew });
     for (let i = 0; i < RESOLVE_STALL_CAP * 3; i++) {
+      if (ran > 0 && ran < RESOLVE_STALL_CAP) {
+        // The retry waits, and carries the first session's answer.
+        const waiting = queue.list({ kind: "resolve-review", state: "open" })[0]!;
+        expect(Date.parse(waiting.notBefore!)).toBeGreaterThan(Date.now());
+        expect(waiting.handoffNote).toContain("head unchanged");
+        skew += RESOLVE_STALL_RETRY_DELAY_MS + 1_000;
+      }
       await scanWorkOrders({ queue, github: gh, repos: ["org/anima"], knownAgents: new Set(["finn"]), actorToAgent: { "finn-bot": "finn" } });
       const res = await runNextWorkOrder({
         agent: "finn",
@@ -195,4 +250,27 @@ describe("the loop itself (#1380)", () => {
     expect(final.created).toEqual([]);
     expect(final.blocked).toEqual([{ repo: "org/anima", prNumber: 5, headSha: head }]);
   });
+});
+
+describe("hold rule laws (gdp-wired, #1450)", () => {
+  const check = (file: string) => {
+    const run = Bun.spawnSync([join("node_modules", ".bin", "gdp-wired"), "check", "--no-propose", file], {
+      cwd: join(import.meta.dir, "..", ".."),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    return { code: run.exitCode, out: run.stdout.toString() + run.stderr.toString() };
+  };
+
+  test("the real function proves its laws", () => {
+    const res = check("src/work/resolve-stall-rule.ts");
+    expect(res.out).toContain("5 of 5 stated laws proven");
+    expect(res.code).toBe(0);
+  }, 60_000);
+
+  test("negative control: a hold that needs three drops or lets go is refused", () => {
+    const res = check("test/fixtures/gdp/resolve-stall-broken.ts");
+    expect(res.out).toContain("1 broken");
+    expect(res.code).toBe(1);
+  }, 60_000);
 });

@@ -215,6 +215,9 @@ describe("order-runner (#917)", () => {
       verifyDone: async () => ({ ok: false, reason: "no new head pushed" }),
     });
     expect(unverified.status).toBe("handed-off");
+    // The retry of the same failure waits (#1450); let the wait pass.
+    queue.close();
+    queue = WorkOrderQueue.open(join(dir, "work.db"), { now: () => Date.now() + 3_600_000 });
 
     // Second attempt actually edits CODE.ts and pushes new head -> completes cleanly.
     const completed = await runNextWorkOrder({
