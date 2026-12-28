@@ -70,6 +70,10 @@ function skillNameArg(raw: string): string | undefined {
   }
 }
 
+const TOOL_CAP_WRAPUP = "The tool-call limit for this turn is reached and tools are now off. Reply with no tool calls: "
+  + "state what you checked, what you did not check, and your findings so far. Give a verdict only if you already have one, "
+  + "and say it is provisional.";
+
 /** One sequential execution loop for response, stream and CLI talk adapters. */
 export class TurnRunner {
   async *run(context: TurnContext): AsyncGenerator<TurnEvent> {
@@ -183,10 +187,27 @@ export class TurnRunner {
       if (talk) {
         yield emit({ type: "done", response: lastResponse ?? surface.first }); return;
       }
-      if (surface?.kind === "stream" && lastResponse) {
-        yield emit({ type: "done", response: lastResponse }); return;
+      if (context.signal?.aborted) {
+        if (lastResponse) { yield emit({ type: "done", response: lastResponse }); return; }
+        throw new Error("the turn was aborted before the provider was called");
       }
-      throw new Error(`tool loop exceeded ${context.limits.maxIterations} iterations`);
+      // Cap reached: one last round without tools, so the work already read is reported, not lost.
+      const limit = context.limits.maxIterations;
+      const marker = `[INCOMPLETE: the tool-call limit of ${limit} was reached; this is not a verdict or approval.]`;
+      messages.push({ role: "user", content: TOOL_CAP_WRAPUP });
+      let wrapUp: ProviderResponse | undefined;
+      try {
+        wrapUp = yield* queryTurn(
+          { ...context, tools: [], toolSurface: undefined, surface: { kind: "stream", disableTools: true } }, messages, emit,
+        );
+      } catch (wrapUpError) {
+        if (context.signal?.aborted) throw wrapUpError;
+      }
+      const body = typeof wrapUp?.message.content === "string" ? wrapUp.message.content.trim() : "";
+      const text = body ? `${marker}\n\n${body}` : `${marker} Nothing was reported before the limit.`;
+      const base: ProviderResponse = wrapUp ?? lastResponse ?? { message: { role: "assistant", content: "" }, tool_calls: [] };
+      yield emit({ type: "done", response: { ...base, tool_calls: [], message: { ...base.message, content: text } } });
+      return;
     } catch (error) {
       yield emit({ type: "error", error });
     }

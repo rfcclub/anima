@@ -181,7 +181,7 @@ exports[`TC run/error: public entrypoint behavior before TurnRunner 1`] = `
 exports[`TC run/limit: public entrypoint behavior before TurnRunner 1`] = `
 {
   "chunks": [],
-  "error": "tool loop exceeded 64 iterations",
+  "error": null,
   "files": [
     "one",
     "two",
@@ -189,42 +189,32 @@ exports[`TC run/limit: public entrypoint behavior before TurnRunner 1`] = `
   "lastExecutedIteration": "64",
   "lastMessages": [
     {
-      "content": "still working",
-      "role": "assistant",
-      "tool_calls": [
-        {
-          "function": {
-            "arguments": "{"path":"iteration.txt","content":"62"}",
-            "name": "write",
-          },
-          "id": "c62",
-          "type": "function",
-        },
-      ],
-    },
-    {
-      "content": "Written 2 chars to <root>/room/iteration.txt",
-      "role": "tool",
-      "tool_call_id": "c62",
-    },
-    {
-      "content": "still working",
-      "role": "assistant",
-      "tool_calls": [
-        {
-          "function": {
-            "arguments": "{"path":"iteration.txt","content":"63"}",
-            "name": "write",
-          },
-          "id": "c63",
-          "type": "function",
-        },
-      ],
-    },
-    {
       "content": "Written 2 chars to <root>/room/iteration.txt",
       "role": "tool",
       "tool_call_id": "c63",
+    },
+    {
+      "content": "still working",
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{"path":"iteration.txt","content":"64"}",
+            "name": "write",
+          },
+          "id": "c64",
+          "type": "function",
+        },
+      ],
+    },
+    {
+      "content": "Written 2 chars to <root>/room/iteration.txt",
+      "role": "tool",
+      "tool_call_id": "c64",
+    },
+    {
+      "content": "The tool-call limit for this turn is reached and tools are now off. Reply with no tool calls: state what you checked, what you did not check, and your findings so far. Give a verdict only if you already have one, and say it is provisional.",
+      "role": "user",
     },
   ],
   "messageCounts": [
@@ -292,9 +282,20 @@ exports[`TC run/limit: public entrypoint behavior before TurnRunner 1`] = `
     123,
     125,
     127,
+    130,
   ],
-  "queries": 64,
-  "result": null,
+  "queries": 65,
+  "result": {
+    "message": {
+      "content": 
+"[INCOMPLETE: the tool-call limit of 64 was reached; this is not a verdict or approval.]
+
+still working"
+,
+      "role": "assistant",
+    },
+    "tool_calls": [],
+  },
   "scenario": "limit",
   "sentinelExists": false,
   "stderr": "",
@@ -1353,6 +1354,10 @@ exports[`TC stream-response/limit: public entrypoint behavior before TurnRunner 
       },
       "type": "tool_call",
     },
+    {
+      "content": "still working",
+      "type": "text",
+    },
   ],
   "error": null,
   "files": [
@@ -1362,42 +1367,32 @@ exports[`TC stream-response/limit: public entrypoint behavior before TurnRunner 
   "lastExecutedIteration": "64",
   "lastMessages": [
     {
-      "content": "still working",
-      "role": "assistant",
-      "tool_calls": [
-        {
-          "function": {
-            "arguments": "{"path":"iteration.txt","content":"62"}",
-            "name": "write",
-          },
-          "id": "c62",
-          "type": "function",
-        },
-      ],
-    },
-    {
-      "content": "Written 2 chars to <root>/room/iteration.txt",
-      "role": "tool",
-      "tool_call_id": "c62",
-    },
-    {
-      "content": "still working",
-      "role": "assistant",
-      "tool_calls": [
-        {
-          "function": {
-            "arguments": "{"path":"iteration.txt","content":"63"}",
-            "name": "write",
-          },
-          "id": "c63",
-          "type": "function",
-        },
-      ],
-    },
-    {
       "content": "Written 2 chars to <root>/room/iteration.txt",
       "role": "tool",
       "tool_call_id": "c63",
+    },
+    {
+      "content": "still working",
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{"path":"iteration.txt","content":"64"}",
+            "name": "write",
+          },
+          "id": "c64",
+          "type": "function",
+        },
+      ],
+    },
+    {
+      "content": "Written 2 chars to <root>/room/iteration.txt",
+      "role": "tool",
+      "tool_call_id": "c64",
+    },
+    {
+      "content": "The tool-call limit for this turn is reached and tools are now off. Reply with no tool calls: state what you checked, what you did not check, and your findings so far. Give a verdict only if you already have one, and say it is provisional.",
+      "role": "user",
     },
   ],
   "messageCounts": [
@@ -1465,8 +1460,9 @@ exports[`TC stream-response/limit: public entrypoint behavior before TurnRunner 
     123,
     125,
     127,
+    130,
   ],
-  "queries": 64,
+  "queries": 65,
   "result": null,
   "scenario": "limit",
   "sentinelExists": false,
@@ -3090,6 +3086,10 @@ exports[`TC stream-native/limit: public entrypoint behavior before TurnRunner 1`
       },
       "type": "tool_call",
     },
+    {
+      "content": "still working",
+      "type": "text",
+    },
   ],
   "error": null,
   "files": [
@@ -3099,42 +3099,32 @@ exports[`TC stream-native/limit: public entrypoint behavior before TurnRunner 1`
   "lastExecutedIteration": "64",
   "lastMessages": [
     {
-      "content": "still working",
-      "role": "assistant",
-      "tool_calls": [
-        {
-          "function": {
-            "arguments": "{"path":"iteration.txt","content":"62"}",
-            "name": "write",
-          },
-          "id": "c62",
-          "type": "function",
-        },
-      ],
-    },
-    {
-      "content": "Written 2 chars to <root>/room/iteration.txt",
-      "role": "tool",
-      "tool_call_id": "c62",
-    },
-    {
-      "content": "still working",
-      "role": "assistant",
-      "tool_calls": [
-        {
-          "function": {
-            "arguments": "{"path":"iteration.txt","content":"63"}",
-            "name": "write",
-          },
-          "id": "c63",
-          "type": "function",
-        },
-      ],
-    },
-    {
       "content": "Written 2 chars to <root>/room/iteration.txt",
       "role": "tool",
       "tool_call_id": "c63",
+    },
+    {
+      "content": "still working",
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{"path":"iteration.txt","content":"64"}",
+            "name": "write",
+          },
+          "id": "c64",
+          "type": "function",
+        },
+      ],
+    },
+    {
+      "content": "Written 2 chars to <root>/room/iteration.txt",
+      "role": "tool",
+      "tool_call_id": "c64",
+    },
+    {
+      "content": "The tool-call limit for this turn is reached and tools are now off. Reply with no tool calls: state what you checked, what you did not check, and your findings so far. Give a verdict only if you already have one, and say it is provisional.",
+      "role": "user",
     },
   ],
   "messageCounts": [
@@ -3202,8 +3192,9 @@ exports[`TC stream-native/limit: public entrypoint behavior before TurnRunner 1`
     123,
     125,
     127,
+    130,
   ],
-  "queries": 64,
+  "queries": 65,
   "result": null,
   "scenario": "limit",
   "sentinelExists": false,

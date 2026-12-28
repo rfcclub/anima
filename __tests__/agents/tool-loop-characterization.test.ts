@@ -32,7 +32,7 @@ for (const surface of ["run", "stream-response", "stream-native", "cli"]) {
         expect(actual.sentinelExists).toBe(false);
         expect(actual.files).toEqual(["one", "two"]);
         const expectedQueries = scenario === "no-tools" ? 1
-          : scenario === "limit" ? (surface === "cli" ? 65 : 64) : 2;
+          : scenario === "limit" ? 65 : 2;
         expect(actual.queries).toBe(expectedQueries);
         if (scenario === "multi") {
           expect(actual.lastMessages.slice(-3).map((m: { role: string }) => m.role)).toEqual(["assistant", "tool", "tool"]);
@@ -52,7 +52,7 @@ for (const surface of ["run", "stream-response", "stream-native", "cli"]) {
           expect(results[2].content).toBe("1\ttwo");
         }
         if (scenario === "limit") {
-          expect(actual.error).toBe(surface === "run" ? "tool loop exceeded 64 iterations" : null);
+          expect(actual.error).toBeNull();
           expect(actual.lastExecutedIteration).toBe("64");
         } else expect(actual.error).toBeNull();
         expect(actual).toMatchSnapshot();

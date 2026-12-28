@@ -122,15 +122,16 @@ describe("stream TurnRunner compatibility", () => {
     });
   });
 
-  test("stream cap ends silently after exact query/execution count and retains final usage", async () => {
+  test("stream cap runs one wrap-up round without tools and marks the reply incomplete", async () => {
     await fixture(async (ctx) => {
       let queries = 0;
       ctx.limits.maxIterations = 2;
       ctx.provider = { name: "fixture", query: async () => ({ ...response(`round${++queries}`, [call()]), usage: { input_tokens: queries, output_tokens: 0 } }) };
       const events = await collect(ctx);
-      expect(queries).toBe(2);
+      expect(queries).toBe(3);
       expect(events.filter((e) => e.type === "tool-result")).toHaveLength(2);
-      expect(done(events)).toMatchObject({ message: { content: "round2" }, usage: { input_tokens: 2 } });
+      expect(String(done(events)?.message.content)).toStartWith("[INCOMPLETE: the tool-call limit of 2 was reached");
+      expect(String(done(events)?.message.content)).toContain("round3");
       expect(events.some((e) => e.type === "error")).toBe(false);
     });
   });
