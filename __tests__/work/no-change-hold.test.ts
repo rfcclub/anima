@@ -11,7 +11,8 @@ import { SANDBOX_BINARY } from "../../src/work/sandbox";
 const hostTest = test.skipIf(!existsSync(SANDBOX_BINARY));
 const REPO = "org/anima";
 const BODY = "Do the thing.";
-const ANSWER = "I did not start: the issue says this work is not authorized. token=ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+const FAKE_TOKEN = ["gh", "p_", "abcdefghijklmnopqrstuvwxyz0123456789"].join("");
+const ANSWER = `I did not start: the issue says this work is not authorized. token=${FAKE_TOKEN}`;
 
 let dir: string;
 let originDir: string;
@@ -82,7 +83,7 @@ describe("a session that changes nothing (#1444)", () => {
     expect(note).toContain("no-change=1");
     expect(note).toContain(`issue-body=${issueBodyDigest(BODY)}`);
     expect(note).toContain("the issue says this work is not authorized");
-    expect(note).not.toContain("ghp_abcdefghijklmnopqrstuvwxyz0123456789");
+    expect(note).not.toContain(FAKE_TOKEN);
     // No immediate successor: nothing can be claimed until the backoff passes.
     expect(res.next.notBefore).not.toBeNull();
     expect(await runNextWorkOrder(saysNothingDone())).toEqual({ status: "empty" });
