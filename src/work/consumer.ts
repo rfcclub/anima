@@ -24,6 +24,7 @@ import type { HostCheckpointCommit } from "./publish-checkpoint";
 import { cleanExceptExcluded, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_COMMITTING, LIMIT_CHECKPOINT_PENDING, LIMIT_CHECKPOINT_REFUSED, type StopInput } from "./stops";
 import type { SessionTelemetryInput } from "./telemetry";
 import { acquireWorkLock, assertCurrentGeneration, StaleGenerationError } from "./supervisor";
+import { isTransientRemoteError } from "./transient-errors";
 
 /** A heartbeat request got no answer within its timeout. */
 class HeartbeatUnanswered extends Error {
@@ -283,36 +284,6 @@ const failed: WorkOutcome = { kind: "report", report: { outcome: "failed" } };
 const ISSUE_GONE = /could not resolve to an issue or pull request with the number/i;
 /** GitHub's own answer for a pull request number that does not exist; anything vaguer may be an outage in disguise. */
 const PR_GONE = /could not resolve to a pull ?request with the number/i;
-/**
- * Positive-match list of texts that indicate a transport-level failure. Only these are retried as transient remote
- * reads; an unrecognised error is a verdict on the work, not an outage (rfcclub/anima#426). A permanent condition
- * that happens to match one of these strings would be released up to `MAX_TRANSIENT_RELEASES` times and then blocked.
- */
-const TRANSIENT_ERROR_PATTERNS = [
-  // A failed connection to any host: gh words this with the API base it was pointed at, so a GHES host must match too.
-  /error connecting to \S/i,
-  /getaddrinfo/i,
-  /ENOTFOUND/i,
-  /EAI_AGAIN/i,
-  /ECONNREFUSED/i,
-  /ECONNRESET/i,
-  /ETIMEDOUT/i,
-  /ENETUNREACH/i,
-  /socket hang up/i,
-  // A deadline kill, worded either by the gh runner (`gh pr view timed out after 60000ms`) or by a transport.
-  /timed out(?: after \d+\s*ms)?/i,
-  // A gh killed by SIGTERM: 143 is the death a deadline produces, worded as an exit when the text is all we have.
-  /exited 143\b/i,
-  // A GitHub 5xx, as gh prints it (`gh: Server Error (HTTP 502)`).
-  /HTTP 50\d/i,
-  /gh: Server Error/i,
-  // GitHub's rate limit answer, which is a 403 but an outage in practice: the same call succeeds after the window.
-  /API rate limit exceeded/i,
-  /secondary rate limit/i,
-];
-function isTransientRemoteError(text: string): boolean {
-  return TRANSIENT_ERROR_PATTERNS.some((re) => re.test(text));
-}
 /**
  * Consecutive releases for one work after a temporary remote failure (about two hours at the default backoff) before the
  * claim is reported failed. A transient outage and a permanent misconfiguration (a mistyped API base URL, a service that
