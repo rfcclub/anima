@@ -476,6 +476,40 @@ async function prepareWorkspaceOnce(input: WorkspaceInput): Promise<Workspace> {
 }
 
 /**
+ * Brings a reused tree up to the pull request head before a revise round (rfcclub/anima#983). The head is fetched
+ * from `source` into the tree's own Git directory and the work branch is fast-forwarded to it. Returns a reason
+ * when the tree cannot be brought there (the head is not fetchable, the tree is dirty, or it has diverged), so the
+ * round does not start from an old tree.
+ */
+export async function syncToPullRequestHead(
+  ws: Workspace, source: string, head: string, options: { denyReadRoots?: string[]; signal?: AbortSignal } = {},
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  if (!FULL_SHA.test(head.toLowerCase())) return { ok: false, reason: "the pull request head is not a commit id" };
+  head = head.toLowerCase();
+  const deny = options.denyReadRoots ?? [];
+  const has = () => treeGit(ws.root, ws.home, ["cat-file", "-e", `${head}^{commit}`], deny).ok;
+  const contains = () => treeGit(ws.root, ws.home, ["merge-base", "--is-ancestor", head, "HEAD"], deny).ok;
+  if (has() && contains()) return { ok: true };
+  if (!has()) {
+    try {
+      await gitAsync(ws.root, ws.gitDir, ws.home, ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", source, head],
+        "pull request head fetch", 60_000, options.signal);
+    } catch (error) {
+      if (error instanceof WorkspacePreparationStopped) throw error;
+    }
+    if (!has()) return { ok: false, reason: "the pull request head could not be fetched into the work tree" };
+  }
+  if (contains()) return { ok: true };
+  const status = treeGit(ws.root, ws.home, ["status", "--porcelain", "--untracked-files=all"], deny);
+  if (!status.ok || status.out !== "") return { ok: false, reason: "the work tree is behind the pull request head and has uncommitted changes" };
+  const current = treeGit(ws.root, ws.home, ["rev-parse", "--abbrev-ref", "HEAD"], deny);
+  if (!current.ok || current.out !== ws.branch) return { ok: false, reason: "the work tree is not on its work branch" };
+  const merged = treeGit(ws.root, ws.home, ["merge", "--ff-only", "-q", head], deny);
+  if (!merged.ok) return { ok: false, reason: "the work tree has diverged from the pull request head" };
+  return { ok: true };
+}
+
+/**
  * True when the tree holds work that is not yet anywhere else: uncommitted or untracked changes,
  * or commits no remote-tracking ref has. Such a work root is never cleaned up automatically.
  */
