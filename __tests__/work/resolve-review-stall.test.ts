@@ -172,6 +172,16 @@ describe("the hold follows the feedback (#1450)", () => {
     expect(res.created.length).toBe(1);
   });
 
+  test("an open continuation order is reused when the feedback changes: no second order", async () => {
+    expect((await scan(() => feedback())).created.length).toBe(1);
+    const open = queue.list({ kind: "resolve-review", state: "open" })[0]!;
+    queue.claim(open.orderId, "finn");
+    queue.handoff(open.orderId, "finn", `[host] stop=${STALL_REASON}`, { maxDepth: Infinity });
+    const res = await scan(() => feedback({ unresolvedComments: 3 }));
+    expect(res.created).toEqual([]);
+    expect(queue.list({ kind: "resolve-review", state: "open" }).length).toBe(1);
+  });
+
   test("old drops without a stored fingerprint are lifted by any current fingerprint", () => {
     dropOne(HEAD, STALL_REASON);
     dropOne(HEAD, STALL_REASON);
