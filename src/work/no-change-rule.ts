@@ -1,0 +1,20 @@
+/**
+ * What the host does when an implement session ends without changing anything (#1444), kept alone in this file so
+ * gdp-wired can read it. Its laws are checked by `__tests__/work/no-change-hold.test.ts`.
+ */
+
+/** `changed`: the session left a commit, a push or a pull request. `unchanged`: it ended with a clean tree and the head it started on. */
+export type NoChangeEvent = "changed" | "unchanged";
+
+/** Sessions in a row that changed nothing, counted up to the hold. 0: none. 1: one retry may follow. 2: held. */
+export const NO_CHANGE_HOLD_AT = 2;
+
+// gdp: law the count stays within the hold: prior >= 0 and prior <= 2 implies result <= 2
+// gdp: law a session that changed something clears the count: event == "changed" implies result == 0
+// gdp: law a session with no change adds one below the hold: event == "unchanged" and prior >= 0 and prior < 2 implies result == prior + 1
+// gdp: law a held issue stays held: event == "unchanged" and prior == 2 implies result == 2
+// gdp: law a retry follows only a first session with no change: prior >= 0 and prior <= 2 and result == 1 implies prior == 0
+export function countNoChange(prior: number, event: NoChangeEvent): number {
+  if (event === "changed") return 0;
+  return prior < 2 ? prior + 1 : 2;
+}

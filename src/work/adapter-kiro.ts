@@ -883,6 +883,9 @@ export function createKiroAdapter(deps: KiroAdapterDeps): WorkerAdapter {
           cessation: dead ? "proven" : "unproven",
           ...(dead ? {} : { cessationCheck: "kiro-process-tree-alive" }),
           ...(blockedReason ? { blockedReason } : {}),
+          ...(stopCause === "done" && typeof parsed?.reason === "string" && parsed.reason.trim()
+            ? { finalAnswer: scrubKiroText(parsed.reason, secretValues).slice(0, 2000) }
+            : {}),
           credits,
         };
       } finally {
