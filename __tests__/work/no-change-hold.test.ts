@@ -227,9 +227,21 @@ describe("heldForNoChange invalid timestamps", () => {
     updatedAt: "not-a-date",
     handoffNote: "dropped: held, no change: x",
   } as unknown as import("../../src/work/order-queue").WorkOrder;
-  test("an unparseable hold time keeps the issue held", async () => {
+  test("an unparseable hold time with no comment or body change keeps the issue held", async () => {
     const { heldForNoChange } = await import("../../src/work/no-change-hold");
-    expect(heldForNoChange([order], 7, { personCommentTimes: ["2026-12-28T00:00:00Z"] })).toBe(true);
+    expect(heldForNoChange([order], 7, { personCommentTimes: [] })).toBe(true);
+    expect(heldForNoChange([order], 7, { personCommentTimes: ["garbage"] })).toBe(true);
+  });
+  test("an unparseable hold time is still lifted by a person comment", async () => {
+    const { heldForNoChange } = await import("../../src/work/no-change-hold");
+    expect(heldForNoChange([order], 7, { personCommentTimes: ["2099-01-01T00:00:00Z"] })).toBe(false);
+  });
+  test("an unparseable hold time is still lifted by a changed body", async () => {
+    const { heldForNoChange } = await import("../../src/work/no-change-hold");
+    const note = `dropped: held, no change: x no-change=2 issue-body=${issueBodyDigest("old")} head=aaa`;
+    const held = { ...order, handoffNote: note };
+    expect(heldForNoChange([held], 7, { body: "new", personCommentTimes: [] })).toBe(false);
+    expect(heldForNoChange([held], 7, { body: "old", personCommentTimes: [] })).toBe(true);
   });
   test("an unparseable comment time does not release the hold", async () => {
     const { heldForNoChange } = await import("../../src/work/no-change-hold");
