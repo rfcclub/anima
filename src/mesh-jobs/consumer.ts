@@ -323,7 +323,10 @@ export class MeshJobConsumer {
             throw new MeshJobsTimeoutError(Math.max(0, scanDeadline - scanStart));
           }
           job = jobRes.value;
-          this.fetchTimeoutReleases.delete(`${worker.agent}:${claim.jobId}`);
+          // A worker holds one claim at a time, so a good read ends every earlier count for this agent.
+          for (const key of this.fetchTimeoutReleases.keys()) {
+            if (key.startsWith(`${worker.agent}:`)) this.fetchTimeoutReleases.delete(key);
+          }
         } catch (error) {
           inFlightClaim = null;
           await releaseDeferred(false);
