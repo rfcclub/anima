@@ -504,3 +504,187 @@ describe("DedicatedEpisodicStore preserves what it stores", () => {
     expect(store.findInactiveIdByContent("forgotten fact")).toBe(Number(written.id));
   });
 });
+
+describe("DedicatedEpisodicStore parent provenance", () => {
+  test("a correction keeps both exact parent ids across a reopen and recall", async () => {
+    const parentA = await store.remember(
+      makeEntry({ content: "synthetic alpha record", scope: "fact" }),
+    );
+    const parentB = await store.remember(
+      makeEntry({ content: "synthetic bravo record", scope: "fact" }),
+    );
+    const child = await store.remember(
+      makeEntry({
+        content: "synthetic child correction",
+        scope: "observation",
+        parentIds: [parentA.id, parentB.id],
+      }),
+    );
+    expect(child.parentIds).toEqual([parentA.id, parentB.id]);
+
+    store.close();
+    store = new DedicatedEpisodicStore({ dbPath, agentName: "fixture-agent" });
+
+    const recalled = await store.recall("correction");
+    expect(recalled).toHaveLength(1);
+    expect(recalled[0]!.parentIds).toEqual([parentA.id, parentB.id]);
+
+    // A row written without parents reports none, not an invented list.
+    const parents = await store.recall("alpha bravo", { topK: 10 });
+    expect(parents).toHaveLength(2);
+    for (const parent of parents) expect(parent.parentIds ?? []).toEqual([]);
+  });
+
+  test("rememberOnce persists parents and a duplicate replay returns them", async () => {
+    const parentA = await store.remember(makeEntry({ content: "synthetic delta root" }));
+    const parentB = await store.remember(makeEntry({ content: "synthetic echo root" }));
+
+    const first = await store.rememberOnce(
+      "idem:child-once",
+      makeEntry({
+        content: "synthetic foxtrot child",
+        parentIds: [parentA.id, parentB.id],
+      }),
+    );
+    expect(first.wrote).toBe(true);
+    expect(first.entry.parentIds).toEqual([parentA.id, parentB.id]);
+
+    const replay = await store.rememberOnce(
+      "idem:child-once",
+      makeEntry({
+        content: "synthetic foxtrot child",
+        parentIds: [parentA.id, parentB.id],
+      }),
+    );
+    expect(replay.wrote).toBe(false);
+    expect(replay.entry.id).toBe(first.entry.id);
+    expect(replay.entry.parentIds).toEqual([parentA.id, parentB.id]);
+
+    const recalled = await store.recall("foxtrot");
+    expect(recalled).toHaveLength(1);
+    expect(recalled[0]!.parentIds).toEqual([parentA.id, parentB.id]);
+  });
+
+  test("a pre-column database gains the column and reads legacy rows as having no parents", async () => {
+    const legacyPath = join(testDir, "legacy-episodic.db");
+    const legacy = new Database(legacyPath);
+    legacy.exec(`
+      CREATE TABLE memories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        memory_type TEXT NOT NULL,
+        content TEXT NOT NULL,
+        confidence REAL NOT NULL,
+        tags TEXT,
+        source TEXT,
+        abstraction_level TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        deactivated_at TEXT
+      )
+    `);
+    legacy
+      .prepare(
+        `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, created_at, updated_at)
+         VALUES ('fact', 'legacy row without parents', 0.8, '[]', 'legacy', 'direct', ?, ?)`,
+      )
+      .run("2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z");
+    legacy.close();
+
+    const upgraded = new DedicatedEpisodicStore({ dbPath: legacyPath, agentName: "fixture-agent" });
+    try {
+      const columns = new Database(legacyPath, { readonly: true })
+        .prepare("SELECT name FROM pragma_table_info('memories')")
+        .all() as Array<{ name: string }>;
+      expect(columns.some((column) => column.name === "parent_ids")).toBe(true);
+
+      const legacyRows = await upgraded.recall("legacy row without parents");
+      expect(legacyRows).toHaveLength(1);
+      expect(legacyRows[0]!.parentIds ?? []).toEqual([]);
+
+      const parentA = await upgraded.remember(makeEntry({ content: "upgraded golf parent" }));
+      const parentB = await upgraded.remember(makeEntry({ content: "upgraded hotel parent" }));
+      await upgraded.remember(
+        makeEntry({
+          content: "upgraded india child",
+          parentIds: [parentA.id, parentB.id],
+        }),
+      );
+
+      const recalled = await upgraded.recall("india");
+      expect(recalled).toHaveLength(1);
+      expect(recalled[0]!.parentIds).toEqual([parentA.id, parentB.id]);
+    } finally {
+      upgraded.close();
+    }
+  });
+
+  test("export and import carry parent ids without remapping them", async () => {
+    const parentA = await store.remember(makeEntry({ content: "export juliet parent" }));
+    const parentB = await store.remember(makeEntry({ content: "export kilo parent" }));
+    const child = await store.remember(
+      makeEntry({
+        content: "export lima child",
+        parentIds: [parentA.id, parentB.id],
+      }),
+    );
+
+    const dump = store.exportAll();
+    const exported = (dump.neurons as Array<Record<string, unknown>>).find(
+      (entry) => entry.content === "export lima child",
+    )!;
+    expect(exported.parentIds).toEqual([parentA.id, parentB.id]);
+
+    const targetPath = join(testDir, "import-target.db");
+    const target = new DedicatedEpisodicStore({ dbPath: targetPath, agentName: "fixture-agent" });
+    try {
+      const result = target.importAll(dump.neurons, dump.synapses, true);
+      expect(result.errors).toEqual([]);
+      expect(result.imported).toBe(3);
+
+      const recalled = await target.recall("lima");
+      expect(recalled).toHaveLength(1);
+      // The ids are preserved exactly as supplied, even though this store's
+      // own rows may number differently.
+      expect(recalled[0]!.parentIds).toEqual([parentA.id, parentB.id]);
+      expect(recalled[0]!.id).toBe(child.id);
+    } finally {
+      target.close();
+    }
+  });
+
+  test("native store control: AnimaEntityStore still retains parent ids", async () => {
+    const { AnimaEntityStore } = await import("../../src/memory/anima-entity-store");
+    const nativePath = join(testDir, "native.db");
+    const native = new AnimaEntityStore(nativePath);
+    await native.initialize();
+    try {
+      const parentA = await native.remember(makeEntry({ content: "native mike parent" }));
+      const parentB = await native.remember(makeEntry({ content: "native november parent" }));
+      const child = await native.remember(
+        makeEntry({
+          content: "native oscar child",
+          parentIds: [parentA.id, parentB.id],
+        }),
+      );
+      expect(child.parentIds).toEqual([parentA.id, parentB.id]);
+
+      native.close();
+      const reopened = new AnimaEntityStore(nativePath);
+      await reopened.initialize();
+      try {
+        const recalled = await reopened.recall("oscar");
+        expect(recalled).toHaveLength(1);
+        expect(recalled[0]!.parentIds).toEqual([parentA.id, parentB.id]);
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      try {
+        native.close();
+      } catch {
+        // already closed above
+      }
+    }
+  });
+});
