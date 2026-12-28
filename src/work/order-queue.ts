@@ -1416,6 +1416,8 @@ export class WorkOrderQueue {
       attempt?: number;
       source?: string;
       reasonCode?: WorkOrderAttemptReasonCode;
+      /** The continuation order starts no earlier than this time (the one retry of a session that changed nothing, #1444). */
+      notBefore?: string | null;
     } = {},
   ): HandoffWorkOrderResult {
     const actor = normalizeRequiredAgent(agent);
@@ -1518,12 +1520,12 @@ export class WorkOrderQueue {
       this.db.run(
         `INSERT INTO work_orders (
           order_id, unique_key, kind, repo, issue, pr_number, pr_head,
-          review_round, assignee, excluded_agents, priority, state, handoff_note, parent_order_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`,
+          review_round, assignee, excluded_agents, priority, state, handoff_note, parent_order_id, not_before, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)`,
         [
           nextId, nextKey, existing.kind, existing.repo, existing.issue, existing.prNumber,
           existing.prHead, nextRound, nextAssignee, serializeExcludedAgents(existing.excludedAgents),
-          existing.priority, cleanNote, existing.orderId, ts, ts,
+          existing.priority, cleanNote, existing.orderId, normalizeOptionalNotBefore(opts.notBefore), ts, ts,
         ],
       );
       return { ok: true, previous: this.get(orderId)!, next: this.get(nextId)! };
