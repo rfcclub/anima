@@ -63,3 +63,15 @@ test("a refused own push is recognised from the sandbox error", () => {
   expect(OWN_PUSH_REFUSED.test("! [remote rejected] topic -> topic (unpacker error)")).toBe(true);
   expect(OWN_PUSH_REFUSED.test("need a design decision")).toBe(false);
 });
+
+seatbeltTest("a tree whose git config names a program is refused before the host fetch", async () => {
+  const ws = await prepare();
+  const head = otherWriterPushes("work/983-w");
+  git(source, "fetch", "-q", "origin");
+  git(ws.tree, "config", "core.sshCommand", "touch planted");
+  const result = await syncToPullRequestHead(ws, source, head);
+  expect(result.ok).toBe(false);
+  git(ws.tree, "config", "--unset", "core.sshCommand");
+  git(ws.tree, "config", `url.${tmp}/evil.insteadOf`, source);
+  expect((await syncToPullRequestHead(ws, source, head)).ok).toBe(false);
+});

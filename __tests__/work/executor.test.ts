@@ -668,6 +668,19 @@ sbx("a loop session near its deadline (wind-down)", () => {
     expect(called).toBe(false);
   });
 
+  test("a revise round on a freshly prepared tree still syncs to the pull request head", async () => {
+    store.recordPullRequest(work.workId, { number: 12, head: "c".repeat(40), url: "https://github.com/example/repo/pull/12" });
+    work = store.getWork(work.workId)!;
+    const p = provider([{ text: '<DONE reason="stopped" />' }]);
+    let called = false;
+    const { executor } = setup(p, {
+      prepare: async (input) => ({ root: input.root, tree: join(input.root, "tree"), gitDir: join(input.root, "git"), tmp: join(input.root, "tmp"), home: join(input.root, "home"), branch: input.branch, created: true }),
+      syncHead: async () => { called = true; return { ok: true }; },
+    });
+    await run(executor, { kind: "revise" });
+    expect(called).toBe(true);
+  });
+
   test("warns near the iteration cap even when time remains", async () => {
     const p = provider(Array.from({ length: 4 }, () => ({ text: "working on it" })).concat([{ text: '<DONE reason="stopped" />' }]));
     const { executor } = setup(p, { now: () => 1_000 });

@@ -249,7 +249,7 @@ export function createSessionExecutor(deps: ExecutorDeps): SessionExecutor {
         return { stopCause: "interrupted", iterations: 0, execMs: Math.max(0, now() - started), cessation: "unproven", cessationCheck: "workspace-preparation" };
       }
       // A revise round starts from the current pull request head, or does not start (rfcclub/anima#983).
-      if (input.kind === "revise" && work.prHead && !ws.created) {
+      if (input.kind === "revise" && work.prHead) {
         const sync = deps.syncHead ?? syncToPullRequestHead;
         let synced: Awaited<ReturnType<typeof syncToPullRequestHead>>;
         try {

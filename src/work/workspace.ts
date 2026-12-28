@@ -491,6 +491,13 @@ export async function syncToPullRequestHead(
   const contains = () => treeGit(ws.root, ws.home, ["merge-base", "--is-ancestor", head, "HEAD"], deny).ok;
   if (has() && contains()) return { ok: true };
   if (!has()) {
+    // The fetch runs as the host, in a Git directory the session can write. Refuse configuration that names a
+    // program or rewrites the source before it runs.
+    const config = treeGit(ws.root, ws.home, ["config", "--null", "--list"], deny);
+    if (!config.ok) return { ok: false, reason: "cannot inspect Git configuration; head fetch refused" };
+    if (executableGitConfig(config.out) || config.out.split("\0").some((entry) => /^(url\..+\.(push)?insteadof|include\.path|includeif\..+\.path)\n/i.test(entry))) {
+      return { ok: false, reason: "executable Git configuration found; head fetch refused" };
+    }
     try {
       await gitAsync(ws.root, ws.gitDir, ws.home, ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", source, head],
         "pull request head fetch", 60_000, options.signal);
