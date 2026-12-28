@@ -1221,7 +1221,7 @@ describe("transient GitHub read failures (#1129)", () => {
   };
 
   test("a transient read failure is retried and the scan completes with no error", async () => {
-    const { github, calls } = flaky(1, 'gh api repos/org/anima/pulls/31 exited 1: Get "https://api.github.com/x": read tcp 10.0.0.1:1->1.2.3.4:443: read: connection reset by peer');
+    const { github, calls } = flaky(1, 'gh api repos/org/anima/pulls/31 exited 1: Get "https://github.example/x": read tcp 10.0.0.1:1->1.2.3.4:443: read: connection reset by peer');
     const res = await scanWorkOrders({
       queue, github, repos: ["org/anima"], knownAgents: new Set(["finn"]),
       actorToAgent: { "finn-bot": "finn" }, readRetryBackoffMs: 1,
