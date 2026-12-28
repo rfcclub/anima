@@ -115,7 +115,8 @@ export class SessionStore {
 
   private lacksLaterSchema(): boolean {
     return !this.db.query("SELECT 1 FROM pragma_table_info('turns') WHERE name = 'deleted_at'").get()
-      || !this.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_context_breakdowns'").get();
+      || !this.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_context_breakdowns'").get()
+      || !this.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_nap_marks'").get();
   }
 
   /** Idempotent. Anything added to the schema after version 1 was first stamped belongs here. */
@@ -141,6 +142,16 @@ export class SessionStore {
         sections    TEXT NOT NULL,
         model       TEXT,
         recorded_at TEXT NOT NULL
+      )
+    `);
+    // Highest turn id already napped (beams classified) per agent, session and channel (#1427).
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS session_nap_marks (
+        agent                  TEXT NOT NULL,
+        session_id             TEXT NOT NULL,
+        channel                TEXT NOT NULL,
+        napped_through_turn_id INTEGER NOT NULL,
+        PRIMARY KEY (agent, session_id, channel)
       )
     `);
   }
@@ -228,17 +239,6 @@ export class SessionStore {
         claim_token  TEXT,
         claimed_at   TEXT NOT NULL,
         state        TEXT NOT NULL DEFAULT 'claiming'
-      )
-    `);
-
-    // Highest turn id already napped (beams classified) per agent, session and channel (#1427).
-    this.db.run(`
-      CREATE TABLE IF NOT EXISTS session_nap_marks (
-        agent                  TEXT NOT NULL,
-        session_id             TEXT NOT NULL,
-        channel                TEXT NOT NULL,
-        napped_through_turn_id INTEGER NOT NULL,
-        PRIMARY KEY (agent, session_id, channel)
       )
     `);
 

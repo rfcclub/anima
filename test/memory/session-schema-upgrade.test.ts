@@ -13,6 +13,7 @@ test("a version 1 database from before the later additions gets them and stays v
     new SessionStore(path).close();
     const before = new Database(path);
     before.run("DROP TABLE session_context_breakdowns");
+    before.run("DROP TABLE session_nap_marks");
     before.run("ALTER TABLE turns DROP COLUMN deleted_at");
     before.run("INSERT INTO sessions (id, agent, channel, started) VALUES ('s', 'a', 'talk', '2026-01-01')");
     before.run("INSERT INTO turns (session_id, role, content, ts, deleted) VALUES ('s', 'user', 'gone', '2026-01-01', 1)");
@@ -23,6 +24,7 @@ test("a version 1 database from before the later additions gets them and stays v
 
     const after = new Database(path, { readonly: true });
     expect(after.query("SELECT name FROM sqlite_master WHERE name = 'session_context_breakdowns'").all()).toHaveLength(1);
+    expect(after.query("SELECT name FROM sqlite_master WHERE name = 'session_nap_marks'").all()).toHaveLength(1);
     const turns = after.query("SELECT content, deleted_at FROM turns ORDER BY id").all() as Array<{ content: string; deleted_at: string | null }>;
     expect(turns[0]!.deleted_at).not.toBeNull();
     expect(turns[1]!.deleted_at).toBeNull();
