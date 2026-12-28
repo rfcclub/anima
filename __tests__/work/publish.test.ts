@@ -125,6 +125,15 @@ describe("publisher: edit_pr on the default lane", () => {
     expect(await publish({ ...work, prNumber: 12 } as WorkRecord, { action: "edit_pr", title: "T", body: "Closes #7", pr: 99, repo: "x/y" })).toContain("ok");
     expect(calls[0]!.args).toEqual({ action: "pr_edit", repo: "rfcclub/anima", pr: 12, title: "T", body: "Closes #7" });
   });
+  test("edit_pr refuses a body without the Closes line", async () => {
+    const { calls, publish } = rig();
+    expect(await publish({ ...work, prNumber: 12 } as WorkRecord, { action: "edit_pr", body: "No link" })).toMatch(/must contain "Closes #7"/);
+    expect(calls.length).toBe(0);
+  });
+  test("edit_pr with only a title is still accepted", async () => {
+    const { publish } = rig();
+    expect(await publish({ ...work, prNumber: 12 } as WorkRecord, { action: "edit_pr", title: "T" })).toContain("ok");
+  });
   test("edit_pr without a pull request is refused", async () => {
     const { calls, publish } = rig();
     expect(await publish({ ...work, prNumber: null } as WorkRecord, { action: "edit_pr", body: "Closes #7" })).toMatch(/no pull request/);
