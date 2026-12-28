@@ -187,7 +187,11 @@ interface LeaseWatch {
   stop(): void;
 }
 
-/** How many times a job whose read keeps timing out is handed back before its claim is failed. */
+/**
+ * How many times a job whose read keeps timing out is handed back before its claim is failed.
+ * This is an in-memory per-job retry count, cleared on a good read. It adds no queue, lease or
+ * state transition: the release it triggers is the existing claim path, so there is no gdp law.
+ */
 const MAX_FETCH_TIMEOUT_RELEASES = 5;
 
 /**
