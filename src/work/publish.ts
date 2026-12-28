@@ -119,6 +119,11 @@ export function createPublisher(deps: PublisherDeps): Publisher {
           : args.action === "review_resolve" ? { thread: args.thread } : {};
         return handle({ ...own, ...rest }, context(work, `${work.root}/tree`, guard));
       }
+      case "edit_pr": {
+        // Same rule as the thread actions: the pull request is the record's, never the model's.
+        if (work.prNumber === null) return "Error: this work has no pull request";
+        return handle({ action: "pr_edit", repo: work.repo, pr: work.prNumber, title: args.title, body: args.body }, context(work, `${work.root}/tree`, guard));
+      }
       default:
         return formatUnknownPublishAction(args.action);
     }

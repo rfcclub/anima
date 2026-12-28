@@ -320,7 +320,7 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
     if (args.force || args.force_with_lease) throw new ToolError("Error: force not allowed");
     if (args.url !== undefined) {
       if (!link) throw new ToolError("Error: url must be https://github.com/rfcclub/<repo>/pull/<n> or /issues/<n>");
-      const needs = ["review", "review_threads", "review_reply", "review_resolve"].includes(action) ? "pull" : action === "approve_intent" ? "issues" : null;
+      const needs = ["review", "review_threads", "review_reply", "review_resolve", "pr_edit"].includes(action) ? "pull" : action === "approve_intent" ? "issues" : null;
       if (needs && link.kind !== needs) throw new ToolError(`Error: ${action} needs a ${needs === "pull" ? "/pull/" : "/issues/"} link`);
       if (args.repo !== undefined && parseRepo(args.repo) !== repo) throw new ToolError("Error: url and repo disagree");
       const given = link.kind === "pull" ? args.pr : args.issue;
@@ -520,6 +520,22 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         if (args.draft === true) body.draft = true;
         const out = must(await gh("POST", `/repos/${repo}/pulls`, token, body), "pr_create");
         return finish(true, JSON.stringify({ status: "ok", number: out.number, url: out.html_url }));
+      }
+      case "pr_edit": {
+        const n = prNumber(args.pr);
+        const patch: Record<string, unknown> = {};
+        for (const key of ["title", "body"] as const) {
+          if (args[key] === undefined) continue;
+          if (typeof args[key] !== "string" || !String(args[key]).trim()) throw new ToolError(`Error: ${key} must be a non-empty string`);
+          patch[key] = args[key];
+        }
+        if (Object.keys(patch).length === 0) throw new ToolError("Error: pr_edit needs a title or a body");
+        target = `pr#${n}`;
+        const token = await getToken();
+        const pr = must(await gh("GET", `/repos/${repo}/pulls/${n}`, token), "pr lookup");
+        if (pr.user?.login !== ownLogin) throw new ToolError(`Error: four-eyes: only ${String(pr.user?.login ?? "the PR author")} may edit this PR`);
+        const out = must(await gh("PATCH", `/repos/${repo}/pulls/${n}`, token, patch), "pr_edit");
+        return finish(true, JSON.stringify({ status: "ok", number: n, url: out.html_url }));
       }
       case "push": {
         const branch = validateBranch(args.branch);
@@ -772,7 +788,7 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         return finish(true, JSON.stringify({ status: "ok", issue: n }));
       }
       default:
-        throw new ToolError("Error: unknown action (issue_create, issue_comment, pr_create, push, review, review_threads, review_reply, review_resolve, approve_intent)");
+        throw new ToolError("Error: unknown action (issue_create, issue_comment, pr_create, pr_edit, push, review, review_threads, review_reply, review_resolve, approve_intent)");
     }
   } catch (err) {
     if (holdsVerdict) {

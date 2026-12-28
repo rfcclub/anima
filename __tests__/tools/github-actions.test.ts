@@ -155,6 +155,7 @@ describe("the review profile fail-closed (review Turn allowed / forbidden)", () 
       { action: "issue_create", title: "t", body: "b" },
       { action: "issue_comment", issue: 7, body: "b" },
       { action: "pr_create", title: "t", body: "b", head: "feature/x" },
+      { action: "pr_edit", pr: 5, body: "b" },
       { action: "push", branch: "feature/x", dir: "/work/repo" },
       { action: "review_reply", pr: 5, comment: 1, body: "b" },
       { action: "review_resolve", pr: 5, thread: "t" },
@@ -192,6 +193,7 @@ describe("the intent-review profile fail-closed (allowed / forbidden)", () => {
     for (const args of [
       { action: "issue_create", title: "t", body: "b" },
       { action: "pr_create", title: "t", body: "b", head: "feature/x" },
+      { action: "pr_edit", pr: 5, body: "b" },
       { action: "push", branch: "feature/x", dir: "/work/repo" },
       { action: "review_threads", pr: 5 },
     ]) {
