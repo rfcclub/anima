@@ -6,6 +6,7 @@ import { parseWorkOrdersArgs, runWorkOrdersCommand } from "../../src/work/order-
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import {
   cleanupFinishedOrderWorktrees,
+  ensureSharedObjectStore,
   prepareOrderWorkspace,
   saveOrderCommit,
   sharedObjectStorePath,
@@ -312,4 +313,15 @@ describe("order-workspace & Backops cleanup (#917)", () => {
     const stop = startWorkOrderBackops({ queue, workRootBase, intervalMs: 60_000, runOnStart: true });
     await stop();
   });
+});
+
+test("a missing local clone is named in the error instead of a bare git failure", () => {
+  const base = mkdtempSync(join(tmpdir(), "ows-missing-"));
+  try {
+    expect(() =>
+      ensureSharedObjectStore({ workRootBase: base, repo: "rfcclub/seal", source: join(base, "no-such-clone") }),
+    ).toThrow(/no local clone of rfcclub\/seal/);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
 });
