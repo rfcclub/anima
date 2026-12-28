@@ -1707,7 +1707,7 @@ describe("pull request review dispatch", () => {
           },
         },
         gh: failure === "reviews"
-          ? async (args: string[]) => { if (args[0] === "api") throw new Error("gh down"); return JSON.stringify([pr(230)]); }
+          ? async (args: string[]) => { if (args.join(" ").includes("/reviews")) throw new Error("gh down"); if (args[0] === "api") return ""; return JSON.stringify([pr(230)]); }
           : ghWithReviews([standing()]),
         log: () => {},
       });
