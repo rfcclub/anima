@@ -32,8 +32,13 @@ export interface Proposal {
   /** Everything from a remote host stays untrusted until reflection accepts it. */
   trust: "untrusted";
   status: "pending" | "reviewed";
+  /** The agent's reported judgement; null for rows reviewed before dispositions existed. */
+  disposition: TerminalDisposition | null;
   createdAt: number;
 }
+
+export const TERMINAL_DISPOSITIONS = ["keep", "revise", "reject"] as const;
+export type TerminalDisposition = (typeof TERMINAL_DISPOSITIONS)[number];
 
 export function defaultProposalInboxDbPath(agentName: string, paths: AnimaPaths = animaPaths()): string {
   return join(paths.agentDir(agentName), "proposal-inbox.db");
@@ -72,6 +77,10 @@ export class ProposalInbox {
         UNIQUE (agent_id, content_hash)
       )
     `);
+    const columns = this.db.query("PRAGMA table_info(proposal_inbox)").all() as { name: string }[];
+    if (!columns.some((column) => column.name === "disposition")) {
+      this.db.run("ALTER TABLE proposal_inbox ADD COLUMN disposition TEXT");
+    }
     this.db.run(`
       CREATE TABLE IF NOT EXISTS remote_consolidate_batches (
         agent_id TEXT NOT NULL,
@@ -164,6 +173,25 @@ export class ProposalInbox {
     return updated;
   }
 
+  /**
+   * Retire pending rows with the agent's reported terminal disposition, in one
+   * transaction. Unknown, already reviewed or non-terminal entries change nothing,
+   * so a replay is a no-op. This records a judgement, not an edit or an approval.
+   */
+  recordDispositions(agentId: string, dispositions: ReadonlyMap<string, TerminalDisposition>): number {
+    let updated = 0;
+    this.db.transaction(() => {
+      for (const [id, disposition] of dispositions) {
+        if (!(TERMINAL_DISPOSITIONS as readonly string[]).includes(disposition)) continue;
+        updated += this.db.run(
+          "UPDATE proposal_inbox SET status = 'reviewed', disposition = ? WHERE agent_id = ? AND proposal_id = ? AND status = 'pending'",
+          [disposition, agentId, id],
+        ).changes;
+      }
+    })();
+    return updated;
+  }
+
   close(): void { this.db.close(); }
 }
 
@@ -175,6 +203,7 @@ interface ProposalRow {
   provenance_json: string;
   trust: string;
   status: string;
+  disposition?: string | null;
   created_at: number;
 }
 
@@ -187,6 +216,9 @@ function rowToProposal(row: ProposalRow): Proposal {
     provenance: JSON.parse(row.provenance_json) as ProposalProvenance,
     trust: "untrusted",
     status: row.status === "reviewed" ? "reviewed" : "pending",
+    disposition: (TERMINAL_DISPOSITIONS as readonly string[]).includes(row.disposition ?? "")
+      ? (row.disposition as TerminalDisposition)
+      : null,
     createdAt: row.created_at,
   };
 }
