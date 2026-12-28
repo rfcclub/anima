@@ -295,7 +295,7 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     const maxEntries = options?.maxEntries ?? 10;
     const rows = this.db
       .prepare(
-        `SELECT * FROM memories WHERE is_active = 1
+        `SELECT * FROM memories WHERE is_active = 1 AND confidence > 0
          ORDER BY confidence DESC, updated_at DESC LIMIT ?`,
       )
       .all(maxEntries) as MemoryRow[];
@@ -1006,6 +1006,9 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     if (page.minConfidence !== undefined) {
       where.push("confidence >= ?");
       params.push(page.minConfidence);
+    } else {
+      // Invalidated rows (confidence 0) stay out unless asked for explicitly.
+      where.push("confidence > 0");
     }
     // Without keywords, recency is the only meaningful order.
     const orderBy =

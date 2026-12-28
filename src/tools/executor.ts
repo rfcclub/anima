@@ -880,7 +880,7 @@ async function handleAnimaMemoryTool(
       const entries = await store.recall(String(args.query ?? ""), {
         topK: typeof args.top_k === "number" ? args.top_k : 5,
         scopes,
-        minConfidence: typeof args.min_confidence === "number" ? args.min_confidence : 0,
+        minConfidence: typeof args.min_confidence === "number" ? args.min_confidence : undefined,
       });
       return JSON.stringify(entries.map((e) => ({ id: e.id, content: e.content, scope: e.scope, confidence: e.confidence })));
     }
