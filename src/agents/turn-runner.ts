@@ -195,12 +195,18 @@ export class TurnRunner {
       const limit = context.limits.maxIterations;
       const marker = `[INCOMPLETE: the tool-call limit of ${limit} was reached; this is not a verdict or approval.]`;
       messages.push({ role: "user", content: TOOL_CAP_WRAPUP });
-      const wrapUp = yield* queryTurn(
-        { ...context, tools: [], toolSurface: undefined, surface: { kind: "stream", disableTools: true } }, messages, emit,
-      );
-      const body = typeof wrapUp.message.content === "string" ? wrapUp.message.content.trim() : "";
+      let wrapUp: ProviderResponse | undefined;
+      try {
+        wrapUp = yield* queryTurn(
+          { ...context, tools: [], toolSurface: undefined, surface: { kind: "stream", disableTools: true } }, messages, emit,
+        );
+      } catch (wrapUpError) {
+        if (context.signal?.aborted) throw wrapUpError;
+      }
+      const body = typeof wrapUp?.message.content === "string" ? wrapUp.message.content.trim() : "";
       const text = body ? `${marker}\n\n${body}` : `${marker} Nothing was reported before the limit.`;
-      yield emit({ type: "done", response: { ...wrapUp, tool_calls: [], message: { ...wrapUp.message, content: text } } });
+      const base: ProviderResponse = wrapUp ?? lastResponse ?? { message: { role: "assistant", content: "" }, tool_calls: [] };
+      yield emit({ type: "done", response: { ...base, tool_calls: [], message: { ...base.message, content: text } } });
       return;
     } catch (error) {
       yield emit({ type: "error", error });

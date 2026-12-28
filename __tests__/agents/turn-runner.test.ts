@@ -192,6 +192,23 @@ describe("TurnRunner", () => {
     });
   });
 
+  test("a failing wrap-up round still ends with the incomplete marker, not an error", async () => {
+    await fixture((_req, n) => {
+      if (n === 4) throw new Error("context overflow");
+      return response("again", [call(String(n))]);
+    }, async (ctx, requests) => {
+      ctx.limits = { maxIterations: 3 };
+      const events = await collect(ctx);
+      expect(requests).toHaveLength(4);
+      expect(events.some((e) => e.type === "error")).toBe(false);
+      const end = events.at(-1);
+      expect(end?.type).toBe("done");
+      if (end?.type === "done") {
+        expect(String(end.response.message.content)).toStartWith("[INCOMPLETE: the tool-call limit of 3 was reached");
+      }
+    });
+  });
+
   test("unauthorized tool refused by auto guard: no write, explicit feedback, no execution log event", async () => {
     await fixture((_req, n) => n === 1
       ? response("write", [call("forged", "write", { path: "sentinel.txt", content: "leak" })])
