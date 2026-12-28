@@ -175,16 +175,20 @@ describe("TurnRunner", () => {
     });
   });
 
-  test("iteration limit stops at the exact query and execution count with the existing error", async () => {
+  test("iteration limit runs one wrap-up round without tools and marks the reply incomplete", async () => {
     await fixture((_req, n) => response("again", [call(String(n))]), async (ctx, requests) => {
       ctx.limits = { maxIterations: 3 };
       const events = await collect(ctx);
-      expect(requests).toHaveLength(3);
+      expect(requests).toHaveLength(4);
       expect(results(events)).toHaveLength(3);
-      expect(events.filter((e) => e.type === "done")).toHaveLength(0);
-      const last = events.at(-1);
-      expect(last?.type).toBe("error");
-      if (last?.type === "error") expect(String(last.error)).toBe("Error: tool loop exceeded 3 iterations");
+      expect(requests[3]!.tools ?? []).toHaveLength(0);
+      expect(events.some((e) => e.type === "error")).toBe(false);
+      const end = events.at(-1);
+      expect(end?.type).toBe("done");
+      if (end?.type === "done") {
+        expect(String(end.response.message.content)).toStartWith("[INCOMPLETE: the tool-call limit of 3 was reached");
+        expect(end.response.tool_calls ?? []).toHaveLength(0);
+      }
     });
   });
 
