@@ -7,7 +7,7 @@
  * JSON event stream and posts it. A tool call, a permission request, a missing final answer or a malformed stream
  * is never a verdict.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -80,18 +80,28 @@ export function verifyTextOnlyAgent(
 
 export type ReviewStream =
   | { ok: true; answer: string }
-  | { ok: false; kind: "tool" | "ask" | "malformed" | "missing"; reason: string };
+  | { ok: false; kind: "tool" | "ask" | "agent" | "malformed" | "missing"; reason: string };
 
-const TOOL_UPDATES = new Set(["tool_call", "tool_call_update"]);
+/** The agent kiro says is selected, when the event is a config update that names it. */
+function selectedMode(update: Record<string, unknown>): string | undefined {
+  if (update.sessionUpdate !== "config_option_update" || !Array.isArray(update.configOptions)) return undefined;
+  for (const option of update.configOptions) {
+    if (isRecord(option) && option.id === "mode" && typeof option.currentValue === "string") return option.currentValue;
+  }
+  return undefined;
+}
 
 /**
- * Reads the ACP events of `--output-format stream-json`: one JSON object per line. The answer is the agent message
- * text, line breaks kept. A tool call or a permission request ends the parse with no verdict; so does a line that
- * is not a JSON object, an answer that is empty or too long, and a stream without a normal end of turn.
+ * Reads the events of `kiro-cli chat --v3 --output-format stream-json`: one `{ type, data }` object per line, as
+ * captured from kiro-cli 3.11.1. The answer is the agent message text of `sessionUpdate` events, line breaks kept,
+ * and it counts only while the selected mode is the verified agent: the default mode has tools and reads files even
+ * with `--trust-tools=`. A tool call, a permission request, another agent, a run error, a line that is not a JSON
+ * event, an empty or too long answer and a stream without a successful end of turn are never a verdict.
  */
-export function parseKiroReviewStream(stdout: string, maxChars = KIRO_REVIEW_MAX_ANSWER_CHARS): ReviewStream {
+export function parseKiroReviewStream(stdout: string, agent: string, maxChars = KIRO_REVIEW_MAX_ANSWER_CHARS): ReviewStream {
   let answer = "";
   let ended = false;
+  let mode: string | undefined;
   for (const line of stdout.split(/\r?\n/)) {
     if (line.trim() === "") continue;
     let event: unknown;
@@ -100,30 +110,35 @@ export function parseKiroReviewStream(stdout: string, maxChars = KIRO_REVIEW_MAX
     } catch {
       return { ok: false, kind: "malformed", reason: "kiro stream holds a line that is not JSON" };
     }
-    if (!isRecord(event)) return { ok: false, kind: "malformed", reason: "kiro stream holds a line that is not an object" };
-    const method = typeof event.method === "string" ? event.method : "";
-    if (/request_permission|permission/i.test(method)) {
+    if (!isRecord(event) || typeof event.type !== "string") {
+      return { ok: false, kind: "malformed", reason: "kiro stream holds a line that is not an event" };
+    }
+    const data = isRecord(event.data) ? event.data : {};
+    const update = isRecord(data.update) ? data.update : undefined;
+    const kind = typeof update?.sessionUpdate === "string" ? update.sessionUpdate : "";
+    if (/permission/i.test(event.type) || /permission/i.test(kind)) {
       return { ok: false, kind: "ask", reason: "kiro asked for permission" };
     }
-    const params = isRecord(event.params) ? event.params : undefined;
-    const update = isRecord(params?.update) ? params.update : isRecord(event.update) ? event.update : undefined;
-    const kind = typeof update?.sessionUpdate === "string" ? update.sessionUpdate : "";
-    if (TOOL_UPDATES.has(kind) || /^tool/i.test(kind)) {
+    if (/tool/i.test(event.type) || /tool/i.test(kind)) {
       return { ok: false, kind: "tool", reason: "kiro called a tool" };
     }
+    if (event.type === "runError") {
+      const message = typeof data.message === "string" ? scrubKiroText(data.message).slice(0, 160) : "";
+      return { ok: false, kind: "missing", reason: `kiro run failed${message ? `: ${message}` : ""}` };
+    }
+    if (update) mode = selectedMode(update) ?? mode;
     if (kind === "agent_message_chunk" && isRecord(update?.content)) {
       const content = update.content;
-      if (content.type === "text" && typeof content.text === "string") answer += content.text;
+      if (content.type === "text" && typeof content.text === "string") {
+        if (mode !== agent) return { ok: false, kind: "agent", reason: "kiro did not answer as the verified agent" };
+        answer += content.text;
+      }
     }
-    const result = isRecord(event.result) ? event.result : undefined;
-    if (typeof result?.stopReason === "string") {
-      if (result.stopReason !== "end_turn") {
-        return { ok: false, kind: "missing", reason: `kiro stopped with ${result.stopReason.slice(0, 40)}` };
+    if (event.type === "runFinished") {
+      if (data.status !== "success" || data.stopReason !== "end_turn") {
+        return { ok: false, kind: "missing", reason: `kiro stopped with ${String(data.stopReason ?? data.status).slice(0, 40)}` };
       }
       ended = true;
-    }
-    if (event.error !== undefined && event.error !== null) {
-      return { ok: false, kind: "missing", reason: "kiro stream reported an error" };
     }
     if (answer.length > maxChars) return { ok: false, kind: "malformed", reason: "kiro answer is too long" };
   }
@@ -160,7 +175,8 @@ export function kiroReviewArgv(binary: string, agent: string, prompt: string): s
 }
 
 /**
- * Runs one text-only review. `dir` is an empty directory the host owns. The tree of the child is known to have
+ * Runs one text-only review. `dir` is a directory the host owns; each run gets a new empty working directory and a
+ * separate temporary directory under it, because kiro writes logs into its temporary directory. The tree of the child is known to have
  * stopped before this returns, except for the `unproven` result.
  */
 export async function runKiroReview(input: {
@@ -176,8 +192,13 @@ export async function runKiroReview(input: {
   killGraceMs?: number;
 }): Promise<KiroReviewRun> {
   mkdirSync(input.dir, { recursive: true, mode: 0o700 });
+  const runDir = mkdtempSync(join(input.dir, "run-"));
+  const cwd = join(runDir, "cwd");
+  const tmp = join(runDir, "tmp");
+  mkdirSync(cwd, { mode: 0o700 });
+  mkdirSync(tmp, { mode: 0o700 });
   const home = input.home ?? (process.env.HOME || homedir());
-  const checked = verifyTextOnlyAgent(input.agent, { home, cwd: input.dir });
+  const checked = verifyTextOnlyAgent(input.agent, { home, cwd });
   if (!checked.ok) return { kind: "no-verdict", reason: checked.reason, unsafe: true };
   if (input.signal.aborted) return { kind: "interrupted" };
 
@@ -192,16 +213,19 @@ export async function runKiroReview(input: {
     timer = setTimeout(() => resolve("deadline"), Math.max(1, input.deadlineMs));
   });
   let child: KiroChildProcess | undefined;
+  // The run directory is removed only once no child can still be writing to it.
+  let stopped = true;
   try {
     try {
       child = spawn({
         argv: kiroReviewArgv(input.binary, input.agent, input.prompt),
-        cwd: input.dir,
-        env: kiroReviewEnv(process.env, home, input.dir),
+        cwd,
+        env: kiroReviewEnv(process.env, home, tmp),
       });
     } catch (error) {
       return { kind: "no-verdict", reason: scrubKiroText(error instanceof Error ? error.message : String(error)).slice(0, 300), unsafe: false };
     }
+    stopped = false;
     const stdoutP = readBoundedStream(child.stdout, KIRO_MAX_OUTPUT_BYTES);
     const stderrP = readBoundedStream(child.stderr, 4096);
     const first = await Promise.race([
@@ -211,19 +235,21 @@ export async function runKiroReview(input: {
     if (first.kind === "stopped") {
       const dead = await ensureProcessTreeDead(child, isAlive, grace, true);
       await Promise.allSettled([stdoutP, stderrP]);
+      stopped = dead;
       if (!dead) return { kind: "unproven", reason: "kiro-process-tree-alive" };
       return { kind: first.cause };
     }
     const dead = await ensureProcessTreeDead(child, isAlive, grace, false);
     const [stdout, stderr] = await Promise.all([stdoutP, stderrP]);
+    stopped = dead;
     if (!dead) return { kind: "unproven", reason: "kiro child process tree remained alive after exit" };
-    const parsed = parseKiroReviewStream(stdout);
+    const parsed = parseKiroReviewStream(stdout, input.agent);
     if (!parsed.ok) {
       const tail = scrubKiroText(stderr.trim()).slice(0, 200);
       return {
         kind: "no-verdict",
         reason: tail && parsed.kind === "missing" ? `${parsed.reason}: ${tail}` : parsed.reason,
-        unsafe: parsed.kind === "tool" || parsed.kind === "ask",
+        unsafe: parsed.kind === "tool" || parsed.kind === "ask" || parsed.kind === "agent",
       };
     }
     if (first.code !== 0) return { kind: "no-verdict", reason: `kiro exited with code ${first.code}`, unsafe: false };
@@ -231,5 +257,6 @@ export async function runKiroReview(input: {
   } finally {
     if (timer) clearTimeout(timer);
     if (onAbort) input.signal.removeEventListener("abort", onAbort);
+    if (stopped) rmSync(runDir, { recursive: true, force: true });
   }
 }

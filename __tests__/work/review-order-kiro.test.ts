@@ -17,10 +17,13 @@ const NO_TOOLS = {
   includeMcpJson: false, includePowers: false,
 };
 
+// The event shape captured from kiro-cli 3.11.1 (`chat --v3 --output-format stream-json`), trimmed.
+const update = (body: Record<string, unknown>): string => JSON.stringify({ type: "sessionUpdate", data: { sessionId: "sess_1", update: body } });
+const mode = (agent: string): string => update({ sessionUpdate: "config_option_update", configOptions: [{ id: "mode", currentValue: agent }, { id: "model", currentValue: "auto" }] });
 function chunk(text: string): string {
-  return JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+  return update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
 }
-const END = JSON.stringify({ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } });
+const END = JSON.stringify({ type: "runFinished", data: { sessionId: "sess_1", status: "success", stopReason: "end_turn", finalTextTruncated: false } });
 const APPROVE = "Reviewer: carin\nAPPROVE\n\nLooks fine.";
 
 function config(cloneUrl: string): MeshJobsWorkConfig {
@@ -71,8 +74,10 @@ describe("review order on a kiro slot (#1466)", () => {
       `import { appendFileSync, readdirSync } from "node:fs";
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(join(dir, "calls.log"))}, JSON.stringify({ args, cwd: process.cwd(), gh: process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN ?? null, entries: readdirSync(".") }) + "\\n");
-const line = (text) => JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
-const end = JSON.stringify({ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } });
+const event = (update) => JSON.stringify({ type: "sessionUpdate", data: { sessionId: "sess_1", update } });
+const line = (text) => event({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+const end = JSON.stringify({ type: "runFinished", data: { sessionId: "sess_1", status: "success", stopReason: "end_turn" } });
+console.log(event({ sessionUpdate: "config_option_update", configOptions: [{ id: "mode", currentValue: "review-isolated" }] }));
 ${body}
 `,
     );
@@ -164,7 +169,7 @@ ${body}
 
   test("a tool call in the stream is never an approval", async () => {
     const body = `console.log(line("Reviewer: carin\\nAPPROVE\\n\\nok"));
-console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "tool_call", title: "shell" } } }));
+console.log(event({ sessionUpdate: "tool_call", title: "shell" }));
 console.log(end);`;
     const out = await run({ binary: fakeCli(body), lanes: [KIRO, provider], wait: otherSlotTakes });
     expect(out.posted).toEqual([{ event: "APPROVE", agent: "carin" }]);
@@ -172,7 +177,7 @@ console.log(end);`;
   }, 20_000);
 
   test("a permission request is never an approval", async () => {
-    const body = `console.log(JSON.stringify({ jsonrpc: "2.0", id: 5, method: "session/request_permission", params: {} })); console.log(end);`;
+    const body = `console.log(JSON.stringify({ type: "permissionRequest", data: {} })); console.log(end);`;
     const out = await run({ binary: fakeCli(body), lanes: [KIRO, provider], wait: otherSlotTakes });
     expect(out.turns).toBe(1);
   }, 20_000);
@@ -282,12 +287,22 @@ describe("kiro review agent and stream checks (#1466)", () => {
   });
 
   test("the stream parser keeps line breaks and refuses tools, asks, junk and a missing end", () => {
-    const ok = parseKiroReviewStream([chunk("Reviewer: a\n"), chunk("APPROVE\n\nok"), END].join("\n"));
+    const parse = (lines: string[], max?: number) => parseKiroReviewStream(lines.join("\n"), "a", max);
+    const ok = parse([mode("vibe"), mode("a"), chunk("Reviewer: a\n"), chunk("APPROVE\n\nok"), END]);
     expect(ok).toEqual({ ok: true, answer: "Reviewer: a\nAPPROVE\n\nok" });
-    expect(parseKiroReviewStream([chunk("x"), "not json", END].join("\n")).ok).toBe(false);
-    expect(parseKiroReviewStream(chunk("x")).ok).toBe(false);
-    expect(parseKiroReviewStream(END).ok).toBe(false);
-    expect(parseKiroReviewStream([chunk("x".repeat(100)), END].join("\n"), 50).ok).toBe(false);
-    expect(parseKiroReviewStream([chunk("x"), JSON.stringify({ id: 1, result: { stopReason: "cancelled" } })].join("\n")).ok).toBe(false);
+    expect(parse([mode("a"), chunk("x"), "not json", END]).ok).toBe(false);
+    expect(parse([mode("a"), chunk("x")]).ok).toBe(false);
+    expect(parse([mode("a"), END]).ok).toBe(false);
+    expect(parse([mode("a"), chunk("x".repeat(100)), END], 50).ok).toBe(false);
+    expect(parse([mode("a"), chunk("x"), JSON.stringify({ type: "runFinished", data: { status: "success", stopReason: "cancelled" } })]).ok).toBe(false);
+    expect(parse([mode("a"), chunk("x"), update({ sessionUpdate: "tool_call_update" }), END])).toMatchObject({ ok: false, kind: "tool" });
+  });
+
+  test("an answer from another agent or a failed run is never a verdict", () => {
+    // The default mode has tools: an answer given under it, or before the agent is selected, does not count.
+    expect(parseKiroReviewStream([mode("vibe"), chunk("APPROVE"), END].join("\n"), "a")).toMatchObject({ ok: false, kind: "agent" });
+    expect(parseKiroReviewStream([chunk("APPROVE"), mode("a"), END].join("\n"), "a")).toMatchObject({ ok: false, kind: "agent" });
+    const failed = JSON.stringify({ type: "runError", data: { stage: "init", message: "agent needs upgrading" } });
+    expect(parseKiroReviewStream([mode("a"), failed].join("\n"), "a")).toMatchObject({ ok: false, kind: "missing" });
   });
 });
