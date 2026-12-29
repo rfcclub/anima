@@ -5,7 +5,7 @@ import type {
 import type { SkillCatalog } from "../skills/activation";
 import type { SkillSessionManager } from "../skills";
 import { isAsyncGenerator } from "../utils/async-generator";
-import { executeTool, type BackgroundJobHooks, type BashProcessHandle, type ExecuteToolOptions } from "../tools/executor";
+import { executeTool, redactCommand, type BackgroundJobHooks, type BashProcessHandle, type ExecuteToolOptions } from "../tools/executor";
 import {
   ASYNC_ELIGIBLE_TOOLS, AsyncToolRegistry, formatLateResults,
   type AsyncCallOutcome, type AsyncJobRecord, type AsyncToolJobs, type AsyncToolLimits,
@@ -168,7 +168,7 @@ export class TurnRunner {
           }
           : context.backgroundJobs;
         const started = jobs!.start({
-          callId: call.id, tool: call.name, label: `${call.name} ${call.arguments}`.slice(0, 200),
+          callId: call.id, tool: call.name, label: redactCommand(`${call.name} ${call.arguments}`).slice(0, 200),
           run: (signal) => runCall(call, signal, hooks),
           onStop: () => meta.handle?.kill(),
           handOver: () => meta.handle && meta.command !== undefined
@@ -330,6 +330,17 @@ export class TurnRunner {
       // Cap reached: one last round without tools, so the work already read is reported, not lost.
       const limit = context.limits.maxIterations;
       const marker = `[INCOMPLETE: the tool-call limit of ${limit} was reached; this is not a verdict or approval.]`;
+      // Jobs still pending at the cap are settled and reported, never cancelled silently.
+      let jobNote = "";
+      if (jobs && jobs.mustSettleBeforeEnd()) {
+        const settled = await jobs.settleAtTurnEnd(context.signal);
+        jobNote = [
+          ...(settled.outcomes.length > 0 ? [formatLateResults(settled.outcomes)] : []),
+          ...settled.handedOver.map((job) => `Job ${job.id} (${job.tool}) is still running. ${job.output ?? ""}`),
+        ].join("\n\n");
+        if (settled.outcomes.length > 0) yield emit({ type: "async-result", jobs: settled.outcomes, iteration: limit });
+        if (jobNote) messages.push({ role: "system", content: jobNote });
+      }
       messages.push({ role: "user", content: TOOL_CAP_WRAPUP });
       let wrapUp: ProviderResponse | undefined;
       try {
@@ -340,7 +351,8 @@ export class TurnRunner {
         if (context.signal?.aborted) throw wrapUpError;
       }
       const body = typeof wrapUp?.message.content === "string" ? wrapUp.message.content.trim() : "";
-      const text = body ? `${marker}\n\n${body}` : `${marker} Nothing was reported before the limit.`;
+      const text0 = body ? `${marker}\n\n${body}` : `${marker} Nothing was reported before the limit.`;
+      const text = jobNote ? `${text0}\n\n[Asynchronous jobs at the end of the turn]\n${jobNote}` : text0;
       const base: ProviderResponse = wrapUp ?? lastResponse ?? { message: { role: "assistant", content: "" }, tool_calls: [] };
       yield emit({ type: "done", response: { ...base, tool_calls: [], message: { ...base.message, content: text } } });
       return;

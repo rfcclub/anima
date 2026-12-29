@@ -127,6 +127,34 @@ describe("asynchronous tool calls (#1469)", () => {
     expect(last.some((m) => m.role === "system" && String(m.content).includes("cancelled"))).toBe(true);
   });
 
+  test("a job label masks credentials in the command", async () => {
+    const h = await run(
+      [
+        reply("", [call("slow", "bash", { command: "curl -H 'Authorization: Bearer sk-secret-123' https://x.test" })]),
+        reply("", [call("l", "background_jobs_list", {})]),
+        reply("done"),
+      ],
+      async () => { await sleep(150); return "out"; },
+      { asyncTools: { limits: { thresholdMs: 20 } } },
+    );
+    const all = JSON.stringify(h.requests.flatMap((r) => r.messages.filter((m) => m.role === "system" || m.role === "tool"))) + resultsOf(h).map((r) => r.result).join("\n");
+    expect(all).not.toContain("sk-secret-123");
+  });
+
+  test("a job still running at the iteration cap is settled and reported, not dropped", async () => {
+    const h = await run(
+      [
+        reply("", [call("slow", "read")]),
+        reply("", [call("again", "glob")]),
+        reply("wrap-up"),
+      ],
+      async (c) => { if (c.id === "slow") { await sleep(120); return "cap-late-out"; } return "ok"; },
+      { asyncTools: { limits: { thresholdMs: 20, endWaitMs: 1000 } }, limits: { maxIterations: 2 } },
+    );
+    const done = h.events.at(-1) as Extract<TurnEvent, { type: "done" }>;
+    expect(JSON.stringify(done.response.message.content)).toContain("cap-late-out");
+  });
+
   test("eligibility is closed: a write between reads runs alone, in call order", async () => {
     const order: string[] = [];
     let running = 0, peak = 0;
