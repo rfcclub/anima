@@ -72,6 +72,11 @@ export interface BackgroundJobHooks {
   list(): string;
   /** Cancel a running background job by ID for this chat. */
   cancel(jobId: string): Promise<string>;
+  /**
+   * Take over a bash process another owner started (asynchronous tool calls, #1469). Returns the job id, or undefined when
+   * the chat has no room or already runs that command.
+   */
+  adopt?(input: { command: string; handle: BashProcessHandle; startedAt: number }): string | undefined;
 }
 
 export interface ExecuteToolOptions {
@@ -192,6 +197,8 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
   } catch {
     return redactToolOutput(`Error: could not parse tool arguments: ${call.arguments}`);
   }
+
+  if (opts.signal?.aborted) return "Error: the call was aborted before it started.";
 
   const boundary = currentToolBoundary();
   if (boundary && ["read", "write", "edit", "grep", "glob"].includes(call.name)) {
@@ -318,9 +325,9 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
         return await runMeshTool("mesh_send", { to: args.to, content: args.body ?? args.content }, agentName ?? "unknown");
 
       case "web_search":
-        return await runWebSearch(args);
+        return await runWebSearch(args, opts.signal);
       case "web_fetch":
-        return await runWebFetch(args);
+        return await runWebFetch(args, opts.signal);
 
       case "lcm_grep":
       case "lcm_describe":
@@ -558,7 +565,14 @@ async function runTask(action: string, args: Record<string, unknown>, cwd?: stri
   }
 }
 
-async function runWebSearch(args: Record<string, unknown>): Promise<string> {
+const WEB_SEARCH_TIMEOUT_MS = 15_000;
+
+/** A time limit that also stops when the caller aborts. */
+function withAbort(limit: AbortSignal, signal?: AbortSignal): AbortSignal {
+  return signal ? AbortSignal.any([limit, signal]) : limit;
+}
+
+async function runWebSearch(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
   const query = String(args.query ?? "").trim();
   if (!query) return JSON.stringify({ results: [], note: "empty query" });
 
@@ -580,6 +594,7 @@ async function runWebSearch(args: Record<string, unknown>): Promise<string> {
         "Accept-Encoding": "gzip",
         "X-Subscription-Token": apiKey,
       },
+      signal: withAbort(AbortSignal.timeout(WEB_SEARCH_TIMEOUT_MS), signal),
     });
 
     if (!res.ok) {
@@ -602,7 +617,7 @@ async function runWebSearch(args: Record<string, unknown>): Promise<string> {
   }
 }
 
-async function runWebFetch(args: Record<string, unknown>): Promise<string> {
+async function runWebFetch(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
   const rawUrl = String(args.url ?? "").trim();
   if (!rawUrl) return JSON.stringify({ status: "error", message: "empty url" });
 
@@ -635,7 +650,7 @@ async function runWebFetch(args: Record<string, unknown>): Promise<string> {
     for (let redirects = 0; redirects < 5; redirects++) {
       const res = await fetch(currentUrl.toString(), {
         headers: { "User-Agent": "Anima/1.0 WebFetcher" },
-        signal: AbortSignal.timeout(15000),
+        signal: withAbort(AbortSignal.timeout(15000), signal),
         redirect: "manual",
       });
 
