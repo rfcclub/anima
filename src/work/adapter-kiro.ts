@@ -64,6 +64,8 @@ export interface KiroAdapterDeps {
   allowedRepos?: readonly string[];
   /** Executable path or name; defaults to `"kirocrew"`. */
   binary?: string;
+  /** Gateway agent to run as (`--agent`); an operator-provisioned agent with deny roots and no send tools. */
+  agent?: string;
   /** Per-slot `--approval-mode trust` flag; defaults to `false`. */
   trust?: boolean;
   /** Optional hard credit ceiling (`--budget <CREDITS>`). */
@@ -727,6 +729,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): WorkerAdapter {
           "auto",
           "--timeout",
           String(timeoutSec),
+          ...(deps.agent ? ["--agent", deps.agent] : []),
           ...(deps.budget !== undefined ? ["--budget", String(deps.budget)] : []),
           "--json",
           ...(trust ? ["--approval-mode", "trust"] : []),

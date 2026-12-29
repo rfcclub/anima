@@ -1235,8 +1235,8 @@ export async function createProductionReviewOrderWorker(
   const kiroCfg = initial?.some((l) => l.kind === "kiro") ? parseKiroSlotConfig(readLaneSlotEnv(process.env)) : null;
   if (kiroCfg && "error" in kiroCfg) log("error", "kiro review slots will return their orders; invalid kiro config", { error: kiroCfg.error });
   const kiroReview = kiroCfg && "config" in kiroCfg
-    ? { binary: kiroCfg.config.binary, ...(kiroCfg.config.budget !== undefined ? { budget: kiroCfg.config.budget } : {}) }
-    : kiroCfg ? undefined : { binary: "kirocrew" };
+    ? { binary: kiroCfg.config.binary, ...(process.env.ANIMA_KIRO_REVIEW_AGENT ? { agent: process.env.ANIMA_KIRO_REVIEW_AGENT } : {}), ...(kiroCfg.config.budget !== undefined ? { budget: kiroCfg.config.budget } : {}) }
+    : kiroCfg ? undefined : { binary: "kirocrew", ...(process.env.ANIMA_KIRO_REVIEW_AGENT ? { agent: process.env.ANIMA_KIRO_REVIEW_AGENT } : {}) };
   const stop = await createReviewOrderWorkerTick({ ...deps, ...(kiroReview ? { kiro: kiroReview } : {}), ...(initial ? { lanes: initial } : {}) });
   const reloader = createLaneConfigReloader({
     lane: "review",

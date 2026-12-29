@@ -64,6 +64,7 @@ ${body}
   async function run(opts: {
     binary: string;
     prAuthor?: string;
+    noAgent?: boolean;
     lanes?: LaneProvider[];
     turnTimeoutMs?: number;
     wait?: (rev: string) => boolean;
@@ -83,7 +84,7 @@ ${body}
       runOnStart: true,
       log: (l, m, f) => { if (process.env.DBG) console.log(l, m, JSON.stringify(f)); },
       lanes: opts.lanes ?? [KIRO],
-      kiro: { binary: opts.binary },
+      kiro: { binary: opts.binary, ...(opts.noAgent ? {} : { agent: "review-isolated" }) },
       ...(opts.turnTimeoutMs ? { turnTimeoutMs: opts.turnTimeoutMs } : {}),
       github: {
         pullRequest: async () => ({ headSha: HEAD, baseRef: "master", state: "open", merged: false, title: "T", body: "", author: opts.prAuthor ?? "finn-bot" }),
@@ -175,6 +176,29 @@ console.log(JSON.stringify({ status: "completed", completed: true, exit_code: 0 
     expect(out.turns).toBe(1);
     expect(queue.list({ state: "done", lane: "review" })).toHaveLength(1);
   }, 20_000);
+  test("without an isolated agent Kiro never starts and the order goes to another slot", async () => {
+    const bin = fakeKiro(`console.log(JSON.stringify({ status: "completed", completed: true, exit_code: 0 }));`);
+    const provider: LaneProvider = { provider: "claude", model: "sonnet", slots: 1 };
+    const out = await run({ binary: bin, noAgent: true, lanes: [KIRO, provider], wait: () => queue.list({ state: "done", lane: "review" }).length > 0 });
+    expect(await Bun.file(join(dir, "calls.log")).exists()).toBe(false);
+    expect(out.turns).toBe(1);
+  }, 20_000);
+
+  test("the isolated agent is passed to the child", async () => {
+    const bin = fakeKiro(`writeFileSync(file, "Reviewer: carin\\nAPPROVE\\n\\nok");
+console.log(JSON.stringify({ status: "completed", completed: true, exit_code: 0 }));`);
+    await run({ binary: bin });
+    const calls = (await Bun.file(join(dir, "calls.log")).text()).trim().split("\n").map((l) => JSON.parse(l));
+    expect(calls[0].args[calls[0].args.indexOf("--agent") + 1]).toBe("review-isolated");
+  });
+
+  test("an approval request puts the order back and another slot takes it", async () => {
+    const bin = fakeKiro(`console.log(JSON.stringify({ status: "asked", exit_code: 3, asks: "write file" })); process.exit(3);`);
+    const provider: LaneProvider = { provider: "claude", model: "sonnet", slots: 1 };
+    const out = await run({ binary: bin, lanes: [KIRO, provider], wait: () => queue.list({ state: "done", lane: "review" }).length > 0 });
+    expect(out.turns).toBe(1);
+  }, 20_000);
+
   test("a review file that is a symlink is never read", async () => {
     const outside = join(dir, "outside.txt");
     writeFileSync(outside, "Reviewer: carin\nAPPROVE\n\nok");

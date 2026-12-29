@@ -112,7 +112,7 @@ export interface ReviewOrderWorkerDeps {
    * read-only review checkout as its working directory, and writes its verdict to a file in the order's scratch
    * directory, which the host reads and posts.
    */
-  kiro?: { binary: string; budget?: number; spawnProcess?: KiroProcessSpawner };
+  kiro?: { binary: string; agent?: string; budget?: number; spawnProcess?: KiroProcessSpawner };
   runOnStart?: boolean;
   signal?: AbortSignal;
   log: ConsumerLog;
@@ -346,8 +346,8 @@ export async function createReviewOrderWorkerTick(
           markRunning?.();
           if (lane?.kind === "kiro") {
             // Fail closed and never run the untrusted diff without a checkout the session can only read.
-            if (!input.kiro || !tree) {
-              kiroRetry = !input.kiro ? "kiro review is not configured" : "review checkout unavailable";
+            if (!input.kiro || !input.kiro.agent || !tree) {
+              kiroRetry = !input.kiro ? "kiro review is not configured" : !input.kiro.agent ? "kiro review agent with isolation is not configured" : "review checkout unavailable";
             } else {
               const reviewFile = join(workspace.tmp, KIRO_REVIEW_FILE);
               rmSync(reviewFile, { force: true });
@@ -357,6 +357,7 @@ export async function createReviewOrderWorkerTick(
                   `${message}\n\nDo not use any tool except writing the review file. Write the complete review text, in the format above, to ${reviewFile}. Do not post it anywhere.`,
                 allowedRepos: [order.repo],
                 binary: input.kiro.binary,
+                agent: input.kiro.agent,
                 trust: false,
                 ...(input.kiro.budget !== undefined ? { budget: input.kiro.budget } : {}),
                 ...(input.kiro.spawnProcess ? { spawnProcess: input.kiro.spawnProcess } : {}),
@@ -398,7 +399,8 @@ export async function createReviewOrderWorkerTick(
               } else if (res.stopCause === "interrupted") {
                 // The cancel path below decides what that means.
               } else if (res.stopCause === "question") {
-                turnError = new Error(`kiro needs a person: ${res.blockedReason ?? "approval requested"}`);
+                // An approval request means the session lacks a grant: the order goes back for another slot, never dropped.
+                kiroRetry = `kiro asked for approval: ${res.blockedReason ?? "approval requested"}`;
               } else {
                 // Failure, no credits left or the budget stop: never an approval, and the order is not dropped.
                 kiroRetry = res.blockedReason ?? res.stopCause;
