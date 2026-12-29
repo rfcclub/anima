@@ -13,7 +13,7 @@ describe("tool cessation on abort", () => {
     try {
       const marker = join(dir, "marker");
       const controller = new AbortController();
-      const run = executeTool(call("bash", { command: `sleep 1.5; touch ${marker}` }), { cwd: dir, signal: controller.signal });
+      const run = executeTool(call("bash", { command: `sleep 1.5; touch ${marker}` }), { cwd: dir, policy: null, signal: controller.signal });
       await sleep(200);
       controller.abort();
       await run;
@@ -31,7 +31,7 @@ describe("tool cessation on abort", () => {
       const controller = new AbortController();
       controller.abort();
       const started = Date.now();
-      await executeTool(call("grep", { pattern: "x", path: "a.txt" }), { cwd: dir, signal: controller.signal });
+      await executeTool(call("grep", { pattern: "x", path: "a.txt" }), { cwd: dir, policy: null, signal: controller.signal });
       expect(Date.now() - started).toBeLessThan(2000);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -44,11 +44,11 @@ describe("tool cessation on abort", () => {
       writeFileSync(join(dir, "big.txt"), "line\n".repeat(2_000_000));
       for (let i = 0; i < 200; i++) writeFileSync(join(dir, `f${i}.txt`), "");
       const readCtl = new AbortController();
-      const read = executeTool(call("read", { path: "big.txt" }), { cwd: dir, signal: readCtl.signal });
+      const read = executeTool(call("read", { path: "big.txt" }), { cwd: dir, policy: null, signal: readCtl.signal });
       readCtl.abort();
       expect(await read).toContain("stopped");
       const globCtl = new AbortController();
-      const glob = executeTool(call("glob", { pattern: "*.txt" }), { cwd: dir, signal: globCtl.signal });
+      const glob = executeTool(call("glob", { pattern: "*.txt" }), { cwd: dir, policy: null, signal: globCtl.signal });
       globCtl.abort();
       expect(await glob).toMatch(/stopped|aborted/);
     } finally {
