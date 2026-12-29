@@ -32,6 +32,11 @@ Verdict: REQUEST_CHANGES only if at least one finding is SEVERE. Otherwise APPRO
 
 Inline comments: an unresolved inline thread blocks the merge, so NON-SEVERE findings go in the body, never in comments. Use comments only for SEVERE findings, and start each inline comment with "SEVERE:". Pass each SEVERE finding's inline comment in the same tool call as comments=[{"path":"<file>","line":<new-file line>,"body":"SEVERE: ..."}].`;
 
+/** Text-only reviewers cannot attach inline comments: they label findings in the body and the host posts it. */
+const SEVERITY_RULES_TEXT = `${SEVERITY_RULES.split("\n\nInline comments:")[0]}
+
+Text-only review: you cannot attach inline comments. Put every finding, SEVERE and NON-SEVERE, in the body, each labeled SEVERE or NON-SEVERE, and start each SEVERE line with "SEVERE: <file>:<new-file line>:".`;
+
 function roundRules(round: number): string {
   const line = `This is review round ${round} of this pull request.`;
   return round < 3
@@ -146,7 +151,7 @@ export function buildReviewMessage(input: ReviewMessageInput): string {
 
 ${input.textOnly ? "" : "IMPORTANT about the tool: use anima_github action=review (a plain review with a text body) unless you know a newer verb is deployed.\n\n"}How to review: read the intent and the diff below. ${code} ${note} Look for security issues and logic bugs only; no style nitpicks. Report at most 3 findings. For each finding quote the exact line from the diff that you are talking about, with its file name; never cite a file or line that is not in the diff below. If you find nothing wrong, say "No findings" and APPROVE: that is a valid answer, unless the note above says the review is INCOMPLETE; then follow that note. If something cannot be verified from the diff, say so in one line instead of guessing.
 
-${SEVERITY_RULES}
+${input.textOnly ? SEVERITY_RULES_TEXT : SEVERITY_RULES}
 
 ${roundRules(input.round ?? 1)}
 

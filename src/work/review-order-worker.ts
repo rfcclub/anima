@@ -450,6 +450,9 @@ export async function createReviewOrderWorkerTick(
       if (current.state !== "open" || current.merged || !sameHead(current.headSha, targetHead)) {
         return { status: "limit", reason: "stale-head before postReview" };
       }
+      if (isSelfAuthor(current.author)) {
+        return { status: "limit", reason: `reviewer ${agentName} cannot review own pull request` };
+      }
       await postReview({
         agent: agentName,
         repo: order.repo,
