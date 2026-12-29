@@ -215,6 +215,25 @@ export interface CartridgesConfig {
   taskPatterns?: Record<string, string[]>;
 }
 
+/** Asynchronous tool calls (#1469). Off by default; with it off, behavior and stored history are unchanged. */
+export interface AsyncToolsConfig {
+  enabled?: boolean;
+  /** A call still running after this returns "still running" with a job id. Default 15000. */
+  thresholdMs?: number;
+  /** Calls inside the threshold window at once. Default 4. */
+  maxWindow?: number;
+  /** Jobs promoted to the background at once. Default 4. */
+  maxPromoted?: number;
+  /** A job running longer than this is stopped. Default 300000. */
+  jobTimeoutMs?: number;
+  /** A job result longer than this is cut. Default 32000. */
+  outputCap?: number;
+  /** The longest one background_jobs_wait may block. Default 60000. */
+  waitMaxMs?: number;
+  /** How long a turn waits for its jobs before it cancels or hands them over. Default 30000. */
+  endWaitMs?: number;
+}
+
 export interface RoomConfig {
   identity: RoomIdentity;
   provider: ProviderConfig;
@@ -230,6 +249,8 @@ export interface RoomConfig {
   cartridges?: CartridgesConfig;
   /** Optional Agent Skills (agentskills.io) configuration. Off by default. */
   skills?: SkillsConfig;
+  /** Optional asynchronous tool calls. Off by default. */
+  asyncTools?: AsyncToolsConfig;
   /** Daily budget cap for this agent (anima #30); fields it leaves out come from the colony default. */
   budget?: BudgetOverrides;
 }

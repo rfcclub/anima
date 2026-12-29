@@ -506,6 +506,20 @@ export const BACKGROUND_JOB_TOOL_DEFINITIONS: ProviderToolDefinition[] = [
   },
 ];
 
+/** Offered with the other job tools when asynchronous tool calls are on (#1469). */
+export const BACKGROUND_JOB_WAIT_TOOL_DEFINITION: ProviderToolDefinition = {
+  name: "background_jobs_wait",
+  description: "Wait for asynchronous tool jobs (ids like aj_1) to finish. Returns the finished results, or says which jobs are still running when the wait ends. The wait has a maximum length and counts as one round of this turn.",
+  parameters: {
+    type: "object",
+    properties: {
+      job_ids: { type: "array", items: { type: "string" }, description: "Job ids to wait for. Omit to wait for any running job." },
+      max_seconds: { type: "number", description: "Longest wait in seconds. It is cut to the configured maximum." },
+    },
+    required: [],
+  },
+};
+
 /** Build tool definitions for a given allowedTools list. Unknown names are skipped. */
 /** Mesh verbs retired with the mailbox (rfcclub/anima#103); the runtime has no handler for them. */
 export const RETIRED_MESH_TOOLS: ReadonlySet<string> = new Set([

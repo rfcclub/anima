@@ -24,7 +24,7 @@ import { CartridgeRegistry } from "../cartridge/registry";
 import type { EvaluationPipeline, EvalOutput } from "../evaluation/pipeline";
 import type { TrustDomain } from "../evaluation/trust-system";
 import { ACTIVATE_TOOL, activationToolDefinition, createSkillCatalogBuilder, type SkillCatalog } from "../skills/activation";
-import { BACKGROUND_JOB_TOOL_DEFINITIONS } from "../tools/definitions";
+import { BACKGROUND_JOB_TOOL_DEFINITIONS, BACKGROUND_JOB_WAIT_TOOL_DEFINITION } from "../tools/definitions";
 import type { ExecuteToolOptions } from "../tools/executor";
 import { McpManager } from "../mcp/manager";
 import { guardMemoryStore, DEFAULT_WRITE_SCOPES } from "../memory/scoped-store";
@@ -341,6 +341,8 @@ export class AgentSession {
       signal: options.signal, memoryStore: ctx.memoryStore, contextEngine: options.contextEngine,
       webChatClient: this.webChatClient,
       ...(ctx.backgroundJobs ? { backgroundJobs: ctx.backgroundJobs } : {}),
+      ...(options.agent.config.asyncTools?.enabled === true && !options.disableTools
+        ? { asyncTools: { ownerId: ctx.sessionId, limits: options.agent.config.asyncTools } } : {}),
       ...(ctx.skillSession ? { skillSession: ctx.skillSession } : {}),
       guard: ctx.autoGuard?.handler, mcpManager: ctx.mcpManager,
       skillCatalog: ctx.skillCatalog,
@@ -574,6 +576,8 @@ export class AgentSession {
     const extraAllowedTools = [
       ...(skillCatalogBuilder.empty ? [] : [ACTIVATE_TOOL]),
       ...(backgroundJobs ? BACKGROUND_JOB_TOOL_DEFINITIONS.map((tool) => tool.name) : []),
+      ...(options.agent.config.asyncTools?.enabled === true && !options.disableTools
+        ? [...BACKGROUND_JOB_TOOL_DEFINITIONS.map((tool) => tool.name), BACKGROUND_JOB_WAIT_TOOL_DEFINITION.name] : []),
     ];
     const autoGuard = mode === "auto" ? createAutoGuard(
       (event) => this.append(options.agent.name, { ...event, sessionId }),

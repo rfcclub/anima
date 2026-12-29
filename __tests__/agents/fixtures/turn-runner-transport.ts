@@ -27,7 +27,7 @@ const agent: LoadedAgent = {
     boot: { gene: "SOUL.md", soul: "SOUL.md", sessionContext: [] }, mcp: { servers: [] },
   },
 };
-mock.module("../../../src/tools/executor", () => ({ executeTool: async (_call: unknown, options: ExecuteToolOptions) => {
+mock.module("../../../src/tools/executor", () => ({ redactCommand: (text: string) => text, executeTool: async (_call: unknown, options: ExecuteToolOptions) => {
   execution.push(options);
   if (scenario === "execution-error") throw failure;
   return "output";
