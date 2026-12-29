@@ -4,7 +4,7 @@
  * Pure dependency-injected loop over `WorkOrderQueue` (`lane: "review"`): all live GitHub / git-checkout /
  * review-posting ports are injected by `src/work/production.ts` (`createProductionReviewOrderWorker`).
  */
-import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { MeshJobsWorkConfig } from "../mesh-jobs/config";
 import { findReview, type ConsumerLog, type GitHubReader, type PullRequestReview, type TurnRunner } from "../mesh-jobs/consumer";
@@ -34,6 +34,28 @@ import { redactSecrets } from "./publish-secrets";
 const DEFAULT_REVIEW_TURN_TIMEOUT_MS = 30 * 60_000;
 const KIRO_REVIEW_FILE = "review.md";
 const KIRO_REVIEW_MAX_BYTES = 256 * 1024;
+/** Reads a file the session wrote: no-follow open, regular file only, bounded size. Anything else yields null. */
+export function readRegularFile(path: string, maxBytes: number): string | null {
+  let fd: number | null = null;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    const buf = Buffer.alloc(st.size);
+    let off = 0;
+    while (off < st.size) {
+      const n = readSync(fd, buf, off, st.size - off, off);
+      if (n <= 0) break;
+      off += n;
+    }
+    return buf.subarray(0, off).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) closeSync(fd);
+  }
+}
+
 const KIRO_RETRY_AFTER_MS = 5_000;
 const KIRO_SLOT_REST_MS = 5 * 60_000;
 const FULL_SHA = /^[0-9a-f]{40}$/i;
@@ -294,6 +316,7 @@ export async function createReviewOrderWorkerTick(
         const existingReviews = await github.reviews(order.repo, prNumber);
         const intent = await linkedIntent(order.repo, atDiff.body || pr.body);
         const message = buildReviewMessage({
+          textOnly: lane?.kind === "kiro",
           agent: agentName,
           repo: order.repo,
           pr: prNumber,
@@ -331,7 +354,7 @@ export async function createReviewOrderWorkerTick(
               const now = new Date().toISOString();
               const adapter = createKiroAdapter({
                 buildTask: () =>
-                  `${message}\n\nYou have no network or GitHub access and may change nothing. Read the checkout in the current directory. Write the complete review text, in the format above, to ${reviewFile}. Do not post it anywhere.`,
+                  `${message}\n\nDo not use any tool except writing the review file. Write the complete review text, in the format above, to ${reviewFile}. Do not post it anywhere.`,
                 allowedRepos: [order.repo],
                 binary: input.kiro.binary,
                 trust: false,
@@ -371,9 +394,7 @@ export async function createReviewOrderWorkerTick(
                 timedOut = true;
               } else if (res.stopCause === "done") {
                 // Only a regular file the session wrote counts; anything else leaves no verdict.
-                if (existsSync(reviewFile) && statSync(reviewFile).size <= KIRO_REVIEW_MAX_BYTES) {
-                  finalText = readFileSync(reviewFile, "utf8");
-                }
+                finalText = readRegularFile(reviewFile, KIRO_REVIEW_MAX_BYTES) ?? "";
               } else if (res.stopCause === "interrupted") {
                 // The cancel path below decides what that means.
               } else if (res.stopCause === "question") {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
@@ -7,7 +7,7 @@ import type { PullRequestReview } from "../../src/mesh-jobs/consumer";
 import type { ReviewInfo } from "../../src/work/evidence";
 import type { LaneProvider } from "../../src/work/lane-providers";
 import { WorkOrderQueue } from "../../src/work/order-queue";
-import { createReviewOrderWorkerTick } from "../../src/work/review-order-worker";
+import { createReviewOrderWorkerTick, readRegularFile } from "../../src/work/review-order-worker";
 
 const HEAD = "1".repeat(40);
 const KIRO: LaneProvider = { kind: "kiro", provider: "kiro", model: "auto", slots: 1, trust: false, anyRepo: true };
@@ -175,4 +175,37 @@ console.log(JSON.stringify({ status: "completed", completed: true, exit_code: 0 
     expect(out.turns).toBe(1);
     expect(queue.list({ state: "done", lane: "review" })).toHaveLength(1);
   }, 20_000);
+  test("a review file that is a symlink is never read", async () => {
+    const outside = join(dir, "outside.txt");
+    writeFileSync(outside, "Reviewer: carin\nAPPROVE\n\nok");
+    const bin = fakeKiro(`const fs = await import("node:fs");
+fs.symlinkSync(${JSON.stringify(outside)}, file);
+console.log(JSON.stringify({ status: "completed", completed: true, exit_code: 0 }));`);
+    const out = await run({ binary: bin });
+    expect(out.posted).toEqual([]);
+    expect(queue.get(out.order)?.state).not.toBe("done");
+  });
+
+  test("readRegularFile refuses symlinks, FIFOs, oversize files and reads regular ones", () => {
+    const real = join(dir, "real.txt");
+    writeFileSync(real, "hello");
+    symlinkSync(real, join(dir, "link.txt"));
+    const fifo = join(dir, "fifo");
+    Bun.spawnSync(["mkfifo", fifo]);
+    expect(readRegularFile(real, 100)).toBe("hello");
+    expect(readRegularFile(real, 2)).toBeNull();
+    expect(readRegularFile(join(dir, "link.txt"), 100)).toBeNull();
+    expect(readRegularFile(fifo, 100)).toBeNull();
+    expect(readRegularFile(join(dir, "missing"), 100)).toBeNull();
+  });
+
+  test("the Kiro prompt never tells the session to call the GitHub tool", async () => {
+    const bin = fakeKiro(`writeFileSync(${JSON.stringify(join(dir, "msg.txt"))}, msg);
+writeFileSync(file, "Reviewer: carin\\nAPPROVE\\n\\nLooks fine.");
+console.log(JSON.stringify({ status: "completed", completed: true, exit_code: 0 }));`);
+    await run({ binary: bin });
+    const msg = await Bun.file(join(dir, "msg.txt")).text();
+    expect(msg).not.toContain("anima_github");
+    expect(msg).toContain("the host posts the review");
+  });
 });
