@@ -1805,6 +1805,12 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
 /**
  * Lower-cased GitHub logins that authored or co-authored a commit of the pull request: the commit author, the
  * committer, and any `Co-authored-by` trailer with a GitHub noreply address. Throws when the list cannot be read.
+ *
+ * Trust: the author, committer and trailer are declared by whoever writes the commit, and GitHub does not verify
+ * them. A pull request author can therefore name a reviewer here and take that reviewer out of assignment and out
+ * of the approval count. This only removes reviewers (it fails closed) and never adds an approval; GitHub's own
+ * review requirements are unchanged. An excluded reviewer is never asked, so the hand-over path never runs for
+ * them and their change request is not dismissed (see "keeps its change request on an older head").
  */
 export async function prCommitLogins(gh: GhRunner, repo: string, number: number): Promise<Set<string>> {
   const out = await gh(["api", `repos/${repo}/pulls/${number}/commits?per_page=100`, "--paginate", "--jq", ".[]"]);

@@ -365,6 +365,21 @@ describe("handing a review on", () => {
       expect(await dispatch(prs)).toEqual({ 1: ["bea", "cleo"] });
     });
 
+    test("keeps its change request on an older head when the hand-over runs", async () => {
+      await dispatch({ 1: { reviews: [review("ann", "CHANGES_REQUESTED", HEAD, 7)] } });
+      const moved = {
+        1: { head: NEXT, labels: ["animareview-ann"], commits: [by("ann")], reviews: [review("ann", "CHANGES_REQUESTED", HEAD, 7)] },
+      };
+      await dispatch(moved);
+      clock += 11 * MIN;
+      await dispatch(moved);
+      clock += 11 * MIN;
+      await dispatch(moved);
+
+      expect(writes.filter((write) => write.includes("/dismissals"))).toEqual([]);
+      expect(writes.filter((write) => write.includes("labels/animareview-ann"))).toEqual([]);
+    });
+
     test("an unreadable commit list leaves nobody independent", async () => {
       expect(await dispatch({ 1: { commits: "fail" } })).toEqual({});
     });
