@@ -269,6 +269,12 @@ else `~/.anima/lanes.json`. Agents and workers have no tool that writes it.
   an exhausted credit budget returns the order to the queue and the slot rests for five minutes, so
   another slot takes it. Credits go on the order, the slots count toward the shared session limit, and
   the binary and `ANIMA_WORK_ORDER_KIRO_BUDGET` are the same as for work slots.
+- The review agent is an operator-installed file, `~/.kiro/agents/<name>.json`, named by
+  `ANIMA_KIRO_REVIEW_AGENT`; set `ANIMA_KIRO_REVIEW_ACCEPTED=1` only after a live run that asks for shell, read,
+  write and MCP use shows no tool call. kiro-cli's V3 engine refuses an agent that has `allowedTools` or
+  `toolsSettings` without a `permissions` block, so leave both out:
+  `{"name":"<name>","prompt":"...","tools":[],"mcpServers":{},"includeMcpJson":false,"includePowers":false}`.
+  The host reads the `stream-json` events and accepts an answer only while the selected mode is that agent.
 - A lane the file does not name keeps its other source: `ANIMA_WORK_ORDER_PROVIDERS` for work, the
   reviewer's own provider for review. With no file, nothing changes. The file's `work` list replaces
   the env list, including any `kiro` slots.
