@@ -97,6 +97,7 @@ ${body}
     lanes?: LaneProvider[];
     turnTimeoutMs?: number;
     wait?: (rev: string) => boolean;
+    refuse?: (body: string) => boolean;
   }): Promise<{ order: string; posted: Array<{ event: string; agent: string }>; turns: number }> {
     const rev = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 42, prHead: HEAD, assignee: "carin" }).order;
     const treeDir = join(dir, "review-tree");
@@ -127,6 +128,7 @@ ${body}
       readPrReviews: async () => scanner,
       prepareReviewTree: async () => ({ dir: treeDir, dispose: () => {} }),
       postReview: async ({ agent, event, body }) => {
+        if (opts.refuse?.(body)) throw new Error("Error: not found at the PR head: state.json. Cite only files that exist in the PR or the repository, then submit the review again.");
         posted.push({ event, agent });
         const now = new Date(Date.now() + 1000).toISOString();
         reviews = [{ commitId: HEAD, body, submittedAt: now, url: "u", authorType: "Bot" }];
@@ -243,6 +245,26 @@ console.log(end);`;
     expect(await Bun.file(join(dir, "calls.log")).exists()).toBe(false);
     expect(out.posted.every((p) => p.event !== "APPROVE" || out.turns === 1)).toBe(true);
   }, 20_000);
+
+  const BAD = "Reviewer: carin\nAPPROVE\n\nSee state.json.";
+  const countCalls = async () => (await Bun.file(join(dir, "calls.log")).text()).trim().split("\n").length;
+
+  test("a refused citation gets one more turn with the refusal and posts the corrected review", async () => {
+    const body = `console.log(line(require("node:fs").readFileSync(${JSON.stringify(join(dir, "calls.log"))}, "utf8").trim().split("\\n").length > 1 ? ${JSON.stringify(APPROVE)} : ${JSON.stringify(BAD)})); console.log(end);`;
+    const out = await run({ binary: fakeCli(body), refuse: (b) => b.includes("state.json") });
+    expect(out.posted).toEqual([{ event: "APPROVE", agent: "carin" }]);
+    expect(await countCalls()).toBe(2);
+    const calls = (await Bun.file(join(dir, "calls.log")).text()).trim().split("\n").map((l) => JSON.parse(l));
+    expect(calls[1].args[calls[1].args.length - 1]).toContain("not found at the PR head: state.json");
+    expect(queue.get(out.order)?.state).toBe("done");
+  });
+
+  test("two refused citations post nothing", async () => {
+    const out = await run({ binary: fakeCli(answerBody(BAD)), refuse: (b) => b.includes("state.json") });
+    expect(out.posted).toEqual([]);
+    expect(await countCalls()).toBe(2);
+    expect(queue.get(out.order)?.state).not.toBe("done");
+  });
 
   test("the Kiro prompt never tells the session to call the GitHub tool", async () => {
     await run({ binary: fakeCli(answerBody(APPROVE)) });

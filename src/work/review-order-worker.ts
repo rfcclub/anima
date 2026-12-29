@@ -248,6 +248,7 @@ export async function createReviewOrderWorkerTick(
       let timedOut = false;
       let kiroRetry: string | null = null;
       let finalText = "";
+      let kiroMessage = "";
       let turnError: unknown = null;
       try {
         try {
@@ -330,6 +331,7 @@ export async function createReviewOrderWorkerTick(
             } else if (filterDiff(diff).note.startsWith("WARNING, INCOMPLETE")) {
               kiroRetry = "kiro review needs the complete diff";
             } else {
+              kiroMessage = message;
               const res = await runKiroReview({
                 binary: input.kiro.binary,
                 agent: input.kiro.agent,
@@ -453,14 +455,43 @@ export async function createReviewOrderWorkerTick(
       if (isSelfAuthor(current.author)) {
         return { status: "limit", reason: `reviewer ${agentName} cannot review own pull request` };
       }
-      await postReview({
-        agent: agentName,
-        repo: order.repo,
-        pr: prNumber,
-        headSha: targetHead,
-        event: written.event,
-        body: written.body,
-      });
+      const postWritten = (review: { event: string; body: string }) =>
+        postReview({
+          agent: agentName,
+          repo: order.repo,
+          pr: prNumber,
+          headSha: targetHead,
+          event: review.event as typeof written.event,
+          body: review.body,
+        });
+      try {
+        await postWritten(written);
+      } catch (error) {
+        const refusal = errorText(error);
+        // A Kiro session cannot call the tool again, so it gets one more turn with the refusal text (#1475).
+        // A second refusal, or any other failure, is no verdict.
+        if (lane?.kind !== "kiro" || !input.kiro?.agent || !kiroMessage || !/not found at the PR head/.test(refusal)) throw error;
+        const again = await runKiroReview({
+          binary: input.kiro.binary,
+          agent: input.kiro.agent,
+          prompt:
+            `${kiroMessage}\n\nYour previous review was refused by the host and not posted:\n${redactSecrets(refusal).slice(0, 500)}\n\n` +
+            `Your previous review was:\n${written.body.slice(0, 20_000)}\n\n` +
+            "Write the whole review again in the same format. Cite only files that exist in the pull request or the repository; name runtime or state files without a path.",
+          dir: join(workspace.tmp, "kiro-review"),
+          deadlineMs: turnTimeoutMs,
+          signal,
+          ...(input.kiro.spawnProcess ? { spawnProcess: input.kiro.spawnProcess } : {}),
+        });
+        if (again.kind !== "answer") throw error;
+        const second = parseReviewText(again.text, agentName);
+        if (!second) throw error;
+        const fresh = await github.pullRequest(order.repo, prNumber);
+        if (fresh.state !== "open" || fresh.merged || !sameHead(fresh.headSha, targetHead)) {
+          return { status: "limit", reason: "stale-head before postReview" };
+        }
+        await postWritten(second);
+      }
       const posted = await landed();
       if (!posted) {
         return { status: "error", reason: "review-not-posted after host fallback" };
