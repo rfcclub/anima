@@ -240,9 +240,9 @@ console.log(end);`;
   }, 20_000);
 
   test("the Kiro prompt never tells the session to call the GitHub tool", async () => {
-    const body = `import("node:fs").then((fs) => { fs.writeFileSync(${JSON.stringify(join(dir, "msg.txt"))}, args[args.length - 1]); console.log(line(${JSON.stringify(APPROVE)})); console.log(end); });`;
-    await run({ binary: fakeCli(body) });
-    const msg = await Bun.file(join(dir, "msg.txt")).text();
+    await run({ binary: fakeCli(answerBody(APPROVE)) });
+    const calls = (await Bun.file(join(dir, "calls.log")).text()).trim().split("\n").map((l) => JSON.parse(l));
+    const msg: string = calls[0].args[calls[0].args.length - 1];
     expect(msg).not.toContain("anima_github");
     expect(msg).toContain("the host posts the review");
   });
