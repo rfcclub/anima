@@ -242,7 +242,7 @@ export function buildSanitizedChildEnv(
   return env;
 }
 
-function defaultSpawnProcess(opts: {
+export function defaultSpawnProcess(opts: {
   argv: string[];
   cwd: string;
   env: Record<string, string>;
@@ -440,7 +440,7 @@ export function isWindowsProcessTreeAlive(
   return descendants.length > 0;
 }
 
-function defaultIsProcessGroupAlive(pid: number): boolean {
+export function defaultIsProcessGroupAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   if (process.platform === "win32") {
     return isWindowsProcessTreeAlive(pid);
@@ -455,7 +455,7 @@ function defaultIsProcessGroupAlive(pid: number): boolean {
   }
 }
 
-async function readBoundedStream(
+export async function readBoundedStream(
   stream: ReadableStream<Uint8Array> | null,
   maxBytes: number,
 ): Promise<string> {
@@ -541,7 +541,7 @@ function summarizeAsks(asks: unknown, secretValues: readonly string[]): string {
   return "kiro requested human approval (exit code 3)";
 }
 
-async function ensureProcessTreeDead(
+export async function ensureProcessTreeDead(
   child: KiroChildProcess,
   isAlive: (pid: number) => boolean,
   killGraceMs: number,

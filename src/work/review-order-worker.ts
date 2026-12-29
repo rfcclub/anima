@@ -4,18 +4,18 @@
  * Pure dependency-injected loop over `WorkOrderQueue` (`lane: "review"`): all live GitHub / git-checkout /
  * review-posting ports are injected by `src/work/production.ts` (`createProductionReviewOrderWorker`).
  */
-import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { MeshJobsWorkConfig } from "../mesh-jobs/config";
 import { findReview, type ConsumerLog, type GitHubReader, type PullRequestReview, type TurnRunner } from "../mesh-jobs/consumer";
-import { buildReviewMessage } from "../mesh-jobs/review-message";
+import { buildReviewMessage, filterDiff } from "../mesh-jobs/review-message";
 import { parseReviewText, reviewConclusion, type ReviewEvent } from "../mesh-jobs/review-text";
 import type { ReviewTree } from "../mesh-jobs/review-tree";
 import type { ReviewVerdict } from "../mesh-jobs/verdict-retain";
-import { createKiroAdapter, type KiroProcessSpawner } from "./adapter-kiro";
+import type { KiroProcessSpawner } from "./adapter-kiro";
 import { baseForRepo } from "./config";
 import type { ReviewInfo } from "./evidence";
 import { laneAgents } from "./lane-agents";
+import { runKiroReview } from "./kiro-review-cli";
 import type { LaneProvider } from "./lane-providers";
 import {
   createOrderDoneVerifier,
@@ -25,37 +25,12 @@ import {
   type WorkOrderWorkerHandle,
 } from "./order-production";
 import type { WorkOrderQueue } from "./order-queue";
-import type { WorkOrderCredits } from "./order-queue";
 import type { OrderSessionOutcome } from "./order-runner";
 import type { OpenPrCandidate, PrFeedbackSummary } from "./order-scanner";
 import { agentActivity } from "../mesh-a2a/agent-activity";
 import { redactSecrets } from "./publish-secrets";
 
 const DEFAULT_REVIEW_TURN_TIMEOUT_MS = 30 * 60_000;
-const KIRO_REVIEW_FILE = "review.md";
-const KIRO_REVIEW_MAX_BYTES = 256 * 1024;
-/** Reads a file the session wrote: no-follow open, regular file only, bounded size. Anything else yields null. */
-export function readRegularFile(path: string, maxBytes: number): string | null {
-  let fd: number | null = null;
-  try {
-    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
-    const st = fstatSync(fd);
-    if (!st.isFile() || st.size > maxBytes) return null;
-    const buf = Buffer.alloc(st.size);
-    let off = 0;
-    while (off < st.size) {
-      const n = readSync(fd, buf, off, st.size - off, off);
-      if (n <= 0) break;
-      off += n;
-    }
-    return buf.subarray(0, off).toString("utf8");
-  } catch {
-    return null;
-  } finally {
-    if (fd !== null) closeSync(fd);
-  }
-}
-
 const KIRO_RETRY_AFTER_MS = 5_000;
 const KIRO_SLOT_REST_MS = 5 * 60_000;
 const FULL_SHA = /^[0-9a-f]{40}$/i;
@@ -107,12 +82,13 @@ export interface ReviewOrderWorkerDeps {
    */
   lanes?: readonly LaneProvider[];
   /**
-   * How a review order on a `kiro` slot runs (#1466). Without it a Kiro slot returns the order to the queue. The
-   * session never gets trust approval and never gets a GitHub token: the child sees a sanitized environment, the
-   * read-only review checkout as its working directory, and writes its verdict to a file in the order's scratch
-   * directory, which the host reads and posts.
+   * How a review order on a `kiro` slot runs (#1466): text only, through the plain `kiro-cli` with an
+   * operator-installed agent that has no tools. The host passes the diff in the prompt, reads the final answer
+   * from the JSON event stream and posts it. No checkout access, no review file, no GitHub token. `accepted`
+   * stays false until the operator has the live adversarial run on record; until then a Kiro slot returns its
+   * order to the queue.
    */
-  kiro?: { binary: string; agent?: string; budget?: number; spawnProcess?: KiroProcessSpawner };
+  kiro?: { binary: string; agent?: string; accepted?: boolean; spawnProcess?: KiroProcessSpawner };
   runOnStart?: boolean;
   signal?: AbortSignal;
   log: ConsumerLog;
@@ -244,7 +220,6 @@ export async function createReviewOrderWorkerTick(
       return { base: baseRef || baseForRepo(config.repoBases, config.base, order.repo) };
     },
     runSession: async (sessionInput): Promise<OrderSessionOutcome> => {
-      let kiroCredits: WorkOrderCredits | undefined;
       const outcome = await (async ({ order, signal, markRunning, lane, workspace }: typeof sessionInput): Promise<OrderSessionOutcome> => {
       const agentName = order.assignee?.trim() ?? "";
       const targetHead = order.prHead?.trim() ?? "";
@@ -345,65 +320,39 @@ export async function createReviewOrderWorkerTick(
         try {
           markRunning?.();
           if (lane?.kind === "kiro") {
-            // Fail closed and never run the untrusted diff without a checkout the session can only read.
-            if (!input.kiro || !input.kiro.agent || !tree) {
-              kiroRetry = !input.kiro ? "kiro review is not configured" : !input.kiro.agent ? "kiro review agent with isolation is not configured" : "review checkout unavailable";
+            // Fail closed: the untrusted diff never reaches a session whose isolation is not accepted and verified.
+            if (!input.kiro) {
+              kiroRetry = "kiro review is not configured";
+            } else if (!input.kiro.agent) {
+              kiroRetry = "kiro review agent with no tools is not configured";
+            } else if (!input.kiro.accepted) {
+              kiroRetry = "kiro review is not accepted for unattended use";
+            } else if (filterDiff(diff).note.startsWith("WARNING, INCOMPLETE")) {
+              kiroRetry = "kiro review needs the complete diff";
             } else {
-              const reviewFile = join(workspace.tmp, KIRO_REVIEW_FILE);
-              rmSync(reviewFile, { force: true });
-              const now = new Date().toISOString();
-              const adapter = createKiroAdapter({
-                buildTask: () =>
-                  `${message}\n\nDo not use any tool except writing the review file. Write the complete review text, in the format above, to ${reviewFile}. Do not post it anywhere.`,
-                allowedRepos: [order.repo],
+              const res = await runKiroReview({
                 binary: input.kiro.binary,
                 agent: input.kiro.agent,
-                trust: false,
-                ...(input.kiro.budget !== undefined ? { budget: input.kiro.budget } : {}),
-                ...(input.kiro.spawnProcess ? { spawnProcess: input.kiro.spawnProcess } : {}),
-                log: (line) => log("info", line, { orderId: order.orderId }),
-              });
-              const res = await adapter.run({
-                work: {
-                  workId: order.orderId, repo: order.repo, issue: 0, lane: "anima", approvedDigest: "0".repeat(12),
-                  author: agentName, provider: "kiro", model: "auto", profile: null, state: "running", generation: 1,
-                  branch: workspace.branch, root: workspace.root,
-                  caps: { maxStalledRounds: 1, maxIterationsPerSession: 1, sessionWallMs: turnTimeoutMs },
-                  sessionsUsed: 0, iterationsUsed: 0, execMsUsed: 0, prNumber, prHead: targetHead, prUrl: null,
-                  blockedReason: null, startJobId: null, createdAt: now, updatedAt: now,
-                },
-                session: {
-                  sessionId: `ses_${order.orderId}`, workId: order.orderId, no: 1, jobId: order.orderId, claimId: order.orderId,
-                  generation: 1, profile: null, provider: "kiro", deadlineMs: turnTimeoutMs, graceMs: 0, heldMs: 0,
-                  startedAt: now, endedAt: null, stopCause: null, iterations: 0, execMs: 0, endedUnknown: false,
-                  handoffNote: null, kind: "start-work",
-                },
-                claim: { id: order.orderId, jobId: order.orderId },
-                kind: "start-work",
-                maxIterations: 1,
+                prompt: message,
+                dir: join(workspace.tmp, "kiro-review"),
                 deadlineMs: turnTimeoutMs,
                 signal: turnAc.signal,
-                workspace: {
-                  root: workspace.root, tree: tree.dir, gitDir: join(workspace.root, "git"), tmp: workspace.tmp,
-                  home: workspace.home, branch: workspace.branch, created: true,
-                },
+                ...(input.kiro.spawnProcess ? { spawnProcess: input.kiro.spawnProcess } : {}),
               });
-              if (res.credits !== undefined) kiroCredits = res.credits;
-              if (res.cessation !== "proven") {
-                turnError = new Error(res.cessationCheck ?? "kiro child process tree cessation unproven");
-              } else if (res.stopCause === "deadline") {
+              if (res.kind === "answer") {
+                finalText = res.text;
+              } else if (res.kind === "deadline") {
                 timedOut = true;
-              } else if (res.stopCause === "done") {
-                // Only a regular file the session wrote counts; anything else leaves no verdict.
-                finalText = readRegularFile(reviewFile, KIRO_REVIEW_MAX_BYTES) ?? "";
-              } else if (res.stopCause === "interrupted") {
+              } else if (res.kind === "interrupted") {
                 // The cancel path below decides what that means.
-              } else if (res.stopCause === "question") {
-                // An approval request means the session lacks a grant: the order goes back for another slot, never dropped.
-                kiroRetry = `kiro asked for approval: ${res.blockedReason ?? "approval requested"}`;
+              } else if (res.kind === "unproven") {
+                turnError = new Error(res.reason);
               } else {
-                // Failure, no credits left or the budget stop: never an approval, and the order is not dropped.
-                kiroRetry = res.blockedReason ?? res.stopCause;
+                // No verdict: never an approval, and the order is not dropped.
+                if (res.unsafe) {
+                  log("error", "kiro review refused or broke isolation", { orderId: order.orderId, reason: res.reason });
+                }
+                kiroRetry = res.reason;
               }
             }
           } else {
@@ -515,7 +464,7 @@ export async function createReviewOrderWorkerTick(
       }
       return completeLanded(posted);
       })(sessionInput);
-      return kiroCredits !== undefined && outcome.credits === undefined ? { ...outcome, credits: kiroCredits } : outcome;
+      return outcome;
     },
   });
 

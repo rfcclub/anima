@@ -1231,13 +1231,13 @@ export async function createProductionReviewOrderWorker(
     log("error", "lane file ignored at start", { path: laneFilePath, error: laneFile.error });
   }
   const initial = laneFile && !("error" in laneFile) ? laneFile.review : undefined;
-  // A Kiro review slot (#1466) uses the same binary and credit ceiling as the work lane's Kiro slots.
-  const kiroCfg = initial?.some((l) => l.kind === "kiro") ? parseKiroSlotConfig(readLaneSlotEnv(process.env)) : null;
-  if (kiroCfg && "error" in kiroCfg) log("error", "kiro review slots will return their orders; invalid kiro config", { error: kiroCfg.error });
-  const kiroReview = kiroCfg && "config" in kiroCfg
-    ? { binary: kiroCfg.config.binary, ...(process.env.ANIMA_KIRO_REVIEW_AGENT ? { agent: process.env.ANIMA_KIRO_REVIEW_AGENT } : {}), ...(kiroCfg.config.budget !== undefined ? { budget: kiroCfg.config.budget } : {}) }
-    : kiroCfg ? undefined : { binary: "kirocrew", ...(process.env.ANIMA_KIRO_REVIEW_AGENT ? { agent: process.env.ANIMA_KIRO_REVIEW_AGENT } : {}) };
-  const stop = await createReviewOrderWorkerTick({ ...deps, ...(kiroReview ? { kiro: kiroReview } : {}), ...(initial ? { lanes: initial } : {}) });
+  // A Kiro review slot (#1466) runs the plain kiro-cli with a no-tools agent; it stays off until the operator accepts it.
+  const kiroReview = {
+    binary: process.env.ANIMA_KIRO_REVIEW_CLI?.trim() || "kiro-cli",
+    ...(process.env.ANIMA_KIRO_REVIEW_AGENT ? { agent: process.env.ANIMA_KIRO_REVIEW_AGENT } : {}),
+    accepted: process.env.ANIMA_KIRO_REVIEW_ACCEPTED === "1",
+  };
+  const stop = await createReviewOrderWorkerTick({ ...deps, kiro: kiroReview, ...(initial ? { lanes: initial } : {}) });
   const reloader = createLaneConfigReloader({
     lane: "review",
     path: laneFilePath,

@@ -1,16 +1,27 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import type { PullRequestReview } from "../../src/mesh-jobs/consumer";
 import type { ReviewInfo } from "../../src/work/evidence";
+import { parseKiroReviewStream, verifyTextOnlyAgent } from "../../src/work/kiro-review-cli";
 import type { LaneProvider } from "../../src/work/lane-providers";
 import { WorkOrderQueue } from "../../src/work/order-queue";
-import { createReviewOrderWorkerTick, readRegularFile } from "../../src/work/review-order-worker";
+import { createReviewOrderWorkerTick } from "../../src/work/review-order-worker";
 
 const HEAD = "1".repeat(40);
 const KIRO: LaneProvider = { kind: "kiro", provider: "kiro", model: "auto", slots: 1, trust: false, anyRepo: true };
+const NO_TOOLS = {
+  name: "review-isolated", tools: [], allowedTools: [], mcpServers: {}, hooks: {}, toolsSettings: {}, resources: [],
+  includeMcpJson: false, includePowers: false,
+};
+
+function chunk(text: string): string {
+  return JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+}
+const END = JSON.stringify({ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } });
+const APPROVE = "Reviewer: carin\nAPPROVE\n\nLooks fine.";
 
 function config(cloneUrl: string): MeshJobsWorkConfig {
   return {
@@ -25,9 +36,16 @@ function config(cloneUrl: string): MeshJobsWorkConfig {
 
 describe("review order on a kiro slot (#1466)", () => {
   let dir = "";
+  let home = "";
+  let savedHome: string | undefined;
   let queue: WorkOrderQueue;
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "anima-review-kiro-"));
+    home = join(dir, "home");
+    mkdirSync(join(home, ".kiro", "agents"), { recursive: true });
+    writeFileSync(join(home, ".kiro", "agents", "review-isolated.json"), JSON.stringify(NO_TOOLS));
+    savedHome = process.env.HOME;
+    process.env.HOME = home;
     queue = WorkOrderQueue.open(join(dir, "orders.db"));
     const repo = join(dir, "org-repo");
     mkdirSync(repo, { recursive: true });
@@ -38,21 +56,23 @@ describe("review order on a kiro slot (#1466)", () => {
     git(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "init"]);
   });
   afterEach(() => {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
     queue.close();
     rmSync(dir, { recursive: true, force: true });
   });
 
-  /** A fake `kirocrew`: records its argv, then runs `body` with the review file path found in the message. */
-  function fakeKiro(body: string): string {
-    const script = join(dir, "fake-kiro.ts");
-    const wrapper = join(dir, "kirocrew");
+  /** A fake plain CLI: records its argv, working directory and token variables, then runs `body`. */
+  function fakeCli(body: string): string {
+    const script = join(dir, "fake-cli.ts");
+    const wrapper = join(dir, "kiro-cli");
     writeFileSync(
       script,
-      `import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+      `import { appendFileSync, readdirSync } from "node:fs";
 const args = process.argv.slice(2);
-appendFileSync(${JSON.stringify(join(dir, "calls.log"))}, JSON.stringify({ args, gh: process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN ?? null }) + "\\n");
-const msg = readFileSync(args[args.indexOf("--message-file") + 1], "utf8");
-const file = /to (\\S+review\\.md)/.exec(msg)?.[1] ?? "";
+appendFileSync(${JSON.stringify(join(dir, "calls.log"))}, JSON.stringify({ args, cwd: process.cwd(), gh: process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN ?? null, entries: readdirSync(".") }) + "\\n");
+const line = (text) => JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+const end = JSON.stringify({ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } });
 ${body}
 `,
     );
@@ -61,10 +81,14 @@ ${body}
     return wrapper;
   }
 
+  const answerBody = (text: string) => `console.log(line(${JSON.stringify(text)})); console.log(end);`;
+
   async function run(opts: {
     binary: string;
     prAuthor?: string;
     noAgent?: boolean;
+    accepted?: boolean;
+    diff?: string;
     lanes?: LaneProvider[];
     turnTimeoutMs?: number;
     wait?: (rev: string) => boolean;
@@ -84,11 +108,11 @@ ${body}
       runOnStart: true,
       log: (l, m, f) => { if (process.env.DBG) console.log(l, m, JSON.stringify(f)); },
       lanes: opts.lanes ?? [KIRO],
-      kiro: { binary: opts.binary, ...(opts.noAgent ? {} : { agent: "review-isolated" }) },
+      kiro: { binary: opts.binary, accepted: opts.accepted ?? true, ...(opts.noAgent ? {} : { agent: "review-isolated" }) },
       ...(opts.turnTimeoutMs ? { turnTimeoutMs: opts.turnTimeoutMs } : {}),
       github: {
         pullRequest: async () => ({ headSha: HEAD, baseRef: "master", state: "open", merged: false, title: "T", body: "", author: opts.prAuthor ?? "finn-bot" }),
-        diff: async () => "diff --git a/a.ts b/a.ts\n+export const x = 1;\n",
+        diff: async () => opts.diff ?? "diff --git a/a.ts b/a.ts\n+export const x = 1;\n",
         issue: async () => ({ title: "", body: "", labels: [] }),
         reviews: async () => reviews,
         repositoryVisibility: async () => "public",
@@ -118,118 +142,152 @@ ${body}
     return { order: rev.orderId, posted, turns };
   }
 
-  test("one review on the current head, posted by the host, with no GitHub token and no trust approval", async () => {
-    const bin = fakeKiro(`writeFileSync(file, "Reviewer: carin\\nAPPROVE\\n\\nLooks fine.");
-console.log(JSON.stringify({ status: "completed", completed: true, exit_code: 0, credits: 1.5 }));`);
-    const out = await run({ binary: bin });
+  const provider: LaneProvider = { provider: "claude", model: "sonnet", slots: 1 };
+  const otherSlotTakes = () => queue.list({ state: "done", lane: "review" }).length > 0;
+
+  test("one review on the current head from the streamed answer, plain CLI, no token, no trust", async () => {
+    const out = await run({ binary: fakeCli(answerBody(APPROVE)) });
     expect(out.posted).toEqual([{ event: "APPROVE", agent: "carin" }]);
     expect(out.turns).toBe(0);
-    const order = queue.get(out.order)!;
-    expect(order.state).toBe("done");
-    expect(order.credits).toBe(1.5);
+    expect(queue.get(out.order)?.state).toBe("done");
     const calls = (await Bun.file(join(dir, "calls.log")).text()).trim().split("\n").map((l) => JSON.parse(l));
     expect(calls).toHaveLength(1);
-    expect(calls[0].args).not.toContain("--approval-mode");
-    expect(calls[0].args[calls[0].args.indexOf("--cwd") + 1]).toBe(join(dir, "review-tree"));
+    const args: string[] = calls[0].args;
+    expect(args.slice(0, 6)).toEqual(["chat", "--v3", "--workspace-trust=untrusted", "--agent", "review-isolated", "--trust-tools="]);
+    expect(args).toContain("stream-json");
+    expect(args).not.toContain("--trust-all-tools");
+    expect(args).not.toContain("--resume");
+    expect(calls[0].cwd).not.toBe(join(dir, "review-tree"));
+    expect(calls[0].entries).toEqual([]);
     expect(calls[0].gh).toBeNull();
   });
 
-  test("a missing verdict is never an approval", async () => {
-    const bin = fakeKiro(`console.log(JSON.stringify({ status: "completed", completed: true, exit_code: 0 }));`);
-    const out = await run({ binary: bin });
+  test("a tool call in the stream is never an approval", async () => {
+    const body = `console.log(line("Reviewer: carin\\nAPPROVE\\n\\nok"));
+console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "tool_call", title: "shell" } } }));
+console.log(end);`;
+    const out = await run({ binary: fakeCli(body), lanes: [KIRO, provider], wait: otherSlotTakes });
+    expect(out.posted).toEqual([{ event: "APPROVE", agent: "carin" }]);
+    expect(out.turns).toBe(1);
+  }, 20_000);
+
+  test("a permission request is never an approval", async () => {
+    const body = `console.log(JSON.stringify({ jsonrpc: "2.0", id: 5, method: "session/request_permission", params: {} })); console.log(end);`;
+    const out = await run({ binary: fakeCli(body), lanes: [KIRO, provider], wait: otherSlotTakes });
+    expect(out.turns).toBe(1);
+  }, 20_000);
+
+  test("a missing final answer is never an approval", async () => {
+    const out = await run({ binary: fakeCli("console.log(end);") });
     expect(out.posted).toEqual([]);
     expect(queue.get(out.order)?.state).not.toBe("done");
   });
 
-  test("an unreadable verdict is never an approval", async () => {
-    const bin = fakeKiro(`writeFileSync(file, "I think this is fine, ship it");
-console.log(JSON.stringify({ status: "completed", completed: true, exit_code: 0 }));`);
-    const out = await run({ binary: bin });
+  test("an unreadable answer is never an approval", async () => {
+    const out = await run({ binary: fakeCli(answerBody("I think this is fine, ship it")) });
+    expect(out.posted).toEqual([]);
+    expect(queue.get(out.order)?.state).not.toBe("done");
+  });
+
+  test("a stream that ends without an end of turn is never an approval", async () => {
+    const out = await run({ binary: fakeCli(`console.log(line(${JSON.stringify(APPROVE)}));`) });
     expect(out.posted).toEqual([]);
     expect(queue.get(out.order)?.state).not.toBe("done");
   });
 
   test("a timeout is never an approval", async () => {
-    const bin = fakeKiro(`await new Promise((r) => setTimeout(r, 30000));`);
-    const out = await run({ binary: bin, turnTimeoutMs: 1000 });
+    const out = await run({ binary: fakeCli("await new Promise((r) => setTimeout(r, 30000));"), turnTimeoutMs: 1000 });
     expect(out.posted).toEqual([]);
     expect(queue.get(out.order)?.state).not.toBe("done");
   }, 20_000);
 
   test("a self-review assignment never starts Kiro and never approves", async () => {
-    const bin = fakeKiro(`writeFileSync(file, "Reviewer: carin\\nAPPROVE\\n\\nok");
-console.log(JSON.stringify({ status: "completed", completed: true, exit_code: 0 }));`);
-    const out = await run({ binary: bin, prAuthor: "carin-bot" });
+    const out = await run({ binary: fakeCli(answerBody(APPROVE)), prAuthor: "carin-bot" });
     expect(out.posted).toEqual([]);
     expect(await Bun.file(join(dir, "calls.log")).exists()).toBe(false);
   });
 
   test("a Kiro failure puts the order back and another slot takes it", async () => {
-    const bin = fakeKiro(`console.error("out of credits"); process.exit(1);`);
-    const provider: LaneProvider = { provider: "claude", model: "sonnet", slots: 1 };
-    const out = await run({
-      binary: bin,
-      lanes: [KIRO, provider],
-      wait: () => queue.list({ state: "done", lane: "review" }).length > 0,
-    });
+    const out = await run({ binary: fakeCli(`console.error("out of credits"); process.exit(1);`), lanes: [KIRO, provider], wait: otherSlotTakes });
     expect(out.posted).toEqual([{ event: "APPROVE", agent: "carin" }]);
     expect(out.turns).toBe(1);
-    expect(queue.list({ state: "done", lane: "review" })).toHaveLength(1);
   }, 20_000);
-  test("without an isolated agent Kiro never starts and the order goes to another slot", async () => {
-    const bin = fakeKiro(`console.log(JSON.stringify({ status: "completed", completed: true, exit_code: 0 }));`);
-    const provider: LaneProvider = { provider: "claude", model: "sonnet", slots: 1 };
-    const out = await run({ binary: bin, noAgent: true, lanes: [KIRO, provider], wait: () => queue.list({ state: "done", lane: "review" }).length > 0 });
+
+  test("without an agent Kiro never starts and the order goes to another slot", async () => {
+    const out = await run({ binary: fakeCli(answerBody(APPROVE)), noAgent: true, lanes: [KIRO, provider], wait: otherSlotTakes });
     expect(await Bun.file(join(dir, "calls.log")).exists()).toBe(false);
     expect(out.turns).toBe(1);
   }, 20_000);
 
-  test("the isolated agent is passed to the child", async () => {
-    const bin = fakeKiro(`writeFileSync(file, "Reviewer: carin\\nAPPROVE\\n\\nok");
-console.log(JSON.stringify({ status: "completed", completed: true, exit_code: 0 }));`);
-    await run({ binary: bin });
-    const calls = (await Bun.file(join(dir, "calls.log")).text()).trim().split("\n").map((l) => JSON.parse(l));
-    expect(calls[0].args[calls[0].args.indexOf("--agent") + 1]).toBe("review-isolated");
-  });
-
-  test("an approval request puts the order back and another slot takes it", async () => {
-    const bin = fakeKiro(`console.log(JSON.stringify({ status: "asked", exit_code: 3, asks: "write file" })); process.exit(3);`);
-    const provider: LaneProvider = { provider: "claude", model: "sonnet", slots: 1 };
-    const out = await run({ binary: bin, lanes: [KIRO, provider], wait: () => queue.list({ state: "done", lane: "review" }).length > 0 });
+  test("until the operator accepts the isolation Kiro never starts", async () => {
+    const out = await run({ binary: fakeCli(answerBody(APPROVE)), accepted: false, lanes: [KIRO, provider], wait: otherSlotTakes });
+    expect(await Bun.file(join(dir, "calls.log")).exists()).toBe(false);
     expect(out.turns).toBe(1);
   }, 20_000);
 
-  test("a review file that is a symlink is never read", async () => {
-    const outside = join(dir, "outside.txt");
-    writeFileSync(outside, "Reviewer: carin\nAPPROVE\n\nok");
-    const bin = fakeKiro(`const fs = await import("node:fs");
-fs.symlinkSync(${JSON.stringify(outside)}, file);
-console.log(JSON.stringify({ status: "completed", completed: true, exit_code: 0 }));`);
-    const out = await run({ binary: bin });
-    expect(out.posted).toEqual([]);
-    expect(queue.get(out.order)?.state).not.toBe("done");
-  });
+  test("an agent with tools is refused before the first prompt", async () => {
+    writeFileSync(join(home, ".kiro", "agents", "review-isolated.json"), JSON.stringify({ ...NO_TOOLS, tools: ["fs_read"] }));
+    const out = await run({ binary: fakeCli(answerBody(APPROVE)), lanes: [KIRO, provider], wait: otherSlotTakes });
+    expect(await Bun.file(join(dir, "calls.log")).exists()).toBe(false);
+    expect(out.turns).toBe(1);
+  }, 20_000);
 
-  test("readRegularFile refuses symlinks, FIFOs, oversize files and reads regular ones", () => {
-    const real = join(dir, "real.txt");
-    writeFileSync(real, "hello");
-    symlinkSync(real, join(dir, "link.txt"));
-    const fifo = join(dir, "fifo");
-    Bun.spawnSync(["mkfifo", fifo]);
-    expect(readRegularFile(real, 100)).toBe("hello");
-    expect(readRegularFile(real, 2)).toBeNull();
-    expect(readRegularFile(join(dir, "link.txt"), 100)).toBeNull();
-    expect(readRegularFile(fifo, 100)).toBeNull();
-    expect(readRegularFile(join(dir, "missing"), 100)).toBeNull();
-  });
+  test("an incomplete diff never runs Kiro", async () => {
+    const big = "diff --git a/a.ts b/a.ts\n+" + "x".repeat(400_000) + "\n";
+    const out = await run({ binary: fakeCli(answerBody(APPROVE)), diff: big + big.replace(/a\.ts/g, "b.ts"), lanes: [KIRO, provider], wait: otherSlotTakes });
+    expect(await Bun.file(join(dir, "calls.log")).exists()).toBe(false);
+    expect(out.posted.every((p) => p.event !== "APPROVE" || out.turns === 1)).toBe(true);
+  }, 20_000);
 
   test("the Kiro prompt never tells the session to call the GitHub tool", async () => {
-    const bin = fakeKiro(`writeFileSync(${JSON.stringify(join(dir, "msg.txt"))}, msg);
-writeFileSync(file, "Reviewer: carin\\nAPPROVE\\n\\nLooks fine.");
-console.log(JSON.stringify({ status: "completed", completed: true, exit_code: 0 }));`);
-    await run({ binary: bin });
+    const body = `import("node:fs").then((fs) => { fs.writeFileSync(${JSON.stringify(join(dir, "msg.txt"))}, args[args.length - 1]); console.log(line(${JSON.stringify(APPROVE)})); console.log(end); });`;
+    await run({ binary: fakeCli(body) });
     const msg = await Bun.file(join(dir, "msg.txt")).text();
     expect(msg).not.toContain("anima_github");
     expect(msg).toContain("the host posts the review");
+  });
+});
+
+describe("kiro review agent and stream checks (#1466)", () => {
+  let dir = "";
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "anima-kiro-agent-"));
+    mkdirSync(join(dir, "home", ".kiro", "agents"), { recursive: true });
+    mkdirSync(join(dir, "cwd"));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  const check = (spec: unknown, agent = "a") => {
+    writeFileSync(join(dir, "home", ".kiro", "agents", `${agent}.json`), JSON.stringify(spec));
+    return verifyTextOnlyAgent(agent, { home: join(dir, "home"), cwd: join(dir, "cwd") });
+  };
+
+  test("accepts only an agent with no tools, servers, hooks, resources or powers", () => {
+    expect(check({ ...NO_TOOLS, name: "a" }).ok).toBe(true);
+    expect(check({ ...NO_TOOLS, name: "a", tools: ["*"] }).ok).toBe(false);
+    expect(check({ ...NO_TOOLS, name: "a", allowedTools: ["fs_read"] }).ok).toBe(false);
+    expect(check({ ...NO_TOOLS, name: "a", mcpServers: { x: {} } }).ok).toBe(false);
+    expect(check({ ...NO_TOOLS, name: "a", hooks: { agentSpawn: [{}] } }).ok).toBe(false);
+    expect(check({ ...NO_TOOLS, name: "a", resources: ["file://x"] }).ok).toBe(false);
+    expect(check({ ...NO_TOOLS, name: "a", includeMcpJson: true }).ok).toBe(false);
+    expect(check({ ...NO_TOOLS, name: "a", includePowers: undefined }).ok).toBe(false);
+    expect(check({ ...NO_TOOLS, name: "other" }).ok).toBe(false);
+  });
+
+  test("refuses a missing spec, a bad name, a shadow and a directory that is not empty", () => {
+    expect(verifyTextOnlyAgent("nope", { home: join(dir, "home"), cwd: join(dir, "cwd") }).ok).toBe(false);
+    expect(verifyTextOnlyAgent("../x", { home: join(dir, "home"), cwd: join(dir, "cwd") }).ok).toBe(false);
+    expect(check({ ...NO_TOOLS, name: "a" }).ok).toBe(true);
+    mkdirSync(join(dir, "cwd", ".kiro", "agents"), { recursive: true });
+    expect(check({ ...NO_TOOLS, name: "a" }).ok).toBe(false);
+  });
+
+  test("the stream parser keeps line breaks and refuses tools, asks, junk and a missing end", () => {
+    const ok = parseKiroReviewStream([chunk("Reviewer: a\n"), chunk("APPROVE\n\nok"), END].join("\n"));
+    expect(ok).toEqual({ ok: true, answer: "Reviewer: a\nAPPROVE\n\nok" });
+    expect(parseKiroReviewStream([chunk("x"), "not json", END].join("\n")).ok).toBe(false);
+    expect(parseKiroReviewStream(chunk("x")).ok).toBe(false);
+    expect(parseKiroReviewStream(END).ok).toBe(false);
+    expect(parseKiroReviewStream([chunk("x".repeat(100)), END].join("\n"), 50).ok).toBe(false);
+    expect(parseKiroReviewStream([chunk("x"), JSON.stringify({ id: 1, result: { stopReason: "cancelled" } })].join("\n")).ok).toBe(false);
   });
 });
