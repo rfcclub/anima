@@ -169,6 +169,12 @@ describe("reviewer writing standard", () => {
     }
   });
 
+  test("a text-only review is told the exact signature line the host checks", () => {
+    const message = buildReviewMessage({ ...base, textOnly: true, diff: fileDiff("src/a.ts", "+export const a = 1;"), intent: null });
+    expect(message).toContain(`start it with the line "Reviewer: ${base.agent}" exactly`);
+    expect(message).not.toContain("<your agent name>");
+  });
+
   test("the writing standard leaves the existing review contract in place", () => {
     const message = buildReviewMessage({ ...base, diff: fileDiff("src/a.ts", "+export const a = 1;"), intent: null });
     for (const needle of [
