@@ -15,7 +15,7 @@ import {
   type RunNextWorkOrderDeps,
 } from "./order-runner";
 import type { LaneProvider } from "./lane-providers";
-import { laneSlotKey, nextRunning, slotsForKey } from "./lane-slots";
+import { laneSlotKey, nextRunning, claimAt, slotsForKey } from "./lane-slots";
 import { formatFailingChecksLine } from "./evidence";
 import type { OpenPrCandidate, PrFeedbackSummary } from "./order-scanner";
 import type { OrderWorkspace } from "./order-workspace";
@@ -500,7 +500,7 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
   // The slot list may be replaced while the lane runs (#1334); `lanes` is read at every claim, never captured.
   let lanes = options.lanes?.length ? options.lanes : undefined;
   const isSlotEligible = (lane: LaneProvider): boolean =>
-    lane.kind !== "kiro" || (lane.repos?.length ?? 0) > 0;
+    lane.kind !== "kiro" || lane.anyRepo === true || (lane.repos?.length ?? 0) > 0;
   const maxConcurrent = (): number =>
     lanes
       ? lanes.reduce((sum, lane) => sum + (isSlotEligible(lane) ? lane.slots : 0), 0)
@@ -524,6 +524,7 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
     const key = laneSlotKey(lane);
     setBusy(key, nextRunning(busyFor(lane), 0, "finish"));
   };
+  const kiroRestUntil = new Map<string, number>();
   const running = new Map<string, Promise<void>>();
   const laneId = createWorkOpaqueId("lane_");
   let stopped = false;
@@ -532,7 +533,8 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
     if (!stopped) fill();
   };
 
-  const hasKiroCandidate = (agent: string, repos: readonly string[]): boolean => {
+  const hasKiroCandidate = (agent: string, repos: readonly string[], anyRepo = false): boolean => {
+    if (anyRepo) return hasOpenCandidate(agent);
     if (repos.length === 0) return false;
     const allowed = new Set(repos.map((r) => r.trim().toLowerCase()).filter(Boolean));
     if (allowed.size === 0) return false;
@@ -564,8 +566,11 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
       // rule decides whether a claim would take the slot; at or above the cap it would not.
       const key = laneSlotKey(lane);
       if (nextRunning(busyFor(lane), slotsForKey(key, list), "claim") === busyFor(lane)) return false;
+      if (claimAt(busyFor(lane), slotsForKey(key, list), kiroRestUntil.get(key) ?? 0, Date.now()) === busyFor(lane)) return false;
       if (!isSlotEligible(lane)) return false;
-      if (lane.kind === "kiro") return hasKiroCandidate(agent, lane.repos ?? []);
+      if (lane.kind === "kiro") {
+        return hasKiroCandidate(agent, lane.repos ?? [], lane.anyRepo === true);
+      }
       return !skipProvider && hasOpenCandidate(agent);
     });
   };
@@ -601,11 +606,17 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
               ...(options.baseBranch !== undefined ? { baseBranch: options.baseBranch } : {}),
               ...(options.maxHandoffDepth !== undefined ? { maxHandoffDepth: options.maxHandoffDepth } : {}),
               ...(options.resolveContext ? { resolveContext: options.resolveContext } : {}),
-              ...(lane?.kind === "kiro" ? { allowedRepos: lane.repos ?? [] } : {}),
+              ...(lane?.kind === "kiro" && lane.anyRepo !== true ? { allowedRepos: lane.repos ?? [] } : {}),
               ...(options.signal ? { signal: options.signal } : {}),
               ...(options.manualRunningBoundary !== undefined ? { manualRunningBoundary: options.manualRunningBoundary } : {}),
               ...(options.claimLeaseMs !== undefined ? { claimLeaseMs: options.claimLeaseMs } : {}),
-              runSession: (input) => options.runSession({ ...input, ...(lane ? { lane } : {}) }),
+              runSession: async (input) => {
+                const outcome = await options.runSession({ ...input, ...(lane ? { lane } : {}) });
+                if (lane?.kind === "kiro" && outcome.status === "retry") {
+                  kiroRestUntil.set(laneSlotKey(lane), Date.now() + Math.max(1_000, outcome.slotRestMs ?? outcome.retryAfterMs));
+                }
+                return outcome;
+              },
               ...(options.verifyDone ? { verifyDone: options.verifyDone } : {}),
               ...(options.checkpointCommit ? { checkpointCommit: options.checkpointCommit } : {}),
               ...(options.activity ? { activity: options.activity } : {}),

@@ -64,6 +64,8 @@ export interface KiroAdapterDeps {
   allowedRepos?: readonly string[];
   /** Executable path or name; defaults to `"kirocrew"`. */
   binary?: string;
+  /** Gateway agent to run as (`--agent`); an operator-provisioned agent with deny roots and no send tools. */
+  agent?: string;
   /** Per-slot `--approval-mode trust` flag; defaults to `false`. */
   trust?: boolean;
   /** Optional hard credit ceiling (`--budget <CREDITS>`). */
@@ -240,7 +242,7 @@ export function buildSanitizedChildEnv(
   return env;
 }
 
-function defaultSpawnProcess(opts: {
+export function defaultSpawnProcess(opts: {
   argv: string[];
   cwd: string;
   env: Record<string, string>;
@@ -438,7 +440,7 @@ export function isWindowsProcessTreeAlive(
   return descendants.length > 0;
 }
 
-function defaultIsProcessGroupAlive(pid: number): boolean {
+export function defaultIsProcessGroupAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   if (process.platform === "win32") {
     return isWindowsProcessTreeAlive(pid);
@@ -453,7 +455,7 @@ function defaultIsProcessGroupAlive(pid: number): boolean {
   }
 }
 
-async function readBoundedStream(
+export async function readBoundedStream(
   stream: ReadableStream<Uint8Array> | null,
   maxBytes: number,
 ): Promise<string> {
@@ -539,7 +541,7 @@ function summarizeAsks(asks: unknown, secretValues: readonly string[]): string {
   return "kiro requested human approval (exit code 3)";
 }
 
-async function ensureProcessTreeDead(
+export async function ensureProcessTreeDead(
   child: KiroChildProcess,
   isAlive: (pid: number) => boolean,
   killGraceMs: number,
@@ -727,6 +729,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): WorkerAdapter {
           "auto",
           "--timeout",
           String(timeoutSec),
+          ...(deps.agent ? ["--agent", deps.agent] : []),
           ...(deps.budget !== undefined ? ["--budget", String(deps.budget)] : []),
           "--json",
           ...(trust ? ["--approval-mode", "trust"] : []),

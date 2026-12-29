@@ -20,6 +20,11 @@ export interface KiroLaneSlot {
   /** `--approval-mode trust` stays off by default; opt in per slot (`kiro:auto:<slots>:trust`). */
   trust: boolean;
   repos?: readonly string[];
+  /**
+   * Review lane only (#1466): the lane file named no repository allow-list, so the slot takes every repository the
+   * review lane covers. A work slot never sets it; an empty work allow-list still refuses every order.
+   */
+  anyRepo?: boolean;
 }
 
 export type LaneProvider = ProviderLaneSlot | KiroLaneSlot;

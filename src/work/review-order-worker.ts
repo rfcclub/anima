@@ -4,15 +4,18 @@
  * Pure dependency-injected loop over `WorkOrderQueue` (`lane: "review"`): all live GitHub / git-checkout /
  * review-posting ports are injected by `src/work/production.ts` (`createProductionReviewOrderWorker`).
  */
+import { join } from "node:path";
 import type { MeshJobsWorkConfig } from "../mesh-jobs/config";
 import { findReview, type ConsumerLog, type GitHubReader, type PullRequestReview, type TurnRunner } from "../mesh-jobs/consumer";
-import { buildReviewMessage } from "../mesh-jobs/review-message";
+import { buildReviewMessage, filterDiff } from "../mesh-jobs/review-message";
 import { parseReviewText, reviewConclusion, type ReviewEvent } from "../mesh-jobs/review-text";
 import type { ReviewTree } from "../mesh-jobs/review-tree";
 import type { ReviewVerdict } from "../mesh-jobs/verdict-retain";
+import type { KiroProcessSpawner } from "./adapter-kiro";
 import { baseForRepo } from "./config";
 import type { ReviewInfo } from "./evidence";
 import { laneAgents } from "./lane-agents";
+import { runKiroReview } from "./kiro-review-cli";
 import type { LaneProvider } from "./lane-providers";
 import {
   createOrderDoneVerifier,
@@ -28,6 +31,8 @@ import { agentActivity } from "../mesh-a2a/agent-activity";
 import { redactSecrets } from "./publish-secrets";
 
 const DEFAULT_REVIEW_TURN_TIMEOUT_MS = 30 * 60_000;
+const KIRO_RETRY_AFTER_MS = 5_000;
+const KIRO_SLOT_REST_MS = 5 * 60_000;
 const FULL_SHA = /^[0-9a-f]{40}$/i;
 
 function sameHead(a: string, b: string): boolean {
@@ -76,6 +81,14 @@ export interface ReviewOrderWorkerDeps {
    * runs at most the sum of the slots, and a review turn runs on the provider and model of the slot it holds.
    */
   lanes?: readonly LaneProvider[];
+  /**
+   * How a review order on a `kiro` slot runs (#1466): text only, through the plain `kiro-cli` with an
+   * operator-installed agent that has no tools. The host passes the diff in the prompt, reads the final answer
+   * from the JSON event stream and posts it. No checkout access, no review file, no GitHub token. `accepted`
+   * stays false until the operator has the live adversarial run on record; until then a Kiro slot returns its
+   * order to the queue.
+   */
+  kiro?: { binary: string; agent?: string; accepted?: boolean; spawnProcess?: KiroProcessSpawner };
   runOnStart?: boolean;
   signal?: AbortSignal;
   log: ConsumerLog;
@@ -206,7 +219,8 @@ export async function createReviewOrderWorkerTick(
       }
       return { base: baseRef || baseForRepo(config.repoBases, config.base, order.repo) };
     },
-    runSession: async ({ order, signal, markRunning, lane }): Promise<OrderSessionOutcome> => {
+    runSession: async (sessionInput): Promise<OrderSessionOutcome> => {
+      const outcome = await (async ({ order, signal, markRunning, lane, workspace }: typeof sessionInput): Promise<OrderSessionOutcome> => {
       const agentName = order.assignee?.trim() ?? "";
       const targetHead = order.prHead?.trim() ?? "";
       if (!agentName || order.prNumber === null || !FULL_SHA.test(targetHead)) {
@@ -232,6 +246,7 @@ export async function createReviewOrderWorkerTick(
 
       let tree: ReviewTree | null = null;
       let timedOut = false;
+      let kiroRetry: string | null = null;
       let finalText = "";
       let turnError: unknown = null;
       try {
@@ -276,6 +291,7 @@ export async function createReviewOrderWorkerTick(
         const existingReviews = await github.reviews(order.repo, prNumber);
         const intent = await linkedIntent(order.repo, atDiff.body || pr.body);
         const message = buildReviewMessage({
+          textOnly: lane?.kind === "kiro",
           agent: agentName,
           repo: order.repo,
           pr: prNumber,
@@ -303,6 +319,43 @@ export async function createReviewOrderWorkerTick(
         }, turnTimeoutMs);
         try {
           markRunning?.();
+          if (lane?.kind === "kiro") {
+            // Fail closed: the untrusted diff never reaches a session whose isolation is not accepted and verified.
+            if (!input.kiro) {
+              kiroRetry = "kiro review is not configured";
+            } else if (!input.kiro.agent) {
+              kiroRetry = "kiro review agent with no tools is not configured";
+            } else if (!input.kiro.accepted) {
+              kiroRetry = "kiro review is not accepted for unattended use";
+            } else if (filterDiff(diff).note.startsWith("WARNING, INCOMPLETE")) {
+              kiroRetry = "kiro review needs the complete diff";
+            } else {
+              const res = await runKiroReview({
+                binary: input.kiro.binary,
+                agent: input.kiro.agent,
+                prompt: message,
+                dir: join(workspace.tmp, "kiro-review"),
+                deadlineMs: turnTimeoutMs,
+                signal: turnAc.signal,
+                ...(input.kiro.spawnProcess ? { spawnProcess: input.kiro.spawnProcess } : {}),
+              });
+              if (res.kind === "answer") {
+                finalText = res.text;
+              } else if (res.kind === "deadline") {
+                timedOut = true;
+              } else if (res.kind === "interrupted") {
+                // The cancel path below decides what that means.
+              } else if (res.kind === "unproven") {
+                turnError = new Error(res.reason);
+              } else {
+                // No verdict: never an approval, and the order is not dropped.
+                if (res.unsafe) {
+                  log("error", "kiro review refused or broke isolation", { orderId: order.orderId, reason: res.reason });
+                }
+                kiroRetry = res.reason;
+              }
+            }
+          } else {
           const out = await input.runTurn({
             agent: agentName,
             message,
@@ -315,6 +368,7 @@ export async function createReviewOrderWorkerTick(
             ...(tree ? { reviewTree: tree.dir } : {}),
           });
           finalText = out?.finalText ?? "";
+          }
         } catch (error) {
           turnError = error;
         } finally {
@@ -379,6 +433,7 @@ export async function createReviewOrderWorkerTick(
       }
 
       if (timedOut) return { status: "limit", reason: "turn-timeout" };
+      if (kiroRetry !== null) return { status: "retry", reason: redactSecrets(kiroRetry).slice(0, 300), retryAfterMs: KIRO_RETRY_AFTER_MS, slotRestMs: KIRO_SLOT_REST_MS };
       if (turnError) {
         const message = redactSecrets(errorText(turnError));
         if (isTransientReviewFailure(message)) {
@@ -395,6 +450,9 @@ export async function createReviewOrderWorkerTick(
       if (current.state !== "open" || current.merged || !sameHead(current.headSha, targetHead)) {
         return { status: "limit", reason: "stale-head before postReview" };
       }
+      if (isSelfAuthor(current.author)) {
+        return { status: "limit", reason: `reviewer ${agentName} cannot review own pull request` };
+      }
       await postReview({
         agent: agentName,
         repo: order.repo,
@@ -408,6 +466,8 @@ export async function createReviewOrderWorkerTick(
         return { status: "error", reason: "review-not-posted after host fallback" };
       }
       return completeLanded(posted);
+      })(sessionInput);
+      return outcome;
     },
   });
 

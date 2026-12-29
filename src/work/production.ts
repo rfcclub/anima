@@ -1231,7 +1231,13 @@ export async function createProductionReviewOrderWorker(
     log("error", "lane file ignored at start", { path: laneFilePath, error: laneFile.error });
   }
   const initial = laneFile && !("error" in laneFile) ? laneFile.review : undefined;
-  const stop = await createReviewOrderWorkerTick({ ...deps, ...(initial ? { lanes: initial } : {}) });
+  // A Kiro review slot (#1466) runs the plain kiro-cli with a no-tools agent; it stays off until the operator accepts it.
+  const kiroReview = {
+    binary: process.env.ANIMA_KIRO_REVIEW_CLI?.trim() || "kiro-cli",
+    ...(process.env.ANIMA_KIRO_REVIEW_AGENT ? { agent: process.env.ANIMA_KIRO_REVIEW_AGENT } : {}),
+    accepted: process.env.ANIMA_KIRO_REVIEW_ACCEPTED === "1",
+  };
+  const stop = await createReviewOrderWorkerTick({ ...deps, kiro: kiroReview, ...(initial ? { lanes: initial } : {}) });
   const reloader = createLaneConfigReloader({
     lane: "review",
     path: laneFilePath,
