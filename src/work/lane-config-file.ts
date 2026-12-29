@@ -37,6 +37,7 @@ export function resolveLaneConfigFile(env: Readonly<Record<string, string | unde
 export type LaneConfig = Partial<Record<LaneName, LaneProvider[]>>;
 
 const PROVIDER_RE = /^[^\s\u0000-\u001f\u007f:]+$/;
+const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const MODEL_RE = /^[^\s\u0000-\u001f\u007f]+$/;
 
 function parseLane(lane: LaneName, value: unknown): { lanes: LaneProvider[] } | { error: string } {
@@ -47,15 +48,37 @@ function parseLane(lane: LaneName, value: unknown): { lanes: LaneProvider[] } | 
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { error: `${lane}[${index}]: expected an object` };
     const entry = raw as Record<string, unknown>;
     for (const key of Object.keys(entry)) {
-      if (!["provider", "model", "slots", "priority"].includes(key)) return { error: `${lane}[${index}]: unknown field "${key}"` };
+      if (!["provider", "model", "slots", "priority", "repos"].includes(key)) return { error: `${lane}[${index}]: unknown field "${key}"` };
     }
     const { provider, model, slots, priority } = entry;
     if (typeof provider !== "string" || !PROVIDER_RE.test(provider)) return { error: `${lane}[${index}]: provider must be a name without spaces or ":"` };
-    if (provider === "kiro") return { error: `${lane}[${index}]: the kiro slot kind is set in the env file, not here` };
+    if (provider === "kiro" && lane !== "review") return { error: `${lane}[${index}]: the kiro slot kind is set in the env file, not here` };
+    if (entry.repos !== undefined && provider !== "kiro") return { error: `${lane}[${index}]: repos is only for the kiro slot kind` };
     if (typeof model !== "string" || !MODEL_RE.test(model)) return { error: `${lane}[${index}]: model must be a name without spaces` };
     if (typeof slots !== "number" || !Number.isSafeInteger(slots) || slots < 1) return { error: `${lane}[${index}]: slots must be a whole number of 1 or more` };
     if (priority !== undefined && (typeof priority !== "number" || !Number.isFinite(priority))) return { error: `${lane}[${index}]: priority must be a number` };
     total += slots;
+    if (provider === "kiro") {
+      if (model !== "auto") return { error: `${lane}[${index}]: the kiro slot model must be "auto"` };
+      // Review has its own repository allow-list; unset means every repository the review lane covers (#1466).
+      // The slot never runs with trust approval: a review session must not change anything outside its checkout.
+      const repos = entry.repos;
+      let list: string[] | undefined;
+      if (repos !== undefined) {
+        if (!Array.isArray(repos) || repos.length === 0) return { error: `${lane}[${index}]: repos must be a non-empty list of owner/repo` };
+        list = [];
+        for (const repo of repos) {
+          if (typeof repo !== "string" || !REPO_RE.test(repo) || repo.includes("..")) return { error: `${lane}[${index}]: invalid repository "${String(repo)}" (expected owner/repo)` };
+          if (!list.some((r) => r.toLowerCase() === repo.toLowerCase())) list.push(repo);
+        }
+      }
+      entries.push({
+        lane: { kind: "kiro", provider: "kiro", model: "auto", slots, trust: false, ...(list ? { repos: list } : { anyRepo: true }) },
+        priority: priority === undefined ? 0 : (priority as number),
+        index,
+      });
+      continue;
+    }
     entries.push({ lane: { provider, model, slots }, priority: priority === undefined ? 0 : (priority as number), index });
   }
   if (total > MAX_LANE_SLOTS) return { error: `${lane}: ${total} slots in all; the limit is ${MAX_LANE_SLOTS}` };

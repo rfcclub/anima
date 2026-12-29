@@ -50,7 +50,7 @@ export interface OrderExecutionContext {
 export type OrderSessionOutcome =
   | { status: "done"; prNumber?: number; prHead?: string; agentNote?: string; credits?: WorkOrderCredits; cancelled?: boolean }
   | { status: "limit"; agentNote?: string; reason?: string; credits?: WorkOrderCredits; cancelled?: boolean }
-  | { status: "retry"; reason: string; retryAfterMs: number; credits?: WorkOrderCredits; cancelled?: boolean }
+  | { status: "retry"; reason: string; retryAfterMs: number; /** How long the slot that failed rests before it takes another order; default `retryAfterMs`. */ slotRestMs?: number; credits?: WorkOrderCredits; cancelled?: boolean }
   | { status: "error"; reason: string; credits?: WorkOrderCredits; cancelled?: boolean };
 
 export interface OrderCheckpointResult {

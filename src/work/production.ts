@@ -1231,7 +1231,13 @@ export async function createProductionReviewOrderWorker(
     log("error", "lane file ignored at start", { path: laneFilePath, error: laneFile.error });
   }
   const initial = laneFile && !("error" in laneFile) ? laneFile.review : undefined;
-  const stop = await createReviewOrderWorkerTick({ ...deps, ...(initial ? { lanes: initial } : {}) });
+  // A Kiro review slot (#1466) uses the same binary and credit ceiling as the work lane's Kiro slots.
+  const kiroCfg = initial?.some((l) => l.kind === "kiro") ? parseKiroSlotConfig(readLaneSlotEnv(process.env)) : null;
+  if (kiroCfg && "error" in kiroCfg) log("error", "kiro review slots will return their orders; invalid kiro config", { error: kiroCfg.error });
+  const kiroReview = kiroCfg && "config" in kiroCfg
+    ? { binary: kiroCfg.config.binary, ...(kiroCfg.config.budget !== undefined ? { budget: kiroCfg.config.budget } : {}) }
+    : kiroCfg ? undefined : { binary: "kirocrew" };
+  const stop = await createReviewOrderWorkerTick({ ...deps, ...(kiroReview ? { kiro: kiroReview } : {}), ...(initial ? { lanes: initial } : {}) });
   const reloader = createLaneConfigReloader({
     lane: "review",
     path: laneFilePath,
