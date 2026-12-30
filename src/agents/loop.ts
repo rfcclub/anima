@@ -697,6 +697,11 @@ export async function runLoopMode(
       if (compactionStep) {
         try { options.host!.endStep(compactionStep, compacted.status === "failed" ? "unknown" : "completed"); } catch { /* left open */ }
       }
+      // Size compaction is needed but did not happen: another request would grow the prompt past the window (#1488).
+      // Stop like a limit stop, so the work is handed off and requeued.
+      if (compacted.status === "failed" || compacted.retryWait) {
+        return finish("max_reached", i, { reason: "max_reached", outcome: "completed" });
+      }
     }
 
     // Build continuation prompt for next iteration

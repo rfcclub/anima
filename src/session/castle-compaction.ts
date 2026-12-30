@@ -42,6 +42,8 @@ const recentFailures = new Map<string, number>();
 
 export interface CompactionResult {
   status: "compacted" | "nothing" | "skipped" | "failed" | "stale";
+  /** Set on `nothing` when a failed compaction is still inside its COMPACT_RETRY_MS wait. */
+  retryWait?: boolean;
   reason?: CompactReason;
   summarized?: number;
   kept?: number;
@@ -253,7 +255,7 @@ export async function compactOverThreshold(input: {
   const failures = input.failures ?? recentFailures;
   const now = input.now?.() ?? Date.now();
   const failedAt = failures.get(input.sessionId);
-  if (failedAt !== undefined && now - failedAt < COMPACT_RETRY_MS) return { status: "nothing" };
+  if (failedAt !== undefined && now - failedAt < COMPACT_RETRY_MS) return { status: "nothing", retryWait: true };
   const result = await compactSession(
     { store: input.store, summarize: providerSummarizer(input.provider, input.model, input.work), log: input.log ?? structuredLog, now: () => now },
     { sessionId: input.sessionId, agent: input.agent, reason: "size", branching: input.branching },
