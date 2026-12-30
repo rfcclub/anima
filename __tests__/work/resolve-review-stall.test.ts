@@ -307,7 +307,7 @@ describe("finished orders that change nothing (#1477)", () => {
     expect(res.created.length).toBe(1);
     const o = res.created[0]!;
     queue.claim(o.orderId, "finn");
-    expect(queue.complete(o.orderId, "finn", "done").ok).toBe(true);
+    expect(queue.complete(o.orderId, "finn").ok).toBe(true);
   }
 
   test("after the cap of unchanged finishes no order is made and the pull request is flagged", async () => {
