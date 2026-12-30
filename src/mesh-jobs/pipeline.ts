@@ -18,6 +18,7 @@ import {
   parseActorLogins, workApproved, type IntentComment,
 } from "./intent-quorum";
 import { parseJsonValues, spawnGh, type GhRunner } from "./github";
+import { retryTransientRead } from "../work/read-retry";
 import type { ConsumerLog } from "./consumer";
 import type { MeshJobsPresence } from "./start";
 import type { MeshJobsWorkConfig } from "./config";
@@ -356,9 +357,11 @@ function labelledFirst<T>(items: T[], labelsOf: (item: T) => Array<{ name?: stri
  * last spoke (#783 review).
  */
 async function readIssueComments(gh: GhRunner, repo: string, number: number): Promise<IntentComment[]> {
-  const out = await gh([
+  // A temporary outage (a GitHub 503, a reset connection) is retried under a cap and a total deadline before the
+  // dispatcher gives up on this issue for the poll (#1296); a read that still fails dispatches nothing, as before.
+  const out = await retryTransientRead(() => gh([
     "api", `repos/${repo}/issues/${number}/comments?per_page=100`, "--paginate", "--jq", ".[]",
-  ]);
+  ]));
   return parseJsonValues(out).map((value) => {
     const comment = value as { id?: number; body?: string; user?: { login?: string }; html_url?: string; updated_at?: string };
     return {
