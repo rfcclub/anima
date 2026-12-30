@@ -1049,8 +1049,12 @@ export class WorkOrderQueue {
     // Feedback that differs from what the newest drop saw (a review, a comment, a check result) lifts the hold (#1450).
     if (target.feedbackFp != null && rows.length > 0 && target.feedbackFp !== newestFp) return { count: stallStep(0, "feedback-changed"), key: null };
     for (const row of rows) {
-      if (row.state !== "dropped") break;
       if ((row.feedback_fp ?? null) !== newestFp) break;
+      if (row.state === "done") {
+        // A finished order on this head that saw the same feedback changed nothing the scanner can see (#1477).
+        count = stallStep(count, "done-unchanged");
+        continue;
+      }
       const rowKey = stallKeyFromNote(row.handoff_note);
       if (rowKey === null || (key !== null && rowKey !== key)) break;
       key = rowKey;

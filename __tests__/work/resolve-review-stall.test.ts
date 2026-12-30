@@ -282,7 +282,7 @@ describe("hold rule laws (gdp-wired, #1450)", () => {
 
   test("the real function proves its laws", () => {
     const res = check("src/work/resolve-stall-rule.ts");
-    expect(res.out).toContain("5 of 5 stated laws proven");
+    expect(res.out).toContain("7 of 7 stated laws proven");
     expect(res.code).toBe(0);
   }, 60_000);
 
@@ -291,4 +291,39 @@ describe("hold rule laws (gdp-wired, #1450)", () => {
     expect(res.out).toContain("1 broken");
     expect(res.code).toBe(1);
   }, 60_000);
+});
+
+describe("finished orders that change nothing (#1477)", () => {
+  const fb = (over: Partial<PrFeedbackSummary> = {}) => feedback({ changeRequests: 1, unresolvedComments: 0, ...over });
+  const gh = (head: string, f: () => PrFeedbackSummary): OrderScannerGitHub => ({
+    listApprovedIssues: async () => [],
+    listOpenPrs: async () => [{ repo: "org/anima", number: 5, headSha: head, authorLogin: "finn-bot", state: "open", merged: false }],
+    readPrFeedback: async () => f(),
+  });
+  const scan = (f: () => PrFeedbackSummary) =>
+    scanWorkOrders({ queue, github: gh(f().headSha, f), repos: ["org/anima"], knownAgents: new Set(["finn"]), actorToAgent: { "finn-bot": "finn" } });
+  async function finishOne(f: () => PrFeedbackSummary): Promise<void> {
+    const res = await scan(f);
+    expect(res.created.length).toBe(1);
+    const o = res.created[0]!;
+    queue.claim(o.orderId, "finn");
+    expect(queue.complete(o.orderId, "finn").ok).toBe(true);
+  }
+
+  test("after the cap of unchanged finishes no order is made and the pull request is flagged", async () => {
+    for (let i = 0; i < RESOLVE_STALL_CAP; i++) await finishOne(() => fb());
+    const res = await scan(() => fb());
+    expect(res.created).toEqual([]);
+    expect(res.blocked).toEqual([{ repo: "org/anima", prNumber: 5, headSha: HEAD }]);
+  });
+
+  test("a new review creates an order again", async () => {
+    for (let i = 0; i < RESOLVE_STALL_CAP; i++) await finishOne(() => fb());
+    expect((await scan(() => fb({ newestFeedbackAt: AFTER }))).created.length).toBe(1);
+  });
+
+  test("a new head creates an order", async () => {
+    for (let i = 0; i < RESOLVE_STALL_CAP; i++) await finishOne(() => fb());
+    expect((await scan(() => fb({ headSha: HEAD2 }))).created.length).toBe(1);
+  });
 });
