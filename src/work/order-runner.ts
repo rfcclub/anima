@@ -47,6 +47,23 @@ export interface OrderExecutionContext {
   failingChecks?: string[];
 }
 
+/** How often an order that stopped only on rate limits is put back before it is dropped. */
+export const RATE_LIMIT_REQUEUE_MAX = 3;
+const RATE_LIMIT_MIN_WAIT_MS = 30_000;
+const RATE_LIMIT_MAX_WAIT_MS = 10 * 60_000;
+const RATE_LIMIT_NOTE = /^\[host\] rate-limit-retries=(\d+)\n?/;
+
+/** The wait before a rate-limited order runs again: the endpoint's `Retry-After`, kept between 30 s and 10 min. */
+export function rateLimitWaitMs(retryAfterMs: number): number {
+  return Math.min(RATE_LIMIT_MAX_WAIT_MS, Math.max(RATE_LIMIT_MIN_WAIT_MS, retryAfterMs));
+}
+
+/** How many rate-limit requeues this order's handoff note records. */
+export function rateLimitRetriesFromNote(note: string | null | undefined): number {
+  const hit = RATE_LIMIT_NOTE.exec(note ?? "");
+  return hit ? Number(hit[1]) : 0;
+}
+
 export type OrderSessionOutcome =
   | { status: "done"; prNumber?: number; prHead?: string; agentNote?: string; credits?: WorkOrderCredits; cancelled?: boolean }
   | { status: "limit"; agentNote?: string; reason?: string; credits?: WorkOrderCredits; cancelled?: boolean }
@@ -495,7 +512,34 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
 
     // A transient provider failure leaves the review undone: put a fresh order for the same reviewer and head at the
     // queue with a short back-off instead of waiting for the next scan (bounded retries per head).
-    if (outcome.status === "retry") {
+    // A work order that stopped only on rate limits goes back to the queue with a delay, a bounded number of times;
+    // past the bound it is dropped like any other failure.
+    if (outcome.status === "retry" && order.kind !== "review") {
+      const tries = rateLimitRetriesFromNote(order.handoffNote);
+      if (tries < RATE_LIMIT_REQUEUE_MAX) {
+        if (takenOver()) return superseded();
+        const prior = (order.handoffNote ?? "").replace(RATE_LIMIT_NOTE, "");
+        const note = `[host] rate-limit-retries=${tries + 1}\n${prior}`.slice(0, HANDOFF_MAX_CHARS);
+        const handed = deps.queue.handoff(order.orderId, deps.agent, note, {
+          notBefore: new Date(Date.now() + rateLimitWaitMs(outcome.retryAfterMs)).toISOString(),
+          maxDepth: order.kind === "resolve-review" ? Infinity : (deps.maxHandoffDepth ?? DEFAULT_MAX_HANDOFF_DEPTH),
+          ...(credits !== undefined ? { credits } : {}),
+          attempt,
+          source: deps.claimSource,
+          reasonCode: "released",
+        });
+        if (!handed.ok && handed.reason === "stale-attempt") return superseded();
+        if (handed.ok) {
+          const cleanup =
+            deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
+          deps.log?.("info", "work order requeued after a rate limit", {
+            orderId: order.orderId, nextOrderId: handed.next.orderId, retries: tries + 1, agent: deps.agent,
+          });
+          return { status: "handed-off", previous: handed.previous, next: handed.next, ...(cleanup ? { cleanup } : {}) };
+        }
+      }
+      // Cap spent or the queue refused the handoff: the order ends like any other failure.
+    } else if (outcome.status === "retry") {
       if (takenOver()) return superseded();
       const reason = outcome.reason?.trim() || "transient failure";
       const dropped = deps.queue.drop(

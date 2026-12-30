@@ -14,10 +14,27 @@ import { retryProviderQuery } from "./transient-retry-rules";
 /** How long the first retry waits; the n-th retry waits n times this. */
 export const PROVIDER_RETRY_BACKOFF_MS = 1_000;
 
+/** The longest a rate-limit answer's `Retry-After` is honored for one in-turn wait. */
+export const RATE_LIMIT_MAX_WAIT_MS = 30_000;
+
 const TRANSIENT_STATUSES = new Set([500, 502, 503, 504]);
 
-/** True for a provider failure that is an HTTP server error the provider itself typed (#1324). */
+/** True for a rate-limit or concurrency answer (HTTP 429) typed `RATE_LIMITED`, by a provider or by the router. */
+export function isRateLimitFailure(error: unknown): boolean {
+  return error instanceof ProviderError && error.code === "RATE_LIMITED" && error.status === 429;
+}
+
+/** The wait before the next attempt: the endpoint's `Retry-After` (capped) for a rate limit, else linear backoff. */
+export function providerRetryWaitMs(error: unknown, attempt: number, backoffMs: number): number {
+  if (isRateLimitFailure(error) && typeof (error as ProviderError).retryAfterMs === "number") {
+    return Math.min(RATE_LIMIT_MAX_WAIT_MS, Math.max(0, (error as ProviderError).retryAfterMs!));
+  }
+  return Math.max(0, backoffMs) * (attempt + 1);
+}
+
+/** True for a provider failure that is an HTTP server error or a 429 rate limit the provider itself typed (#1324). */
 export function isTransientProviderFailure(error: unknown): boolean {
+  if (isRateLimitFailure(error)) return true;
   return error instanceof ProviderError
     && error.code === "SERVER_ERROR"
     && typeof error.status === "number"
@@ -76,7 +93,7 @@ export async function shouldRetryProviderQuery(
   ) === 1;
   if (!decide()) return false;
   options.onRetry?.(attempt, error);
-  await abortableSleep(Math.max(0, backoffMs) * (attempt + 1), options.signal);
+  await abortableSleep(providerRetryWaitMs(error, attempt, backoffMs), options.signal);
   // A cancel during the backoff ends the retry: the failure is reported, never a fresh query after the cancel.
   return !options.signal?.aborted;
 }
