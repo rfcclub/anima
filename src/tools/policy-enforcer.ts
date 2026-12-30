@@ -152,7 +152,9 @@ export function checkSecretsPath(input: { tool: string; args: Record<string, unk
   // The operator's own credential files (git's plain-text store, gh's login, SSH keys, cloud and provider keys) are
   // refused the same way (#1356): the operating-system sandbox denies them to a shell, and only this check stops a
   // file tool. As for the secrets directory, a search that would walk into one of them is refused too.
-  for (const path of credentialPaths(home)) {
+  // git's own configuration files are refused too: they can hold a credential helper command or an inline token.
+  // They stay off the sandbox's deny-read list, because agent shells no longer read them (GIT_CONFIG_GLOBAL).
+  for (const path of [...credentialPaths(home), join(home, ".gitconfig"), join(home, ".config", "git", "config")]) {
     const credential = canonicalize(path);
     if (isPathInside(credential, target) || (RECURSIVE_TOOLS.has(tool) && isPathInside(target, credential))) {
       return { allowed: false, rule: "secrets-path", reason: `${tool} reaches an operator credential file`, target };

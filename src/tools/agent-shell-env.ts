@@ -59,7 +59,8 @@ export function isolatedShellEnvironment(agentName?: string): NodeJS.ProcessEnv 
   env.GIT_TERMINAL_PROMPT = "0";
   env.GIT_SSH_COMMAND = GIT_SSH_COMMAND;
   // Neither the operator's ~/.gitconfig (nor its XDG twin) nor the system file: their credential helpers, URL
-  // rewrites and user identity stay out of the agent's git, whatever else the command sets (#1356).
+  // rewrites and user identity stay out of the agent's git, even when a command replaces GIT_CONFIG_COUNT (#1356).
+  // A command that sets GIT_CONFIG_GLOBAL or HOME itself is deliberate misuse that only the sandbox stops.
   env.GIT_CONFIG_GLOBAL = "/dev/null";
   env.GIT_CONFIG_NOSYSTEM = "1";
   const identity = workAuthorIdentity(agent);

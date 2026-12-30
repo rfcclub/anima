@@ -264,8 +264,8 @@ describe("agent shells cannot fall back to the operator's login (#1356)", () => 
     }
   });
 
-  test("the read tool refuses git's plain-text store and gh's stored login", async () => {
-    for (const path of [join(home, ".git-credentials"), join(home, ".config", "gh", "hosts.yml")]) {
+  test("the read tool refuses git's plain-text store, gh's stored login and the global git config", async () => {
+    for (const path of [join(home, ".git-credentials"), join(home, ".config", "gh", "hosts.yml"), join(home, ".gitconfig")]) {
       const out = await executeTool(
         { id: "r", name: "read", arguments: JSON.stringify({ path }) },
         { agentName: "finn", cwd: home, policy: null },
