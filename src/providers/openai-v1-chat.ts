@@ -100,7 +100,7 @@ export class OpenAIv1ChatProvider implements Provider {
     }
 
     if (!response.ok) {
-      throw new ProviderError(statusToCode(response.status), this.config.id, await response.text());
+      throw new ProviderError(statusToCode(response.status), this.config.id, await response.text(), response.status);
     }
 
     const parsed = !this.isAnthropic && body.stream === true

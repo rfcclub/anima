@@ -27,6 +27,7 @@ import { AnthropicProvider } from "./providers/anthropic";
 import { OpenAIv1ChatProvider } from "./providers/openai-v1-chat";
 import { OpenAIv1ResponseProvider } from "./providers/openai-v1-response";
 import { isAsyncGenerator } from "./utils/async-generator";
+import { retryTransientProviderQuery } from "./providers/transient-retry";
 import { ProviderError, type Provider, type ProviderMessage, type ProviderResponse } from "./providers/interface";
 import { ProviderRegistry } from "./providers/registry";
 import { Compactor } from "./session/compactor";
@@ -273,6 +274,12 @@ export function isRotateTokenCommand(command: string | undefined): boolean {
   return typeof command === "string" && /^rotate-[a-z0-9-]+-token$/.test(command);
 }
 
+/** The note a retried talk query leaves on stderr, so a job log shows the outage it recovered from (#1324). */
+function talkProviderRetryNote(attempt: number, error: unknown): void {
+  const status = error instanceof ProviderError && error.status !== undefined ? ` (HTTP ${error.status})` : "";
+  process.stderr.write(`[talk] provider query failed${status}; retry ${attempt + 1}\n`);
+}
+
 async function talk(args: ParsedArgs): Promise<void> {
   const agentName = String(args.flags.agent ?? args.flags.a ?? args.positional[0] ?? "");
   const message = await resolveTalkMessage(String(args.flags.message ?? args.flags.m ?? args.positional[1] ?? ""));
@@ -465,7 +472,9 @@ async function talk(args: ParsedArgs): Promise<void> {
         // Observability must not change the review session's result.
       }
     }
-    const providerResult = (await provider.query({
+    // A typed transient provider failure (an HTTP 5xx before any response) is sent again a bounded number of times;
+    // nothing of the turn has run yet, so nothing is replayed (#1324).
+    const providerResult = (await retryTransientProviderQuery(() => provider.query({
       agent: agent.name,
       sessionId,
       mode: effectiveMode,
@@ -478,7 +487,7 @@ async function talk(args: ParsedArgs): Promise<void> {
       messages: buildSessionMessagesFromTurns(turns, message, mailContext, priorSummary),
       tools: toolDefinitions,
       canUseTool: autoGuard?.handler,
-    })) as ProviderResponse;
+    }) as Promise<ProviderResponse>, { onRetry: (attempt, error) => talkProviderRetryNote(attempt, error) })) as ProviderResponse;
     if (isAsyncGenerator(providerResult)) {
       throw new Error("streaming provider responses are not supported by talk yet");
     }
@@ -491,7 +500,9 @@ async function talk(args: ParsedArgs): Promise<void> {
     let lastResponse: ProviderResponse = providerResult;
     const queryWith = async (messages: ProviderMessage[]): Promise<ProviderResponse> => {
       const { full: sys2, staticPrefix: sp2, staticHash: sh2 } = prompt();
-      const next = await provider.query({
+      // Only this model call is repeated on a transient failure, with the same messages: the tool results already in
+      // `messages` are never run again (#1324).
+      const next = await retryTransientProviderQuery(() => provider.query({
         agent: agent.name,
         sessionId,
         mode: effectiveMode,
@@ -504,7 +515,7 @@ async function talk(args: ParsedArgs): Promise<void> {
         messages,
         tools: toolDefinitions,
         canUseTool: autoGuard?.handler,
-      });
+      }) as Promise<ProviderResponse>, { onRetry: (attempt, error) => talkProviderRetryNote(attempt, error) });
       if (isAsyncGenerator(next)) {
         throw new Error("streaming not supported by talk");
       }

@@ -5,6 +5,7 @@ import type {
 import type { SkillCatalog } from "../skills/activation";
 import type { SkillSessionManager } from "../skills";
 import { isAsyncGenerator } from "../utils/async-generator";
+import { shouldRetryProviderQuery } from "../providers/transient-retry";
 import { executeTool, redactCommand, type BackgroundJobHooks, type BashProcessHandle, type ExecuteToolOptions } from "../tools/executor";
 import {
   ASYNC_ELIGIBLE_TOOLS, AsyncToolRegistry, formatLateResults,
@@ -39,6 +40,8 @@ export interface TurnContext {
   cachePrefix?: string;
   staticHash?: string;
   signal?: AbortSignal;
+  /** Backoff before the first retry of a transiently failed provider query (#1324); tests shorten it. */
+  providerRetryBackoffMs?: number;
   memoryStore?: ExecuteToolOptions["memoryStore"];
   /** Skills this turn served as catalog lines; the executor answers their activation. */
   skillCatalog?: SkillCatalog;
@@ -382,8 +385,34 @@ function jobIdArg(raw: string): string {
   return typeof id === "string" ? id.trim() : "";
 }
 
-/** Native chunks remain transport events, distinct from fatal execution errors. */
+/**
+ * One provider query of the turn, sent again after a typed transient failure (an HTTP 5xx) while nothing of its
+ * response has been emitted, the turn is not cancelled and the retry cap is not spent (#1324). Only this model call
+ * is repeated, with the same messages, so tool calls that already completed are never replayed. The talk surface's
+ * provider is the CLI's own query, which retries itself, so it is not retried again here.
+ */
 async function* queryTurn(
+  context: TurnContext, messages: ProviderMessage[], emit: (event: TurnEvent) => TurnEvent,
+): AsyncGenerator<TurnEvent, ProviderResponse> {
+  for (let attempt = 0; ; attempt += 1) {
+    let emitted = false;
+    const tracked = (event: TurnEvent): TurnEvent => { emitted = true; return emit(event); };
+    try {
+      return yield* queryTurnOnce(context, messages, tracked);
+    } catch (error) {
+      if (context.surface?.kind === "talk") throw error;
+      const retry = await shouldRetryProviderQuery(error, attempt, {
+        signal: context.signal,
+        emitted: () => emitted,
+        ...(context.providerRetryBackoffMs !== undefined ? { backoffMs: context.providerRetryBackoffMs } : {}),
+      });
+      if (!retry) throw error;
+    }
+  }
+}
+
+/** Native chunks remain transport events, distinct from fatal execution errors. */
+async function* queryTurnOnce(
   context: TurnContext, messages: ProviderMessage[], emit: (event: TurnEvent) => TurnEvent,
 ): AsyncGenerator<TurnEvent, ProviderResponse> {
   const result = context.provider.query({
