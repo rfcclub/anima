@@ -24,6 +24,8 @@ export class ProviderError extends Error {
     public readonly code: ProviderErrorCode,
     public readonly provider: ProviderName,
     message: string,
+    /** The HTTP status the provider answered with, when the failure is an HTTP answer (#1324). */
+    public readonly status?: number,
   ) {
     super(message);
     this.name = "ProviderError";
