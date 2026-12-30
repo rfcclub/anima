@@ -30,8 +30,8 @@ import { isAsyncGenerator } from "./utils/async-generator";
 import { retryTransientProviderQuery } from "./providers/transient-retry";
 import { ProviderError, type Provider, type ProviderMessage, type ProviderResponse } from "./providers/interface";
 import { ProviderRegistry } from "./providers/registry";
-import { Compactor } from "./session/compactor";
-import { compactOverThreshold } from "./session/castle-compaction";
+import { compactOverThreshold, compactSession, providerSummarizer } from "./session/castle-compaction";
+import type { CompactionResult } from "./session/castle-compaction";
 import { SessionManager } from "./session/manager";
 import { buildSessionEndHandler } from "./session/cross-session-memory";
 import { rotateTalkSession } from "./session/rotate-talk-session";
@@ -645,6 +645,22 @@ async function modeCommand(args: ParsedArgs): Promise<void> {
   process.stdout.write(`Current mode: ${mode}\n`);
 }
 
+/** The line `anima session --compact` prints for a compaction result, and whether it is a failure. */
+export function describeCompaction(result: CompactionResult, sessionId: string): { message: string; failed: boolean } {
+  switch (result.status) {
+    case "compacted":
+      return { message: `Compacted ${result.summarized} turns for ${sessionId}`, failed: false };
+    case "failed":
+      return { message: `Compaction failed for ${sessionId}; the session is unchanged`, failed: true };
+    case "stale":
+      return { message: `Nothing compacted for ${sessionId}: the session changed during compaction`, failed: false };
+    case "skipped":
+      return { message: `Nothing compacted for ${sessionId}: branching sessions are not compacted`, failed: false };
+    default:
+      return { message: `Nothing to compact for ${sessionId}`, failed: false };
+  }
+}
+
 async function sessionCommand(args: ParsedArgs): Promise<void> {
   const positional = args.positional[0] === "status" ? args.positional.slice(1) : args.positional;
   const [agentName] = positional;
@@ -678,14 +694,17 @@ async function sessionCommand(args: ParsedArgs): Promise<void> {
 
     const providerName = readProvider(args.flags.provider ?? agent.config.provider.type);
     const provider = await createProvider(providerName);
-    const compactor = new Compactor({
-      provider,
-      store: sessionStore,
-      sessionId: session.id,
-      model: modelOverride ?? agent.config.provider.model,
-    });
-    await compactor.summarize(turns.map(t => ({ timestamp: t.ts, type: "turn", sessionId: t.sessionId, role: t.role, content: t.content })));
-    process.stdout.write(`Compacted ${turns.length} turns for ${session.id}\n`);
+    const result = await compactSession(
+      {
+        store: sessionStore,
+        summarize: providerSummarizer(provider, modelOverride ?? agent.config.provider.model),
+        log: (level, msg, fields) => process.stderr.write(`${level}: ${msg} ${JSON.stringify(fields ?? {})}\n`),
+      },
+      { sessionId: session.id, agent: agent.name, reason: "manual", branching: agent.config.contextManagement?.mode === "branching" },
+    ).catch((): CompactionResult => ({ status: "failed", reason: "manual" }));
+    const report = describeCompaction(result, session.id);
+    process.stdout.write(report.message + "\n");
+    if (report.failed) process.exitCode = 1;
     return;
   }
 
