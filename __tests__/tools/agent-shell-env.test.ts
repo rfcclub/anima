@@ -236,3 +236,51 @@ describe("shell identity laws (gdp-wired, #1353)", () => {
     expect(res.code).toBe(1);
   }, 60_000);
 });
+
+describe("agent shells cannot fall back to the operator's login (#1356)", () => {
+  test("a command that sets its own GIT_CONFIG_COUNT finds no operator credential helper", () => {
+    const res = sh(isolatedShellEnvironment("finn"), `export GIT_CONFIG_COUNT=0; ${fill("github.com")}`);
+    expect(res.out).not.toContain("OPERATOR");
+  });
+
+  test("a command that drops every agent git variable still never reads the operator's global or system file", () => {
+    const res = sh(isolatedShellEnvironment("finn"), `unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; ${fill("github.com")}`);
+    expect(res.out).not.toContain("OPERATOR");
+  });
+
+  test("commits in an agent shell carry the agent's identity, not the operator's", () => {
+    writeFileSync(join(home, ".gitconfig"), "[user]\n\tname = Operator Person\n\temail = operator@example.test\n", { flag: "a" });
+    const repo = mkdtempSync(join(tmpdir(), "anima-shell-commit-"));
+    try {
+      const res = sh(isolatedShellEnvironment("finn"), [
+        `cd ${repo}`, "git init -q", "git commit -q --allow-empty -m probe", "git log -1 --format='%an <%ae>|%cn <%ce>'",
+      ].join(" && "));
+      expect(res.code).toBe(0);
+      expect(res.out).not.toContain("operator");
+      expect(res.out).not.toContain("Operator");
+      expect(res.out).toContain("finn");
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("the read tool refuses git's plain-text store and gh's stored login", async () => {
+    for (const path of [join(home, ".git-credentials"), join(home, ".config", "gh", "hosts.yml")]) {
+      const out = await executeTool(
+        { id: "r", name: "read", arguments: JSON.stringify({ path }) },
+        { agentName: "finn", cwd: home, policy: null },
+      );
+      expect(out).not.toContain("OPERATOR");
+      expect(out).toContain("operator credential file");
+    }
+  });
+
+  test("a search tool that would walk into a credential directory is refused", async () => {
+    const out = await executeTool(
+      { id: "g", name: "grep", arguments: JSON.stringify({ pattern: "oauth_token", path: join(home, ".config") }) },
+      { agentName: "finn", cwd: home, policy: null },
+    );
+    expect(out).not.toContain("OPERATOR");
+    expect(out).toContain("operator credential file");
+  });
+});

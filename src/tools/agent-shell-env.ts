@@ -3,11 +3,15 @@
  * `gh` and `git` act on GitHub with the operator's login. A shell gets the agent's own App with read access, or
  * no login at all.
  *
- * This stops default tooling from picking up the operator's login. A command that unsets these variables or reads
- * credential files is stopped only by the operating-system sandbox.
+ * This stops default tooling from picking up the operator's login. git never reads the operator's global or system
+ * configuration (#1356), so a command that sets its own `GIT_CONFIG_COUNT` finds no credential helper of the
+ * operator's to fall back to, and commits carry the agent's identity, not the operator's. The file tools refuse the
+ * operator's credential files. A command that unsets `GH_TOKEN` and `GH_CONFIG_DIR` still finds gh's stored login
+ * under `HOME`; only the operating-system sandbox stops that.
  */
 import { join } from "node:path";
 import { animaPaths } from "../core/paths";
+import { workAuthorIdentity } from "../work/author-identity";
 import { currentToolBoundary, sandboxToolEnvironment } from "../web-chat/tool-boundary";
 import { shellCredential } from "./agent-shell-rules";
 import { hasGithubApp, mintGithubShellToken } from "./github-app";
@@ -54,6 +58,15 @@ export function isolatedShellEnvironment(agentName?: string): NodeJS.ProcessEnv 
   env.GH_TOKEN = NO_LOGIN_PLACEHOLDER;
   env.GIT_TERMINAL_PROMPT = "0";
   env.GIT_SSH_COMMAND = GIT_SSH_COMMAND;
+  // Neither the operator's ~/.gitconfig (nor its XDG twin) nor the system file: their credential helpers, URL
+  // rewrites and user identity stay out of the agent's git, whatever else the command sets (#1356).
+  env.GIT_CONFIG_GLOBAL = "/dev/null";
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  const identity = workAuthorIdentity(agent);
+  env.GIT_AUTHOR_NAME = identity.name;
+  env.GIT_AUTHOR_EMAIL = identity.email;
+  env.GIT_COMMITTER_NAME = identity.name;
+  env.GIT_COMMITTER_EMAIL = identity.email;
   env.GIT_CONFIG_COUNT = String(GIT_CONFIG.length);
   GIT_CONFIG.forEach(([key, value], index) => {
     env[`GIT_CONFIG_KEY_${index}`] = key;
