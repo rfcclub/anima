@@ -3148,3 +3148,74 @@ describe("assignee dispatch mode (#686)", () => {
     expect(queries[1]).toContain("pullRequest(number:$number)");
   });
 });
+
+describe("intent decision read retries a temporary GitHub outage (#1296)", () => {
+  const enqueue = (enqueued: Array<Record<string, any>>) => ({
+    enqueue: async (input: unknown) => {
+      enqueued.push(input as Record<string, any>);
+      return { id: `job-${enqueued.length}`, state: "queued", createdAt: Date.now() } as never;
+    },
+  });
+
+  test("a 503 on the decision read followed by valid evidence makes exactly one normal decision", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    let reads = 0;
+    const gh = async (args: string[]) => {
+      if (args[0] === "api" && /\/issues\/7\/comments/.test(args[1] ?? "")) {
+        reads += 1;
+        if (reads === 1) throw new Error("gh api repos/rfcclub/anima/issues/7/comments exited 1: gh: Server Error (HTTP 503)");
+        return "";
+      }
+      return JSON.stringify([issue(7, "body", ["orca:intent"])]);
+    };
+    const logs: string[] = [];
+    const count = await dispatchIntentReviews({
+      config: CONFIG, work: WORK, store: { listWorks: () => [] }, mesh: enqueue(enqueued), gh,
+      log: (_level, message) => logs.push(message),
+    });
+    expect(reads).toBe(2);
+    expect(count).toBe(1);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]).toMatchObject({ type: "review-intent", target: { number: 7 } });
+    expect(logs).not.toContain("intent review decision read failed");
+  });
+
+  test("a decision read that stays unavailable dispatches nothing for it, and an unrelated intent stays eligible", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    let reads7 = 0;
+    const gh = async (args: string[]) => {
+      if (args[0] === "api" && /\/issues\/7\/comments/.test(args[1] ?? "")) {
+        reads7 += 1;
+        throw new Error("gh api repos/rfcclub/anima/issues/7/comments exited 1: gh: Server Error (HTTP 503)");
+      }
+      if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) return "";
+      return JSON.stringify([issue(7, "body", ["orca:intent"]), issue(8, "other", ["orca:intent"])]);
+    };
+    const logs: string[] = [];
+    const count = await dispatchIntentReviews({
+      config: { ...CONFIG, maxIntentPerPoll: 5 }, work: WORK, store: { listWorks: () => [] }, mesh: enqueue(enqueued), gh,
+      log: (_level, message) => logs.push(message),
+    });
+    // The cap of two retries is spent and the read is given up: issue 7 gets no job, issue 8 still does.
+    expect(reads7).toBe(3);
+    expect(count).toBe(1);
+    expect(enqueued.map((job) => job.target.number)).toEqual([8]);
+    expect(logs).toContain("intent review decision read failed");
+  });
+
+  test("an error that is not an outage is not retried", async () => {
+    let reads = 0;
+    const gh = async (args: string[]) => {
+      if (args[0] === "api" && /\/issues\/7\/comments/.test(args[1] ?? "")) {
+        reads += 1;
+        throw new Error("gh api repos/rfcclub/anima/issues/7/comments exited 1: gh: Not Found (HTTP 404)");
+      }
+      return JSON.stringify([issue(7, "body", ["orca:intent"])]);
+    };
+    const count = await dispatchIntentReviews({
+      config: CONFIG, work: WORK, store: { listWorks: () => [] }, mesh: enqueue([]), gh, log: () => {},
+    });
+    expect(reads).toBe(1);
+    expect(count).toBe(0);
+  });
+});
