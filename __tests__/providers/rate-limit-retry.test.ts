@@ -64,7 +64,10 @@ describe("an exhausted chain keeps the rate limit (#1487)", () => {
       breaker: new CircuitBreaker(`${process.env.TMPDIR ?? "/tmp"}/rl-breaker-${Math.random()}.json`),
       createProvider: (): Provider => ({ name: "x", async query() { throw errors[i++ % errors.length]; } }),
     });
-    return router.query({ messages: [{ role: "user", content: "hi" }], agent: "t", mode: "auto" } as never, "chatting").catch((e: unknown) => e as ProviderError);
+    const settled: unknown = await router
+      .query({ messages: [{ role: "user", content: "hi" }], agent: "t", mode: "auto" } as never, "chatting")
+      .catch((e: unknown) => e);
+    return settled as ProviderError;
   };
 
   test("all entries rate limited: RATE_LIMITED, 429, longest Retry-After", async () => {
