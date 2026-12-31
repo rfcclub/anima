@@ -14,7 +14,7 @@ import { baseForRepo } from "./config";
 import { DEFAULT_REREVIEW_FIRST_DEADLINE_MS, DEFAULT_REREVIEW_SECOND_DEADLINE_MS, buildExhaustedNotice, buildOfferNotice, isNotifiablePullRequest, notifyStandingReviewers, pickResendReviewer, rereviewMessageId, rereviewNoticeKey, type RereviewNotify } from "./rereview";
 import { anyCurrentChangeRequest, authorActorFor, fallbackHeadNotVisible, fallbackPushedHead, isActorMismatchBlock, isFallbackHeadBlock, isPullRequestNotFound, checksGreen, decideAcceptance, readReviews, staleChangeRequests, standingChangeRequestLogins, verifyPullRequest, type WorkGitHub } from "./evidence";
 import { chooseReviewers, type ReviewerAssignment, type ReviewerChoice } from "./review-assignees";
-import type { MeshJobDetails } from "../mesh-jobs/client";
+import { MeshJobsOfflineError, type MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
 import type { PullRequestInfo, ReviewInfo, ReviewReading } from "./evidence";
 import type { IssueClaimPort } from "./issue-claims";
@@ -117,6 +117,8 @@ export interface ReconcilerDeps {
    * revise round of its own. A pull request has one writer (rfcclub/anima#983).
    */
   orderLaneRevises?: boolean;
+  /** True when a work order holds this pull request (open or claimed): this loop sends it no revise round (rfcclub/anima#983). */
+  orderHoldsPr?: (repo: string, prNumber: number) => boolean;
   /**
    * True when the review-order lane is active (`work.reviewOrderMode === "active"`): review orders assign reviewers
    * to open pull requests, so the legacy review-slot backfill for a dead claim is disabled.
@@ -521,7 +523,7 @@ export class Reconciler {
     if (live.length > 0) {
       // The request still blocks the merge; the order lane answers it. Nothing here may block the work over a round
       // this loop sent earlier.
-      if (this.deps.orderLaneRevises) return;
+      if (this.deps.orderLaneRevises || this.deps.orderHoldsPr?.(work.repo, pr.number)) return;
       const key = `revise:${work.workId}@${pr.headSha}`;
       const inserted = store.enqueueOutbox({
         key, workId: work.workId, purpose: "revise",
@@ -1100,7 +1102,7 @@ export class Reconciler {
       await this.liftLimitBlock(work, pr);
       return;
     }
-    if (this.deps.orderLaneRevises) return;
+    if (this.deps.orderLaneRevises || (work.prNumber != null && this.deps.orderHoldsPr?.(work.repo, work.prNumber))) return;
     // The tree check reads Git; the lock keeps a supervisor from starting on the same work meanwhile. Absent lock or
     // read: nothing is proven, so nothing is re-armed.
     let lock: ReturnType<typeof acquireWorkLock>;
@@ -1484,7 +1486,7 @@ export class Reconciler {
       const isRearm = Object.hasOwn(payload, "rearm");
       if (!retry && !isRearm && (work.state === "blocked" || work.state === "accepted")) return;
       // A round queued before the order lane took over is not sent. An operator's own retry still is.
-      if (this.deps.orderLaneRevises && !retry) {
+      if ((this.deps.orderLaneRevises || this.deps.orderHoldsPr?.(work.repo, payload.number)) && !retry) {
         if (work.state === "revising") store.setState(work.workId, "in-review");
         return;
       }
@@ -1820,7 +1822,7 @@ export class Reconciler {
         store.markRereviewNoticeSent(notice);
         store.finishRereviewJob(job.jobId);
       } catch (error) {
-        this.log("error", "unclaimed review check failed; will retry", { jobId: job.jobId, error: errorText(error) });
+        this.log(error instanceof MeshJobsOfflineError ? "info" : "error", "unclaimed review check failed; will retry", { jobId: job.jobId, error: errorText(error) });
       }
     }
   }

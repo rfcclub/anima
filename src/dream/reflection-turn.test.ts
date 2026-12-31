@@ -902,3 +902,31 @@ test("the judging prompt shows every supporting entry, not only the claim", asyn
   expect(prompt).toContain("A1 the sky is green");
   expect(prompt).toContain("A2 I like tea");
 });
+
+test("a final Dispositions list is parsed per known source id", async () => {
+  await writeInbox(roomDir, "lena", seededProposals);
+  const list = '[{"id":"a","disposition":"reject"},{"id":"b","disposition":"defer"}]';
+  const result = await runReflectionTurn({
+    roomDir,
+    agentName: "lena",
+    provider: scriptedProvider([], `note\n\n## Dispositions\n\`\`\`json\n${list}\n\`\`\`\n\n## Conclusion\nDone.\n`),
+  });
+  expect([...result.dispositions]).toEqual([["a", "reject"], ["b", "defer"]]);
+  expect(result.note).toContain("## Conclusion");
+});
+
+test("absent, malformed, duplicate, unknown or bad-value dispositions yield none", async () => {
+  await writeInbox(roomDir, "lena", seededProposals);
+  const bodies = [
+    "just a note",
+    "## Dispositions\n```json\nnot json\n```",
+    '## Dispositions\n```json\n[{"id":"a","disposition":"keep"},{"id":"a","disposition":"reject"}]\n```',
+    '## Dispositions\n```json\n[{"id":"a","disposition":"keep"},{"id":"zzz","disposition":"reject"}]\n```',
+    '## Dispositions\n```json\n[{"id":"a","disposition":"maybe"}]\n```',
+    '## Dispositions\n```json\n{"id":"a","disposition":"keep"}\n```',
+  ];
+  for (const body of bodies) {
+    const result = await runReflectionTurn({ roomDir, agentName: "lena", provider: scriptedProvider([], body) });
+    expect(result.dispositions.size).toBe(0);
+  }
+});

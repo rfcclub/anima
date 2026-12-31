@@ -25,6 +25,19 @@ export function nextRunning(running: number, slots: number, event: SlotEvent): n
   return running;
 }
 
+/**
+ * The running count after a claim at `now` (#1466). A slot whose Kiro session just failed rests until `restUntil`, so the
+ * order goes to another slot when there is one; a slot at its cap takes nothing, resting or not. Every Kiro review
+ * slot also goes through `nextRunning`, so it counts toward the same cap as any other slot.
+ */
+// gdp: law a resting slot takes no claim: running >= 0 and now < restUntil implies result == running
+// gdp: law a slot at its cap takes no claim: running >= slots implies result == running
+// gdp: law an awake slot below its cap takes a claim: now >= restUntil and running >= 0 and running < slots implies result == running + 1
+export function claimAt(running: number, slots: number, restUntil: number, now: number): number {
+  if (now < restUntil) return running;
+  return running < slots ? running + 1 : running;
+}
+
 /** The part of a lane entry the accounting reads, so this file needs no import. */
 export interface SlotEntry {
   kind?: "provider" | "kiro";
@@ -33,6 +46,7 @@ export interface SlotEntry {
   slots: number;
   trust?: boolean;
   repos?: readonly string[];
+  anyRepo?: boolean;
 }
 
 /**
@@ -42,7 +56,7 @@ export interface SlotEntry {
  */
 export function laneSlotKey(lane: SlotEntry): string {
   if (lane.kind === "kiro") {
-    return `kiro/auto:${lane.trust ? "trust" : "plain"}:${(lane.repos ?? []).join(",")}`;
+    return `kiro/auto:${lane.trust ? "trust" : "plain"}:${lane.anyRepo ? "*" : (lane.repos ?? []).join(",")}`;
   }
   return `${lane.provider}/${lane.model}`;
 }

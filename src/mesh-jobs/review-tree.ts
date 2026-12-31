@@ -44,7 +44,7 @@ export function classifyGitFailure(stderr: string): "authentication refused" | "
   if (/authentication failed|could not read username|invalid username or password|access denied|\b401\b|\b403\b|repository .* not found|permission to .* denied/i.test(stderr)) {
     return "authentication refused";
   }
-  if (/couldn't find remote ref|not our ref|did not send all necessary objects|bad object|not a valid object name|reference is not a tree/i.test(stderr)) {
+  if (/couldn't find remote ref|not our ref|did not send all necessary objects|bad object|not a valid object name|reference is not a tree|unable to read tree/i.test(stderr)) {
     return "commit not found";
   }
   if (/could not resolve host|failed to connect|connection refused|timed out|network is unreachable|\bssl\b|\btls\b/i.test(stderr)) {
@@ -221,7 +221,7 @@ export function reviewTreePreparer(
         if (gitPrivileges().drop) {
           for (const owned of [root, dir, home]) chownSync(owned, NOBODY.uid, NOBODY.gid);
         }
-        const hasHead = (await git(dir, home, ["cat-file", "-e", `${headSha}^{commit}`], signal, gitOpts)).ok;
+        const hasHead = (await git(dir, home, ["cat-file", "-e", `${headSha}^{tree}`], signal, gitOpts)).ok;
         if (!hasHead) {
           const fetched = await fetchHead();
           if (!fetched.ok) return giveUp(reportGit("fetch", fetched));

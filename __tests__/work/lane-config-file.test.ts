@@ -340,3 +340,27 @@ describe("slot rule for the work and review lanes (#1358)", () => {
     ])).toBe(1);
   });
 });
+
+describe("kiro entry in the review list (#1466)", () => {
+  test("the review list takes a kiro entry; without repos it takes every repository, and it never gets trust", () => {
+    const cfg = parseLaneConfig(JSON.stringify({ review: [{ provider: "kiro", model: "auto", slots: 2, priority: 5 }] }));
+    expect(cfg).toEqual({ review: [{ kind: "kiro", provider: "kiro", model: "auto", slots: 2, trust: false, anyRepo: true }] });
+  });
+
+  test("a repos list is the review allow-list of the slot", () => {
+    const cfg = parseLaneConfig(JSON.stringify({ review: [{ provider: "kiro", model: "auto", slots: 1, repos: ["a/b", "A/B", "c/d"] }] }));
+    expect(cfg).toEqual({ review: [{ kind: "kiro", provider: "kiro", model: "auto", slots: 1, trust: false, repos: ["a/b", "c/d"] }] });
+  });
+
+  test("the work list still refuses kiro, and bad kiro entries refuse the file", () => {
+    expect("error" in (parseLaneConfig(JSON.stringify({ work: [{ provider: "kiro", model: "auto", slots: 1 }] })) as object)).toBe(true);
+    for (const bad of [
+      { provider: "kiro", model: "opus", slots: 1 },
+      { provider: "kiro", model: "auto", slots: 1, repos: [] },
+      { provider: "kiro", model: "auto", slots: 1, repos: ["../x"] },
+      { provider: "claude", model: "opus", slots: 1, repos: ["a/b"] },
+    ]) {
+      expect("error" in (parseLaneConfig(JSON.stringify({ review: [bad] })) as object)).toBe(true);
+    }
+  });
+});

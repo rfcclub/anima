@@ -3,6 +3,7 @@ import { ProviderError } from "../providers/interface";
 function statusForCode(code: string): number {
   if (code === "RATE_LIMITED" || code === "QUOTA_EXHAUSTED") return 429;
   if (code === "AUTH_ERROR") return 401;
+  if (code === "CONTEXT_LENGTH") return 400;
   if (code === "TIMEOUT") return 504;
   return 500;
 }

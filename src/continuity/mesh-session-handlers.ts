@@ -5,9 +5,19 @@ import type { ChannelHandler } from "../channels/types";
 
 export const NO_ANSWER = "(the agent finished without an answer)";
 /** Sent when a turn ended with no text, so the model writes the answer it owes. */
-export const ANSWER_NUDGE = "[mesh] Your last turn ended without any text. Reply to the request above now, in plain text. Do not repeat any tool call you already made.";
-/** Sent to the requester when the retry is also empty; the finish reason is not exposed by the turn port. */
-export const NO_ANSWER_AFTER_RETRY = `${NO_ANSWER} after one retry: both turns returned no text and no error. The turn port does not report why it ended, so the cause (including a token or limit stop) is unknown.`;
+export const ANSWER_NUDGE = "[mesh] Your last turn ended without any text. Reply to the request above now, in plain text. Tools are off for this turn, because the first turn may already have acted and its tool calls are not in your history.";
+/** Sent to the requester when the retry is also empty. The reason for each turn is in the agent log. */
+/** Sent when the first turn used tools and ended with no text: a retry could not see what the tools read. */
+export const NO_ANSWER_AFTER_TOOLS = `${NO_ANSWER}: the turn used tools and ended with no text. No retry was made, because a retry cannot see what the tools returned. The finish reason is in the agent log.`;
+export const NO_ANSWER_AFTER_RETRY = `${NO_ANSWER} after one retry: both turns returned no text and no error. The finish reason of each turn is in the agent log.`;
+
+/** A finished turn. `finishReason` is set only when the provider's wire reports one. */
+export interface MeshTurnResult {
+  text: string;
+  finishReason?: string;
+  toolCallCount?: number;
+  outputTokens?: number;
+}
 
 /** The agent's side of one A2A conversation. Mesh forwards `replied` to the sender. */
 export interface MeshConversationPort {
@@ -21,7 +31,7 @@ export interface MeshConversationPort {
 }
 
 export interface MeshSessionHandlerDeps {
-  runTurn(agentId: string, message: string, channelId: string, signal: AbortSignal): Promise<string>;
+  runTurn(agentId: string, message: string, channelId: string, signal: AbortSignal, options?: { disableTools?: boolean }): Promise<string | MeshTurnResult>;
   /** The agent's own conversations: each agent answers with its own registration credential. */
   conversation(agentId: string): MeshConversationPort;
   markReplied(agentId: string, sourceRef: string): void;
@@ -30,16 +40,35 @@ export interface MeshSessionHandlerDeps {
 
 /** The shared adapter used by the server and the cancellation integration test. */
 export function createMeshChannelTurn(channels: ReadonlyMap<string, ChannelHandler>): MeshSessionHandlerDeps["runTurn"] {
-  return async (agentId, message, channelId, signal) => {
+  return async (agentId, message, channelId, signal, options) => {
     const channel = channels.get(agentId);
     if (!channel) throw new Error(`no mesh session channel for ${agentId}`);
-    return (await channel.handleMessage({ agentName: agentId, message, channelId, signal })).text;
+    const { text, finishReason, toolCallCount, outputTokens } = await channel.handleMessage({ agentName: agentId, message, channelId, signal, ...(options?.disableTools ? { disableTools: true } : {}) });
+    return { text, ...(finishReason ? { finishReason } : {}), ...(toolCallCount !== undefined ? { toolCallCount } : {}), ...(outputTokens !== undefined ? { outputTokens } : {}) };
   };
 }
 
 /** Only requests that came through the A2A inbox have a conversation to answer; legacy `mesh:` rows have none. */
 function conversationOf(source: MeshSource | undefined): string | null {
   return source && source.sourceRef.startsWith("a2a:") && source.threadId ? source.threadId : null;
+}
+
+const asResult = (turn: string | MeshTurnResult): MeshTurnResult => typeof turn === "string" ? { text: turn } : turn;
+/** Log fields that say why a turn ended; a field the turn did not report is left out. */
+const endFields = ({ finishReason, toolCallCount, outputTokens }: MeshTurnResult) => ({
+  ...(finishReason ? { finishReason } : {}),
+  ...(toolCallCount !== undefined ? { toolCallCount } : {}),
+  ...(outputTokens !== undefined ? { outputTokens } : {}),
+});
+
+/** True when the text is only tool calls written out as text, which is markup and not an answer. */
+export function isToolCallMarkup(text: string): boolean {
+  const rest = text
+    .replace(/<(tool_call|tool_use|function_calls|function_call|invoke|antml:function_calls|antml:invoke)\b[\s\S]*?<\/\1>/gi, "")
+    .replace(/<(tool_call|tool_use|function_calls|function_call|invoke|antml:function_calls|antml:invoke)\b[\s\S]*$/i, "")
+    .replace(/<\/?(tool_call|tool_use|function_calls|function_call|invoke|parameter)\b[^>]*>/gi, "")
+    .trim();
+  return text.trim().length > 0 && rest.length === 0;
 }
 
 const NEVER = new AbortController().signal;
@@ -73,21 +102,31 @@ export function createMeshSessionHandlers(deps: MeshSessionHandlerDeps) {
       if (signal.aborted) return `mesh-session:${sourceRef}:late`;
       const request = source ? formatMeshRequest(source) : candidate.summary;
       const channelId = `mesh:${grant.leaseId}`;
-      let text = await deps.runTurn(agentId, request, channelId, signal);
+      const first = asResult(await deps.runTurn(agentId, request, channelId, signal));
+      let text = first.text;
       if (signal.aborted) return `mesh-session:${sourceRef}:late`;
       let retried = false;
+      // The first turn may already have answered with mesh_send: then a second turn would contradict it.
+      if (conversationId && text.trim().length === 0 && await deps.conversation(agentId).answered(conversationId)) {
+        deps.markReplied(agentId, sourceRef);
+        return `mesh-session:${sourceRef}:answered`;
+      }
       // The retry is one fixed extra turn under the same grant and lease. The lease reserves and settles
       // one budget unit, so an empty first turn makes that unit cover two provider turns. The retry adds no
       // budget state of its own, so no gdp-wired law is added; the budget accounting is unchanged.
-      if (text.trim().length === 0) {
+      const usedTools = (first.toolCallCount ?? 0) > 0;
+      if (text.trim().length === 0 && usedTools) {
+        deps.log?.("warn", "mesh turn used tools and ended with no text; no retry", { agent: agentId, sourceRef, ...endFields(first) });
+      } else if (text.trim().length === 0) {
         retried = true;
-        deps.log?.("warn", "mesh turn ended with no text; asking once for the answer", { agent: agentId, sourceRef });
-        text = await deps.runTurn(agentId, ANSWER_NUDGE, channelId, signal);
+        deps.log?.("warn", "mesh turn ended with no text; asking once for the answer", { agent: agentId, sourceRef, ...endFields(first) });
+        const second = asResult(await deps.runTurn(agentId, ANSWER_NUDGE, channelId, signal, { disableTools: true }));
+        text = isToolCallMarkup(second.text) ? "" : second.text;
         if (signal.aborted) return `mesh-session:${sourceRef}:late`;
-        if (text.trim().length === 0) deps.log?.("warn", "mesh turn ended with no text after one retry", { agent: agentId, sourceRef });
+        if (text.trim().length === 0) deps.log?.("warn", "mesh turn ended with no text after one retry", { agent: agentId, sourceRef, ...endFields(second) });
       }
       if (conversationId) {
-        const outcome = await serialized(sourceRef, () => deps.conversation(agentId).finish(conversationId, text.trim().length > 0 ? text : retried ? NO_ANSWER_AFTER_RETRY : NO_ANSWER, signal));
+        const outcome = await serialized(sourceRef, () => deps.conversation(agentId).finish(conversationId, text.trim().length > 0 ? text : retried ? NO_ANSWER_AFTER_RETRY : usedTools ? NO_ANSWER_AFTER_TOOLS : NO_ANSWER, signal));
         if (outcome === "fenced") return `mesh-session:${sourceRef}:late`;
         deps.markReplied(agentId, sourceRef);
       }

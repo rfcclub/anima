@@ -27,10 +27,11 @@ import { AnthropicProvider } from "./providers/anthropic";
 import { OpenAIv1ChatProvider } from "./providers/openai-v1-chat";
 import { OpenAIv1ResponseProvider } from "./providers/openai-v1-response";
 import { isAsyncGenerator } from "./utils/async-generator";
+import { retryTransientProviderQuery } from "./providers/transient-retry";
 import { ProviderError, type Provider, type ProviderMessage, type ProviderResponse } from "./providers/interface";
 import { ProviderRegistry } from "./providers/registry";
-import { Compactor } from "./session/compactor";
-import { compactOverThreshold } from "./session/castle-compaction";
+import { compactOverThreshold, compactSession, providerSummarizer } from "./session/castle-compaction";
+import type { CompactionResult } from "./session/castle-compaction";
 import { SessionManager } from "./session/manager";
 import { buildSessionEndHandler } from "./session/cross-session-memory";
 import { rotateTalkSession } from "./session/rotate-talk-session";
@@ -273,6 +274,12 @@ export function isRotateTokenCommand(command: string | undefined): boolean {
   return typeof command === "string" && /^rotate-[a-z0-9-]+-token$/.test(command);
 }
 
+/** The note a retried talk query leaves on stderr, so a job log shows the outage it recovered from (#1324). */
+function talkProviderRetryNote(attempt: number, error: unknown): void {
+  const status = error instanceof ProviderError && error.status !== undefined ? ` (HTTP ${error.status})` : "";
+  process.stderr.write(`[talk] provider query failed${status}; retry ${attempt + 1}\n`);
+}
+
 async function talk(args: ParsedArgs): Promise<void> {
   const agentName = String(args.flags.agent ?? args.flags.a ?? args.positional[0] ?? "");
   const message = await resolveTalkMessage(String(args.flags.message ?? args.flags.m ?? args.positional[1] ?? ""));
@@ -465,7 +472,9 @@ async function talk(args: ParsedArgs): Promise<void> {
         // Observability must not change the review session's result.
       }
     }
-    const providerResult = (await provider.query({
+    // A typed transient provider failure (an HTTP 5xx before any response) is sent again a bounded number of times;
+    // nothing of the turn has run yet, so nothing is replayed (#1324).
+    const providerResult = (await retryTransientProviderQuery(() => provider.query({
       agent: agent.name,
       sessionId,
       mode: effectiveMode,
@@ -478,7 +487,7 @@ async function talk(args: ParsedArgs): Promise<void> {
       messages: buildSessionMessagesFromTurns(turns, message, mailContext, priorSummary),
       tools: toolDefinitions,
       canUseTool: autoGuard?.handler,
-    })) as ProviderResponse;
+    }) as Promise<ProviderResponse>, { onRetry: (attempt, error) => talkProviderRetryNote(attempt, error) })) as ProviderResponse;
     if (isAsyncGenerator(providerResult)) {
       throw new Error("streaming provider responses are not supported by talk yet");
     }
@@ -491,7 +500,9 @@ async function talk(args: ParsedArgs): Promise<void> {
     let lastResponse: ProviderResponse = providerResult;
     const queryWith = async (messages: ProviderMessage[]): Promise<ProviderResponse> => {
       const { full: sys2, staticPrefix: sp2, staticHash: sh2 } = prompt();
-      const next = await provider.query({
+      // Only this model call is repeated on a transient failure, with the same messages: the tool results already in
+      // `messages` are never run again (#1324).
+      const next = await retryTransientProviderQuery(() => provider.query({
         agent: agent.name,
         sessionId,
         mode: effectiveMode,
@@ -504,7 +515,7 @@ async function talk(args: ParsedArgs): Promise<void> {
         messages,
         tools: toolDefinitions,
         canUseTool: autoGuard?.handler,
-      });
+      }) as Promise<ProviderResponse>, { onRetry: (attempt, error) => talkProviderRetryNote(attempt, error) });
       if (isAsyncGenerator(next)) {
         throw new Error("streaming not supported by talk");
       }
@@ -634,6 +645,22 @@ async function modeCommand(args: ParsedArgs): Promise<void> {
   process.stdout.write(`Current mode: ${mode}\n`);
 }
 
+/** The line `anima session --compact` prints for a compaction result, and whether it is a failure. */
+export function describeCompaction(result: CompactionResult, sessionId: string): { message: string; failed: boolean } {
+  switch (result.status) {
+    case "compacted":
+      return { message: `Compacted ${result.summarized} turns for ${sessionId}`, failed: false };
+    case "failed":
+      return { message: `Compaction failed for ${sessionId}; the session is unchanged`, failed: true };
+    case "stale":
+      return { message: `Nothing compacted for ${sessionId}: the session changed during compaction`, failed: false };
+    case "skipped":
+      return { message: `Nothing compacted for ${sessionId}: branching sessions are not compacted`, failed: false };
+    default:
+      return { message: `Nothing to compact for ${sessionId}`, failed: false };
+  }
+}
+
 async function sessionCommand(args: ParsedArgs): Promise<void> {
   const positional = args.positional[0] === "status" ? args.positional.slice(1) : args.positional;
   const [agentName] = positional;
@@ -667,14 +694,17 @@ async function sessionCommand(args: ParsedArgs): Promise<void> {
 
     const providerName = readProvider(args.flags.provider ?? agent.config.provider.type);
     const provider = await createProvider(providerName);
-    const compactor = new Compactor({
-      provider,
-      store: sessionStore,
-      sessionId: session.id,
-      model: modelOverride ?? agent.config.provider.model,
-    });
-    await compactor.summarize(turns.map(t => ({ timestamp: t.ts, type: "turn", sessionId: t.sessionId, role: t.role, content: t.content })));
-    process.stdout.write(`Compacted ${turns.length} turns for ${session.id}\n`);
+    const result = await compactSession(
+      {
+        store: sessionStore,
+        summarize: providerSummarizer(provider, modelOverride ?? agent.config.provider.model),
+        log: (level, msg, fields) => process.stderr.write(`${level}: ${msg} ${JSON.stringify(fields ?? {})}\n`),
+      },
+      { sessionId: session.id, agent: agent.name, reason: "manual", branching: agent.config.contextManagement?.mode === "branching" },
+    ).catch((): CompactionResult => ({ status: "failed", reason: "manual" }));
+    const report = describeCompaction(result, session.id);
+    process.stdout.write(report.message + "\n");
+    if (report.failed) process.exitCode = 1;
     return;
   }
 

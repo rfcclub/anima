@@ -97,7 +97,7 @@ test("light nap never throws on missing staging dir", async () => {
       sessionId: "s1",
       sessionEvents: [],
     }),
-  ).resolves.toBeUndefined();
+  ).resolves.toBe("nothing");
 });
 
 test("light nap never throws with undefined body", async () => {
@@ -117,7 +117,7 @@ test("light nap never throws with undefined body", async () => {
         } as any,
       ],
     }),
-  ).resolves.toBeUndefined();
+  ).resolves.toBe("nothing");
 });
 
 test("light nap skips events without matching keywords", async () => {

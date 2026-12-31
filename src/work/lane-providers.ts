@@ -1,3 +1,4 @@
+import { kiroSlotTakes } from "./kiro-repo-rule";
 import { laneSlotKey } from "./lane-slots";
 
 /**
@@ -20,6 +21,11 @@ export interface KiroLaneSlot {
   /** `--approval-mode trust` stays off by default; opt in per slot (`kiro:auto:<slots>:trust`). */
   trust: boolean;
   repos?: readonly string[];
+  /**
+   * Review lane only (#1466): the lane file named no repository allow-list, so the slot takes every repository the
+   * review lane covers. A work slot never sets it; an empty work allow-list still refuses every order.
+   */
+  anyRepo?: boolean;
 }
 
 export type LaneProvider = ProviderLaneSlot | KiroLaneSlot;
@@ -27,6 +33,8 @@ export type LaneProvider = ProviderLaneSlot | KiroLaneSlot;
 export interface KiroSlotConfig {
   binary: string;
   repos: string[];
+  /** Repositories a work slot takes even when they are not public: the operator's explicit opt-in. */
+  privateRepos: string[];
   budget?: number;
   trust: boolean;
 }
@@ -35,12 +43,30 @@ export interface KiroSlotConfig {
 export const LANE_PROVIDERS_ENV = "ANIMA_WORK_ORDER_PROVIDERS";
 export const KIRO_BIN_ENV = "ANIMA_WORK_ORDER_KIRO_BIN";
 export const KIRO_REPOS_ENV = "ANIMA_WORK_ORDER_KIRO_REPOS";
+export const KIRO_PRIVATE_REPOS_ENV = "ANIMA_WORK_ORDER_KIRO_PRIVATE_REPOS";
 export const KIRO_BUDGET_ENV = "ANIMA_WORK_ORDER_KIRO_BUDGET";
 export const KIRO_TRUST_ENV = "ANIMA_WORK_ORDER_KIRO_TRUST";
 export const MAX_LANE_SLOTS = 32;
 
 const DISALLOWED_SLOT_CHARS_RE = /[\s\u0000-\u001f\u007f]/;
 const REPO_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+/** A comma-separated `owner/repo` list from one env value, without repeats. */
+function parseRepoList(env: Readonly<Record<string, string | undefined>>, key: string): { list: string[] } | { error: string } {
+  const list: string[] = [];
+  const seen = new Set<string>();
+  for (const part of env[key]?.trim() ? env[key]!.split(",") : []) {
+    const entry = part.trim();
+    if (!entry || !REPO_NAME_RE.test(entry) || entry.includes("..")) {
+      return { error: `${key}: invalid repository entry "${entry}" (expected owner/repo)` };
+    }
+    if (!seen.has(entry.toLowerCase())) {
+      seen.add(entry.toLowerCase());
+      list.push(entry);
+    }
+  }
+  return { list };
+}
 
 /**
  * Parses external Kiro slot environment variables (`ANIMA_WORK_ORDER_KIRO_*`).
@@ -58,22 +84,10 @@ export function parseKiroSlotConfig(
     binary = trimmed;
   }
 
-  const repos: string[] = [];
-  const seenRepos = new Set<string>();
-  const rawRepos = env[KIRO_REPOS_ENV];
-  if (rawRepos?.trim()) {
-    for (const part of rawRepos.split(",")) {
-      const entry = part.trim();
-      if (!entry || !REPO_NAME_RE.test(entry) || entry.includes("..")) {
-        return { error: `${KIRO_REPOS_ENV}: invalid repository entry "${entry}" (expected owner/repo)` };
-      }
-      const key = entry.toLowerCase();
-      if (!seenRepos.has(key)) {
-        seenRepos.add(key);
-        repos.push(entry);
-      }
-    }
-  }
+  const listed = parseRepoList(env, KIRO_REPOS_ENV);
+  if ("error" in listed) return listed;
+  const optedIn = parseRepoList(env, KIRO_PRIVATE_REPOS_ENV);
+  if ("error" in optedIn) return optedIn;
 
   let budget: number | undefined;
   const rawBudget = env[KIRO_BUDGET_ENV];
@@ -97,7 +111,8 @@ export function parseKiroSlotConfig(
   return {
     config: {
       binary,
-      repos,
+      repos: listed.list,
+      privateRepos: optedIn.list,
       ...(budget !== undefined ? { budget } : {}),
       trust,
     },
@@ -217,6 +232,7 @@ export const LANE_SLOT_ENV_KEYS = [
   LANE_PROVIDERS_ENV,
   KIRO_BIN_ENV,
   KIRO_REPOS_ENV,
+  KIRO_PRIVATE_REPOS_ENV,
   KIRO_BUDGET_ENV,
   KIRO_TRUST_ENV,
 ] as const;
@@ -237,6 +253,28 @@ export function sameLaneSlots(
   if (!a || !b) return !a && !b;
   if (a.length !== b.length) return false;
   return a.every((lane, i) => laneSlotKey(lane) === laneSlotKey(b[i]!) && lane.slots === b[i]!.slots);
+}
+
+/**
+ * The repositories the work lane's Kiro slots take. The start and the run-time slot change both read this, so the two
+ * cannot drift. `excluded` hears about each listed repository that is left out.
+ */
+export async function kiroWorkRepos(
+  config: Pick<KiroSlotConfig, "repos" | "privateRepos">,
+  visibility: (repo: string) => Promise<string | undefined>,
+  excluded?: (repo: string, visibility: string) => void,
+): Promise<string[]> {
+  const taken: string[] = [];
+  const seen = new Set<string>();
+  for (const repo of [...config.repos, ...config.privateRepos]) {
+    if (seen.has(repo.toLowerCase())) continue;
+    seen.add(repo.toLowerCase());
+    const optedIn = isKiroRepoAllowed(repo, config.privateRepos);
+    const seenAs = optedIn ? "not read" : ((await visibility(repo)) ?? "unknown");
+    if (kiroSlotTakes(isKiroRepoAllowed(repo, config.repos), seenAs === "public", optedIn)) taken.push(repo);
+    else excluded?.(repo, seenAs);
+  }
+  return taken;
 }
 
 export interface ResolveLaneSlotsDeps {
@@ -274,12 +312,8 @@ export async function resolveLaneSlots(
     const kiro = parseKiroSlotConfig(env);
     if ("error" in kiro) return { error: kiro.error };
     kiroConfig = kiro.config;
-    const publicRepos: string[] = [];
-    for (const repo of kiroConfig.repos) {
-      const visibility = (await deps.repositoryVisibility?.(repo)) ?? "unknown";
-      if (visibility === "public") publicRepos.push(repo);
-    }
-    lanes = lanes.map((lane) => (lane.kind === "kiro" ? { ...lane, repos: publicRepos } : lane));
+    const taken = await kiroWorkRepos(kiroConfig, async (repo) => deps.repositoryVisibility?.(repo));
+    lanes = lanes.map((lane) => (lane.kind === "kiro" ? { ...lane, repos: taken } : lane));
   }
   return { lanes, ...(kiroConfig ? { kiroConfig } : {}) };
 }

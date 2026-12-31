@@ -120,6 +120,7 @@ export class ChatBackgroundJobRegistry {
         this.runBash({ chatId, agent, command, start, onBackgroundStarted }),
       list: () => this.listForChat(chatId),
       cancel: (jobId) => this.cancel(chatId, jobId),
+      adopt: (input) => this.adopt({ chatId, agent, ...input }),
     };
   }
 
@@ -233,6 +234,39 @@ export class ChatBackgroundJobRegistry {
       if (timer !== undefined) clearTimeout(timer);
       this.inFlightSpawns.delete(inFlight);
     }
+  }
+
+  /**
+   * Takes over a running bash process another owner started (asynchronous tool calls, #1469). The same duplicate and
+   * per-chat cap rules apply as for a promoted command. Returns the job id, or undefined when nothing was taken over.
+   */
+  adopt(input: {
+    chatId: string;
+    agent: string;
+    command: string;
+    handle: BashProcessHandle;
+    startedAt: number;
+  }): string | undefined {
+    if (this.closed) return undefined;
+    const normalized = input.command.trim();
+    if (this.findDuplicate(input.chatId, normalized) || this.hasInFlightDuplicate(input.chatId, normalized)) return undefined;
+    if (this.activeCount(input.chatId) + this.inFlightCount(input.chatId) >= this.maxJobsPerChat) return undefined;
+    const id = `bg_${++this.nextId}`;
+    const record: BackgroundJobRecord = {
+      id,
+      chatId: input.chatId,
+      agent: input.agent,
+      command: redactCommand(input.command).slice(0, MAX_DISPLAY_COMMAND_CHARS),
+      startedAt: input.startedAt,
+      status: "running",
+    };
+    const entry: ActiveJobEntry = { record, normalizedCommand: normalized, kill: input.handle.kill };
+    this.activeJobs.set(id, entry);
+    input.handle.promise.then(
+      (result) => this.finishJob(entry, result.timedOut ? "timed_out" : result.failed ? "failed" : "completed", result.output),
+      (error) => this.finishJob(entry, "failed", `Error: ${error instanceof Error ? error.message : String(error)}`),
+    );
+    return id;
   }
 
   listForChat(chatId: string): string {

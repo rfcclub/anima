@@ -2,7 +2,7 @@ import { withDiffOnlyNote } from "../tools/review-head";
 import { redactSecrets } from "../work/publish-secrets";
 import { intentRevision, type IntentTarget } from "../tools/review-budget";
 import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob, type MeshJobReport } from "./client";
-import { buildIntentReviewMessage, buildReviewMessage } from "./review-message";
+import { buildIntentReviewMessage, buildReviewMessage, splitRequestBody, SPLIT_REQUEST_MARKER } from "./review-message";
 import { reviewerDecision } from "./intent-quorum";
 import { parseReviewText, reviewConclusion, type ReviewEvent } from "./review-text";
 import type { ReviewLoadGuard } from "./review-limits";
@@ -188,6 +188,13 @@ interface LeaseWatch {
 }
 
 /**
+ * How many times a job whose read keeps timing out is handed back before its claim is failed.
+ * This is an in-memory per-job retry count, cleared on a good read. It adds no queue, lease or
+ * state transition: the release it triggers is the existing claim path, so there is no gdp law.
+ */
+const MAX_FETCH_TIMEOUT_RELEASES = 5;
+
+/**
  * Pull-based job consumer for ANIMA agents (rfcclub/anima#76, slice 3).
  * Each tick, an idle worker checks its pending count and claims at most one
  * job. Only review jobs on the PR's current head are run. A claim is reported
@@ -196,6 +203,8 @@ interface LeaseWatch {
 export class MeshJobConsumer {
   private readonly busy = new Set<string>();
   private readonly cooldownUntil = new Map<string, number>();
+  /** Timeout releases per `agent:jobId`; a successful job read clears the count. */
+  private readonly fetchTimeoutReleases = new Map<string, number>();
   private readonly now: () => number;
   private readonly log: ConsumerLog;
 
@@ -255,7 +264,7 @@ export class MeshJobConsumer {
       try {
         if (worker.jobs.release) await worker.jobs.release(c.id);
         else await worker.jobs.report(c.id, { outcome: "failed" });
-        this.log("info", "mesh job claim handed back", { agent: worker.agent, claimId: c.id });
+        this.log("info", worker.jobs.release ? "mesh job claim handed back" : "mesh job claim reported failed (port has no release)", { agent: worker.agent, claimId: c.id });
       } catch (error) {
         if (error instanceof LeaseLostError) return;
         this.log("error", "mesh job release failed", { agent: worker.agent, claimId: c.id, error: errorText(error) });
@@ -314,18 +323,41 @@ export class MeshJobConsumer {
             ? await withDeadline(() => worker.jobs.getJob(claim.jobId), scanDeadline - monoNow())
             : { ok: true as const, value: await worker.jobs.getJob(claim.jobId) };
           if (!jobRes.ok) {
-            inFlightClaim = null;
-            deferred.push(claim);
-            this.log("info", "mesh job defer scan timed out on getJob", { agent: worker.agent, deferred: deferred.length });
-            await releaseDeferred(true);
-            return;
+            // Same bounded handback as a client-side read timeout (handled in the catch below).
+            throw new MeshJobsTimeoutError(Math.max(0, scanDeadline - scanStart));
           }
           job = jobRes.value;
+          // A worker holds one claim at a time, so a good read ends every earlier count for this agent.
+          for (const key of this.fetchTimeoutReleases.keys()) {
+            if (key.startsWith(`${worker.agent}:`)) this.fetchTimeoutReleases.delete(key);
+          }
         } catch (error) {
           inFlightClaim = null;
           await releaseDeferred(false);
           if (error instanceof LeaseLostError) {
             this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
+            return;
+          }
+          if (error instanceof MeshJobsTimeoutError) {
+            // A timed-out read says nothing about the job, so hand the claim back instead of failing it for good,
+            // but only a bounded number of times per job: a permanently stalled gateway ends as a clear failure.
+            const key = `${worker.agent}:${claim.jobId}`;
+            const tries = (this.fetchTimeoutReleases.get(key) ?? 0) + 1;
+            if (tries > MAX_FETCH_TIMEOUT_RELEASES) {
+              this.fetchTimeoutReleases.delete(key);
+              this.log("error", "mesh job fetch kept timing out; failing the claim", { agent: worker.agent, claimId: claim.id, tries, error: errorText(error) });
+              try {
+                await worker.jobs.report(claim.id, { outcome: "failed" });
+                this.log("info", "mesh job reported", { agent: worker.agent, claimId: claim.id, outcome: "failed" });
+              } catch (reportError) {
+                this.log("error", "mesh job report failed", { agent: worker.agent, claimId: claim.id, error: errorText(reportError) });
+              }
+              return;
+            }
+            this.fetchTimeoutReleases.set(key, tries);
+            this.log("error", "mesh job fetch timed out; handing claim back", { agent: worker.agent, claimId: claim.id, tries, error: errorText(error) });
+            deferred.push(claim);
+            await releaseDeferred(true);
             return;
           }
           this.log("error", "mesh job failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
@@ -603,6 +635,19 @@ export class MeshJobConsumer {
         if (!sameHead(atDiff.headSha, headSha)) {
           this.log("info", "mesh job head is stale", { agent: worker.agent, claimId: claim.id, jobHead: headSha, prHead: atDiff.headSha, after: "diff" });
           return failed("stale-head", { jobHead: headSha, prHead: atDiff.headSha, after: "diff" });
+        }
+        // A diff that does not fit the review is sent back to be split, with no model turn (rfcclub/anima#1420).
+        const splitBody = this.options.postReview ? splitRequestBody(worker.agent, diff) : null;
+        if (splitBody && this.options.postReview) {
+          const reviewsNow = () => untilAborted(lease.signal, this.options.github.reviews(repo, number));
+          const sentBefore = (await reviewsNow()).find((r) => r.body.includes(SPLIT_REQUEST_MARKER) && findReview([r], worker.agent, headSha, 0));
+          if (sentBefore) return { outcome: "done", evidenceRef: sentBefore.url };
+          if (!(await lease.alive())) return "lease-lost";
+          await this.options.postReview({ agent: worker.agent, repo, pr: number, headSha, event: "REQUEST_CHANGES", body: splitBody });
+          const landed = (await reviewsNow()).find((r) => r.body.includes(SPLIT_REQUEST_MARKER) && findReview([r], worker.agent, headSha, 0));
+          if (!landed) return failed("review-not-posted", { posted: "the split request was accepted but no review is on the head" });
+          await this.markLanded(worker, repo, number);
+          return { outcome: "done", evidenceRef: landed.url };
         }
         let impact: string | null = null;
         if (tree && this.options.reviewImpact) {

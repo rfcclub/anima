@@ -28,7 +28,7 @@ import { execConfigFromEnv, execOffered, type ExecConfig } from "../codemode/exe
 import { programConfigFromEnv, type ProgramConfig } from "../codemode/program";
 import type { WorkPluginsConfig } from "../plugins/runner";
 import type { FoveaConfig } from "./fovea";
-import { isDirty, prepareWorkspace, WorkspacePreparationStopped, type Workspace } from "./workspace";
+import { isDirty, prepareWorkspace, syncToPullRequestHead, WorkspacePreparationStopped, type Workspace } from "./workspace";
 import type { WorkerAdapter, WorkerAdapterResult } from "./adapter";
 import { runJobInLane, runLane, SUBSTRATE_VIEW_UNAVAILABLE, SubstrateViewUnavailable, type LaneRunner, type LaneView } from "./lane";
 import type { WorkRecord, WorkStore } from "./store";
@@ -73,6 +73,8 @@ export interface ExecutorDeps {
   /** Defaults to the real seatbelt probe. */
   ready?: SessionExecutor["ready"];
   prepare?: typeof prepareWorkspace;
+  /** Brings a reused tree to the pull request head before a revise round (default: `syncToPullRequestHead`). */
+  syncHead?: typeof syncToPullRequestHead;
   now?: () => number;
   /** Builds the session in the prepared workspace. Defaults to adapter #0, today's in-process loop. */
   adapter?: WorkerAdapter;
@@ -119,11 +121,11 @@ export interface ExecutorDeps {
 
 const PUBLISH_DEFINITION: ProviderToolDefinition = {
   name: "publish",
-  description: "Publish your work. action 'push' pushes your work branch (again after a revision, which updates the pull request); action 'open_pr' opens the pull request (title and body; the body must contain 'Closes #<issue>'). You cannot merge or approve.",
+  description: "Publish your work. action 'push' pushes your work branch (again after a revision, which updates the pull request); action 'open_pr' opens the pull request (title and body; the body must contain 'Closes #<issue>'); action 'edit_pr' changes the title or body of your own pull request (the body must still contain 'Closes #<issue>'). You cannot merge or approve.",
   parameters: {
     type: "object",
     properties: {
-      action: { type: "string", enum: ["push", "open_pr"] },
+      action: { type: "string", enum: ["push", "open_pr", "edit_pr"] },
       title: { type: "string" },
       body: { type: "string" },
     },
@@ -245,6 +247,23 @@ export function createSessionExecutor(deps: ExecutorDeps): SessionExecutor {
       if (input.signal.aborted) {
         // A stop that races a completed preparation has no accompanying process sweep.
         return { stopCause: "interrupted", iterations: 0, execMs: Math.max(0, now() - started), cessation: "unproven", cessationCheck: "workspace-preparation" };
+      }
+      // A revise round starts from the current pull request head, or does not start (rfcclub/anima#983).
+      if (input.kind === "revise" && work.prHead) {
+        const sync = deps.syncHead ?? syncToPullRequestHead;
+        let synced: Awaited<ReturnType<typeof syncToPullRequestHead>>;
+        try {
+          synced = await sync(ws, deps.cloneSource(work), work.prHead, { denyReadRoots: deps.denyReadRoots, signal: input.signal });
+        } catch (error) {
+          if (!(error instanceof WorkspacePreparationStopped)) throw error;
+          return { stopCause: "interrupted", iterations: 0, execMs: Math.max(0, now() - started), cessation: error.cessation };
+        }
+        if (!synced.ok) {
+          return {
+            stopCause: "worker_error", iterations: 0, execMs: Math.max(0, now() - started), cessation: "proven",
+            blockedReason: `revise round not started: ${synced.reason}`,
+          };
+        }
       }
       if (adapter.kind !== "loop") {
         try {

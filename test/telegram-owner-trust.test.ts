@@ -69,7 +69,7 @@ function withSession(chatId: string, ownerSenderIds: string[]) {
     override async onOpen(agentId: string, channelId: string) {
       return { agentId, channelId, sessionId: `fixture:${channelId}:${agentId}`, systemContext: "", openedAt: "2026-01-01T00:00:00Z" };
     }
-    override async onClose(): Promise<void> {}
+    override async onClose(): Promise<"nothing"> { return "nothing"; }
   }
   const channel = {
     parseMention: TelegramChannel.prototype.parseMention,

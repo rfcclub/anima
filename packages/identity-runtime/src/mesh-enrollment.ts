@@ -36,10 +36,20 @@ export interface MeshSendInput {
   from?: string;
 }
 
+/**
+ * The trust class a `mesh:enroll` grant asks Mesh to give the sender. Only the operator-owned tenant
+ * definition decides it; a request body never reaches this value. Absent means Mesh treats the sender as external.
+ */
+export type MeshSenderClass = "colony-agent";
+
+export function isMeshSenderClass(value: unknown): value is MeshSenderClass {
+  return value === "colony-agent";
+}
+
 export interface MeshEnrollmentPort {
-  enroll(agentId: string, hint: MeshInstallationHint): Promise<MeshEnrollmentResult>;
+  enroll(agentId: string, hint: MeshInstallationHint, senderClass?: MeshSenderClass): Promise<MeshEnrollmentResult>;
   /** `notAfter` (epoch ms) caps the proof's expiry, so Mesh refuses it once that deadline passed. */
-  proof(agentId: string, notAfter?: number): string;
+  proof(agentId: string, notAfter?: number, senderClass?: MeshSenderClass): string;
   /** Mesh directory and send on behalf of a session's agent; the grant stays inside identity-runtime. */
   list?(agentId: string): Promise<unknown>;
   send?(agentId: string, input: MeshSendInput): Promise<unknown>;
@@ -56,6 +66,8 @@ export function signMeshAdmissionProof(input: {
 /** A 60 s Colony Mesh grant for one agent and one scope set; `from` is added only when given. */
 export function signMeshGrant(input: {
   issuer: string; kid: string; privateKey: KeyObject; agentId: string; now: number; jti: string; scope: string[]; from?: string;
+  /** Carried only on a `mesh:enroll` grant; list and send grants never have it. */
+  senderClass?: MeshSenderClass;
   /** Epoch ms; the grant expires no later than this (a join's admission deadline). */
   notAfter?: number;
 }): string {
@@ -65,6 +77,7 @@ export function signMeshGrant(input: {
     iss: input.issuer, aud: "colony-mesh", sub: input.agentId, scope: input.scope,
     iat, exp: input.notAfter === undefined ? iat + PROOF_TTL_SECONDS : Math.min(iat + PROOF_TTL_SECONDS, Math.floor(input.notAfter / 1000)), jti: input.jti,
     ...(input.from !== undefined ? { from: input.from } : {}),
+    ...(input.senderClass !== undefined && input.scope.includes("mesh:enroll") ? { senderClass: input.senderClass } : {}),
   })).toString("base64url");
   const signature = sign(null, Buffer.from(`${header}.${payload}`), input.privateKey).toString("base64url");
   return `${header}.${payload}.${signature}`;
@@ -112,8 +125,8 @@ export interface MeshEnrollmentClientOptions {
 export class MeshEnrollmentClient implements MeshEnrollmentPort {
   constructor(private readonly options: MeshEnrollmentClientOptions) {}
 
-  proof(agentId: string, notAfter?: number): string {
-    return this.grant(agentId, ["mesh:enroll"], undefined, notAfter);
+  proof(agentId: string, notAfter?: number, senderClass?: MeshSenderClass): string {
+    return this.grant(agentId, ["mesh:enroll"], undefined, notAfter, senderClass);
   }
 
   async list(agentId: string): Promise<unknown> {
@@ -127,10 +140,10 @@ export class MeshEnrollmentClient implements MeshEnrollmentPort {
     return this.call("POST", path, this.grant(agentId, ["mesh:send"], input.from), { content: input.content, messageId: input.messageId });
   }
 
-  private grant(agentId: string, scope: string[], from?: string, notAfter?: number): string {
+  private grant(agentId: string, scope: string[], from?: string, notAfter?: number, senderClass?: MeshSenderClass): string {
     return signMeshGrant({
       issuer: this.options.issuer, kid: this.options.kid, privateKey: this.options.privateKey, agentId,
-      now: (this.options.now ?? Date.now)(), jti: (this.options.jti ?? randomUUID)(), scope, from, notAfter,
+      now: (this.options.now ?? Date.now)(), jti: (this.options.jti ?? randomUUID)(), scope, from, notAfter, senderClass,
     });
   }
 
@@ -154,12 +167,12 @@ export class MeshEnrollmentClient implements MeshEnrollmentPort {
     catch { throw new Error("mesh is unavailable"); }
   }
 
-  async enroll(agentId: string, hint: MeshInstallationHint): Promise<MeshEnrollmentResult> {
+  async enroll(agentId: string, hint: MeshInstallationHint, senderClass?: MeshSenderClass): Promise<MeshEnrollmentResult> {
     const fetchImpl: MeshFetch = this.options.fetch ?? ((url, init) => fetch(url, init));
     try {
       const response = await fetchImpl(`${this.options.meshUrl}/mesh/v1/join`, {
         method: "POST",
-        headers: { authorization: `Bearer ${this.proof(agentId, hint.notAfter)}`, "content-type": "application/json" },
+        headers: { authorization: `Bearer ${this.proof(agentId, hint.notAfter, senderClass)}`, "content-type": "application/json" },
         body: JSON.stringify(meshInstallation(agentId, hint)),
         signal: AbortSignal.timeout(this.options.timeoutMs ?? 1_500),
       });

@@ -8,6 +8,7 @@ import type { AgentMemoryStore, MemoryScope } from "../memory/contract";
 import type { JsonlEvent } from "../memory/jsonl-store";
 import { NullMemoryAdapter } from "../memory/null-adapter";
 import { untrustedSection } from "../memory/untrusted";
+import { estimateTokens } from "../utils/tokens";
 import type { SkillCatalogBuilder } from "../skills/activation";
 import type { RunAgentSessionOptions } from "./session";
 
@@ -106,6 +107,28 @@ export async function bootstrapTurnMemory(
 
 export type TurnMemory = Awaited<ReturnType<typeof bootstrapTurnMemory>>;
 
+/** Cap, in estimated tokens, for the whole rendered flat memory section. */
+export const MEMORY_SECTION_TOKEN_LIMIT = 2048;
+
+/**
+ * Render the flat memory section (header, fence and entries) within the token
+ * cap. Entries keep their order; whole entries are included greedily and one
+ * that does not fit is skipped. Returns null when nothing fits.
+ */
+export function renderBoundedMemorySection(
+  entries: readonly string[], limit = MEMORY_SECTION_TOKEN_LIMIT,
+): { section: string | null; included: number; skipped: number } {
+  const chosen: string[] = [];
+  let section: string | null = null;
+  for (const entry of entries) {
+    const candidate = untrustedSection("[Memory Context]", [...chosen, entry]);
+    if (estimateTokens(candidate) > limit) continue;
+    chosen.push(entry);
+    section = candidate;
+  }
+  return { section, included: chosen.length, skipped: entries.length - chosen.length };
+}
+
 /** Append flat recall, or fall back to bootstrapped memory when no memory section exists. */
 export async function appendTurnMemory(
   system: string, options: RunAgentSessionOptions, sessionId: string, adapter: MemoryAdapter,
@@ -133,7 +156,9 @@ export async function appendTurnMemory(
   if (recallEntries.length > 0) {
     // Recalled text is reference data: it may have been written from untrusted
     // input, so it is fenced instead of replayed as plain system-role lines.
-    system = `${system}\n\n${untrustedSection("[Memory Context]", recallEntries)}`;
+    const { section, included, skipped } = renderBoundedMemorySection(recallEntries);
+    log("info", "memory section rendered", { source: "recall", included, skipped });
+    if (section) system = `${system}\n\n${section}`;
   }
 
   const allowedToolsSet = new Set(options.agent.config.policy.allowedTools ?? []);
@@ -145,7 +170,9 @@ export async function appendTurnMemory(
         maxEntries: 8,
       });
       if (bootstrapEntries.length > 0) {
-        system = `${system}\n\n${untrustedSection("[Memory Context]", bootstrapEntries.map((e) => e.content))}`;
+        const { section, included, skipped } = renderBoundedMemorySection(bootstrapEntries.map((e) => e.content));
+        log("info", "memory section rendered", { source: "bootstrap", included, skipped });
+        if (section) system = `${system}\n\n${section}`;
       }
     } catch (err) {
       log("error", "before_turn memory bootstrap failed — continuing", { error: String(err) });

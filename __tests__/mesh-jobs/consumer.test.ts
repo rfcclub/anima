@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { LeaseLostError, type MeshClaim, type MeshJob, type MeshJobReport } from "../../src/mesh-jobs/client";
+import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob, type MeshJobReport } from "../../src/mesh-jobs/client";
 import { findReview, MeshJobConsumer, parseReviewText, type GitHubReader, type IssueState, type JobsPort, type PullRequestReview, type TurnRunner } from "../../src/mesh-jobs/consumer";
 import { DIFF_ONLY_NOTE } from "../../src/tools/review-head";
 import { approvalMarker, intentRevision, objectionMarker, revisionMarker } from "../../src/mesh-jobs/intent-quorum";
@@ -100,6 +100,46 @@ const untilAborted = (signal: AbortSignal) => new Promise<void>((resolve) => {
 });
 
 describe("MeshJobConsumer: pull path", () => {
+  test("a timed-out job read hands the claim back instead of failing the job", async () => {
+    const jobs = new ReleasingJobs();
+    jobs.getJob = async () => { throw new MeshJobsTimeoutError(10_000); };
+    const t = turn();
+    await consumer(jobs, github(), t).c.tick();
+    expect(jobs.released).toEqual(["claim-1"]);
+    expect(jobs.reports).toEqual([]);
+    expect(t.calls.length).toBe(0);
+  });
+
+  test("a job read that keeps timing out is handed back a bounded number of times, then fails naming the timeout", async () => {
+    const jobs = new ReleasingJobs();
+    jobs.getJob = async () => { throw new MeshJobsTimeoutError(10_000); };
+    const t = turn();
+    let clock = CLAIM_AT;
+    const lines: string[] = [];
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }],
+      github: github(),
+      runTurn: t.run,
+      heartbeatMs: 60_000,
+      turnTimeoutMs: 600_000,
+      releaseBackoffMs: 10,
+      now: () => clock,
+      log: (level, message, fields) => lines.push(`${level} ${message} ${JSON.stringify(fields ?? {})}`),
+    });
+    for (let i = 0; i < 5; i++) {
+      await c.tick();
+      clock += 1_000;
+      expect(jobs.released.length).toBe(i + 1);
+      expect(jobs.reports).toEqual([]);
+    }
+    await c.tick();
+    expect(jobs.released.length).toBe(5);
+    expect(jobs.reports.length).toBe(1);
+    expect(jobs.reports[0]).toEqual({ outcome: "failed" });
+    expect(lines.some((l) => l.includes("kept timing out"))).toBe(true);
+    expect(t.calls.length).toBe(0);
+  });
+
   test("nothing pending → no claim, no turn", async () => {
     const jobs = new FakeJobs(); jobs.pendingCount = 0;
     const t = turn();
@@ -1215,5 +1255,59 @@ describe("MeshJobConsumer: handing a work claim back (#426)", () => {
     await c.tick();
     expect(jobs.reports).toEqual([{ outcome: "failed" }]);
     expect(lines.some((line) => line.includes("mesh job claim handed back"))).toBe(false);
+  });
+});
+
+describe("MeshJobConsumer: a diff that does not fit is sent back (#1420)", () => {
+  const big = `diff --git a/src/big.ts b/src/big.ts\n+${"x".repeat(150_000)}\n`
+    + `diff --git a/src/big2.ts b/src/big2.ts\n+${"y".repeat(150_000)}\n`;
+
+  function world(diff: string, prior: PullRequestReview[] = []) {
+    const posted: PullRequestReview[] = [...prior];
+    const calls: Array<{ event: string; body: string; headSha: string }> = [];
+    const gh = { ...github([]), diff: async () => diff, reviews: async () => [...posted] };
+    const postReview = async (input: { event: string; body: string; headSha: string }) => {
+      calls.push(input);
+      posted.push(review({ body: input.body }));
+    };
+    return { gh, postReview, calls };
+  }
+
+  test("posts one REQUEST_CHANGES naming size, cap and largest files, with no model turn", async () => {
+    const jobs = new FakeJobs();
+    const w = world(big);
+    const t = turn();
+    await consumer(jobs, w.gh, t, { postReview: w.postReview }).c.tick();
+    expect(t.calls.length).toBe(0);
+    expect(w.calls.length).toBe(1);
+    expect(w.calls[0]!.event).toBe("REQUEST_CHANGES");
+    expect(w.calls[0]!.headSha).toBe("abc1234");
+    expect(w.calls[0]!.body).toContain("split");
+    expect(w.calls[0]!.body).toContain(String(big.length));
+    expect(w.calls[0]!.body).toContain("250000");
+    expect(w.calls[0]!.body).toContain("src/big.ts");
+    expect(jobs.reports[0]!.outcome).toBe("done");
+  });
+
+  test("a head already sent back is not sent back twice", async () => {
+    const jobs = new FakeJobs();
+    const first = world(big);
+    await consumer(jobs, first.gh, turn(), { postReview: first.postReview }).c.tick();
+    const again = world(big, [review({ body: first.calls[0]!.body })]);
+    const jobs2 = new FakeJobs();
+    const t = turn();
+    await consumer(jobs2, again.gh, t, { postReview: again.postReview }).c.tick();
+    expect(again.calls.length).toBe(0);
+    expect(t.calls.length).toBe(0);
+    expect(jobs2.reports[0]!.outcome).toBe("done");
+  });
+
+  test("a diff under the cap is reviewed as usual", async () => {
+    const jobs = new FakeJobs();
+    const w = world("diff --git a/src/a.ts b/src/a.ts\n+x\n");
+    const t = turn();
+    await consumer(jobs, w.gh, t, { postReview: w.postReview }).c.tick();
+    expect(t.calls.length).toBe(1);
+    expect(w.calls.length).toBe(0);
   });
 });

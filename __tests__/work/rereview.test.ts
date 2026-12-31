@@ -11,7 +11,7 @@ import { WorkStore } from "../../src/work/store";
 import { loadWorkConfig } from "../../src/work/config";
 import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
 import { notifyStandingReviewers } from "../../src/work/rereview";
-import type { MeshJobDetails } from "../../src/mesh-jobs/client";
+import { MeshJobsOfflineError, type MeshJobDetails } from "../../src/mesh-jobs/client";
 import type { PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
 
 const HEAD1 = "a".repeat(40);
@@ -350,6 +350,29 @@ describe("escalation survives every reviewer already asked, a failed send and a 
     expect(sent[0]!.messageId).toBe(`rereview:rfcclub/anima#12@${HEAD2}:review:cleo-gotako[bot]`);
     await reconciler.tick();
     expect(sent).toHaveLength(1);
+  });
+
+  test("a mesh jobs worker that is offline is logged as info and retried, other failures stay errors", async () => {
+    const github = new FakeGitHub();
+    const mesh = new FakeMesh();
+    const lines: Array<{ level: string; message: string }> = [];
+    const log = (level: "info" | "error", message: string) => lines.push({ level, message });
+    let failure: Error = new MeshJobsOfflineError();
+    const notify = async () => { if (failure) throw failure; };
+    const reconciler = new Reconciler({ store, github, mesh, notify, config, now: () => clock, log });
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    github.current = pr({ headSha: HEAD2 });
+    github.reviewList = [review()];
+    queueReview(HEAD2, github);
+    await reconciler.tick();
+    clock += config.rereviewFirstDeadlineMs!;
+    await reconciler.tick();
+    const checks = () => lines.filter((line) => line.message === "unclaimed review check failed; will retry");
+    expect(checks().length).toBeGreaterThan(0);
+    expect(checks().every((line) => line.level === "info")).toBe(true);
+    failure = new Error("boom");
+    await reconciler.tick();
+    expect(checks().some((line) => line.level === "error")).toBe(true);
   });
 
   test("an offer whose first send failed is retried to the same reviewer, not a different one", async () => {

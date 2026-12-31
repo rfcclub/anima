@@ -240,6 +240,9 @@ process environment, so editing the file and waiting one poll interval moves the
 - Orders already running finish on the slot they started on. The next claim reads the new list.
   A shrink carries the running sessions: no further claim starts on that slot until the count is
   below the new limit, and nothing is killed to make the numbers fit.
+- A Kiro work slot takes a repository named in `ANIMA_WORK_ORDER_KIRO_REPOS` only when it is public. To let it
+  take a repository that is not public, name it in `ANIMA_WORK_ORDER_KIRO_PRIVATE_REPOS` (comma-separated
+  `owner/repo`). That sends the repository's code to Kiro.
 
 ### Lane file (work and review lanes)
 
@@ -258,6 +261,23 @@ else `~/.anima/lanes.json`. Agents and workers have no tool that writes it.
 - `priority` is a number, higher first, default 0; equal priorities keep the file order. The first
   provider with a free slot takes the next order. A review turn runs on the provider and model of
   its slot.
+- The `review` list also takes `{ "provider": "kiro", "model": "auto", "slots": 2, "priority": 5 }`
+  (rfcclub/anima#1466). When the list holds only that entry, every review runs through Kiro Crew. The
+  optional `repos` list (`["owner/repo"]`) is the slot's own repository allow-list; unset means every
+  repository the review lane covers. The `work` list still refuses `kiro`; its slots stay in the env file.
+  A Kiro review session runs in the same read-only review checkout, with no GitHub token, no
+  `--approval-mode trust` and a sanitized environment, and writes its verdict to a file in the order's
+  scratch directory. The host reads it and posts it under the assigned reviewer's identity. A missing or
+  unreadable verdict, a timeout, a question and a self-review are never an approval. A Kiro failure or
+  an exhausted credit budget returns the order to the queue and the slot rests for five minutes, so
+  another slot takes it. Credits go on the order, the slots count toward the shared session limit, and
+  the binary and `ANIMA_WORK_ORDER_KIRO_BUDGET` are the same as for work slots.
+- The review agent is an operator-installed file, `~/.kiro/agents/<name>.json`, named by
+  `ANIMA_KIRO_REVIEW_AGENT`; set `ANIMA_KIRO_REVIEW_ACCEPTED=1` only after a live run that asks for shell, read,
+  write and MCP use shows no tool call. kiro-cli's V3 engine refuses an agent that has `allowedTools` or
+  `toolsSettings` without a `permissions` block, so leave both out:
+  `{"name":"<name>","prompt":"...","tools":[],"mcpServers":{},"includeMcpJson":false,"includePowers":false}`.
+  The host reads the `stream-json` events and accepts an answer only while the selected mode is that agent.
 - A lane the file does not name keeps its other source: `ANIMA_WORK_ORDER_PROVIDERS` for work, the
   reviewer's own provider for review. With no file, nothing changes. The file's `work` list replaces
   the env list, including any `kiro` slots.

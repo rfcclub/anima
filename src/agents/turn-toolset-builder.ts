@@ -2,7 +2,8 @@ import type { McpServerConfig } from "../config/types";
 import type { ProviderTool, ProviderToolDefinition } from "../providers/interface";
 import type { SkillSessionManager } from "../skills";
 import { activationToolDefinition, type SkillCatalog } from "../skills/activation";
-import { BACKGROUND_JOB_TOOL_DEFINITIONS, buildToolDefinitions } from "../tools/definitions";
+import { BACKGROUND_JOB_TOOL_DEFINITIONS, BACKGROUND_JOB_WAIT_TOOL_DEFINITION, buildToolDefinitions } from "../tools/definitions";
+import { ASYNC_ELIGIBLE_TOOLS } from "./async-tool-jobs";
 import type { RunAgentSessionOptions } from "./session";
 import { ACTIVATE_SKILL_DEFINITION, ACTIVATE_SKILL_TOOL_NAME } from "./skill-tool";
 import type { ToolSurfaceHandle, ToolSurfaceMode, ToolSurfaceScope, ToolSurfaceStore } from "./tool-surface";
@@ -69,9 +70,16 @@ export async function buildTurnToolset(
     ? [activationToolDefinition(skillCatalog)]
     : [];
   const bashAllowed = !allowedTools || allowedTools.includes("bash");
-  const backgroundJobTools = !options.disableTools && bashAllowed && options.backgroundJobs
-    ? BACKGROUND_JOB_TOOL_DEFINITIONS
+  const asyncOffered = !options.disableTools && options.agent.config.asyncTools?.enabled === true
+    && ASYNC_ELIGIBLE_TOOLS.some((name) => !allowedTools || allowedTools.includes(name));
+  const backgroundJobTools: ProviderToolDefinition[] = !options.disableTools && bashAllowed && options.backgroundJobs
+    ? [...BACKGROUND_JOB_TOOL_DEFINITIONS]
     : [];
+  if (asyncOffered) {
+    for (const tool of [...BACKGROUND_JOB_TOOL_DEFINITIONS, BACKGROUND_JOB_WAIT_TOOL_DEFINITION]) {
+      if (!backgroundJobTools.some((existing) => existing.name === tool.name)) backgroundJobTools.push(tool);
+    }
+  }
   const granted = [...tools, ...mcpTools, ...skillTools, ...catalogTools, ...backgroundJobTools];
   const surfaceOptions = options.toolSurface;
   if (!surfaceOptions || options.disableTools) return { mcpManager, tools: granted };

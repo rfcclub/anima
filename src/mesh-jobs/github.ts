@@ -1,4 +1,5 @@
 import type { GitHubReader, PullRequestReview } from "./consumer";
+import { retryingGhReads } from "../work/read-retry";
 
 /** Runs `gh <args>` and returns stdout; throws on a non-zero exit. */
 export type GhRunner = (args: string[]) => Promise<string>;
@@ -53,9 +54,11 @@ export function parseJsonValues(text: string): unknown[] {
 
 /** Read-only GitHub access through the `gh` CLI (already logged in for request-review.sh). */
 export function ghReader(run: GhRunner): GitHubReader {
+  // Every call here reads, and each is retried on a transport-level outage under a cap and a total deadline (#1142).
+  const read = retryingGhReads(run);
   return {
     async pullRequest(repo, n) {
-      const pr = JSON.parse(await run(["pr", "view", String(n), "--repo", repo, "--json", "headRefOid,baseRefName,state,mergedAt,title,body,author"])) as {
+      const pr = JSON.parse(await read(["pr", "view", String(n), "--repo", repo, "--json", "headRefOid,baseRefName,state,mergedAt,title,body,author"])) as {
         headRefOid: string; baseRefName?: unknown; state: unknown; mergedAt: unknown; title: string; body: string | null; author: { login: string };
       };
       if (!["OPEN", "CLOSED", "MERGED"].includes(String(pr.state)) ||
@@ -71,10 +74,10 @@ export function ghReader(run: GhRunner): GitHubReader {
       };
     },
     async diff(repo, n) {
-      return run(["pr", "diff", String(n), "--repo", repo]);
+      return read(["pr", "diff", String(n), "--repo", repo]);
     },
     async issue(repo, n) {
-      const issue = JSON.parse(await run(["issue", "view", String(n), "--repo", repo, "--json", "title,body,labels"])) as {
+      const issue = JSON.parse(await read(["issue", "view", String(n), "--repo", repo, "--json", "title,body,labels"])) as {
         title: string; body: string | null; labels?: Array<{ name?: string }>;
       };
       // A response without a labels array is an unknown, not "no labels": the dispatcher would run a first
@@ -83,10 +86,10 @@ export function ghReader(run: GhRunner): GitHubReader {
       return { title: issue.title, body: issue.body ?? "", labels: issue.labels.map((label) => String(label?.name ?? "")).filter(Boolean) };
     },
     async issueState(repo, n) {
-      const issue = JSON.parse(await run(["api", `repos/${repo}/issues/${n}`])) as {
+      const issue = JSON.parse(await read(["api", `repos/${repo}/issues/${n}`])) as {
         title: string; body: string | null; labels: Array<{ name?: string }>; user?: { login?: string };
       };
-      const out = await run(["api", `repos/${repo}/issues/${n}/comments?per_page=100`, "--paginate", "--jq", ".[]"]);
+      const out = await read(["api", `repos/${repo}/issues/${n}/comments?per_page=100`, "--paginate", "--jq", ".[]"]);
       // Framed by the JSON values themselves, never by newlines: an indented object would otherwise be read as line
       // fragments and throw (#783 review).
       const comments = parseJsonValues(out).map((value) => value as {
@@ -110,7 +113,7 @@ export function ghReader(run: GhRunner): GitHubReader {
       // The audience of a verdict, so the colony bank only ever holds a public conclusion (#664). Anything
       // other than an explicit "public" is not public: a read failure is `unknown`, never a grant.
       try {
-        const raw = await run(["api", `repos/${repo}`, "--jq", ".visibility"]);
+        const raw = await read(["api", `repos/${repo}`, "--jq", ".visibility"]);
         const visibility = raw.trim().toLowerCase();
         return visibility === "public" || visibility === "private" || visibility === "internal"
           ? visibility
@@ -120,7 +123,7 @@ export function ghReader(run: GhRunner): GitHubReader {
       }
     },
     async reviews(repo, n) {
-      const out = await run([
+      const out = await read([
         "api", `repos/${repo}/pulls/${n}/reviews`, "--paginate",
         "--jq", ".[] | {commitId: .commit_id, body: .body, submittedAt: .submitted_at, url: .html_url, authorType: .user.type}",
       ]);

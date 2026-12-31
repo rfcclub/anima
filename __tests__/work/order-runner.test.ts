@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkOrderQueue } from "../../src/work/order-queue";
-import { buildOrderHandoffNote, resolveOrderBranch, runNextWorkOrder } from "../../src/work/order-runner";
+import { RATE_LIMIT_REQUEUE_MAX, buildOrderHandoffNote, rateLimitRetriesFromNote, resolveOrderBranch, runNextWorkOrder } from "../../src/work/order-runner";
 import { SANDBOX_BINARY } from "../../src/work/sandbox";
 
 // The host runs git on an order tree only inside the write sandbox, so these need it (macOS), like the executor tests.
@@ -215,6 +215,9 @@ describe("order-runner (#917)", () => {
       verifyDone: async () => ({ ok: false, reason: "no new head pushed" }),
     });
     expect(unverified.status).toBe("handed-off");
+    // The retry of the same failure waits (#1450); let the wait pass.
+    queue.close();
+    queue = WorkOrderQueue.open(join(dir, "work.db"), { now: () => Date.now() + 3_600_000 });
 
     // Second attempt actually edits CODE.ts and pushes new head -> completes cleanly.
     const completed = await runNextWorkOrder({
@@ -398,4 +401,31 @@ describe("a claim another process took over", () => {
       expect(existsSync(join(workRootBase, "orders", ord.orderId))).toBe(true);
     });
   }
+});
+
+describe("rate-limited work orders (#1487)", () => {
+  const run = (retryAfterMs = 1_000) => runNextWorkOrder({
+    agent: "finn",
+    queue,
+    workRootBase,
+    resolveRepoSource: () => originDir,
+    runSession: async () => ({ status: "retry", reason: "rate limited by the model endpoint", retryAfterMs }),
+  });
+
+  hostTest("an implement order is requeued with a delay, not dropped", async () => {
+    const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 91, assignee: "finn" }).order;
+    const res = await run();
+    expect(res.status).toBe("handed-off");
+    const next = queue.list({ state: ["open"] }).find((o) => o.issue === 91)!;
+    expect(next.orderId).not.toBe(ord.orderId);
+    expect(Date.parse(next.notBefore!)).toBeGreaterThan(Date.now() + 20_000);
+    expect(rateLimitRetriesFromNote(next.handoffNote)).toBe(1);
+  });
+
+  hostTest("the requeue is bounded: past the cap the order is dropped", async () => {
+    queue.enqueue({ kind: "implement", repo: "org/anima", issue: 92, assignee: "finn", handoffNote: `[host] rate-limit-retries=${RATE_LIMIT_REQUEUE_MAX}\nx` });
+    const res = await run();
+    expect(res.status).toBe("dropped");
+    expect(queue.list({ state: ["open"] }).filter((o) => o.issue === 92)).toHaveLength(0);
+  });
 });

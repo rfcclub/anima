@@ -716,23 +716,90 @@ test("the judged reflection turn's own conclusion is what is retained, never its
   expect(JSON.stringify(seen)).not.toContain("I keep my notes");
 });
 
+function dispositionProvider(list: (ids: string[]) => string, fail = false): Provider {
+  return {
+    name: "fake" as Provider["name"],
+    async query(req: ProviderRequest): Promise<ProviderResponse> {
+      if (fail) throw new Error("provider down");
+      const text = JSON.stringify(req.messages);
+      const ids = [...text.matchAll(/- sources: ([0-9a-f-]{36})/g)].map((m) => m[1]!);
+      return {
+        message: { role: "assistant", content: `note\n\n## Dispositions\n\`\`\`json\n${list(ids)}\n\`\`\`\n\n## Conclusion\nDone.\n` },
+      };
+    },
+  };
+}
+
+async function sweepTwo(provider: Provider): Promise<{ ids: string[]; statuses: () => string[] }> {
+  const inboxDbPath = join(animaHome, "lena-two.db");
+  const seeded = new ProposalInbox(inboxDbPath, () => 1_000);
+  const meta = { kind: "remote-session" as const, source: "codex" };
+  const a = seeded.append("lena", "Claim alpha about readiness.", meta);
+  const b = seeded.append("lena", "Claim beta about retries.", meta);
+  seeded.close();
+  const { store } = makeMemoryStoreSpy();
+  await new LucidDreamSweep().run({
+    roomsDir,
+    resolveProvider: async () => provider,
+    resolveMemoryStore: async (dir) => (dir.endsWith("/lena") ? store : undefined),
+    openProposalInbox: (agent) => (agent === "lena" ? new ProposalInbox(inboxDbPath) : undefined),
+    prompt: "reflect",
+  });
+  return {
+    ids: [a.proposalId, b.proposalId],
+    statuses: () => {
+      const box = new ProposalInbox(inboxDbPath);
+      const rows = box.list("lena", "all").map((p) => `${p.proposalId}:${p.status}:${p.disposition}`);
+      box.close();
+      return rows;
+    },
+  };
+}
+
+test("one explicit rejection retires only that proposal, and it stays retired after reopen", async () => {
+  let target = "";
+  const run = await sweepTwo(dispositionProvider((ids) => {
+    target = ids[0]!;
+    return JSON.stringify([{ id: target, disposition: "reject" }]);
+  }));
+  const rows = run.statuses();
+  expect(rows).toContain(`${target}:reviewed:reject`);
+  expect(rows.filter((row) => row.includes(":pending:"))).toHaveLength(1);
+});
+
+test("defer, absent, malformed, duplicate, unknown and failed output never retire a proposal", async () => {
+  const cases: Provider[] = [
+    dispositionProvider((ids) => JSON.stringify([{ id: ids[0], disposition: "defer" }])),
+    dispositionProvider(() => "not json"),
+    dispositionProvider((ids) => JSON.stringify([{ id: ids[0], disposition: "keep" }, { id: ids[0], disposition: "reject" }])),
+    dispositionProvider((ids) => JSON.stringify([{ id: ids[0], disposition: "keep" }, { id: "unknown-id", disposition: "reject" }])),
+    concludingProvider,
+    dispositionProvider(() => "[]", true),
+  ];
+  for (const provider of cases) {
+    rmSync(join(animaHome, "lena-two.db"), { force: true });
+    const run = await sweepTwo(provider);
+    expect(run.statuses().every((row) => row.includes(":pending:null"))).toBe(true);
+  }
+});
+
 test("pending ProposalInbox entries from remote consolidation / hindsight curation are written to INBOX.md and marked reviewed", async () => {
   const inboxDbPath = join(animaHome, "lena-inbox.db");
   const seeded = new ProposalInbox(inboxDbPath, () => 1_000);
-  seeded.append("lena", "Wait for health check before declaring readiness.", {
+  const seededId = seeded.append("lena", "Wait for health check before declaring readiness.", {
     kind: "remote-session",
     source: "codex",
     sessionId: "remote-s1",
     sequence: 0,
     evidence: "verified locally",
     confidence: 0.8,
-  });
+  }).proposalId;
   seeded.close();
 
   const { store } = makeMemoryStoreSpy();
   await new LucidDreamSweep().run({
     roomsDir,
-    resolveProvider: async () => concludingProvider,
+    resolveProvider: async () => dispositionProvider(() => JSON.stringify([{ id: seededId, disposition: "keep" }])),
     resolveMemoryStore: async (dir) => (dir.endsWith("/lena") ? store : undefined),
     openProposalInbox: (agent) => (agent === "lena" ? new ProposalInbox(inboxDbPath) : undefined),
     prompt: "reflect",

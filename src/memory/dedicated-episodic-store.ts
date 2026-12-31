@@ -45,6 +45,8 @@ interface MemoryRow {
   abstraction_level: string | null;
   /** Exact scope name written by the caller; null on rows written before it. */
   scope: string | null;
+  /** JSON string array of parent memory ids; null on rows written before it. */
+  parent_ids: string | null;
 }
 
 export interface DedicatedEpisodicStoreOptions {
@@ -157,6 +159,12 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     if (!columns.some((column) => column.name === "scope")) {
       this.db.exec("ALTER TABLE memories ADD COLUMN scope TEXT");
     }
+    // Provenance: the parent memory ids this record was derived from, as a JSON
+    // string array (the same representation the native neuron store uses).
+    // Rows written before this column existed read back with no parents.
+    if (!columns.some((column) => column.name === "parent_ids")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN parent_ids TEXT");
+    }
     // The backend may also carry the neuron graph; a migrated memory.db keeps
     // its synapses. Both endpoints are memory ids in this database.
     this.db.exec(`
@@ -236,13 +244,14 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     const now = new Date().toISOString();
     const confidence = entry.confidence ?? 0.8;
     const tagsJson = JSON.stringify(entry.tags ?? []);
+    const parentIdsJson = JSON.stringify(entry.parentIds ?? []);
 
     let id: number;
     try {
       const result = this.db
         .prepare(
-          `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, scope, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'direct', ?, ?, ?)`,
+          `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, scope, parent_ids, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'direct', ?, ?, ?, ?)`,
         )
         .run(
           scopeToMemoryType(entry.scope),
@@ -251,6 +260,7 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
           tagsJson,
           entry.source ?? this.agentName,
           entry.scope,
+          parentIdsJson,
           now,
           now,
         );
@@ -271,6 +281,7 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
       confidence,
       source: entry.source ?? this.agentName,
       createdAt: now,
+      ...(entry.parentIds !== undefined ? { parentIds: entry.parentIds } : {}),
     };
   }
 
@@ -295,7 +306,7 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     const maxEntries = options?.maxEntries ?? 10;
     const rows = this.db
       .prepare(
-        `SELECT * FROM memories WHERE is_active = 1
+        `SELECT * FROM memories WHERE is_active = 1 AND confidence > 0
          ORDER BY confidence DESC, updated_at DESC LIMIT ?`,
       )
       .all(maxEntries) as MemoryRow[];
@@ -491,10 +502,10 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
         const free = requested !== null && this.memoryIdTaken(requested) === false;
         const insert = this.db.prepare(
           free
-            ? `INSERT INTO memories (id, memory_type, content, confidence, tags, source, abstraction_level, scope, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, 'direct', ?, ?, ?)`
-            : `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, scope, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, 'direct', ?, ?, ?)`,
+            ? `INSERT INTO memories (id, memory_type, content, confidence, tags, source, abstraction_level, scope, parent_ids, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, 'direct', ?, ?, ?, ?)`
+            : `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, scope, parent_ids, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, 'direct', ?, ?, ?, ?)`,
         );
         const values: Array<string | number | null> = [
           String(raw.memoryType ?? raw.type ?? scopeToMemoryType(String(raw.scope ?? "fact"))),
@@ -503,6 +514,9 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
           JSON.stringify(Array.isArray(raw.tags) ? raw.tags : []),
           typeof raw.source === "string" && raw.source.length > 0 ? raw.source : this.agentName,
           typeof raw.scope === "string" && isMemoryScope(raw.scope) ? raw.scope : null,
+          // Parent ids are carried as given: they name records in the dump, not
+          // necessarily rows this store numbers the same way.
+          JSON.stringify(Array.isArray(raw.parentIds) ? raw.parentIds : []),
           typeof raw.createdAt === "string" ? raw.createdAt : new Date().toISOString(),
           typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
         ];
@@ -870,6 +884,9 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
       confidence: row.confidence,
       created_at: row.created_at,
       updated_at: row.updated_at,
+      ...(parseParentIds(row.parent_ids) !== undefined
+        ? { parentIds: parseParentIds(row.parent_ids) }
+        : {}),
     }));
   }
 
@@ -1006,6 +1023,9 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     if (page.minConfidence !== undefined) {
       where.push("confidence >= ?");
       params.push(page.minConfidence);
+    } else {
+      // Invalidated rows (confidence 0) stay out unless asked for explicitly.
+      where.push("confidence > 0");
     }
     // Without keywords, recency is the only meaningful order.
     const orderBy =
@@ -1021,6 +1041,7 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
   }
 
   private rowToEntry(row: MemoryRow): AgentMemoryEntry {
+    const parentIds = parseParentIds(row.parent_ids);
     return {
       id: String(row.id),
       content: row.content,
@@ -1030,6 +1051,7 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
       source: row.source ?? this.agentName,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
+      ...(parentIds !== undefined ? { parentIds } : {}),
       metadata: {
         _dedicated_memory_type: row.memory_type,
         abstraction: row.abstraction_level,
@@ -1168,6 +1190,23 @@ function parseJsonObject(raw: string | null): Record<string, unknown> {
     return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
   } catch {
     return {};
+  }
+}
+
+/**
+ * The parent ids a row carries, or undefined when it carries none.
+ *
+ * A row written before the `parent_ids` column existed has no parents, and so
+ * does one whose value is not a JSON string array: provenance is never
+ * inferred from anything else on the row.
+ */
+function parseParentIds(raw: string | null): string[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed as string[] : undefined;
+  } catch {
+    return undefined;
   }
 }
 

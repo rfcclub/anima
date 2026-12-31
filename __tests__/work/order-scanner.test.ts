@@ -1202,3 +1202,86 @@ describe("repeated worker question (#1130)", () => {
     expect(res.stalledIssues).toHaveLength(0);
   });
 });
+
+describe("transient GitHub read failures (#1129)", () => {
+  const flaky = (failures: number, message: string) => {
+    let calls = 0;
+    const github: OrderScannerGitHub = {
+      async listApprovedIssues() { return []; },
+      async listOpenPrs() {
+        return [{ repo: "org/anima", number: 31, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false }];
+      },
+      async readPrFeedback(repo: string, number: number): Promise<PrFeedbackSummary> {
+        calls += 1;
+        if (calls <= failures) throw new Error(message);
+        return { headSha: HEAD1, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 1, unresolvedComments: 0, reviewRound: 1 };
+      },
+    };
+    return { github, calls: () => calls };
+  };
+
+  test("a transient read failure is retried and the scan completes with no error", async () => {
+    const { github, calls } = flaky(1, 'gh api repos/org/anima/pulls/31 exited 1: Get "https://github.example/x": read tcp 10.0.0.1:1->1.2.3.4:443: read: connection reset by peer');
+    const res = await scanWorkOrders({
+      queue, github, repos: ["org/anima"], knownAgents: new Set(["finn"]),
+      actorToAgent: { "finn-bot": "finn" }, readRetryBackoffMs: 1,
+    });
+    expect(res.errors).toEqual([]);
+    expect(calls()).toBe(2);
+    expect(res.created.map((o) => o.prNumber)).toEqual([31]);
+  });
+
+  test("a truncated JSON body is a transient read failure too", async () => {
+    const { github, calls } = flaky(1, "gh api repos/org/anima/pulls/31/reviews?per_page=100 exited 1: unexpected end of JSON input");
+    const res = await scanWorkOrders({
+      queue, github, repos: ["org/anima"], knownAgents: new Set(["finn"]),
+      actorToAgent: { "finn-bot": "finn" }, readRetryBackoffMs: 1,
+    });
+    expect(res.errors).toEqual([]);
+    expect(calls()).toBe(2);
+  });
+
+  test("a transient failure that outlasts the retries is still reported as a scan error", async () => {
+    const { github, calls } = flaky(10, "gh api repos/org/anima/pulls/31 exited 1: gh: HTTP 503");
+    const res = await scanWorkOrders({
+      queue, github, repos: ["org/anima"], knownAgents: new Set(["finn"]),
+      actorToAgent: { "finn-bot": "finn" }, readRetryBackoffMs: 1,
+    });
+    expect(res.errors).toHaveLength(1);
+    expect(res.errors[0]).toContain("readPrFeedback(org/anima#31)");
+    expect(calls()).toBe(3);
+  });
+
+  test("a non-transient read failure is not retried", async () => {
+    const { github, calls } = flaky(10, "gh api repos/org/anima/pulls/31 exited 1: gh: Not Found (HTTP 404)");
+    const res = await scanWorkOrders({
+      queue, github, repos: ["org/anima"], knownAgents: new Set(["finn"]),
+      actorToAgent: { "finn-bot": "finn" }, readRetryBackoffMs: 1,
+    });
+    expect(res.errors).toHaveLength(1);
+    expect(calls()).toBe(1);
+  });
+});
+
+describe("scanner read retry laws (gdp-wired)", () => {
+  const check = (file: string) => {
+    const run = Bun.spawnSync([join("node_modules", ".bin", "gdp-wired"), "check", "--no-propose", file], {
+      cwd: join(import.meta.dir, "..", ".."),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    return { code: run.exitCode, out: run.stdout.toString() + run.stderr.toString() };
+  };
+
+  test("the real retry rule proves all three laws", () => {
+    const res = check("src/work/scan-retry-rules.ts");
+    expect(res.out).toContain("3 of 3 stated laws proven");
+    expect(res.code).toBe(0);
+  }, 60_000);
+
+  test("negative control: a non-transient retry and an unbounded retry are refused", () => {
+    const res = check("test/fixtures/gdp/scan-retry-broken.ts");
+    expect(res.out).toContain("2 broken");
+    expect(res.code).toBe(1);
+  }, 60_000);
+});

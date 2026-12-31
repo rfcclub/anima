@@ -2,6 +2,11 @@
 
 *Sources: `packages/context-engine/src/dag/compaction.ts`, `packages/context-engine/src/types.ts`, `hermes_plugin/anima_memory/store.py`.*
 
+> **Correction (#766, commit `91fbb7ac`).** The context engine described in section 1 is not the live compactor.
+> `CompactionEngine` has no caller in `src/`, and `SessionManager.checkCompaction` only returns a flag (70% soft, 85% hard).
+> Live compaction is one model summary in `src/session/castle-compaction.ts`; the Town talk trigger is in
+> `src/session/talk-compaction.ts`. See [the spike report](design/context-management-spike.md).
+
 ---
 
 ## Two Independent Compaction Systems

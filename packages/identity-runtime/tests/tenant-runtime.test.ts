@@ -11,7 +11,9 @@ import {
   type RemoteRememberRequest,
 } from "../../../src/identity-runtime/contract/remote-continuity.ts";
 import { LeaseStore } from "../../continuity-core/src/index.ts";
-import { TenantIdentityRuntime } from "../src/tenant-runtime.ts";
+import { TenantIdentityRuntime, type TenantRuntimeTenant } from "../src/tenant-runtime.ts";
+import { parseServiceTenants } from "../src/default-tenants.ts";
+import { StaticServiceContinuity } from "../src/service-continuity.ts";
 
 let root: string | undefined;
 
@@ -751,6 +753,49 @@ describe("TenantIdentityRuntime Mesh enrollment", () => {
     };
   }
   const hint = { harness: "omp", cwd: "/work/eli", machine: "mac" };
+
+  test("an agent tenant enrolls and proves as colony-agent; a service gets the class only from its admission", async () => {
+    root = mkdtempSync(join(tmpdir(), "tenant-identity-runtime-mesh-class-"));
+    const seen: Array<string | undefined> = [];
+    const port = {
+      enroll: async (agentId: string, _hint: unknown, senderClass?: string) => {
+        seen.push(senderClass);
+        return { status: "enrolled" as const, meshId: `${agentId}@mac`, leaseExpiresAt: 9, heartbeatCredential: "hb" };
+      },
+      proof: (_agentId: string, _notAfter?: number, senderClass?: string) => `proof:${senderClass ?? "none"}`,
+    };
+    const installation = { harness: "svc", cwd: "/srv/svc", machine: "mac" };
+    const service = (principalId: string, senderClass?: "colony-agent") => ({
+      kind: "service" as const,
+      continuity: new StaticServiceContinuity("x"),
+      serviceAdmission: { principalId, clientId: "c", surfaceId: "s", installation, ...(senderClass ? { senderClass } : {}) },
+    });
+    const runtime = new TenantIdentityRuntime({
+      dbPath: join(root, "runtime.db"),
+      tenants: new Map<string, TenantRuntimeTenant>([
+        ["eli", { continuity: createContinuity("eli").port }],
+        ["plain", service("p1")],
+        ["declared", service("p2", "colony-agent")],
+      ]),
+      now: () => 1_000, idGenerator: sequence("id"), meshEnrollment: port,
+    });
+    const joined = await runtime.join("eli", { clientId: "cli", surfaceId: "omp", message: "hello", mesh: hint });
+    await runtime.join("plain", { clientId: "c", surfaceId: "s", message: "j", mesh: installation, caller: { authenticated: true, kind: "service", principalId: "p1" } });
+    await runtime.join("declared", { clientId: "c", surfaceId: "s", message: "j", mesh: installation, caller: { authenticated: true, kind: "service", principalId: "p2" } });
+    expect(seen).toEqual(["colony-agent", undefined, "colony-agent"]);
+    const proof = await runtime.meshProof({ leaseId: joined.leaseId, clientId: "cli", sessionToken: joined.sessionToken });
+    expect(proof).toEqual({ proof: "proof:colony-agent" });
+    runtime.close();
+  });
+
+  test("a malformed senderClass in service configuration stops startup", () => {
+    const entry = { agentId: "svc", principalId: "p", clientId: "c", surfaceId: "s", installation: { harness: "h", cwd: "/w", machine: "m" } };
+    expect(parseServiceTenants(JSON.stringify([{ ...entry, senderClass: "colony-agent" }]))[0]?.senderClass).toBe("colony-agent");
+    expect(parseServiceTenants(JSON.stringify([entry]))[0]).not.toHaveProperty("senderClass");
+    for (const bad of ["external", "", 1, null, "Colony-Agent"]) {
+      expect(() => parseServiceTenants(JSON.stringify([{ ...entry, senderClass: bad }]))).toThrow("senderClass");
+    }
+  });
 
   test("adds the Mesh result to join only when enrollment is configured and the join names its installation", async () => {
     root = mkdtempSync(join(tmpdir(), "tenant-identity-runtime-mesh-"));

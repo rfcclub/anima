@@ -638,6 +638,49 @@ sbx("a loop session near its deadline (wind-down)", () => {
     expect(messagesOf(p, 1)).toMatch(/handoff/i);
   });
 
+  test("a revise round on a tree that cannot reach the pull request head does not start (rfcclub/anima#983)", async () => {
+    const head = "b".repeat(40);
+    store.recordPullRequest(work.workId, { number: 12, head, url: "https://github.com/example/repo/pull/12" });
+    work = store.getWork(work.workId)!;
+    const p = provider([{ text: '<DONE reason="stopped" />' }]);
+    const seen: string[] = [];
+    const { executor } = setup(p, {
+      prepare: async (input) => ({ root: input.root, tree: join(input.root, "tree"), gitDir: join(input.root, "git"), tmp: join(input.root, "tmp"), home: join(input.root, "home"), branch: input.branch, created: false }),
+      syncHead: async (_ws, _source, wanted) => { seen.push(wanted); return { ok: false, reason: "the work tree has diverged from the pull request head" }; },
+    });
+    const result = await run(executor, { kind: "revise" });
+    expect(seen).toEqual([head]);
+    expect(result.stopCause).toBe("worker_error");
+    expect(result.blockedReason).toMatch(/revise round not started/);
+    expect(p.requests.length).toBe(0);
+  });
+
+  test("a start-work session does not sync to a pull request head", async () => {
+    store.recordPullRequest(work.workId, { number: 12, head: "c".repeat(40), url: "https://github.com/example/repo/pull/12" });
+    work = store.getWork(work.workId)!;
+    const p = provider([{ text: '<DONE reason="stopped" />' }]);
+    let called = false;
+    const { executor } = setup(p, {
+      prepare: async (input) => ({ root: input.root, tree: join(input.root, "tree"), gitDir: join(input.root, "git"), tmp: join(input.root, "tmp"), home: join(input.root, "home"), branch: input.branch, created: false }),
+      syncHead: async () => { called = true; return { ok: true }; },
+    });
+    await run(executor, { kind: "start-work" });
+    expect(called).toBe(false);
+  });
+
+  test("a revise round on a freshly prepared tree still syncs to the pull request head", async () => {
+    store.recordPullRequest(work.workId, { number: 12, head: "c".repeat(40), url: "https://github.com/example/repo/pull/12" });
+    work = store.getWork(work.workId)!;
+    const p = provider([{ text: '<DONE reason="stopped" />' }]);
+    let called = false;
+    const { executor } = setup(p, {
+      prepare: async (input) => ({ root: input.root, tree: join(input.root, "tree"), gitDir: join(input.root, "git"), tmp: join(input.root, "tmp"), home: join(input.root, "home"), branch: input.branch, created: true }),
+      syncHead: async () => { called = true; return { ok: true }; },
+    });
+    await run(executor, { kind: "revise" });
+    expect(called).toBe(true);
+  });
+
   test("warns near the iteration cap even when time remains", async () => {
     const p = provider(Array.from({ length: 4 }, () => ({ text: "working on it" })).concat([{ text: '<DONE reason="stopped" />' }]));
     const { executor } = setup(p, { now: () => 1_000 });

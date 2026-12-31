@@ -85,6 +85,8 @@ export interface WorkRuntimeDeps {
   providedCheckpoint?: ProvidedCheckpointPublisher;
   /** When true (`orderMode === "active"`), skips legacy crash/checkpoint recovery (#917) and revise rounds (#983). */
   skipLegacyRecovery?: boolean;
+  /** True when a work order holds the pull request; the loop then sends it no revise round (#983). */
+  orderHoldsPr?: (repo: string, prNumber: number) => boolean;
   /**
    * Set when the dispatcher works in assignee mode (#686): that dispatcher applies no review gate, because the owner's
    * assignment is the instruction, so the claim must not refuse the start for a missing approval label either
@@ -163,6 +165,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     github: deps.workGithub,
     mesh: deps.enqueuer,
     ...(deps.skipLegacyRecovery ? { orderLaneRevises: true } : {}),
+    ...(deps.orderHoldsPr ? { orderHoldsPr: deps.orderHoldsPr } : {}),
     ...(config.reviewOrderMode === "active" ? { reviewOrderLane: true } : {}),
     config: {
       base: config.base,

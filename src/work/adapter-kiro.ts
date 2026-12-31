@@ -64,6 +64,8 @@ export interface KiroAdapterDeps {
   allowedRepos?: readonly string[];
   /** Executable path or name; defaults to `"kirocrew"`. */
   binary?: string;
+  /** Gateway agent to run as (`--agent`); an operator-provisioned agent with deny roots and no send tools. */
+  agent?: string;
   /** Per-slot `--approval-mode trust` flag; defaults to `false`. */
   trust?: boolean;
   /** Optional hard credit ceiling (`--budget <CREDITS>`). */
@@ -240,7 +242,7 @@ export function buildSanitizedChildEnv(
   return env;
 }
 
-function defaultSpawnProcess(opts: {
+export function defaultSpawnProcess(opts: {
   argv: string[];
   cwd: string;
   env: Record<string, string>;
@@ -438,7 +440,7 @@ export function isWindowsProcessTreeAlive(
   return descendants.length > 0;
 }
 
-function defaultIsProcessGroupAlive(pid: number): boolean {
+export function defaultIsProcessGroupAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   if (process.platform === "win32") {
     return isWindowsProcessTreeAlive(pid);
@@ -453,7 +455,7 @@ function defaultIsProcessGroupAlive(pid: number): boolean {
   }
 }
 
-async function readBoundedStream(
+export async function readBoundedStream(
   stream: ReadableStream<Uint8Array> | null,
   maxBytes: number,
 ): Promise<string> {
@@ -519,7 +521,7 @@ export function parseKiroJsonResult(stdout: string): KiroCommandOutput | null {
   return null;
 }
 
-function summarizeAsks(asks: unknown, secretValues: readonly string[]): string {
+function summarizeAsks(asks: unknown, secretValues: readonly string[]): string | null {
   if (typeof asks === "string" && asks.trim()) {
     return scrubKiroText(asks, secretValues);
   }
@@ -536,10 +538,23 @@ function summarizeAsks(asks: unknown, secretValues: readonly string[]): string {
       .join("; ");
     if (joined) return scrubKiroText(joined, secretValues);
   }
-  return "kiro requested human approval (exit code 3)";
+  return null;
 }
 
-async function ensureProcessTreeDead(
+/** What a run returned when it asked for approval without a question: status and the end of stderr, scrubbed. */
+function describeQuestionlessAsk(
+  status: string,
+  exitCode: number,
+  stderr: string,
+  secretValues: readonly string[],
+): string {
+  const parts = [`kiro requested approval without a question (exit code ${exitCode}`, status ? `, status ${status}` : "", ")"];
+  const head = scrubKiroText(parts.join(""), secretValues);
+  const tail = scrubKiroText(stderr.trim(), secretValues).slice(-500);
+  return tail ? `${head}; stderr: ${tail}` : head;
+}
+
+export async function ensureProcessTreeDead(
   child: KiroChildProcess,
   isAlive: (pid: number) => boolean,
   killGraceMs: number,
@@ -727,6 +742,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): WorkerAdapter {
           "auto",
           "--timeout",
           String(timeoutSec),
+          ...(deps.agent ? ["--agent", deps.agent] : []),
           ...(deps.budget !== undefined ? ["--budget", String(deps.budget)] : []),
           "--json",
           ...(trust ? ["--approval-mode", "trust"] : []),
@@ -782,8 +798,15 @@ export function createKiroAdapter(deps: KiroAdapterDeps): WorkerAdapter {
           stopCause = "worker_error";
           blockedReason = "kiro child process tree remained alive after exit";
         } else if (reportedExit === 3 || raceOutcome.exitCode === 3 || status === "asked") {
-          stopCause = "question";
-          blockedReason = summarizeAsks(parsed?.asks ?? parsed?.reason, secretValues);
+          const question = summarizeAsks(parsed?.asks ?? parsed?.reason, secretValues);
+          if (question !== null) {
+            stopCause = "question";
+            blockedReason = question;
+          } else {
+            // No question to answer: retry like any worker failure and keep what the run returned.
+            stopCause = "worker_error";
+            blockedReason = describeQuestionlessAsk(status, raceOutcome.exitCode, stderr, secretValues);
+          }
         } else if (status === "timeout") {
           stopCause = "deadline";
         } else if (reportedExit === 5 || raceOutcome.exitCode === 5 || status === "budget_exceeded" || status === "max_reached") {
@@ -883,6 +906,9 @@ export function createKiroAdapter(deps: KiroAdapterDeps): WorkerAdapter {
           cessation: dead ? "proven" : "unproven",
           ...(dead ? {} : { cessationCheck: "kiro-process-tree-alive" }),
           ...(blockedReason ? { blockedReason } : {}),
+          ...(stopCause === "done" && typeof parsed?.reason === "string" && parsed.reason.trim()
+            ? { finalAnswer: scrubKiroText(parsed.reason, secretValues).slice(0, 2000) }
+            : {}),
           credits,
         };
       } finally {

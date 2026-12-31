@@ -32,6 +32,11 @@ Verdict: REQUEST_CHANGES only if at least one finding is SEVERE. Otherwise APPRO
 
 Inline comments: an unresolved inline thread blocks the merge, so NON-SEVERE findings go in the body, never in comments. Use comments only for SEVERE findings, and start each inline comment with "SEVERE:". Pass each SEVERE finding's inline comment in the same tool call as comments=[{"path":"<file>","line":<new-file line>,"body":"SEVERE: ..."}].`;
 
+/** Text-only reviewers cannot attach inline comments: they label findings in the body and the host posts it. */
+const SEVERITY_RULES_TEXT = `${SEVERITY_RULES.split("\n\nInline comments:")[0]}
+
+Text-only review: you cannot attach inline comments. Put every finding, SEVERE and NON-SEVERE, in the body, each labeled SEVERE or NON-SEVERE, and start each SEVERE line with "SEVERE: <file>:<new-file line>:".`;
+
 function roundRules(round: number): string {
   const line = `This is review round ${round} of this pull request.`;
   return round < 3
@@ -64,6 +69,8 @@ export interface ReviewMessageInput {
   impact?: string | null;
   /** 1 for the first reviewed head of the pull request, one more for each later one. */
   round?: number;
+  /** Text-only review: the prompt never mentions a GitHub tool; the host posts the review. */
+  textOnly?: boolean;
   /** The pull request description; untrusted, shown so filed limits are not reported again. */
   description?: string | null;
 }
@@ -79,7 +86,7 @@ function rank(name: string): number {
  * source and tests first, then change documents, then Orca evidence. A reviewer must not approve code it
  * could not see, so any file omitted to fit the budget makes the review incomplete.
  */
-export function filterDiff(diff: string): { diff: string; note: string } {
+export function filterDiff(diff: string): { diff: string; note: string; missing: string[] } {
   const parts = diff.split(/(?=^diff --git )/m).filter((part) => part.trim());
   const skipped: string[] = [];
   const files: Array<{ name: string; part: string; rank: number }> = [];
@@ -106,8 +113,30 @@ export function filterDiff(diff: string): { diff: string; note: string } {
     note = `WARNING, INCOMPLETE: the diff is limited to ${MAX_DIFF_CHARS} chars and you cannot see these files: ${[...missing, ...omittedEvidence].join(", ")}. `
       + `Your review is incomplete: do NOT APPROVE. Use event=COMMENT, say the review is incomplete and list the files you could not see.`;
   }
-  return { diff: text, note };
+  return { diff: text, note, missing };
 }
+
+/** Marker phrase of the send-back body; a head that already has a review with it is not sent back again. */
+export const SPLIT_REQUEST_MARKER = "Please split this pull request";
+
+/**
+ * When a source, test or document file does not fit under the diff cap, the pull request is sent back to be split
+ * instead of being reviewed in part. Omitting only Orca evidence files does not count. Null means it fits.
+ */
+export function splitRequestBody(agent: string, diff: string): string | null {
+  const { missing } = filterDiff(diff);
+  if (missing.length === 0) return null;
+  const sizes = diff.split(/(?=^diff --git )/m).filter((part) => part.trim())
+    .map((part) => ({ name: part.split("\n")[0]!.split(" b/").pop() ?? "", size: part.length }))
+    .filter((file) => !file.name.startsWith("orca/archive/") && !file.name.endsWith("package-lock.json"))
+    .sort((a, b) => b.size - a.size)
+    .slice(0, 5);
+  const largest = sizes.map((file) => `- ${file.name} (${file.size} chars)`).join("\n");
+  return `Reviewer: ${agent}\nREQUEST_CHANGES\n\n${SPLIT_REQUEST_MARKER} into smaller ones. The diff is ${diff.length} characters and the review reads at most ${MAX_DIFF_CHARS}, so part of it cannot be reviewed. Each smaller pull request should fit under that size.\n\nLargest files:\n${largest}`;
+}
+
+// A text-only session has no agent identity of its own, so the signature the host checks is spelled out (#1466).
+const textOnlyTail = (agent: string): string => `Write the review as plain text in ENGLISH: start it with the line "Reviewer: ${agent}" exactly (it is the name of this review seat, not your own), then on the next line the exact verdict word (APPROVE, REQUEST_CHANGES or COMMENT, COMMENT only for an incomplete review), then the findings, at most 200 words in total. For each SEVERE finding start the line with "SEVERE: <file>:<new-file line>:". Do not call any tool to post, create issues or push; the host posts the review.`;
 
 export function buildReviewMessage(input: ReviewMessageInput): string {
   const { repo, pr, headSha, title, author } = input;
@@ -121,17 +150,15 @@ export function buildReviewMessage(input: ReviewMessageInput): string {
   const description = formatDescriptionBlock(input.description);
   return `NEW TASK, ignore any earlier task. A queued review job asks you to review PR #${pr} on ${repo} ("${title}") at head ${headSha}. The PR author is ${author}; you may review it unless you wrote it. If the PR has a comment titled "Addressing review comments", read it: it answers earlier reviews.
 
-IMPORTANT about the tool: use anima_github action=review (a plain review with a text body) unless you know a newer verb is deployed.
+${input.textOnly ? "" : "IMPORTANT about the tool: use anima_github action=review (a plain review with a text body) unless you know a newer verb is deployed.\n\n"}How to review: read the intent and the diff below. ${code} ${note} Look for security issues and logic bugs only; no style nitpicks. Report at most 3 findings. For each finding quote the exact line from the diff that you are talking about, with its file name; never cite a file or line that is not in the diff below. If you find nothing wrong, say "No findings" and APPROVE: that is a valid answer, unless the note above says the review is INCOMPLETE; then follow that note. If something cannot be verified from the diff, say so in one line instead of guessing.
 
-How to review: read the intent and the diff below. ${code} ${note} Look for security issues and logic bugs only; no style nitpicks. Report at most 3 findings. For each finding quote the exact line from the diff that you are talking about, with its file name; never cite a file or line that is not in the diff below. If you find nothing wrong, say "No findings" and APPROVE: that is a valid answer, unless the note above says the review is INCOMPLETE; then follow that note. If something cannot be verified from the diff, say so in one line instead of guessing.
-
-${SEVERITY_RULES}
+${input.textOnly ? SEVERITY_RULES_TEXT : SEVERITY_RULES}
 
 ${roundRules(input.round ?? 1)}
 
 ${REVIEWER_WRITING_STANDARD}
 
-Then call the tool anima_github EXACTLY ONCE with action=review, repo="${repo}", pr=${pr}, event=APPROVE, REQUEST_CHANGES or COMMENT (COMMENT only for an incomplete review), body = your review. The event MUST match the verdict: a REQUEST_CHANGES verdict requires event=REQUEST_CHANGES (a COMMENT review whose body verdict is REQUEST_CHANGES is upgraded to REQUEST_CHANGES). You must really call the tool (a tool call, not text describing one). Write the body in ENGLISH, start it with "Reviewer: <your agent name>", then on the next line the exact verdict word (APPROVE, REQUEST_CHANGES or COMMENT), then the findings, at most 200 words in total. For each SEVERE finding include its inline comment in the same call as comments=[{"path":"<file>","line":<new-file line>,"body":"SEVERE: ..."}]. Do NOT use approve_intent, do NOT create issues, do NOT push. Finally report the tool result.
+${input.textOnly ? textOnlyTail(input.agent) : `Then call the tool anima_github EXACTLY ONCE with action=review, repo="${repo}", pr=${pr}, event=APPROVE, REQUEST_CHANGES or COMMENT (COMMENT only for an incomplete review), body = your review. The event MUST match the verdict: a REQUEST_CHANGES verdict requires event=REQUEST_CHANGES (a COMMENT review whose body verdict is REQUEST_CHANGES is upgraded to REQUEST_CHANGES). You must really call the tool (a tool call, not text describing one). Write the body in ENGLISH, start it with "Reviewer: <your agent name>", then on the next line the exact verdict word (APPROVE, REQUEST_CHANGES or COMMENT), then the findings, at most 200 words in total. For each SEVERE finding include its inline comment in the same call as comments=[{"path":"<file>","line":<new-file line>,"body":"SEVERE: ..."}]. Do NOT use approve_intent, do NOT create issues, do NOT push. Finally report the tool result.`}
 
 ${intent}${description}${impact}
 

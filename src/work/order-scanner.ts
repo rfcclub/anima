@@ -14,15 +14,39 @@
  */
 
 import type { ReviewInfo } from "./evidence";
-import { RESOLVE_STALL_CAP, type WorkOrder, type WorkOrderQueue } from "./order-queue";
+import { resolveStallHeld } from "./resolve-stall-rule";
+import { heldForNoChange } from "./no-change-hold";
+import { type WorkOrder, type WorkOrderQueue } from "./order-queue";
 import { agedIssuePriority, REVIEW_CR_PRIORITY } from "./priority";
 import { failedChains, mayOrderImplement } from "./reorder-cap";
 import { standingOnEarlierHeads } from "./rereview";
+import { retryScanRead } from "./scan-retry-rules";
+import { isTransientRemoteError } from "./transient-errors";
 
 /** Target cadence (5 minutes) for runtime scheduler wiring in a follow-up slice (#917). */
 export const ORDER_SCAN_INTERVAL_MS = 5 * 60_000;
 /** Extra buffer above session wall time (covers handoff grace, workspace prep, and host verification). */
 export const STALE_CLAIM_GRACE_MS = 25 * 60_000;
+/** How long a retried scanner read waits before asking GitHub again (#1129). */
+const SCAN_READ_RETRY_BACKOFF_MS = 500;
+
+/**
+ * A scanner GitHub read, retried a bounded number of times when it fails with a transport-level outage (#1129).
+ * A transient failure (a reset connection, a truncated body, a GitHub 5xx) is an outage, not a verdict on the pull
+ * request: retrying it in place keeps one flaky read from being logged as a scan error every cycle. Any other error,
+ * and a transient one that outlasts the retries, is thrown to the caller exactly as before.
+ */
+async function readWithRetry<T>(read: () => Promise<T>, backoffMs: number): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await read();
+    } catch (error) {
+      const transient = isTransientRemoteError(error instanceof Error ? error.message : String(error)) ? 1 : 0;
+      if (retryScanRead(transient, attempt) !== 1) throw error;
+      if (backoffMs > 0) await Bun.sleep(backoffMs * (attempt + 1));
+    }
+  }
+}
 
 /** Computes a stale-claim timeout clearly above `sessionWallMs` + host grace overhead. */
 export function computeStaleClaimTimeoutMs(sessionWallMs: number): number {
@@ -34,6 +58,8 @@ export interface ApprovedIssueCandidate {
   number: number;
   title?: string;
   labels: string[];
+  /** The issue body; a changed body lifts a hold after a session that changed nothing (#1444). */
+  body?: string;
   /** Optional assignee pre-resolved from claim/assignment labels or config. */
   assignee?: string | null;
   /** True when an open PR already exists for this issue (no `implement` order needed). */
@@ -81,6 +107,14 @@ export interface PrFeedbackSummary {
   reviewRound: number;
 }
 
+/** A stable summary of what a pull request's feedback shows, so a change in it can lift a stall hold (#1450). */
+export function feedbackFingerprint(f: PrFeedbackSummary): string {
+  return JSON.stringify([
+    f.headSha.toLowerCase(), f.changeRequests, f.unresolvedComments, f.conflicting === true,
+    [...(f.failingChecks ?? [])].sort(), f.newestFeedbackAt ?? null,
+  ]);
+}
+
 export interface OrderScannerGitHub {
   listApprovedIssues(repo: string): Promise<ApprovedIssueCandidate[]>;
   listOpenPrs(repo: string): Promise<OpenPrCandidate[]>;
@@ -123,6 +157,8 @@ export interface ScanWorkOrdersDeps {
   staleClaimTimeoutMs?: number;
   /** Further accounts whose comments are not a person answering (agent apps outside the lane, external reviewers). */
   automationLogins?: readonly string[];
+  /** How long a retried GitHub read waits before asking again (#1129); defaults to `SCAN_READ_RETRY_BACKOFF_MS`. */
+  readRetryBackoffMs?: number;
   now?: () => number;
 }
 
@@ -138,6 +174,8 @@ export interface ScanWorkOrdersResult {
   stalledIssues: Array<{ repo: string; issue: number; question: string }>;
   /** Issues whose implement attempts kept ending without a pull request: no new order until a person comments (#1326). */
   cappedIssues: Array<{ repo: string; issue: number }>;
+  /** Issues held after two sessions that changed nothing: no new order until the issue body or a person's comment changes (#1444). */
+  heldIssues: Array<{ repo: string; issue: number }>;
   errors: string[];
 }
 
@@ -200,6 +238,7 @@ export function repeatedWorkerQuestion(dropped: readonly WorkOrder[], issue: num
 /** Runs one deterministic scan pass over all configured repositories with zero model calls. */
 export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWorkOrdersResult> {
   const basePriority = deps.defaultPriority ?? 0;
+  const readBackoffMs = deps.readRetryBackoffMs ?? SCAN_READ_RETRY_BACKOFF_MS;
   const nowMs = (deps.now ?? Date.now)();
   const knownAgents = new Set(Array.from(deps.knownAgents, (a) => a.trim().toLowerCase()).filter(Boolean));
   const actorMap = normalizeActorMap(deps.actorToAgent);
@@ -221,6 +260,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
   const blocked: ScanWorkOrdersResult["blocked"] = [];
   const stalledIssues: ScanWorkOrdersResult["stalledIssues"] = [];
   const cappedIssues: ScanWorkOrdersResult["cappedIssues"] = [];
+  const heldIssues: ScanWorkOrdersResult["heldIssues"] = [];
   // Logins that are not a person answering: the lane's authors and reviewers, every agent app and the automation accounts.
   const actorLogin = (login: string): string => login.trim().toLowerCase().replace(/^app\//, "").replace(/\[bot\]$/, "");
   const automatedLogins = new Set(
@@ -281,7 +321,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     // 1. Scan open approved issues for implement orders.
     let approvedIssues: ApprovedIssueCandidate[] | null = null;
     try {
-      approvedIssues = await deps.github.listApprovedIssues(repo);
+      approvedIssues = await readWithRetry(() => deps.github.listApprovedIssues(repo), readBackoffMs);
     } catch (error) {
       errors.push(`listApprovedIssues(${repo}): ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -329,6 +369,10 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         const answeredAt = (issue.comments ?? [])
           .filter((comment) => actorLogin(comment.author) === owner || !automatedLogins.has(actorLogin(comment.author)))
           .map((comment) => comment.createdAt);
+        if (heldForNoChange(settled.filter((order) => order.state === "dropped"), issue.number, { body: issue.body, personCommentTimes: answeredAt })) {
+          heldIssues.push({ repo, issue: issue.number });
+          continue;
+        }
         if (!mayOrderImplement(failedChains(settled, answeredAt))) {
           cappedIssues.push({ repo, issue: issue.number });
           continue;
@@ -371,7 +415,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     //    person by this scanner.
     let openPrs: OpenPrCandidate[] | null = null;
     try {
-      openPrs = await deps.github.listOpenPrs(repo);
+      openPrs = await readWithRetry(() => deps.github.listOpenPrs(repo), readBackoffMs);
     } catch (error) {
       errors.push(`listOpenPrs(${repo}): ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -396,7 +440,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         }
         let feedback: PrFeedbackSummary;
         try {
-          feedback = await deps.github.readPrFeedback(repo, pr.number);
+          feedback = await readWithRetry(() => deps.github.readPrFeedback(repo, pr.number), readBackoffMs);
         } catch (error) {
           errors.push(`readPrFeedback(${repo}#${pr.number}): ${error instanceof Error ? error.message : String(error)}`);
           continue;
@@ -415,8 +459,9 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         }
 
         // The same failed verification on this head, over and over: no further order, flag the pull request (#1380).
-        const stall = deps.queue.resolveReviewStall({ repo, prNumber: pr.number, prHead: feedback.headSha });
-        if (stall.count >= RESOLVE_STALL_CAP) {
+        const feedbackFp = feedbackFingerprint(feedback);
+        const stall = deps.queue.resolveReviewStall({ repo, prNumber: pr.number, prHead: feedback.headSha, feedbackFp });
+        if (resolveStallHeld(stall.count)) {
           blocked.push({ repo, prNumber: pr.number, headSha: feedback.headSha });
           continue;
         }
@@ -428,6 +473,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           prHead: feedback.headSha,
           reviewRound: deps.queue.nextResolveRound({ repo, prNumber: pr.number }),
           assignee,
+          feedbackFp,
           priority: priorityFromLabels(pr.labels, basePriority + 10),
         });
         if (enq.created) created.push(enq.order);
@@ -465,7 +511,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     let openPrs = openPrsByRepo.get(repo) ?? null;
     if (openPrs === null) {
       try {
-        openPrs = await deps.github.listOpenPrs(repo);
+        openPrs = await readWithRetry(() => deps.github.listOpenPrs(repo), readBackoffMs);
       } catch (error) {
         errors.push(`listOpenPrs(${repo}): ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -529,7 +575,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         let reviews: ReviewInfo[] = [];
         if (deps.github.readPrReviews) {
           try {
-            reviews = await deps.github.readPrReviews(repo, pr.number);
+            reviews = await readWithRetry(() => deps.github.readPrReviews!(repo, pr.number), readBackoffMs);
           } catch (error) {
             errors.push(`readPrReviews(${repo}#${pr.number}): ${error instanceof Error ? error.message : String(error)}`);
             continue;
@@ -686,7 +732,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     let openPrs = openPrsByRepo.get(repo) ?? null;
     if (openPrs === null) {
       try {
-        openPrs = await deps.github.listOpenPrs(repo);
+        openPrs = await readWithRetry(() => deps.github.listOpenPrs(repo), readBackoffMs);
       } catch (error) {
         errors.push(`listOpenPrs(${repo}): ${error instanceof Error ? error.message : String(error)}`);
         continue;
@@ -720,6 +766,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     blocked,
     stalledIssues,
     cappedIssues,
+    heldIssues,
     errors,
   };
 }
@@ -762,6 +809,14 @@ export function startWorkOrderScanner(options: StartWorkOrderScannerOptions): ()
           reportedBlocked.add(key);
           options.log?.("error", "work order stopped: two orders for this issue were dropped with the same worker question, a person must answer it", {
             repo: item.repo, issue: item.issue, question: item.question,
+          });
+        }
+        for (const item of res.heldIssues) {
+          const key = `${item.repo}#held${item.issue}`;
+          if (reportedBlocked.has(key)) continue;
+          reportedBlocked.add(key);
+          options.log?.("info", "work order held: two sessions on this issue changed nothing, no new order until the issue body or a comment changes", {
+            repo: item.repo, issue: item.issue,
           });
         }
         for (const item of res.cappedIssues) {

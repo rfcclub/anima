@@ -20,7 +20,7 @@ import {
   type RemoteRememberResult,
 } from "../../../src/identity-runtime/contract/remote-continuity.ts";
 import { RuntimeEventStore } from "../../../src/identity-runtime/contract/runtime-events.ts";
-import { assertMeshInstallationHint, type MeshEnrollmentPort, type MeshEnrollmentResult, type MeshInstallationHint, type MeshSendInput } from "./mesh-enrollment.ts";
+import { assertMeshInstallationHint, isMeshSenderClass, type MeshSenderClass, type MeshEnrollmentPort, type MeshEnrollmentResult, type MeshInstallationHint, type MeshSendInput } from "./mesh-enrollment.ts";
 import { StaticServiceContinuity, staticJoinResult } from "./service-continuity.ts";
 import { buildPathRewriter, rewriteProjectionPaths, type SubstrateFile, type SubstrateLoaderPort, type SubstrateMappingEntry } from "../../../src/identity-runtime/substrate-load.ts";
 import type { TenantCaller } from "./tenant-security.ts";
@@ -64,6 +64,14 @@ export function assertServiceAdmission(admission: ServiceTenantAdmission | undef
     throw new Error("service tenant admission is invalid");
   }
   assertMeshInstallationHint(admission.installation);
+  if (admission.senderClass !== undefined && !isMeshSenderClass(admission.senderClass)) {
+    throw new Error("service tenant admission is invalid");
+  }
+}
+
+/** A model agent tenant is a colony agent; a service is one only when its admission says so. */
+function meshSenderClassFor(tenant: TenantRuntimeTenant): MeshSenderClass | undefined {
+  return resolveTenantKind(tenant) === "service" ? tenant.serviceAdmission?.senderClass : "colony-agent";
 }
 
 /**
@@ -146,6 +154,11 @@ export interface ServiceTenantAdmission {
   /** The one surface this service joins as; it decides the Mesh instance id. */
   surfaceId: string;
   installation: Pick<MeshInstallationHint, "harness" | "cwd" | "machine">;
+  /**
+   * Operator-declared Mesh trust class. Absent means the service enrolls as external; only the
+   * operator configuration can set it, never a request.
+   */
+  senderClass?: MeshSenderClass;
 }
 
 export interface TenantRuntimeTenant {
@@ -501,7 +514,7 @@ export class TenantIdentityRuntime {
     const meshEnrollment: MeshEnrollmentResult | undefined = input.mesh && this.options.meshEnrollment
       ? input.mesh.notAfter !== undefined && this.now() > input.mesh.notAfter
         ? { status: "expired" }
-        : await this.options.meshEnrollment.enroll(agentId, input.mesh)
+        : await this.options.meshEnrollment.enroll(agentId, input.mesh, meshSenderClassFor(tenant))
       : undefined;
 
     return {
@@ -523,9 +536,9 @@ export class TenantIdentityRuntime {
   /** A fresh admission proof for the session's own agent, so a sidecar can re-join without a full identity join. */
   async meshProof(input: Pick<TenantRememberInput, "leaseId" | "clientId" | "sessionToken"> & { notAfter?: number }): Promise<{ proof: string }> {
     return this.logged("mesh-proof", { leaseId: input.leaseId, clientId: input.clientId }, async () => {
-      const { session } = this.authorize(input);
+      const { session, tenant } = this.authorize(input);
       if (!this.options.meshEnrollment) throw new Error("mesh enrollment is not configured");
-      return { proof: this.options.meshEnrollment.proof(session.agentId, input.notAfter) };
+      return { proof: this.options.meshEnrollment.proof(session.agentId, input.notAfter, meshSenderClassFor(tenant)) };
     });
   }
 

@@ -26,7 +26,12 @@ export interface BeamEntry {
   source: string;
   content: string;
   summary?: string;
+  /** The session turn this beam came from. With agent and session it is the stable beam key (#1427). */
+  turnId?: number;
 }
+
+/** What a nap pass did: appended beams, found nothing to write, or failed (#1427). */
+export type NapResult = "wrote" | "nothing" | "failed";
 
 /**
  * Append pre-built beam entries to `roomDir`'s staging/beams/<date>.md,
@@ -391,6 +396,12 @@ function beamIdentity(beam: BeamEntry): string {
   return `${beam.session}\u0000${beam.timestamp}\u0000${beam.content}`;
 }
 
+/** The stable key of a beam written from a known turn: agent, session and turn id (#1427). */
+function beamTurnKey(beam: BeamEntry): string | undefined {
+  if (beam.turnId === undefined) return undefined;
+  return `${beam.agent}\u0000${beam.session}\u0000${beam.turnId}`;
+}
+
 async function appendBeamsForDate(
   roomDir: string,
   date: string,
@@ -406,11 +417,20 @@ async function appendBeamsForDate(
     existing = await readFile(filePath, "utf-8");
   }
 
-  const seen = new Set(parseBeamEntries(existing).map(beamIdentity));
+  // A beam is a repeat when either its turn key or its older (session, timestamp, content) identity is
+  // on file: beams written before turn keys existed carry only the second.
+  const seen = new Set<string>();
+  for (const entry of parseBeamEntries(existing)) {
+    seen.add(beamIdentity(entry));
+    const key = beamTurnKey(entry);
+    if (key) seen.add(key);
+  }
   const fresh = beams.filter((beam) => {
     const identity = beamIdentity(beam);
-    if (seen.has(identity)) return false;
+    const key = beamTurnKey(beam);
+    if (seen.has(identity) || (key !== undefined && seen.has(key))) return false;
     seen.add(identity);
+    if (key) seen.add(key);
     return true;
   });
   if (fresh.length === 0) return;
@@ -427,6 +447,7 @@ async function appendBeamsForDate(
     lines.push(`- Session: ${beam.session}`);
     lines.push(`- Keywords: ${beam.keywords.join(", ")}`);
     lines.push(`- Source: ${beam.source}`);
+    if (beam.turnId !== undefined) lines.push(`- Turn: ${beam.turnId}`);
     lines.push(`- Summary: ${beam.summary ?? beam.content.replace(/\n/g, " ").slice(0, 150)}`);
     lines.push(`- Content: ${beam.content.replace(/\n/g, " ")}`);
     lines.push("");
@@ -450,9 +471,9 @@ export class LightNap {
    * Run the light nap — classify session events for beams and store them.
    * Never throws. Failures are logged and swallowed.
    */
-  async run(options: LightNapOptions): Promise<void> {
+  async run(options: LightNapOptions): Promise<NapResult> {
     try {
-      await this.runChecked(options);
+      return await this.runChecked(options);
     } catch (err) {
       console.error(
         JSON.stringify({
@@ -462,6 +483,7 @@ export class LightNap {
           error: String(err),
         }),
       );
+      return "failed";
     }
   }
 
@@ -471,11 +493,12 @@ export class LightNap {
    * what keeps the claim uncompleted so a later handler retries it. `run` remains the forgiving
    * form used by the fire-and-forget lifecycle path.
    */
-  async runChecked(options: LightNapOptions): Promise<void> {
+  async runChecked(options: LightNapOptions): Promise<NapResult> {
     const { roomDir, agentName, sessionId, sessionEvents } = options;
     const beams = this.classifyEvents(sessionEvents, agentName, sessionId);
-    if (beams.length === 0) return;
+    if (beams.length === 0) return "nothing";
     await appendBeamEntries(roomDir, beams);
+    return "wrote";
   }
 
   private classifyEvents(
@@ -501,6 +524,7 @@ export class LightNap {
         source: event.type,
         content: body,
         summary: body.replace(/\n/g, " ").slice(0, 150),
+        ...(typeof event.turnId === "number" ? { turnId: event.turnId } : {}),
       });
     }
     return beams;
@@ -543,6 +567,12 @@ export function parseBeamEntries(content: string): BeamEntry[] {
     const kwMatch = line.match(/^- Keywords: (.+)$/);
     if (kwMatch) {
       current.keywords = kwMatch[1].split(",").map((k) => k.trim());
+      continue;
+    }
+
+    const turnMatch = line.match(/^- Turn: (\d+)$/);
+    if (turnMatch) {
+      current.turnId = Number(turnMatch[1]);
       continue;
     }
 

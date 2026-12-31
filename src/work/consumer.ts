@@ -24,6 +24,7 @@ import type { HostCheckpointCommit } from "./publish-checkpoint";
 import { cleanExceptExcluded, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_COMMITTING, LIMIT_CHECKPOINT_PENDING, LIMIT_CHECKPOINT_REFUSED, type StopInput } from "./stops";
 import type { SessionTelemetryInput } from "./telemetry";
 import { acquireWorkLock, assertCurrentGeneration, StaleGenerationError } from "./supervisor";
+import { isTransientRemoteError } from "./transient-errors";
 
 /** A heartbeat request got no answer within its timeout. */
 class HeartbeatUnanswered extends Error {
@@ -284,36 +285,6 @@ const ISSUE_GONE = /could not resolve to an issue or pull request with the numbe
 /** GitHub's own answer for a pull request number that does not exist; anything vaguer may be an outage in disguise. */
 const PR_GONE = /could not resolve to a pull ?request with the number/i;
 /**
- * Positive-match list of texts that indicate a transport-level failure. Only these are retried as transient remote
- * reads; an unrecognised error is a verdict on the work, not an outage (rfcclub/anima#426). A permanent condition
- * that happens to match one of these strings would be released up to `MAX_TRANSIENT_RELEASES` times and then blocked.
- */
-const TRANSIENT_ERROR_PATTERNS = [
-  // A failed connection to any host: gh words this with the API base it was pointed at, so a GHES host must match too.
-  /error connecting to \S/i,
-  /getaddrinfo/i,
-  /ENOTFOUND/i,
-  /EAI_AGAIN/i,
-  /ECONNREFUSED/i,
-  /ECONNRESET/i,
-  /ETIMEDOUT/i,
-  /ENETUNREACH/i,
-  /socket hang up/i,
-  // A deadline kill, worded either by the gh runner (`gh pr view timed out after 60000ms`) or by a transport.
-  /timed out(?: after \d+\s*ms)?/i,
-  // A gh killed by SIGTERM: 143 is the death a deadline produces, worded as an exit when the text is all we have.
-  /exited 143\b/i,
-  // A GitHub 5xx, as gh prints it (`gh: Server Error (HTTP 502)`).
-  /HTTP 50\d/i,
-  /gh: Server Error/i,
-  // GitHub's rate limit answer, which is a 403 but an outage in practice: the same call succeeds after the window.
-  /API rate limit exceeded/i,
-  /secondary rate limit/i,
-];
-function isTransientRemoteError(text: string): boolean {
-  return TRANSIENT_ERROR_PATTERNS.some((re) => re.test(text));
-}
-/**
  * Consecutive releases for one work after a temporary remote failure (about two hours at the default backoff) before the
  * claim is reported failed. A transient outage and a permanent misconfiguration (a mistyped API base URL, a service that
  * never listens) look the same at the transport layer, so only the count separates them: after the bound the work is
@@ -345,6 +316,9 @@ function dirtyBeyondGenerated(stop: StopRecord | null): boolean {
  * (rfcclub/anima#841). Unlike a missing evidence check this is honest about what happened: the session made edits and
  * left them uncommitted, so the tree — not the pull request — is what an operator has to look at.
  */
+/** A worker's report that its own push was refused (the sandbox gives it no write access to the remote). */
+export const OWN_PUSH_REFUSED = /unpacker error|unable to create temporary object directory|remote unpack failed/i;
+
 const DIRTY_DONE_BLOCK_REASON = "dirty tree at done: the revise session left uncommitted edits and published no new head";
 
 /** The checkpoint sha this session already recorded, when the host wrote the event itself inside the adoption. */
@@ -1718,6 +1692,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       case "blocked":
         try {
           await settledGuard();
+          // The worker's own push is refused by the sandbox by design; the host publishes. A revise round that
+          // only reports that refusal is not blocked: the work is released for another round (rfcclub/anima#983).
+          if (isRevise && OWN_PUSH_REFUSED.test(result.blockedReason ?? "")) {
+            store.appendEvent(work.workId, "own-push-refused", { sessionId: reserved.session.sessionId, number: work.prNumber });
+            return { kind: "release" };
+          }
           return blockWork(work.workId, `worker reported blocked: ${result.blockedReason || "unspecified blocker"}`);
         } catch (error) {
           return fenced(error) ?? failed;

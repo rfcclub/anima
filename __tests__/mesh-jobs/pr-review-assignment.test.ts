@@ -39,7 +39,7 @@ const CONFIG: PipelineConfig = {
   maxPerPoll: 3, maxIntentPerPoll: 2, maxReviewPerPoll: 20,
 };
 
-interface Pr { head?: string; reviews?: Review[]; labels?: string[] }
+interface Pr { commits?: Array<Record<string, unknown>> | "fail"; head?: string; reviews?: Review[]; labels?: string[] }
 type Review = ReturnType<typeof review>;
 
 const review = (name: string, state: string, commit = OLD, id = 1) => ({
@@ -92,6 +92,12 @@ async function dispatch(prs: Record<number, Pr>, busy: string[] = [], work = WOR
         })));
       }
       if (args.includes("-X")) { writes.push(`${args[2]} ${args[3]}`); return ""; }
+      const commitsOf = Number(args.join(" ").match(/pulls\/(\d+)\/commits/)?.[1]);
+      if (commitsOf) {
+        const list = prs[commitsOf]?.commits ?? [];
+        if (list === "fail") throw new Error("boom");
+        return list.map((c) => JSON.stringify(c)).join("\n");
+      }
       const number = Number(args.join(" ").match(/pulls\/(\d+)\/reviews/)?.[1]);
       return (prs[number]?.reviews ?? []).map((r) => JSON.stringify(r)).join("\n");
     },
@@ -341,5 +347,41 @@ describe("handing a review on", () => {
     await dispatch({ 1: {} });
 
     expect(told).toHaveLength(1);
+  });
+  describe("a reviewer that wrote a commit of the pull request", () => {
+    const by = (name: string, message = "work") => ({ author: { login: login(name) }, committer: { login: "web-flow" }, commit: { message } });
+
+    test("is not asked, and an unrelated reviewer still is", async () => {
+      expect(await dispatch({ 1: { commits: [by("ann")] } })).toEqual({ 1: ["bea", "cleo"] });
+    });
+
+    test("is not asked when named only in a co-author trailer", async () => {
+      const commits = [{ author: null, committer: null, commit: { message: `x\n\nCo-authored-by: Ann <1+${login("ann")}@users.noreply.github.com>` } }];
+      expect(await dispatch({ 1: { commits } })).toEqual({ 1: ["bea", "cleo"] });
+    });
+
+    test("is not asked after an approval from it either", async () => {
+      const prs = { 1: { commits: [by("ann")], reviews: [review("ann", "APPROVED", HEAD)] } };
+      expect(await dispatch(prs)).toEqual({ 1: ["bea", "cleo"] });
+    });
+
+    test("keeps its change request on an older head when the hand-over runs", async () => {
+      await dispatch({ 1: { reviews: [review("ann", "CHANGES_REQUESTED", HEAD, 7)] } });
+      const moved = {
+        1: { head: NEXT, labels: ["animareview-ann"], commits: [by("ann")], reviews: [review("ann", "CHANGES_REQUESTED", HEAD, 7)] },
+      };
+      await dispatch(moved);
+      clock += 11 * MIN;
+      await dispatch(moved);
+      clock += 11 * MIN;
+      await dispatch(moved);
+
+      expect(writes.filter((write) => write.includes("/dismissals"))).toEqual([]);
+      expect(writes.filter((write) => write.includes("labels/animareview-ann"))).toEqual([]);
+    });
+
+    test("an unreadable commit list leaves nobody independent", async () => {
+      expect(await dispatch({ 1: { commits: "fail" } })).toEqual({});
+    });
   });
 });

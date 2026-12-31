@@ -50,3 +50,30 @@ test("a date-only until includes that whole UTC day", async () => {
   const res = handleCost(new Request("http://x.invalid/api/cost?since=2026-10-22&until=2026-10-22"));
   expect((await res.json() as any).summary.totalRequests).toBe(1);
 });
+
+// A writer that holds the write lock (journal_mode=delete) while the handler reads.
+function holdLock(ms: number): Promise<{ stop: () => void }> {
+  const script = `const {Database}=require("bun:sqlite");const d=new Database(process.env.ANIMA_COST_DB);d.run("BEGIN EXCLUSIVE");console.log("locked");setTimeout(()=>{d.run("COMMIT");process.exit(0)},${ms});`;
+  const proc = Bun.spawn(["bun", "-e", script], { stdout: "pipe", env: process.env });
+  return (async () => {
+    const reader = proc.stdout.getReader();
+    await reader.read();
+    return { stop: () => proc.kill() };
+  })();
+}
+
+test("a read that overlaps a short write waits and answers 200", async () => {
+  const lock = await holdLock(400);
+  try {
+    const res = handleCost(new Request("http://x.invalid/api/cost"));
+    expect(res.status).toBe(200);
+  } finally { lock.stop(); }
+});
+
+test("a lock held past the wait answers 503, not a thrown error", async () => {
+  const lock = await holdLock(6000);
+  try {
+    const res = handleCost(new Request("http://x.invalid/api/cost"));
+    expect(res.status).toBe(503);
+  } finally { lock.stop(); }
+}, 15000);

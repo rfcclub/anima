@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import type { ActivationCandidate } from "./activation-candidate";
 import type { BudgetGrant } from "./activation-budget";
 import type { MeshSource } from "./activation-store";
-import { createMeshSessionHandlers, type MeshConversationPort } from "./mesh-session-handlers";
+import { createMeshSessionHandlers, isToolCallMarkup, type MeshConversationPort } from "./mesh-session-handlers";
 
 const candidate = { agentId: "finn", sourceRef: "a2a:conv-9", summary: "review PR example/repo#1" } as ActivationCandidate;
 const grant = { leaseId: "lease-1" } as BudgetGrant;
@@ -20,6 +20,7 @@ function harness(runTurn: (agentId: string, message: string, channelId: string) 
   const finished: Array<{ conversationId: string; content: string }> = [];
   const replied: string[] = [];
   const turns: string[] = [];
+  const toolsOff: boolean[] = [];
   const conversation: MeshConversationPort = {
     answered: port.answered ?? (async () => false),
     finish: port.finish ?? (async (conversationId, content, fence) => {
@@ -29,11 +30,11 @@ function harness(runTurn: (agentId: string, message: string, channelId: string) 
     }),
   };
   const handlers = createMeshSessionHandlers({
-    runTurn: async (agentId, message, channelId) => { turns.push(message); return runTurn(agentId, message, channelId); },
+    runTurn: async (agentId, message, channelId, _signal, options) => { turns.push(message); toolsOff.push(options?.disableTools === true); return runTurn(agentId, message, channelId); },
     conversation: () => conversation,
     markReplied: (agentId, sourceRef) => replied.push(`${agentId}:${sourceRef}`),
   });
-  return { handlers, finished, replied, turns };
+  return { handlers, finished, replied, turns, toolsOff };
 }
 
 const live = () => new AbortController().signal;
@@ -200,4 +201,68 @@ test("a legacy mesh: source has no reply transport any more: it runs and nothing
   await t.handlers.executeSession({ candidate: { ...candidate, sourceRef: "mesh:77" }, grant, source: legacy, signal: live() });
   await t.handlers.onFailed({ candidate: { ...candidate, sourceRef: "mesh:77" }, source: legacy, error: new Error("x"), attempts: 3, final: true, timedOut: false });
   expect(t.finished).toEqual([]);
+});
+
+test("both empty turns log the finish reason each turn reported", async () => {
+  const logs: Array<{ message: string; fields: Record<string, unknown> }> = [];
+  const reasons = [{ text: "", finishReason: "length", outputTokens: 4096 }, { text: "", finishReason: "stop", toolCallCount: 0 }];
+  const handlers = createMeshSessionHandlers({
+    runTurn: async () => reasons.shift()!,
+    conversation: () => ({ answered: async () => false, finish: async () => "replied" }),
+    markReplied: () => {},
+    log: (_level, message, fields) => logs.push({ message, fields }),
+  });
+  await handlers.executeSession({ candidate, grant, source: source(), signal: live() });
+  expect(logs).toHaveLength(2);
+  expect(logs[0]!.fields).toMatchObject({ finishReason: "length", outputTokens: 4096 });
+  expect(logs[1]!.fields).toMatchObject({ finishReason: "stop", toolCallCount: 0 });
+});
+
+test("the first turn keeps its tools and the empty-turn retry runs with tools off", async () => {
+  let n = 0;
+  const t = harness(async () => (++n === 1 ? "" : "done"));
+  await t.handlers.executeSession({ candidate, grant, source: source(), signal: live() });
+  expect(t.toolsOff).toEqual([false, true]);
+});
+
+test("no retry turn runs when the first turn already answered the requester with mesh_send", async () => {
+  let calls = 0;
+  const t = harness(async () => "", { answered: async () => ++calls > 1 });
+  await t.handlers.executeSession({ candidate, grant, source: source(), signal: live() });
+  expect(t.turns).toHaveLength(1);
+  expect(t.finished).toEqual([]);
+  expect(t.replied).toEqual(["finn:a2a:conv-9"]);
+});
+
+test("a retry reply that is only tool-call markup is replaced by the fixed no-answer text", async () => {
+  let n = 0;
+  const t = harness(async () => (++n === 1 ? "" : '<tool_call>{"name":"mesh_send","arguments":{}}</tool_call>'));
+  await t.handlers.executeSession({ candidate, grant, source: source(), signal: live() });
+  expect(t.turns).toHaveLength(2);
+  expect(t.finished[0]!.content).toStartWith("(the agent finished without an answer) after one retry");
+});
+
+test("a retry reply with real text next to markup is still sent", async () => {
+  let n = 0;
+  const t = harness(async () => (++n === 1 ? "" : "Approved. <tool_call>x</tool_call>"));
+  await t.handlers.executeSession({ candidate, grant, source: source(), signal: live() });
+  expect(t.finished[0]!.content).toStartWith("Approved.");
+});
+
+test("an empty first turn that used tools is not retried and says so", async () => {
+  const turns: string[] = [];
+  const finished: string[] = [];
+  const handlers = createMeshSessionHandlers({
+    runTurn: async (_a, message) => { turns.push(message); return { text: "", toolCallCount: 3 }; },
+    conversation: () => ({ answered: async () => false, finish: async (_c, content) => { finished.push(content); return "replied"; } }),
+    markReplied: () => {},
+  });
+  await handlers.executeSession({ candidate, grant, source: source(), signal: live() });
+  expect(turns).toHaveLength(1);
+  expect(finished[0]).toContain("used tools");
+});
+
+test("an unclosed tool call in the retry is markup, not an answer", () => {
+  expect(isToolCallMarkup('<tool_call>{"name":"mesh_send"')).toBe(true);
+  expect(isToolCallMarkup('Done. <tool_call>{"name":"x"')).toBe(false);
 });

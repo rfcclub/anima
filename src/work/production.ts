@@ -62,7 +62,7 @@ export {
 };
 import type { WorkOrderQueue } from "./order-queue";
 import { formatUnresolvedThreads } from "./order-threads";
-import type { OrderSessionOutcome } from "./order-runner";
+import { rateLimitWaitMs, type OrderSessionOutcome } from "./order-runner";
 import { createPublisher, type Publisher } from "./publish";
 import { createWorkTools } from "./tools";
 import { createHostPublish, sandboxedFetchSpawn } from "./publish-host";
@@ -83,6 +83,7 @@ import { createWorkProvider, legacyFallback, providerErrorText } from "./provide
 import {
   LANE_PROVIDERS_ENV,
   filterKnownLaneProviders,
+  kiroWorkRepos,
   parseKiroSlotConfig,
   parseLaneProviders,
   unknownLaneProvider,
@@ -105,6 +106,8 @@ export interface ProductionWorkInput {
   config: MeshJobsWorkConfig;
   gatewayUrl: string;
   heartbeatMs: number;
+  /** True when a work order holds the pull request; the loop then sends it no revise round (rfcclub/anima#983). */
+  orderHoldsPr?: (repo: string, prNumber: number) => boolean;
   presence: MeshJobsPresence;
   /**
    * The agents this process records as working right now (rfcclub/anima#736). Production supplies the consumer's own
@@ -474,6 +477,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     store, executor, github, workGithub, enqueuer, heartbeatMs: input.heartbeatMs, log,
     issueClaims,
     ...(config.orderMode === "active" ? { skipLegacyRecovery: true } : {}),
+    ...(input.orderHoldsPr ? { orderHoldsPr: input.orderHoldsPr } : {}),
     // The evidence a refused session's budget request carries: the handoff note and the head its agent stopped on.
     budgetEvidence: (work) => budgetEvidenceFromHandoff(store, work),
     ...(input.busyAgents ? { busyAgents: input.busyAgents } : {}),
@@ -528,11 +532,11 @@ export function meshSendTargetStatus(reply: unknown, meshId: string): string | n
 
 const ORDER_PUBLISH_DEFINITION: ProviderToolDefinition = {
   name: "publish",
-  description: "Publish your work. action 'push' pushes the order branch; 'open_pr' opens the pull request. On your pull request, 'review_threads' lists unresolved threads with their thread and comment ids, 'review_reply' answers a comment (comment, body) and 'review_resolve' resolves a thread (thread).",
+  description: "Publish your work. action 'push' pushes the order branch; 'open_pr' opens the pull request. On your pull request, 'review_threads' lists unresolved threads with their thread and comment ids, 'review_reply' answers a comment (comment, body) and 'review_resolve' resolves a thread (thread). 'edit_pr' changes the title or body (title, body) of your own pull request, for a finding about its description.",
   parameters: {
     type: "object",
     properties: {
-      action: { type: "string", enum: ["push", "open_pr", "review_threads", "review_reply", "review_resolve"] },
+      action: { type: "string", enum: ["push", "open_pr", "review_threads", "review_reply", "review_resolve", "edit_pr"] },
       title: { type: "string" },
       body: { type: "string" },
       comment: { type: "integer" },
@@ -646,18 +650,14 @@ export async function createProductionOrderWorker(input: {
       lanes = remaining.length > 0 ? remaining : undefined;
     } else {
       kiroConfig = kiroCfg.config;
-      const publicRepos: string[] = [];
-      for (const repo of kiroConfig.repos) {
-        const visibility = (await github.repositoryVisibility?.(repo)) ?? "unknown";
-        if (visibility === "public") {
-          publicRepos.push(repo);
-        } else {
-          log("info", "kiro repo excluded; repository is not public", { repo, visibility });
-        }
-      }
-      lanes = lanes.map((lane) => (lane.kind === "kiro" ? { ...lane, repos: publicRepos } : lane));
+      const taken = await kiroWorkRepos(
+        kiroConfig,
+        async (repo) => github.repositoryVisibility?.(repo),
+        (repo, visibility) => log("info", "kiro repo excluded; repository is not public", { repo, visibility }),
+      );
+      lanes = lanes.map((lane) => (lane.kind === "kiro" ? { ...lane, repos: taken } : lane));
       log("info", "order lane kiro configured", {
-        repos: publicRepos.join(","),
+        repos: taken.join(","),
         ...(kiroConfig.budget !== undefined ? { budget: kiroConfig.budget } : {}),
       });
     }
@@ -946,7 +946,7 @@ export async function createProductionOrderWorker(input: {
               }
             }
           }
-          return { status: "done", ...(prHead ? { prHead } : {}), credits };
+          return { status: "done", ...(prHead ? { prHead } : {}), ...(res.finalAnswer ? { agentNote: res.finalAnswer } : {}), credits };
         }
         if (res.stopCause === "deadline" || res.stopCause === "max_reached") {
           return {
@@ -1085,9 +1085,13 @@ export async function createProductionOrderWorker(input: {
           onWorkConversationStarted: (id) => { conversationSessionId = id; },
           onTurn: (_i, output) => { lastNote = output; },
         });
-        if (res.exitReason === "done") return { status: "done" };
+        if (res.exitReason === "done") return { status: "done", ...(lastNote ? { agentNote: lastNote } : {}) };
         if (res.exitReason === "max_reached" || res.exitReason === "deadline" || res.exitReason === "interrupted") {
           return { status: "limit", reason: res.exitReason, ...(lastNote ? { agentNote: lastNote } : {}) };
+        }
+        // A session that ended only because the model endpoint rate limited it is requeued after a wait, not dropped.
+        if (res.exitReason === "error" && res.rateLimitedMs !== undefined) {
+          return { status: "retry", reason: "rate limited by the model endpoint", retryAfterMs: rateLimitWaitMs(res.rateLimitedMs) };
         }
         return { status: "error", reason: res.checkpoint?.remaining ?? res.exitReason };
       } finally {
@@ -1228,7 +1232,13 @@ export async function createProductionReviewOrderWorker(
     log("error", "lane file ignored at start", { path: laneFilePath, error: laneFile.error });
   }
   const initial = laneFile && !("error" in laneFile) ? laneFile.review : undefined;
-  const stop = await createReviewOrderWorkerTick({ ...deps, ...(initial ? { lanes: initial } : {}) });
+  // A Kiro review slot (#1466) runs the plain kiro-cli with a no-tools agent; it stays off until the operator accepts it.
+  const kiroReview = {
+    binary: process.env.ANIMA_KIRO_REVIEW_CLI?.trim() || "kiro-cli",
+    ...(process.env.ANIMA_KIRO_REVIEW_AGENT ? { agent: process.env.ANIMA_KIRO_REVIEW_AGENT } : {}),
+    accepted: process.env.ANIMA_KIRO_REVIEW_ACCEPTED === "1",
+  };
+  const stop = await createReviewOrderWorkerTick({ ...deps, kiro: kiroReview, ...(initial ? { lanes: initial } : {}) });
   const reloader = createLaneConfigReloader({
     lane: "review",
     path: laneFilePath,

@@ -14,7 +14,7 @@ export function createSessionFixture(chatId: string, root: string, refuseInbound
       opened.push(agentId);
       return { agentId, channelId, sessionId: `fixture:${channelId}:${agentId}`, systemContext: "", openedAt: "2026-01-01T00:00:00Z" };
     }
-    override async onClose(agentId: string): Promise<void> { closed.push(agentId); }
+    override async onClose(agentId: string): Promise<"nothing"> { closed.push(agentId); return "nothing"; }
   }
   const lifecycle = new FixtureLifecycle({ store });
   const channel = {

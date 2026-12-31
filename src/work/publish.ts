@@ -119,6 +119,15 @@ export function createPublisher(deps: PublisherDeps): Publisher {
           : args.action === "review_resolve" ? { thread: args.thread } : {};
         return handle({ ...own, ...rest }, context(work, `${work.root}/tree`, guard));
       }
+      case "edit_pr": {
+        // Same rule as the thread actions: the pull request is the record's, never the model's.
+        if (work.prNumber === null) return "Error: this work has no pull request";
+        // A given body gets the same Closes check as open_pr.
+        if (args.body !== undefined && (typeof args.body !== "string" || args.body.length > MAX_BODY || !closesIssue(work, args.body))) {
+          return `Error: the pull request body must contain "Closes #${work.issue}"`;
+        }
+        return handle({ action: "pr_edit", repo: work.repo, pr: work.prNumber, title: args.title, body: args.body }, context(work, `${work.root}/tree`, guard));
+      }
       default:
         return formatUnknownPublishAction(args.action);
     }
@@ -176,10 +185,14 @@ export function createPublisher(deps: PublisherDeps): Publisher {
 
 function validatedPr(work: WorkRecord, title: unknown, body: unknown): { title: string; body: string } | string {
   if (typeof title !== "string" || title.trim() === "" || title.length > MAX_TITLE) return `Error: title must be a non-empty string of at most ${MAX_TITLE} characters`;
-  if (typeof body !== "string" || body.length > MAX_BODY || !new RegExp(`\\bCloses #${work.issue}\\b`, "i").test(body)) {
+  if (typeof body !== "string" || body.length > MAX_BODY || !closesIssue(work, body)) {
     return `Error: the pull request body must contain "Closes #${work.issue}"`;
   }
   return { title, body };
+}
+
+function closesIssue(work: WorkRecord, body: string): boolean {
+  return new RegExp(`\\bCloses #${work.issue}\\b`, "i").test(body);
 }
 
 function pushed(out: string): boolean {

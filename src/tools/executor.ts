@@ -72,6 +72,11 @@ export interface BackgroundJobHooks {
   list(): string;
   /** Cancel a running background job by ID for this chat. */
   cancel(jobId: string): Promise<string>;
+  /**
+   * Take over a bash process another owner started (asynchronous tool calls, #1469). Returns the job id, or undefined when
+   * the chat has no room or already runs that command.
+   */
+  adopt?(input: { command: string; handle: BashProcessHandle; startedAt: number }): string | undefined;
 }
 
 export interface ExecuteToolOptions {
@@ -193,6 +198,8 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
     return redactToolOutput(`Error: could not parse tool arguments: ${call.arguments}`);
   }
 
+  if (opts.signal?.aborted) return "Error: the call was aborted before it started.";
+
   const boundary = currentToolBoundary();
   if (boundary && ["read", "write", "edit", "grep", "glob"].includes(call.name)) {
     const path = resolvePath(String((call.name === "glob" ? args.cwd : args.path) ?? cwd ?? process.cwd()), cwd);
@@ -260,7 +267,7 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
             onBackgroundStarted: opts.onBackgroundStarted,
           });
         }
-        return await runBash(command, timeoutMs, cwd, policy, env);
+        return await runBash(command, timeoutMs, cwd, policy, env, opts.signal);
       }
       case "background_jobs_list":
         if (!opts.backgroundJobs) return `Error: unknown tool: ${call.name}`;
@@ -269,11 +276,11 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
         if (!opts.backgroundJobs) return `Error: unknown tool: ${call.name}`;
         return await opts.backgroundJobs.cancel(String(args.job_id ?? ""));
       case "read":
-        return await runRead(String(args.path ?? ""), args.offset as number | undefined, args.limit as number | undefined, cwd);
+        return await runRead(String(args.path ?? ""), args.offset as number | undefined, args.limit as number | undefined, cwd, opts.signal);
       case "grep":
-        return await runGrep(String(args.pattern ?? ""), String(args.path ?? ""), String(args.flags ?? ""), timeoutMs, cwd);
+        return await runGrep(String(args.pattern ?? ""), String(args.path ?? ""), String(args.flags ?? ""), timeoutMs, cwd, opts.signal);
       case "glob":
-        return await runGlob(String(args.pattern ?? ""), args.cwd ? String(args.cwd) : cwd);
+        return await runGlob(String(args.pattern ?? ""), args.cwd ? String(args.cwd) : cwd, opts.signal);
       case "write":
         return await runWrite(String(args.path ?? ""), String(args.content ?? ""), cwd);
       case "edit":
@@ -318,9 +325,9 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
         return await runMeshTool("mesh_send", { to: args.to, content: args.body ?? args.content }, agentName ?? "unknown");
 
       case "web_search":
-        return await runWebSearch(args);
+        return await runWebSearch(args, opts.signal);
       case "web_fetch":
-        return await runWebFetch(args);
+        return await runWebFetch(args, opts.signal);
 
       case "lcm_grep":
       case "lcm_describe":
@@ -410,8 +417,12 @@ async function runCommand(
   cwd?: string,
   wrap?: (argv: string[]) => string[],
   tmpDir?: string,
+  signal?: AbortSignal,
 ): Promise<{ stdout: string; stderr: string; note: string }> {
-  const { stdout, stderr, note } = await spawnCommandProcess(argv, timeoutMs, cwd, wrap, tmpDir).promise;
+  const spawned = spawnCommandProcess(argv, timeoutMs, cwd, wrap, tmpDir);
+  const stop = () => { void spawned.kill(); };
+  if (signal?.aborted) stop(); else signal?.addEventListener("abort", stop, { once: true });
+  const { stdout, stderr, note } = await spawned.promise.finally(() => signal?.removeEventListener("abort", stop));
   return { stdout, stderr, note };
 }
 
@@ -456,16 +467,44 @@ export function spawnBashProcess(
   return { promise, kill: spawned.kill };
 }
 
-async function runBash(command: string, timeoutMs: number, cwd?: string, policy?: ToolPolicy | null, env?: NodeJS.ProcessEnv): Promise<string> {
+async function runBash(command: string, timeoutMs: number, cwd?: string, policy?: ToolPolicy | null, env?: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<string> {
   const spawned = spawnBashProcess(command, timeoutMs, cwd, policy, env);
   if ("error" in spawned) return spawned.error;
-  const { output } = await spawned.promise;
+  const stop = () => { void spawned.kill(); };
+  if (signal?.aborted) stop(); else signal?.addEventListener("abort", stop, { once: true });
+  const { output } = await spawned.promise.finally(() => signal?.removeEventListener("abort", stop));
   return output;
 }
 
-async function runRead(path: string, offset?: number, limit?: number, cwd?: string): Promise<string> {
+const FILE_TOOL_TIMEOUT_MS = 60_000;
+
+/** Reads a file in chunks so an abort or the time limit stops the read between chunks. */
+async function readTextAbortable(file: ReturnType<typeof Bun.file>, signal: AbortSignal): Promise<string> {
+  const reader = file.stream().getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  try {
+    for (;;) {
+      if (signal.aborted) throw new Error("read stopped");
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+    }
+    return text + decoder.decode();
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+}
+
+async function runRead(path: string, offset?: number, limit?: number, cwd?: string, signal?: AbortSignal): Promise<string> {
   const resolved = resolvePath(path, cwd);
-  const text = await Bun.file(resolved).text();
+  let text: string;
+  try {
+    text = await readTextAbortable(Bun.file(resolved), withAbort(AbortSignal.timeout(FILE_TOOL_TIMEOUT_MS), signal));
+  } catch (error) {
+    if (error instanceof Error && error.message === "read stopped") return "Error: read stopped (aborted or timed out).";
+    throw error;
+  }
   const lines = text.split("\n");
   const start = offset !== undefined ? Math.max(0, offset - 1) : 0;
   const end = limit !== undefined ? start + limit : lines.length;
@@ -473,19 +512,21 @@ async function runRead(path: string, offset?: number, limit?: number, cwd?: stri
   return truncate(slice);
 }
 
-async function runGrep(pattern: string, path: string, flags: string, timeoutMs: number, cwd?: string): Promise<string> {
+async function runGrep(pattern: string, path: string, flags: string, timeoutMs: number, cwd?: string, signal?: AbortSignal): Promise<string> {
   const resolved = resolvePath(path, cwd);
   const args = ["grep", "-n", ...parseFlags(flags), "--", pattern, resolved];
-  const { stdout, stderr, note } = await runCommand(args, timeoutMs, cwd);
+  const { stdout, stderr, note } = await runCommand(args, timeoutMs, cwd, undefined, undefined, signal);
   const out = stdout.trim();
   return withNote(truncate(out || stderr.trim() || (note ? "" : "(no matches)")), note);
 }
 
-async function runGlob(pattern: string, cwd?: string): Promise<string> {
+async function runGlob(pattern: string, cwd?: string, signal?: AbortSignal): Promise<string> {
   const base = cwd ?? process.cwd();
+  const stop = withAbort(AbortSignal.timeout(FILE_TOOL_TIMEOUT_MS), signal);
   const glob = new Bun.Glob(pattern);
   const matches: string[] = [];
   for await (const file of glob.scan({ cwd: base, onlyFiles: false })) {
+    if (stop.aborted) return "Error: glob stopped (aborted or timed out).";
     const boundary = currentToolBoundary();
     if (!boundary || boundary.fileAllowed(join(base, file))) matches.push(file);
   }
@@ -558,7 +599,14 @@ async function runTask(action: string, args: Record<string, unknown>, cwd?: stri
   }
 }
 
-async function runWebSearch(args: Record<string, unknown>): Promise<string> {
+const WEB_SEARCH_TIMEOUT_MS = 15_000;
+
+/** A time limit that also stops when the caller aborts. */
+function withAbort(limit: AbortSignal, signal?: AbortSignal): AbortSignal {
+  return signal ? AbortSignal.any([limit, signal]) : limit;
+}
+
+async function runWebSearch(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
   const query = String(args.query ?? "").trim();
   if (!query) return JSON.stringify({ results: [], note: "empty query" });
 
@@ -580,6 +628,7 @@ async function runWebSearch(args: Record<string, unknown>): Promise<string> {
         "Accept-Encoding": "gzip",
         "X-Subscription-Token": apiKey,
       },
+      signal: withAbort(AbortSignal.timeout(WEB_SEARCH_TIMEOUT_MS), signal),
     });
 
     if (!res.ok) {
@@ -602,7 +651,7 @@ async function runWebSearch(args: Record<string, unknown>): Promise<string> {
   }
 }
 
-async function runWebFetch(args: Record<string, unknown>): Promise<string> {
+async function runWebFetch(args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
   const rawUrl = String(args.url ?? "").trim();
   if (!rawUrl) return JSON.stringify({ status: "error", message: "empty url" });
 
@@ -635,7 +684,7 @@ async function runWebFetch(args: Record<string, unknown>): Promise<string> {
     for (let redirects = 0; redirects < 5; redirects++) {
       const res = await fetch(currentUrl.toString(), {
         headers: { "User-Agent": "Anima/1.0 WebFetcher" },
-        signal: AbortSignal.timeout(15000),
+        signal: withAbort(AbortSignal.timeout(15000), signal),
         redirect: "manual",
       });
 
@@ -880,7 +929,7 @@ async function handleAnimaMemoryTool(
       const entries = await store.recall(String(args.query ?? ""), {
         topK: typeof args.top_k === "number" ? args.top_k : 5,
         scopes,
-        minConfidence: typeof args.min_confidence === "number" ? args.min_confidence : 0,
+        minConfidence: typeof args.min_confidence === "number" ? args.min_confidence : undefined,
       });
       return JSON.stringify(entries.map((e) => ({ id: e.id, content: e.content, scope: e.scope, confidence: e.confidence })));
     }

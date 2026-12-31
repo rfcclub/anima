@@ -8,7 +8,8 @@ export type ProviderErrorCode =
   | "SERVER_ERROR"
   | "TIMEOUT"
   | "RATE_LIMITED"
-  | "AUTH_ERROR";
+  | "AUTH_ERROR"
+  | "CONTEXT_LENGTH";
 
 /** Maps each error code to whether it is safe to retry. */
 const RETRYABLE_CODES: Record<ProviderErrorCode, boolean> = {
@@ -17,13 +18,25 @@ const RETRYABLE_CODES: Record<ProviderErrorCode, boolean> = {
   TIMEOUT: true,
   RATE_LIMITED: true,
   AUTH_ERROR: false,
+  CONTEXT_LENGTH: false,
 };
+
+const CONTEXT_LENGTH_PATTERN = /context.?length|context.?window|maximum context|too many tokens|prompt is too long|input is too long/i;
+
+/** An HTTP 400 whose text says the prompt does not fit the model window. Retrying or falling back cannot help (#1488). */
+export function isContextLengthError(status: number | null | undefined, message: string): boolean {
+  return status === 400 && CONTEXT_LENGTH_PATTERN.test(message);
+}
 
 export class ProviderError extends Error {
   constructor(
     public readonly code: ProviderErrorCode,
     public readonly provider: ProviderName,
     message: string,
+    /** The HTTP status the provider answered with, when the failure is an HTTP answer (#1324). */
+    public readonly status?: number,
+    /** How long the endpoint asked callers to wait before asking again (`Retry-After`), in milliseconds. */
+    public readonly retryAfterMs?: number,
   ) {
     super(message);
     this.name = "ProviderError";
@@ -158,6 +171,8 @@ export interface ProviderResponse {
   message: ProviderMessage;
   tool_calls?: ProviderToolCall[];
   usage?: ProviderUsage;
+  /** Why the model stopped, as the wire reports it (for example "stop", "length"). Absent when the wire does not say. */
+  finish_reason?: string;
 }
 
 /** A single streaming chunk from a provider. */

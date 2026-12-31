@@ -85,7 +85,7 @@ test("query maps HTTP status errors to ProviderError codes", async () => {
       mode: "edit",
       model: "glm-5.1",
       messages: [{ role: "user", content: "hi" }],
-    })).rejects.toMatchObject(new ProviderError(code, "exampleprov", "nope"));
+    })).rejects.toMatchObject(new ProviderError(code, "exampleprov", "nope", status));
   }
 });
 

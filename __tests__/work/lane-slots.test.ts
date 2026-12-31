@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import { startWorkOrderWorkerTick } from "../../src/work/order-production";
-import { laneSlotKey, nextRunning, slotsForKey } from "../../src/work/lane-slots";
+import { laneSlotKey, nextRunning, claimAt, slotsForKey } from "../../src/work/lane-slots";
 import { createLaneSlotReloader, readLaneSlotEnv } from "../../src/work/lane-slot-reload";
 import { parseLaneProviders, resolveLaneSlots, type LaneProvider } from "../../src/work/lane-providers";
 
@@ -313,9 +313,9 @@ describe("slot accounting laws (gdp-wired)", () => {
   };
   const installed = existsSync(join(root, bin));
 
-  test.skipIf(!installed)("the real slot rule proves all four laws", () => {
+  test.skipIf(!installed)("the real slot rule proves all its laws", () => {
     const res = check("src/work/lane-slots.ts");
-    expect(res.out).toContain("4 of 4 stated laws proven");
+    expect(res.out).toContain("7 of 7 stated laws proven");
     expect(res.code).toBe(0);
   }, 60_000);
 
@@ -324,4 +324,19 @@ describe("slot accounting laws (gdp-wired)", () => {
     expect(res.out).toContain("2 broken");
     expect(res.code).toBe(1);
   }, 60_000);
+
+  test.skipIf(!installed)("negative control: a resting slot and a slot at its cap that still take a claim are refused", () => {
+    const res = check("test/fixtures/gdp/slot-rest-broken.ts");
+    expect(res.out).toContain("broken");
+    expect(res.code).toBe(1);
+  }, 60_000);
+
+  test("a Kiro review slot with no allow-list is told apart from one with a list, and rests only after a failure", () => {
+    const any = { kind: "kiro" as const, provider: "kiro", model: "auto", slots: 1, anyRepo: true };
+    const listed = { kind: "kiro" as const, provider: "kiro", model: "auto", slots: 1, repos: ["a/b"] };
+    expect(laneSlotKey(any)).not.toBe(laneSlotKey(listed));
+    expect(claimAt(0, 1, 0, 100)).toBe(1);
+    expect(claimAt(0, 1, 200, 100)).toBe(0);
+    expect(claimAt(1, 1, 0, 100)).toBe(1);
+  });
 });

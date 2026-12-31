@@ -12,6 +12,8 @@ import type { SessionTurn } from "../session/types";
 import { compactOverThreshold, keptTailStart } from "../session/castle-compaction";
 import type { SessionStore } from "../memory/session-store";
 import { STALE_AFTER_MS, buildResumeMessage, classifyStopError, goalHash, type RunCheckpoint, type StepOutcome, type StopReason } from "./run-checkpoint";
+import type { ProviderError } from "../providers/interface";
+import { isRateLimitFailure } from "../providers/transient-retry";
 import type { SkillSessionManager } from "../skills";
 import {
   ACTIVATE_SKILL_DEFINITION,
@@ -210,6 +212,8 @@ export interface LoopRunResult {
   exitReason: "done" | "max_reached" | "error" | "interrupted" | "blocked" | "deadline" | "tool_fault";
   interruptionSource?: "abort" | "sigint";
   checkpoint?: RunCheckpoint;
+  /** Set when the run stopped on a rate-limit answer: how long the endpoint asked to wait, in ms (0 when it did not say). */
+  rateLimitedMs?: number;
 }
 
 function turnsToSessionTurns(turns: TurnRecord[]): SessionTurn[] {
@@ -335,10 +339,11 @@ export async function runLoopMode(
     store.ensureMainBranch(sessionId);
   }
 
+  let rateLimitedMs: number | undefined;
   const finish = (exitReason: LoopRunResult["exitReason"], iterations: number, stop?: { reason: StopReason; outcome: StepOutcome }): LoopRunResult => {
     cleanup();
     if (!stop && resumedCheckpointId && exitReason === "done") store.setRunCheckpointStatus(resumedCheckpointId, "done");
-    if (!options.checkpoints || !stop) return { iterations, exitReason, ...(interruptionSource ? { interruptionSource } : {}) };
+    if (!options.checkpoints || !stop) return { iterations, exitReason, ...(rateLimitedMs !== undefined ? { rateLimitedMs } : {}), ...(interruptionSource ? { interruptionSource } : {}) };
     const checkpoint = store.saveRunCheckpoint({
       agent: agent.name, sessionId, goal, goalHash: hash, stopReason: stop.reason, iteration: iterations,
       maxIterations: last, lastOutcome: stop.outcome, remaining, createdAt: new Date(now()).toISOString(),
@@ -346,7 +351,7 @@ export async function runLoopMode(
     });
     // The resumed checkpoint is consumed only now that its successor is durable.
     if (resumedCheckpointId) store.setRunCheckpointStatus(resumedCheckpointId, "resumed");
-    return { iterations, exitReason, checkpoint, ...(interruptionSource ? { interruptionSource } : {}) };
+    return { iterations, exitReason, checkpoint, ...(rateLimitedMs !== undefined ? { rateLimitedMs } : {}), ...(interruptionSource ? { interruptionSource } : {}) };
   };
 
   let warnedAtIteration: number | undefined;
@@ -452,6 +457,7 @@ export async function runLoopMode(
       }
       options.onTurn?.(i, String(err), { type: "none", reason: String(err) });
       // The provider may have acted before failing, so this step's outcome is unknown.
+      rateLimitedMs = !interrupted && isRateLimitFailure(err) ? (err as ProviderError).retryAfterMs ?? 0 : undefined;
       return finish("error", i, { reason: interrupted ? "interrupted" : classifyStopError(err), outcome: "unknown" });
     }
 
@@ -696,6 +702,11 @@ export async function runLoopMode(
       }
       if (compactionStep) {
         try { options.host!.endStep(compactionStep, compacted.status === "failed" ? "unknown" : "completed"); } catch { /* left open */ }
+      }
+      // Size compaction is needed but did not happen: another request would grow the prompt past the window (#1488).
+      // Stop like a limit stop, so the work is handed off and requeued.
+      if (compacted.status === "failed" || compacted.retryWait) {
+        return finish("max_reached", i, { reason: "max_reached", outcome: "completed" });
       }
     }
 

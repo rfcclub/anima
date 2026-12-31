@@ -347,6 +347,8 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
       // approval gate applies at all (assignee mode has none, see `dispatchApprovedIssues`).
       let pipelineConfig: ReturnType<typeof import("./pipeline").loadPipelineConfig> | null = null;
       let stopOrderScanner: (() => void) | null = null;
+      // Set once the order queue is open; the work loop sends no revise round to a pull request an order holds (#983).
+      let orderHoldsPr: (repo: string, prNumber: number) => boolean = () => false;
       try {
         const { defaultPipelineConfigPath, loadPipelineConfig } = await import("./pipeline");
         pipelineConfig = loadPipelineConfig(defaultPipelineConfigPath());
@@ -360,6 +362,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
         readTree = gitInTree;
         const runtime = await createProductionWorkRuntime({
           config: work, gatewayUrl: config.gatewayUrl, heartbeatMs: config.heartbeatMs, presence, log,
+          orderHoldsPr: (repo, prNumber) => orderHoldsPr(repo, prNumber),
           busyAgents: () => consumerRef?.busyAgents() ?? [],
           // The claim must apply the same review gate the dispatcher did, or an assignee-mode start is blocked here.
           ...(skipClaimApprovalGate(pipelineConfig) ? { skipApprovalGate: true } : {}),
@@ -410,6 +413,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
           const { default: appRegistry } = await import("../../data/github-apps.json");
           const { DEFAULT_CAPS } = await import("../work/config");
           const orderQueue = WorkOrderQueue.open();
+          orderHoldsPr = (repo, prNumber) => orderQueue.hasActiveOrder({ kind: "resolve-review", repo, prNumber });
           const lane = laneAgents(work);
           const actorToAgent: Record<string, string> = {};
           for (const [agent, login] of Object.entries(lane.actors)) {
@@ -491,6 +495,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
               ...(stopWorker ? [stopWorker()] : []),
               ...(stopReviewWorker ? [stopReviewWorker()] : []),
             ]).finally(() => {
+              orderHoldsPr = () => false;
               orderQueue.close();
             });
           };

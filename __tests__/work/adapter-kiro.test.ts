@@ -379,6 +379,55 @@ describe("createKiroAdapter (#1051)", () => {
     });
   });
 
+  test("an approval request with no question is a retryable worker error that keeps status and stderr", async () => {
+    const dir = makeTempDir("anima-kiro-exit3-noask-");
+    const tree = join(dir, "tree");
+    const tmp = join(dir, "tmp");
+    const home = join(dir, "home");
+    Bun.spawnSync(["mkdir", "-p", tree, tmp, home]);
+    const bin = createFakeKiroBinary(
+      dir,
+      `
+      console.error("tool needs approval: shell");
+      console.log(JSON.stringify({ status: "asked", completed: false, exit_code: 3 }));
+      process.exit(3);
+      `,
+    );
+    const adapter = createKiroAdapter({ binary: bin, allowedRepos: ["acme/public-app"], buildTask: () => "Run task" });
+    const res = await adapter.run(makeAdapterInput({ root: dir, tree, tmp, home }));
+    expect(res.stopCause).toBe("worker_error");
+    expect(res.blockedReason).toContain("without a question");
+    expect(res.blockedReason).toContain("status asked");
+    expect(res.blockedReason).toContain("tool needs approval: shell");
+  });
+
+  test("scrubs a secret that straddles the stderr tail cut in a questionless ask", async () => {
+    const dir = makeTempDir("anima-kiro-ask-straddle-");
+    const tree = join(dir, "tree");
+    const tmp = join(dir, "tmp");
+    const home = join(dir, "home");
+    Bun.spawnSync(["mkdir", "-p", tree, tmp, home]);
+    const secret = "straddle-secret-value-0123456789";
+    const bin = createFakeKiroBinary(
+      dir,
+      `
+      console.error("x".repeat(480) + "${secret}" + "y".repeat(10));
+      console.log(JSON.stringify({ status: "asked", completed: false, exit_code: 3 }));
+      process.exit(3);
+      `,
+    );
+    const adapter = createKiroAdapter({
+      binary: bin,
+      allowedRepos: ["acme/public-app"],
+      secretValues: [secret],
+      buildTask: () => "Run task",
+    });
+    const res = await adapter.run(makeAdapterInput({ root: dir, tree, tmp, home }));
+    expect(res.blockedReason).toContain("without a question");
+    expect(res.blockedReason).not.toContain("secret-value");
+    expect(res.blockedReason).not.toContain("0123456789");
+  });
+
   test("handles exit code 5 (credit budget cap) with no JSON status -> stopCause 'max_reached' and runs host commit (#1067)", async () => {
     const dir = makeTempDir("anima-kiro-exit5-");
     const tree = join(dir, "tree");

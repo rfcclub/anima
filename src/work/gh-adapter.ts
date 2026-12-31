@@ -9,6 +9,7 @@ import type { UnresolvedThread } from "./order-threads";
 import { failingCheckNames, readReviews, type PullRequestInfo, type ReviewCommentInfo, type ReviewInfo, type WorkGitHub } from "./evidence";
 import type { OrderMigrationGitHub } from "./order-migration";
 import type { ApprovedIssueCandidate, OpenPrCandidate, OrderScannerGitHub, PrFeedbackSummary } from "./order-scanner";
+import { retryingGhReads } from "./read-retry";
 
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -61,12 +62,15 @@ function toPr(raw: any, repo: string): PullRequestInfo {
 }
 
 export function ghWorkGitHub(run: GhRunner): WorkGitHub {
+  // Every read below is retried on a transport-level outage under a cap and a total deadline (#1142); `merge` keeps
+  // the plain runner, because a retried write could repeat its effect.
+  const read = retryingGhReads(run);
   return {
     async findPullRequest(repo, headBranch) {
       checkRepo(repo);
       if (!BRANCH.test(headBranch) || headBranch.includes("..")) throw new RangeError(`not a branch name: ${JSON.stringify(headBranch)}`);
       const owner = repo.split("/")[0]!;
-      const list = parseJson(await run(["api", `repos/${repo}/pulls?head=${owner}:${headBranch}&state=all&per_page=5`])) as any[];
+      const list = parseJson(await read(["api", `repos/${repo}/pulls?head=${owner}:${headBranch}&state=all&per_page=5`])) as any[];
       return list.length > 0 ? toPr(list[0], repo) : null;
     },
 
@@ -74,13 +78,13 @@ export function ghWorkGitHub(run: GhRunner): WorkGitHub {
       checkRepo(repo);
       if (!Number.isInteger(number) || number <= 0) throw new RangeError(`not a pull request number: ${number}`);
       // GitHub's REST pull object includes `mergeable` (true | false | null) by default; toPr preserves all three.
-      return toPr(parseJson(await run(["api", `repos/${repo}/pulls/${number}`])), repo);
+      return toPr(parseJson(await read(["api", `repos/${repo}/pulls/${number}`])), repo);
     },
 
     async repositoryReadable(repo) {
       checkRepo(repo);
       try {
-        await run(["api", `repos/${repo}`, "--jq", ".full_name"]);
+        await read(["api", `repos/${repo}`, "--jq", ".full_name"]);
         return true;
       } catch (error) {
         // GitHub answers 404 both for a repository that does not exist and for one the token cannot see: neither
@@ -94,7 +98,7 @@ export function ghWorkGitHub(run: GhRunner): WorkGitHub {
     async reviews(repo, number): Promise<ReviewInfo[]> {
       checkRepo(repo);
       if (!Number.isInteger(number) || number <= 0) throw new RangeError(`not a pull request number: ${number}`);
-      const out = await run(["api", `repos/${repo}/pulls/${number}/reviews?per_page=100`, "--paginate", "--jq", ".[]"]);
+      const out = await read(["api", `repos/${repo}/pulls/${number}/reviews?per_page=100`, "--paginate", "--jq", ".[]"]);
       const list = parseList(out);
       return list
         // a pending review has no submitted_at and is not a review yet
@@ -108,7 +112,7 @@ export function ghWorkGitHub(run: GhRunner): WorkGitHub {
     async reviewComments(repo, number): Promise<ReviewCommentInfo[]> {
       checkRepo(repo);
       if (!Number.isInteger(number) || number <= 0) throw new RangeError(`not a pull request number: ${number}`);
-      const out = await run(["api", `repos/${repo}/pulls/${number}/comments?per_page=100`, "--paginate", "--jq", ".[]"]);
+      const out = await read(["api", `repos/${repo}/pulls/${number}/comments?per_page=100`, "--paginate", "--jq", ".[]"]);
       const list = parseList(out);
       return list.filter((comment) => Number.isSafeInteger(comment.pull_request_review_id) &&
         typeof comment.commit_id === "string" && typeof comment.user?.login === "string").map((comment) => ({
@@ -124,7 +128,7 @@ export function ghWorkGitHub(run: GhRunner): WorkGitHub {
     async checks(repo, number) {
       checkRepo(repo);
       if (!Number.isInteger(number) || number <= 0) throw new RangeError(`not a pull request number: ${number}`);
-      const parsed = JSON.parse(await run(["pr", "view", String(number), "--repo", repo, "--json", "statusCheckRollup"])) as {
+      const parsed = JSON.parse(await read(["pr", "view", String(number), "--repo", repo, "--json", "statusCheckRollup"])) as {
         statusCheckRollup?: Array<Record<string, unknown>>;
       };
       const list = Array.isArray(parsed.statusCheckRollup) ? parsed.statusCheckRollup : [];
@@ -149,7 +153,7 @@ export function ghWorkGitHub(run: GhRunner): WorkGitHub {
           "api", "graphql", "-f", `query=${query}`, "-F", `owner=${owner}`, "-F", `name=${name}`, "-F", `number=${number}`,
         ];
         if (cursor) args.push("-f", `cursor=${cursor}`);
-        const out = await run(args);
+        const out = await read(args);
         const threads = (JSON.parse(out) as any)?.data?.repository?.pullRequest?.reviewThreads;
         if (!Array.isArray(threads?.nodes) || typeof threads?.pageInfo?.hasNextPage !== "boolean") {
           throw new Error("GitHub returned an incomplete review-thread snapshot");
@@ -173,7 +177,7 @@ export function ghWorkGitHub(run: GhRunner): WorkGitHub {
         const query = cursor
           ? `query($owner:String!,$name:String!,$number:Int!,$cursor:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$cursor){${fields}}}}}`
           : `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100){${fields}}}}}`;
-        const out = await run(["api", "graphql", "-f", `query=${query}`, "-F", `owner=${owner}`, "-F", `name=${name}`, "-F", `number=${number}`, ...(cursor ? ["-f", `cursor=${cursor}`] : [])]);
+        const out = await read(["api", "graphql", "-f", `query=${query}`, "-F", `owner=${owner}`, "-F", `name=${name}`, "-F", `number=${number}`, ...(cursor ? ["-f", `cursor=${cursor}`] : [])]);
         const threads = (JSON.parse(out) as any)?.data?.repository?.pullRequest?.reviewThreads;
         if (!Array.isArray(threads?.nodes)) throw new Error("GitHub returned an incomplete review-thread snapshot");
         for (const thread of threads.nodes) {
@@ -326,14 +330,14 @@ export function ghOrderScannerGitHub(
       const [rawIssues, rawPrs] = await Promise.all([
         run([
           "issue", "list", "--repo", repo, "--state", "open", "--label", approvalLabel,
-          "--json", "number,title,labels,comments,createdAt", "--limit", String(GH_LIST_LIMIT),
+          "--json", "number,title,body,labels,comments,createdAt", "--limit", String(GH_LIST_LIMIT),
         ]),
         run([
           "pr", "list", "--repo", repo, "--state", "open",
           "--json", "number,headRefName,closingIssuesReferences", "--limit", String(GH_LIST_LIMIT),
         ]),
       ]);
-      const issues = JSON.parse(rawIssues) as Array<{ number: number; title?: string; labels?: Array<{ name?: string }>; comments?: Array<{ createdAt?: string; author?: { login?: string } }>; createdAt?: string }>;
+      const issues = JSON.parse(rawIssues) as Array<{ number: number; title?: string; body?: string; labels?: Array<{ name?: string }>; comments?: Array<{ createdAt?: string; author?: { login?: string } }>; createdAt?: string }>;
       const prs = JSON.parse(rawPrs) as Array<{
         number: number; headRefName?: string;
         closingIssuesReferences?: Array<{ number?: number }>;
@@ -363,6 +367,7 @@ export function ghOrderScannerGitHub(
           number: item.number,
           title: item.title,
           labels,
+          ...(typeof item.body === "string" ? { body: item.body } : {}),
           ...(lastCommentAt ? { lastCommentAt } : {}),
           comments: (item.comments ?? []).map((c) => ({ author: String(c?.author?.login ?? ""), createdAt: String(c?.createdAt ?? "") })),
           ...(typeof item.createdAt === "string" && item.createdAt.trim() ? { createdAt: item.createdAt.trim() } : {}),

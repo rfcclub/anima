@@ -191,7 +191,7 @@ describe("work provider fallback through the production provider factory", () =>
       const c = compose(async () => { throw new ProviderError("RATE_LIMITED", "primary", "busy"); }, dir);
       const r = await (await c.provider).query(req) as ProviderResponse;
       expect(r.message.content).toBe("from backup");
-      expect(c.fell).toEqual(["SERVER_ERROR"]);
+      expect(c.fell).toEqual(["RATE_LIMITED"]);
       expect(c.fallbackModels).toEqual(["backup-model"]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });

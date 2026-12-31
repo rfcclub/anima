@@ -16,16 +16,21 @@
 import { rmSync } from "node:fs";
 import type { OrderActivitySink } from "../mesh-a2a/agent-activity";
 import { isKiroRepoAllowed } from "./lane-providers";
-import { DEFAULT_CLAIM_LEASE_MS, DEFAULT_MAX_HANDOFF_DEPTH, REVIEW_RETRY_MAX_ROUND, RESOLVE_STALL_CAP, stallKeyFromNote, type WorkOrder, type WorkOrderCredits, type WorkOrderLane, type WorkOrderQueue } from "./order-queue";
+import { resolveStallHeld } from "./resolve-stall-rule";
+import { DEFAULT_CLAIM_LEASE_MS, DEFAULT_MAX_HANDOFF_DEPTH, REVIEW_RETRY_MAX_ROUND, RESOLVE_STALL_RETRY_DELAY_MS, stallKeyFromNote, type WorkOrder, type WorkOrderCredits, type WorkOrderLane, type WorkOrderQueue } from "./order-queue";
 import {
   cleanupFinishedOrderWorktrees,
   orderWorktreeRoot,
   orderTreeContains,
+  orderTreeHead,
   prepareOrderWorkspace,
   saveOrderCommit,
   type CleanupWorktreesResult,
   type OrderWorkspace,
 } from "./order-workspace";
+import { NO_CHANGE_BACKOFF_MS, NO_CHANGE_HOLD_PREFIX, issueBodyDigest, noChangeCountFromNote } from "./no-change-hold";
+import { NO_CHANGE_HOLD_AT, countNoChange } from "./no-change-rule";
+import { redactSecrets } from "./publish-secrets";
 import { HANDOFF_MAX_CHARS } from "./work-order";
 
 export interface OrderExecutionContext {
@@ -42,10 +47,27 @@ export interface OrderExecutionContext {
   failingChecks?: string[];
 }
 
+/** How often an order that stopped only on rate limits is put back before it is dropped. */
+export const RATE_LIMIT_REQUEUE_MAX = 3;
+const RATE_LIMIT_MIN_WAIT_MS = 30_000;
+const RATE_LIMIT_MAX_WAIT_MS = 10 * 60_000;
+const RATE_LIMIT_NOTE = /^\[host\] rate-limit-retries=(\d+)\n?/;
+
+/** The wait before a rate-limited order runs again: the endpoint's `Retry-After`, kept between 30 s and 10 min. */
+export function rateLimitWaitMs(retryAfterMs: number): number {
+  return Math.min(RATE_LIMIT_MAX_WAIT_MS, Math.max(RATE_LIMIT_MIN_WAIT_MS, retryAfterMs));
+}
+
+/** How many rate-limit requeues this order's handoff note records. */
+export function rateLimitRetriesFromNote(note: string | null | undefined): number {
+  const hit = RATE_LIMIT_NOTE.exec(note ?? "");
+  return hit ? Number(hit[1]) : 0;
+}
+
 export type OrderSessionOutcome =
-  | { status: "done"; prNumber?: number; prHead?: string; credits?: WorkOrderCredits; cancelled?: boolean }
+  | { status: "done"; prNumber?: number; prHead?: string; agentNote?: string; credits?: WorkOrderCredits; cancelled?: boolean }
   | { status: "limit"; agentNote?: string; reason?: string; credits?: WorkOrderCredits; cancelled?: boolean }
-  | { status: "retry"; reason: string; retryAfterMs: number; credits?: WorkOrderCredits; cancelled?: boolean }
+  | { status: "retry"; reason: string; retryAfterMs: number; /** How long the slot that failed rests before it takes another order; default `retryAfterMs`. */ slotRestMs?: number; credits?: WorkOrderCredits; cancelled?: boolean }
   | { status: "error"; reason: string; credits?: WorkOrderCredits; cancelled?: boolean };
 
 export interface OrderCheckpointResult {
@@ -99,6 +121,8 @@ export interface RunNextWorkOrderDeps {
     order: WorkOrder;
     workspace: OrderWorkspace;
   }) => Promise<OrderCheckpointResult>;
+  /** Reads the commit an order tree is on; defaults to a sandboxed git call. Tests give a plain one. */
+  treeHead?: (workspace: OrderWorkspace) => string | null;
   cleanupOnFinish?: boolean;
   archiveUnpushed?: boolean;
   forceCleanupOnDrop?: boolean;
@@ -147,6 +171,10 @@ export function buildOrderHandoffNote(input: {
   agentNote?: string | null;
   headSha?: string | null;
   changedFiles?: readonly string[];
+  /** Sessions in a row that changed nothing, this one included (#1444). */
+  noChange?: number;
+  /** Digest of the issue body the session saw (#1444). */
+  issueBody?: string;
   maxChars?: number;
 }): string {
   const cap = Math.max(128, Math.min(HANDOFF_MAX_CHARS, input.maxChars ?? HANDOFF_MAX_CHARS));
@@ -157,8 +185,10 @@ export function buildOrderHandoffNote(input: {
     const suffix = input.changedFiles.length > 8 ? ` (+${input.changedFiles.length - 8} more)` : "";
     facts.push(`files=[${sample}${suffix}]`);
   }
+  if (input.noChange) facts.push(`no-change=${input.noChange}`);
+  if (input.issueBody) facts.push(`issue-body=${input.issueBody}`);
   const header = `[host] ${facts.join(" ")}`;
-  const rawAgentNote = input.agentNote?.trim() ?? "";
+  const rawAgentNote = redactSecrets(input.agentNote?.trim() ?? "");
   if (!rawAgentNote) return header.slice(0, cap);
 
   const separator = "\n";
@@ -279,6 +309,8 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
 
   let workspace: OrderWorkspace | null = null;
   let context: OrderExecutionContext = {};
+  // The commit the tree started on: a session that ends on it with a clean tree changed nothing (#1444).
+  let startHead: string | null = null;
   try {
     context = deps.resolveContext ? await deps.resolveContext(order) : {};
     const branch = resolveOrderBranch(order, context.branch, deps.queue);
@@ -300,6 +332,7 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
       throw new Error(`pull request head ${context.head} is not in the work tree`);
     }
     renew();
+    startHead = (deps.treeHead ?? orderTreeHead)(workspace);
   } catch (error) {
     stopHeartbeat();
     if (takenOver()) return superseded();
@@ -351,9 +384,22 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
       if (!startRunning() && takenOver()) return superseded();
     }
 
+    // A check order whose pull request needs nothing (no change request to answer, thread, conflict or failing check)
+    // is settled by the host check alone: no model session runs (#1495). A merge, a closed pull request or a hold
+    // settle the same way. Anything else still runs the session.
+    let preVerified: Awaited<ReturnType<NonNullable<typeof deps.verifyDone>>> | null = null;
+    if (order.kind === "resolve-review" && order.prNumber !== null && deps.verifyDone) {
+      try {
+        const pre = await deps.verifyDone({ order, workspace, outcome: { status: "done" } });
+        if (pre.ok && (pre.noop === true || pre.merged === true || pre.terminal === true)) preVerified = pre;
+      } catch {
+        preVerified = null;
+      }
+    }
+
     let outcome: OrderSessionOutcome;
     try {
-      outcome = await deps.runSession({
+      outcome = preVerified ? { status: "done" } : await deps.runSession({
         order,
         workspace,
         context,
@@ -407,11 +453,12 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
       let noop = false;
       if (deps.verifyDone) {
         try {
-          const verified = await deps.verifyDone({ order, workspace, outcome });
+          const verified = preVerified ?? await deps.verifyDone({ order, workspace, outcome });
           if (!verified.ok) {
             outcome = {
               status: "limit",
               reason: `done verification failed: ${verified.reason}`,
+              ...(outcome.agentNote ? { agentNote: outcome.agentNote } : {}),
               ...(credits !== undefined ? { credits } : {}),
             };
           } else {
@@ -478,7 +525,34 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
 
     // A transient provider failure leaves the review undone: put a fresh order for the same reviewer and head at the
     // queue with a short back-off instead of waiting for the next scan (bounded retries per head).
-    if (outcome.status === "retry") {
+    // A work order that stopped only on rate limits goes back to the queue with a delay, a bounded number of times;
+    // past the bound it is dropped like any other failure.
+    if (outcome.status === "retry" && order.kind !== "review") {
+      const tries = rateLimitRetriesFromNote(order.handoffNote);
+      if (tries < RATE_LIMIT_REQUEUE_MAX) {
+        if (takenOver()) return superseded();
+        const prior = (order.handoffNote ?? "").replace(RATE_LIMIT_NOTE, "");
+        const note = `[host] rate-limit-retries=${tries + 1}\n${prior}`.slice(0, HANDOFF_MAX_CHARS);
+        const handed = deps.queue.handoff(order.orderId, deps.agent, note, {
+          notBefore: new Date(Date.now() + rateLimitWaitMs(outcome.retryAfterMs)).toISOString(),
+          maxDepth: order.kind === "resolve-review" ? Infinity : (deps.maxHandoffDepth ?? DEFAULT_MAX_HANDOFF_DEPTH),
+          ...(credits !== undefined ? { credits } : {}),
+          attempt,
+          source: deps.claimSource,
+          reasonCode: "released",
+        });
+        if (!handed.ok && handed.reason === "stale-attempt") return superseded();
+        if (handed.ok) {
+          const cleanup =
+            deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
+          deps.log?.("info", "work order requeued after a rate limit", {
+            orderId: order.orderId, nextOrderId: handed.next.orderId, retries: tries + 1, agent: deps.agent,
+          });
+          return { status: "handed-off", previous: handed.previous, next: handed.next, ...(cleanup ? { cleanup } : {}) };
+        }
+      }
+      // Cap spent or the queue refused the handoff: the order ends like any other failure.
+    } else if (outcome.status === "retry") {
       if (takenOver()) return superseded();
       const reason = outcome.reason?.trim() || "transient failure";
       const dropped = deps.queue.drop(
@@ -561,11 +635,13 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
       }
       let checkpoint: OrderCheckpointResult = { committed: false };
       let checkpointError: string | undefined;
+      let checkpointThrew = false;
       if (deps.checkpointCommit) {
         try {
           checkpoint = await deps.checkpointCommit({ order, workspace });
         } catch (error) {
           checkpointError = error instanceof Error ? error.message : String(error);
+          checkpointThrew = true;
         }
       }
       // The continuation order makes a repository of its own, so this one's commits have to reach the shared store.
@@ -578,19 +654,65 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
       if (!kept.ok) checkpointError = [checkpointError, `progress not kept: ${kept.err}`].filter(Boolean).join("; ");
       const reasonParts = [outcome.reason?.trim() || "session limit reached"];
       if (checkpointError) reasonParts.push(`checkpoint error: ${checkpointError}`);
-      const note = buildOrderHandoffNote({
+      // A worker that claimed it was done but left no pull request, with a clean tree on the head it started on, changed
+      // nothing. Running it again at once only repeats its answer: retry once after a backoff, then hold (#1444).
+      const headNow = checkpoint.sha?.trim().toLowerCase() ?? (deps.treeHead ?? orderTreeHead)(workspace);
+      const noChangeCandidate = order.kind === "implement"
+        && (outcome.reason ?? "").includes("no verified open PR")
+        && !checkpoint.committed
+        && !checkpointThrew;
+      // A head git could not give us says nothing either way: keep the count (#1455).
+      const headUnreadable = startHead === null || headNow === null;
+      const changedNothing = noChangeCandidate && !headUnreadable && headNow === startHead;
+      const noChangeCount = order.kind === "implement"
+        ? countNoChange(
+          noChangeCountFromNote(order.handoffNote),
+          changedNothing ? "unchanged" : headUnreadable && noChangeCandidate ? "unknown" : "changed",
+        )
+        : 0;
+      const noteInput = {
         reason: reasonParts.join("; "),
         agentNote: outcome.agentNote,
         headSha: checkpoint.sha,
         changedFiles: checkpoint.changedFiles,
-      });
+        ...(noChangeCount > 0 ? {
+          noChange: noChangeCount,
+          ...(context.body !== undefined ? { issueBody: issueBodyDigest(context.body) } : {}),
+        } : {}),
+      };
+      const note = buildOrderHandoffNote(noteInput);
       if (takenOver()) return superseded();
+      if (noChangeCount >= NO_CHANGE_HOLD_AT) {
+        const held = deps.queue.drop(
+          order.orderId,
+          `${NO_CHANGE_HOLD_PREFIX} ${buildOrderHandoffNote({ ...noteInput, maxChars: HANDOFF_MAX_CHARS - NO_CHANGE_HOLD_PREFIX.length - 1 })}`,
+          {
+            ...(credits !== undefined ? { credits } : {}),
+            attempt,
+            source: deps.claimSource,
+            reasonCode: "released",
+          },
+        );
+        if (!held.ok && held.reason === "stale-attempt") return superseded();
+        const cleanup =
+          deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
+        deps.log?.("info", "work order held: two sessions in a row changed nothing, waiting for the issue to change", {
+          orderId: order.orderId, repo: order.repo, issue: order.issue,
+        });
+        return {
+          status: "dropped",
+          order: held.ok ? (held.order ?? order) : (held.order ?? order),
+          reason: "held: two sessions in a row changed nothing",
+          ...(cleanup ? { cleanup } : {}),
+        };
+      }
       // The same failed verification on the same head, again and again, will not fix itself: stop the chain and leave
       // the pull request flagged for a person instead of making another order (#1380).
+      let retryNotBefore: string | null = null;
       const stallKey = order.kind === "resolve-review" && order.prNumber !== null ? stallKeyFromNote(note) : null;
       if (stallKey !== null && order.prNumber !== null) {
         const prior = deps.queue.resolveReviewStall({ repo: order.repo, prNumber: order.prNumber, prHead: order.prHead });
-        if (prior.key === stallKey && prior.count + 1 >= RESOLVE_STALL_CAP) {
+        if (prior.key === stallKey && resolveStallHeld(prior.count + 1)) {
           const stopped = deps.queue.drop(order.orderId, note, {
             ...(credits !== undefined ? { credits } : {}),
             attempt,
@@ -610,11 +732,15 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
             ...(cleanup ? { cleanup } : {}),
           };
         }
+        // A retry of the same failure waits, and carries this session's answer in the handoff note.
+        retryNotBefore = new Date(Date.now() + RESOLVE_STALL_RETRY_DELAY_MS).toISOString();
       }
       const handed = deps.queue.handoff(order.orderId, deps.agent, note, {
+        ...(retryNotBefore !== null ? { notBefore: retryNotBefore } : {}),
         // The check loop continues through a HANDOFF until the pull request merges (#1135); only implement chains
         // keep the depth cap.
         maxDepth: order.kind === "resolve-review" ? Infinity : (deps.maxHandoffDepth ?? DEFAULT_MAX_HANDOFF_DEPTH),
+        ...(noChangeCount > 0 ? { notBefore: new Date(Date.now() + NO_CHANGE_BACKOFF_MS).toISOString() } : {}),
         ...(credits !== undefined ? { credits } : {}),
         attempt,
         source: deps.claimSource,

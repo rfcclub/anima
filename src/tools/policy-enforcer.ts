@@ -2,6 +2,7 @@ import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { ToolPolicy } from "../config/types";
+import { credentialPaths } from "../work/sandbox";
 
 export type PolicyDecision =
   | { allowed: true }
@@ -141,11 +142,23 @@ export function checkSecretsPath(input: { tool: string; args: Record<string, unk
   const raw = targetPath(tool, args, cwd);
   if (raw === undefined) return { allowed: true };
   const target = canonicalize(raw || (cwd ?? process.cwd()), cwd);
-  const secrets = canonicalize(join(process.env.HOME || homedir(), ".anima", "secrets"));
+  const home = process.env.HOME || homedir();
+  const secrets = canonicalize(join(home, ".anima", "secrets"));
   const inside = isPathInside(secrets, target);
   const ancestor = RECURSIVE_TOOLS.has(tool) && isPathInside(target, secrets);
   if (inside || ancestor) {
     return { allowed: false, rule: "secrets-path", reason: `${tool} reaches the secrets directory`, target };
+  }
+  // The operator's own credential files (git's plain-text store, gh's login, SSH keys, cloud and provider keys) are
+  // refused the same way (#1356): the operating-system sandbox denies them to a shell, and only this check stops a
+  // file tool. As for the secrets directory, a search that would walk into one of them is refused too.
+  // git's own configuration files are refused too: they can hold a credential helper command or an inline token.
+  // They stay off the sandbox's deny-read list, because agent shells no longer read them (GIT_CONFIG_GLOBAL).
+  for (const path of [...credentialPaths(home), join(home, ".gitconfig"), join(home, ".config", "git", "config")]) {
+    const credential = canonicalize(path);
+    if (isPathInside(credential, target) || (RECURSIVE_TOOLS.has(tool) && isPathInside(target, credential))) {
+      return { allowed: false, rule: "secrets-path", reason: `${tool} reaches an operator credential file`, target };
+    }
   }
   return { allowed: true };
 }

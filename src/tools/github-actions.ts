@@ -16,7 +16,7 @@ export type SessionProfile = "work" | "revise" | "review" | "intent-review";
 
 /** One `anima_github` action, as the tool's schema names it. */
 export const GITHUB_ACTIONS = [
-  "issue_create", "issue_comment", "pr_create", "push",
+  "issue_create", "issue_comment", "pr_create", "pr_edit", "push",
   "review", "review_threads", "review_reply", "review_resolve", "approve_intent",
 ] as const;
 export type GithubAction = (typeof GITHUB_ACTIONS)[number];

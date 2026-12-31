@@ -18,6 +18,7 @@ import {
   parseActorLogins, workApproved, type IntentComment,
 } from "./intent-quorum";
 import { parseJsonValues, spawnGh, type GhRunner } from "./github";
+import { retryTransientRead } from "../work/read-retry";
 import type { ConsumerLog } from "./consumer";
 import type { MeshJobsPresence } from "./start";
 import type { MeshJobsWorkConfig } from "./config";
@@ -356,9 +357,11 @@ function labelledFirst<T>(items: T[], labelsOf: (item: T) => Array<{ name?: stri
  * last spoke (#783 review).
  */
 async function readIssueComments(gh: GhRunner, repo: string, number: number): Promise<IntentComment[]> {
-  const out = await gh([
+  // A temporary outage (a GitHub 503, a reset connection) is retried under a cap and a total deadline before the
+  // dispatcher gives up on this issue for the poll (#1296); a read that still fails dispatches nothing, as before.
+  const out = await retryTransientRead(() => gh([
     "api", `repos/${repo}/issues/${number}/comments?per_page=100`, "--paginate", "--jq", ".[]",
-  ]);
+  ]));
   return parseJsonValues(out).map((value) => {
     const comment = value as { id?: number; body?: string; user?: { login?: string }; html_url?: string; updated_at?: string };
     return {
@@ -1707,10 +1710,20 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
   const inputs: Array<{ repo: string; pr: GitHubPullRequest; team: PrReviewTeamInput }> = [];
   for (const { repo, pr } of labelledFirst(polled, (entry) => entry.pr.labels)) {
     const authorLogin = String(pr.author?.login ?? "").toLowerCase();
+    // A reviewer that wrote any commit of the head is not independent; an unreadable commit list excludes everyone.
+    let commitLogins: Set<string> | null = null;
+    try {
+      commitLogins = await prCommitLogins(gh, repo, pr.number);
+    } catch (error) {
+      log("error", "PR review dispatch could not read the commits", { repo, pr: pr.number, error: errorText(error) });
+    }
     const excluded = [...new Set([
       work.authorMeshId,
       // A reviewer never reviews its own pull request.
-      ...work.reviewers.filter((reviewer) => reviewer.login.toLowerCase() === authorLogin).map((reviewer) => reviewer.meshId),
+      ...work.reviewers
+        .filter((reviewer) => reviewer.login.toLowerCase() === authorLogin
+          || commitLogins === null || commitLogins.has(reviewer.login.toLowerCase()))
+        .map((reviewer) => reviewer.meshId),
     ])];
     let reviews: ReviewInfo[] = [];
     try {
@@ -1790,6 +1803,31 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
     if (asked.length > 0 && !taken && prReviewOverdue(team)) await tellOwnerUnclaimed(deps, repo, pr.number, pr.headRefOid!);
   }
   return dispatched;
+}
+
+/**
+ * Lower-cased GitHub logins that authored or co-authored a commit of the pull request: the commit author, the
+ * committer, and any `Co-authored-by` trailer with a GitHub noreply address. Throws when the list cannot be read.
+ *
+ * Trust: the author, committer and trailer are declared by whoever writes the commit, and GitHub does not verify
+ * them. A pull request author can therefore name a reviewer here and take that reviewer out of assignment and out
+ * of the approval count. This only removes reviewers (it fails closed) and never adds an approval; GitHub's own
+ * review requirements are unchanged. An excluded reviewer is never asked, so the hand-over path never runs for
+ * them and their change request is not dismissed (see "keeps its change request on an older head").
+ */
+export async function prCommitLogins(gh: GhRunner, repo: string, number: number): Promise<Set<string>> {
+  const out = await gh(["api", `repos/${repo}/pulls/${number}/commits?per_page=100`, "--paginate", "--jq", ".[]"]);
+  const logins = new Set<string>();
+  for (const value of parseJsonValues(out)) {
+    const commit = value as { author?: { login?: string } | null; committer?: { login?: string } | null; commit?: { message?: string } };
+    for (const login of [commit.author?.login, commit.committer?.login]) {
+      if (typeof login === "string" && login) logins.add(login.toLowerCase());
+    }
+    for (const match of String(commit.commit?.message ?? "").matchAll(/^co-authored-by:.*<(?:\d+\+)?([^@<>\s]+)@users\.noreply\.github\.com>/gim)) {
+      logins.add(match[1]!.toLowerCase());
+    }
+  }
+  return logins;
 }
 
 /**

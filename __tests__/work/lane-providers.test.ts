@@ -97,7 +97,7 @@ describe("unknownLaneProvider and filterKnownLaneProviders", () => {
 describe("parseKiroSlotConfig and isKiroRepoAllowed", () => {
   test("returns safe defaults when unset", () => {
     expect(parseKiroSlotConfig({})).toEqual({
-      config: { binary: "kirocrew", repos: [], trust: false },
+      config: { binary: "kirocrew", repos: [], privateRepos: [], trust: false },
     });
   });
 
@@ -113,6 +113,7 @@ describe("parseKiroSlotConfig and isKiroRepoAllowed", () => {
       config: {
         binary: "/usr/local/bin/kirocrew",
         repos: ["acme/public-one", "acme/public-two"],
+        privateRepos: [],
         budget: 2.5,
         trust: true,
       },

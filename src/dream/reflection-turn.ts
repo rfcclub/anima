@@ -98,7 +98,37 @@ export interface ReflectionTurnResult {
   refused: string[];
   /** The agent's closing note, when it gave one. */
   note: string;
+  /** Valid per-ID dispositions the agent reported; empty when the list was absent or malformed. */
+  dispositions: Map<string, Disposition>;
   error?: string;
+}
+
+const DISPOSITION_VALUES = ["keep", "revise", "reject", "defer"] as const;
+export type Disposition = (typeof DISPOSITION_VALUES)[number];
+
+/**
+ * Parse the final `## Dispositions` JSON list. All or nothing: a malformed list,
+ * a duplicate or unknown ID, or a bad value yields no dispositions at all.
+ */
+export function parseDispositions(note: string, knownIds: ReadonlySet<string>): Map<string, Disposition> {
+  const none = new Map<string, Disposition>();
+  const heading = [...note.matchAll(/^## Dispositions[ \t]*$/gm)].pop();
+  if (!heading) return none;
+  const rest = note.slice(heading.index! + heading[0].length);
+  const fenced = /^\s*```(?:json)?[ \t]*\n([\s\S]*?)\n```/.exec(rest);
+  if (!fenced) return none;
+  let parsed: unknown;
+  try { parsed = JSON.parse(fenced[1]!); } catch { return none; }
+  if (!Array.isArray(parsed) || parsed.length > knownIds.size) return none;
+  const out = new Map<string, Disposition>();
+  for (const entry of parsed) {
+    if (typeof entry !== "object" || entry === null) return none;
+    const { id, disposition } = entry as { id?: unknown; disposition?: unknown };
+    if (typeof id !== "string" || !knownIds.has(id) || out.has(id)) return none;
+    if (!DISPOSITION_VALUES.includes(disposition as Disposition)) return none;
+    out.set(id, disposition as Disposition);
+  }
+  return out;
 }
 
 /** A symlink is listed only when it leads to a regular file the scope allows,
@@ -197,6 +227,10 @@ function buildPrompt(agentName: string, proposals: readonly InboxProposal[], fil
     files.length > 0 ? files.map((file) => `- ${file}`).join("\n") : "(none yet)",
     "",
     "When you are done, answer with a short note: what you kept, what you rejected, and why.",
+    "Then end with a section headed exactly `## Dispositions`, holding one fenced json list with",
+    "at most one entry per proposal you judged, keyed by the id in its `sources` line, like",
+    '`[{"id": "<id>", "disposition": "keep"}]`. Allowed values: keep, revise, reject, defer.',
+    "Leave out any proposal you did not consider; it stays pending for a later reflection.",
     "End with a section headed exactly `## Conclusion`, holding two or three sentences in your",
     "own words: what you concluded and will carry forward. Write nothing you would not share",
     "with the colony in that section.",
@@ -658,7 +692,7 @@ function loadRoomPolicy(roomDir: string): ToolPolicy | null {
 export async function runReflectionTurn(options: ReflectionTurnOptions): Promise<ReflectionTurnResult> {
   const { roomDir, agentName, provider, memoryStore, model } = options;
   const now = options.now?.() ?? new Date();
-  const result: ReflectionTurnResult = { judged: false, touched: [], backups: [], refused: [], note: "" };
+  const result: ReflectionTurnResult = { judged: false, touched: [], backups: [], refused: [], note: "", dispositions: new Map() };
 
   const scope = new RoomScope(roomDir, options.expectedSubstrate);
   // The inbox is always this room's own staging/INBOX.md. A symlink there must
@@ -721,6 +755,7 @@ export async function runReflectionTurn(options: ReflectionTurnOptions): Promise
   result.backups = writer.backups;
   result.refused = writer.refused;
   result.note = note;
+  result.dispositions = parseDispositions(note, new Set(proposals.flatMap((proposal) => proposal.sources)));
 
   // The memory store keeps the audit note — never the model's whole response.
   if (memoryStore) {
