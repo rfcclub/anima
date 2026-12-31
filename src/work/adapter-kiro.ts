@@ -541,20 +541,17 @@ function summarizeAsks(asks: unknown, secretValues: readonly string[]): string |
   return null;
 }
 
-/** What a run returned when it asked for approval without a question: status, reason and the end of stderr, scrubbed. */
+/** What a run returned when it asked for approval without a question: status and the end of stderr, scrubbed. */
 function describeQuestionlessAsk(
-  parsed: KiroCommandOutput | null,
   status: string,
   exitCode: number,
   stderr: string,
   secretValues: readonly string[],
 ): string {
   const parts = [`kiro requested approval without a question (exit code ${exitCode}`, status ? `, status ${status}` : "", ")"];
-  const reason = typeof parsed?.reason === "string" ? parsed.reason.trim() : "";
-  if (reason) parts.push(`; reason: ${reason.slice(-500)}`);
-  const tail = stderr.trim().slice(-500);
-  if (tail) parts.push(`; stderr: ${tail}`);
-  return scrubKiroText(parts.join(""), secretValues);
+  const head = scrubKiroText(parts.join(""), secretValues);
+  const tail = scrubKiroText(stderr.trim(), secretValues).slice(-500);
+  return tail ? `${head}; stderr: ${tail}` : head;
 }
 
 export async function ensureProcessTreeDead(
@@ -808,7 +805,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): WorkerAdapter {
           } else {
             // No question to answer: retry like any worker failure and keep what the run returned.
             stopCause = "worker_error";
-            blockedReason = describeQuestionlessAsk(parsed, status, raceOutcome.exitCode, stderr, secretValues);
+            blockedReason = describeQuestionlessAsk(status, raceOutcome.exitCode, stderr, secretValues);
           }
         } else if (status === "timeout") {
           stopCause = "deadline";
