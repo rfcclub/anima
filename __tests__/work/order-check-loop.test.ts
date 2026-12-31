@@ -342,3 +342,39 @@ describe("resolve-review verification under the check loop (#1135)", () => {
     expect(res).toEqual({ ok: false, reason: expect.stringContaining("head unchanged") });
   });
 });
+
+describe("a check with nothing to resolve runs no model session (#1495)", () => {
+  hostTest("a no-op pre-check completes the order without runSession and queues the next check", async () => {
+    const head = prBranch("finn/pr-80");
+    queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 80, prHead: head, assignee: "finn" });
+    let sessions = 0;
+    const res = await runNextWorkOrder({
+      agent: "finn",
+      queue,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      resolveContext: () => ({ branch: "finn/pr-80" }),
+      runSession: async () => { sessions += 1; return { status: "done" }; },
+      verifyDone: async () => ({ ok: true, prNumber: 80, prHead: head, noop: true }),
+    });
+    expect(res.status).toBe("completed");
+    expect(sessions).toBe(0);
+    expect(queue.list({ kind: "resolve-review", state: "open" })[0]!.notBefore).not.toBeNull();
+  });
+
+  hostTest("a check that needs work still runs the session", async () => {
+    const head = prBranch("finn/pr-81");
+    queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 81, prHead: head, assignee: "finn" });
+    let sessions = 0;
+    await runNextWorkOrder({
+      agent: "finn",
+      queue,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      resolveContext: () => ({ branch: "finn/pr-81" }),
+      runSession: async () => { sessions += 1; return { status: "done" }; },
+      verifyDone: async () => ({ ok: false, reason: "still has unresolved review thread(s)" }),
+    });
+    expect(sessions).toBe(1);
+  });
+});

@@ -384,9 +384,22 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
       if (!startRunning() && takenOver()) return superseded();
     }
 
+    // A check order whose pull request needs nothing (no change request to answer, thread, conflict or failing check)
+    // is settled by the host check alone: no model session runs (#1495). A merge, a closed pull request or a hold
+    // settle the same way. Anything else still runs the session.
+    let preVerified: Awaited<ReturnType<NonNullable<typeof deps.verifyDone>>> | null = null;
+    if (order.kind === "resolve-review" && order.prNumber !== null && deps.verifyDone) {
+      try {
+        const pre = await deps.verifyDone({ order, workspace, outcome: { status: "done" } });
+        if (pre.ok && (pre.noop === true || pre.merged === true || pre.terminal === true)) preVerified = pre;
+      } catch {
+        preVerified = null;
+      }
+    }
+
     let outcome: OrderSessionOutcome;
     try {
-      outcome = await deps.runSession({
+      outcome = preVerified ? { status: "done" } : await deps.runSession({
         order,
         workspace,
         context,
@@ -440,7 +453,7 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
       let noop = false;
       if (deps.verifyDone) {
         try {
-          const verified = await deps.verifyDone({ order, workspace, outcome });
+          const verified = preVerified ?? await deps.verifyDone({ order, workspace, outcome });
           if (!verified.ok) {
             outcome = {
               status: "limit",
