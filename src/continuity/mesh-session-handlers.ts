@@ -59,6 +59,15 @@ const endFields = ({ finishReason, toolCallCount, outputTokens }: MeshTurnResult
   ...(outputTokens !== undefined ? { outputTokens } : {}),
 });
 
+/** True when the text is only tool calls written out as text, which is markup and not an answer. */
+export function isToolCallMarkup(text: string): boolean {
+  const rest = text
+    .replace(/<(tool_call|tool_use|function_calls|function_call|invoke|antml:function_calls|antml:invoke)\b[\s\S]*?<\/\1>/gi, "")
+    .replace(/<\/?(tool_call|tool_use|function_calls|function_call|invoke|parameter)\b[^>]*>/gi, "")
+    .trim();
+  return text.trim().length > 0 && rest.length === 0;
+}
+
 const NEVER = new AbortController().signal;
 
 /** Same text the non-gate path hands an agent. */
@@ -94,6 +103,11 @@ export function createMeshSessionHandlers(deps: MeshSessionHandlerDeps) {
       let text = first.text;
       if (signal.aborted) return `mesh-session:${sourceRef}:late`;
       let retried = false;
+      // The first turn may already have answered with mesh_send: then a second turn would contradict it.
+      if (conversationId && text.trim().length === 0 && await deps.conversation(agentId).answered(conversationId)) {
+        deps.markReplied(agentId, sourceRef);
+        return `mesh-session:${sourceRef}:answered`;
+      }
       // The retry is one fixed extra turn under the same grant and lease. The lease reserves and settles
       // one budget unit, so an empty first turn makes that unit cover two provider turns. The retry adds no
       // budget state of its own, so no gdp-wired law is added; the budget accounting is unchanged.
@@ -101,7 +115,7 @@ export function createMeshSessionHandlers(deps: MeshSessionHandlerDeps) {
         retried = true;
         deps.log?.("warn", "mesh turn ended with no text; asking once for the answer", { agent: agentId, sourceRef, ...endFields(first) });
         const second = asResult(await deps.runTurn(agentId, ANSWER_NUDGE, channelId, signal, { disableTools: true }));
-        text = second.text;
+        text = isToolCallMarkup(second.text) ? "" : second.text;
         if (signal.aborted) return `mesh-session:${sourceRef}:late`;
         if (text.trim().length === 0) deps.log?.("warn", "mesh turn ended with no text after one retry", { agent: agentId, sourceRef, ...endFields(second) });
       }
