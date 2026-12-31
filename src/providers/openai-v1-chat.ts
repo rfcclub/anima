@@ -1,6 +1,6 @@
 import { version } from "../../package.json";
 import type { ProviderDef, ProviderModelDef } from "../config/types";
-import { ProviderError, type Provider, type ProviderMessage, type ProviderRequest, type ProviderResponse } from "./interface";
+import { ProviderError, isContextLengthError, type Provider, type ProviderMessage, type ProviderRequest, type ProviderResponse } from "./interface";
 import { isLoopbackBaseUrl } from "../shared-knowledge/boundary";
 
 export function openCodeGoMetadata(
@@ -100,7 +100,8 @@ export class OpenAIv1ChatProvider implements Provider {
     }
 
     if (!response.ok) {
-      throw new ProviderError(statusToCode(response.status), this.config.id, await response.text(), response.status, parseRetryAfterMs(response.headers?.get?.("retry-after")));
+      const text = await response.text();
+      throw new ProviderError(statusToCode(response.status, text), this.config.id, text, response.status, parseRetryAfterMs(response.headers?.get?.("retry-after")));
     }
 
     const parsed = !this.isAnthropic && body.stream === true
@@ -615,7 +616,8 @@ export function parseRetryAfterMs(value: string | null | undefined, now = Date.n
   return Number.isNaN(at) ? undefined : Math.max(0, at - now);
 }
 
-function statusToCode(status: number): "RATE_LIMITED" | "AUTH_ERROR" | "SERVER_ERROR" {
+function statusToCode(status: number, body = ""): "RATE_LIMITED" | "AUTH_ERROR" | "CONTEXT_LENGTH" | "SERVER_ERROR" {
+  if (isContextLengthError(status, body)) return "CONTEXT_LENGTH";
   if (status === 429) return "RATE_LIMITED";
   if (status === 401 || status === 403) return "AUTH_ERROR";
   return "SERVER_ERROR";

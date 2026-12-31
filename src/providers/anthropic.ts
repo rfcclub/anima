@@ -3,6 +3,7 @@ import { query, SYSTEM_PROMPT_DYNAMIC_BOUNDARY, type PermissionMode as ClaudePer
 import { join } from "node:path";
 import {
   ProviderError,
+  isContextLengthError,
   type Provider,
   type ProviderErrorCode,
   type ProviderMessage,
@@ -247,6 +248,7 @@ function readStatus(error: unknown): number | undefined {
 
 function errorCodeFromStatus(status: number | null | undefined, message: string): ProviderErrorCode {
   const lower = message.toLowerCase();
+  if (isContextLengthError(status, message)) return "CONTEXT_LENGTH";
   if (status === 401 || status === 403 || lower.includes("auth") || lower.includes("api key")) {
     return "AUTH_ERROR";
   }

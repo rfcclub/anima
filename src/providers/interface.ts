@@ -8,7 +8,8 @@ export type ProviderErrorCode =
   | "SERVER_ERROR"
   | "TIMEOUT"
   | "RATE_LIMITED"
-  | "AUTH_ERROR";
+  | "AUTH_ERROR"
+  | "CONTEXT_LENGTH";
 
 /** Maps each error code to whether it is safe to retry. */
 const RETRYABLE_CODES: Record<ProviderErrorCode, boolean> = {
@@ -17,7 +18,15 @@ const RETRYABLE_CODES: Record<ProviderErrorCode, boolean> = {
   TIMEOUT: true,
   RATE_LIMITED: true,
   AUTH_ERROR: false,
+  CONTEXT_LENGTH: false,
 };
+
+const CONTEXT_LENGTH_PATTERN = /context.?length|context.?window|maximum context|too many tokens|prompt is too long|input is too long/i;
+
+/** An HTTP 400 whose text says the prompt does not fit the model window. Retrying or falling back cannot help (#1488). */
+export function isContextLengthError(status: number | null | undefined, message: string): boolean {
+  return status === 400 && CONTEXT_LENGTH_PATTERN.test(message);
+}
 
 export class ProviderError extends Error {
   constructor(
