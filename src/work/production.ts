@@ -83,6 +83,7 @@ import { createWorkProvider, legacyFallback, providerErrorText } from "./provide
 import {
   LANE_PROVIDERS_ENV,
   filterKnownLaneProviders,
+  kiroWorkRepos,
   parseKiroSlotConfig,
   parseLaneProviders,
   unknownLaneProvider,
@@ -649,18 +650,14 @@ export async function createProductionOrderWorker(input: {
       lanes = remaining.length > 0 ? remaining : undefined;
     } else {
       kiroConfig = kiroCfg.config;
-      const publicRepos: string[] = [];
-      for (const repo of kiroConfig.repos) {
-        const visibility = (await github.repositoryVisibility?.(repo)) ?? "unknown";
-        if (visibility === "public") {
-          publicRepos.push(repo);
-        } else {
-          log("info", "kiro repo excluded; repository is not public", { repo, visibility });
-        }
-      }
-      lanes = lanes.map((lane) => (lane.kind === "kiro" ? { ...lane, repos: publicRepos } : lane));
+      const taken = await kiroWorkRepos(
+        kiroConfig,
+        async (repo) => github.repositoryVisibility?.(repo),
+        (repo, visibility) => log("info", "kiro repo excluded; repository is not public", { repo, visibility }),
+      );
+      lanes = lanes.map((lane) => (lane.kind === "kiro" ? { ...lane, repos: taken } : lane));
       log("info", "order lane kiro configured", {
-        repos: publicRepos.join(","),
+        repos: taken.join(","),
         ...(kiroConfig.budget !== undefined ? { budget: kiroConfig.budget } : {}),
       });
     }
