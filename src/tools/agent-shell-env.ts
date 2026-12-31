@@ -6,9 +6,12 @@
  * This stops default tooling from picking up the operator's login. git never reads the operator's global or system
  * configuration (#1356), so a command that sets its own `GIT_CONFIG_COUNT` finds no credential helper of the
  * operator's to fall back to, and commits carry the agent's identity, not the operator's. The file tools refuse the
- * operator's credential files. A command that unsets `GH_TOKEN` and `GH_CONFIG_DIR` still finds gh's stored login
- * under `HOME`; only the operating-system sandbox stops that.
+ * operator's credential files. A shell the agent drives (`agentShellEnvironment`) also gets a `HOME` of its own
+ * (#1356), so a command that unsets `GH_TOKEN` and `GH_CONFIG_DIR` finds no stored gh login, SSH key or git
+ * credential file of the operator's under `~`. An absolute path to the operator's home is still readable by the
+ * account; only the operating-system sandbox stops that.
  */
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { animaPaths } from "../core/paths";
 import { workAuthorIdentity } from "../work/author-identity";
@@ -51,9 +54,18 @@ export function resetShellTokenFailures(): void {
 }
 
 /** The environment without any token: what a shell gets when nothing is minted for it. */
+function safeAgentName(agentName?: string): string {
+  return /^[a-z0-9][a-z0-9_-]*$/i.test(agentName ?? "") ? agentName! : "unknown";
+}
+
+/** The `HOME` a shell the agent drives runs with: `~/.anima/agent-home/<agent>` under the operator's home (#1356). */
+export function agentShellHome(agentName?: string): string {
+  return join(animaPaths().home, ".anima", "agent-home", safeAgentName(agentName));
+}
+
 export function isolatedShellEnvironment(agentName?: string): NodeJS.ProcessEnv {
   const env = sandboxToolEnvironment();
-  const agent = /^[a-z0-9][a-z0-9_-]*$/i.test(agentName ?? "") ? agentName! : "unknown";
+  const agent = safeAgentName(agentName);
   env.GH_CONFIG_DIR = join(animaPaths().home, ".anima", "agent-gh", agent);
   env.GH_TOKEN = NO_LOGIN_PLACEHOLDER;
   env.GIT_TERMINAL_PROMPT = "0";
@@ -105,6 +117,20 @@ export async function agentShellEnvironment(
   mint: ShellTokenMinter = mintGithubShellToken,
 ): Promise<NodeJS.ProcessEnv> {
   const env = isolatedShellEnvironment(agentName);
+  // The agent's own HOME (#1356): gh, git, ssh and every other tool that looks under `~` for a login finds the
+  // agent's empty home, not the operator's. Rooms and substrate keep resolving to the operator's directories, so an
+  // `anima` command run from the shell still finds them. Room extraActions are written by the operator and keep the
+  // operator's HOME (they use `isolatedShellEnvironment`).
+  const paths = animaPaths();
+  const home = agentShellHome(agentName);
+  try {
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+  } catch {
+    // An unwritable home still isolates: the shell then sees no files under `~` at all.
+  }
+  env.HOME = home;
+  env.ANIMA_ROOMS_DIR = paths.roomsDir;
+  env.ANIMA_SUBSTRATE_DIR = paths.defaultSubstrateDir;
   const isolated = currentToolBoundary() ? 1 : 0;
   const token = isolated === 0 && agentName && hasGithubApp(agentName) ? await mintOrNothing(agentName, mint) : "";
   if (shellCredential(token ? 1 : 0, isolated) === 1) env.GH_TOKEN = token;

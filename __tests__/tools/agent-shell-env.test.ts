@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   NO_LOGIN_PLACEHOLDER,
   agentShellEnvironment,
+  agentShellHome,
   isolatedShellEnvironment,
   resetShellTokenFailures,
 } from "../../src/tools/agent-shell-env";
@@ -282,5 +283,45 @@ describe("agent shells cannot fall back to the operator's login (#1356)", () => 
     );
     expect(out).not.toContain("OPERATOR");
     expect(out).toContain("operator credential file");
+  });
+});
+
+describe("agent shells run with a HOME of their own (#1356)", () => {
+  test("HOME is the agent's own directory, created, and rooms and substrate still resolve to the operator's", async () => {
+    const env = await agentShellEnvironment("finn", async () => { throw new Error("no key"); });
+    expect(env.HOME).toBe(join(home, ".anima", "agent-home", "finn"));
+    expect(env.HOME).toBe(agentShellHome("finn"));
+    expect(existsSync(env.HOME!)).toBe(true);
+    expect(env.ANIMA_ROOMS_DIR).toBe(join(home, ".anima", "rooms"));
+    expect(env.ANIMA_SUBSTRATE_DIR).toBe(join(home, "substrate"));
+  });
+
+  test.skipIf(!Bun.which("gh"))("a command that drops GH_TOKEN and GH_CONFIG_DIR finds no operator gh login", async () => {
+    const env = await agentShellEnvironment("finn", async () => { throw new Error("no key"); });
+    const res = sh(env, "env -u GH_TOKEN -u GH_CONFIG_DIR gh auth token");
+    expect(res.out).not.toContain("OPERATOR");
+    expect(res.code).not.toBe(0);
+  });
+
+  test("a command that drops every git variable finds no credential file or config of the operator's under ~", async () => {
+    const env = await agentShellEnvironment("finn", async () => { throw new Error("no key"); });
+    const res = sh(env, [
+      "unset GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GH_TOKEN GH_CONFIG_DIR",
+      "cat ~/.git-credentials ~/.config/gh/hosts.yml ~/.gitconfig 2>/dev/null",
+      fill("github.com"),
+    ].join("; "));
+    expect(res.out).not.toContain("OPERATOR");
+  });
+
+  test("the bash tool runs with the agent's HOME", async () => {
+    const out = await executeTool(
+      { id: "h", name: "bash", arguments: JSON.stringify({ command: 'echo "home=$HOME"' }) },
+      { agentName: "finn", cwd: home, policy: null },
+    );
+    expect(out).toContain(`home=${join(home, ".anima", "agent-home", "finn")}`);
+  });
+
+  test("room extraActions keep the operator's HOME", () => {
+    expect(isolatedShellEnvironment("finn").HOME).toBe(home);
   });
 });
