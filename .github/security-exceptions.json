@@ -265,6 +265,83 @@
       "version": "10.2.5",
       "reason": "No clean release in the 9.x or 10.x line; first clean is 11.0.10. @electron/universal 2.0.3 pins ^9.0.3 and app-builder-lib 26.18.0 declares ^10.2.5, so no refresh or parent release reaches it.",
       "expires": "2027-03-26"
+    },
+    {
+      "advisory": "GHSA-2h56-6pjq-xv8m",
+      "package": "tar",
+      "version": "7.5.22",
+      "reason": "Fix is tar 8.0.2 (major). electron-builder and app-builder-lib 26.18.0 (newest) declare tar ^7.5.7, so no lockfile refresh or parent release reaches it. An override to 8.x leaves the declared range and the Windows/desktop packaging build cannot be run here. Used only at build time to unpack archives and packaging inputs.",
+      "expires": "2027-03-26"
+    },
+    {
+      "advisory": "GHSA-5mp5-f8vr-fwgg",
+      "package": "tar",
+      "version": "7.5.22",
+      "reason": "Fix is tar 8.0.2 (major). electron-builder and app-builder-lib 26.18.0 (newest) declare tar ^7.5.7, so no lockfile refresh or parent release reaches it. An override to 8.x leaves the declared range and the Windows/desktop packaging build cannot be run here. Used only at build time to unpack archives and packaging inputs.",
+      "expires": "2027-03-26"
+    },
+    {
+      "advisory": "GHSA-5vw7-xqq4-x9hg",
+      "package": "tar",
+      "version": "7.5.22",
+      "reason": "Fix is tar 8.0.2 (major). electron-builder and app-builder-lib 26.18.0 (newest) declare tar ^7.5.7, so no lockfile refresh or parent release reaches it. An override to 8.x leaves the declared range and the Windows/desktop packaging build cannot be run here. Used only at build time to unpack archives and packaging inputs.",
+      "expires": "2027-03-26"
+    },
+    {
+      "advisory": "GHSA-8282-h5g3-523j",
+      "package": "tar",
+      "version": "7.5.22",
+      "reason": "Fix is tar 8.0.2 (major). electron-builder and app-builder-lib 26.18.0 (newest) declare tar ^7.5.7, so no lockfile refresh or parent release reaches it. An override to 8.x leaves the declared range and the Windows/desktop packaging build cannot be run here. Used only at build time to unpack archives and packaging inputs.",
+      "expires": "2027-03-26"
+    },
+    {
+      "advisory": "GHSA-844h-fxvq-x544",
+      "package": "tar",
+      "version": "7.5.22",
+      "reason": "Fix is tar 8.0.2 (major). electron-builder and app-builder-lib 26.18.0 (newest) declare tar ^7.5.7, so no lockfile refresh or parent release reaches it. An override to 8.x leaves the declared range and the Windows/desktop packaging build cannot be run here. Used only at build time to unpack archives and packaging inputs.",
+      "expires": "2027-03-26"
+    },
+    {
+      "advisory": "GHSA-9pfw-68pj-348w",
+      "package": "tar",
+      "version": "7.5.22",
+      "reason": "Fix is tar 8.0.2 (major). electron-builder and app-builder-lib 26.18.0 (newest) declare tar ^7.5.7, so no lockfile refresh or parent release reaches it. An override to 8.x leaves the declared range and the Windows/desktop packaging build cannot be run here. Used only at build time to unpack archives and packaging inputs.",
+      "expires": "2027-03-26"
+    },
+    {
+      "advisory": "GHSA-fv35-hr65-fh5c",
+      "package": "tar",
+      "version": "7.5.22",
+      "reason": "Fix is tar 8.0.2 (major). electron-builder and app-builder-lib 26.18.0 (newest) declare tar ^7.5.7, so no lockfile refresh or parent release reaches it. An override to 8.x leaves the declared range and the Windows/desktop packaging build cannot be run here. Used only at build time to unpack archives and packaging inputs.",
+      "expires": "2027-03-26"
+    },
+    {
+      "advisory": "GHSA-hjrx-998g-jwmr",
+      "package": "tar",
+      "version": "7.5.22",
+      "reason": "Fix is tar 8.0.2 (major). electron-builder and app-builder-lib 26.18.0 (newest) declare tar ^7.5.7, so no lockfile refresh or parent release reaches it. An override to 8.x leaves the declared range and the Windows/desktop packaging build cannot be run here. Used only at build time to unpack archives and packaging inputs.",
+      "expires": "2027-03-26"
+    },
+    {
+      "advisory": "GHSA-p4w4-63wp-74wq",
+      "package": "tar",
+      "version": "7.5.22",
+      "reason": "Fix is tar 8.0.2 (major). electron-builder and app-builder-lib 26.18.0 (newest) declare tar ^7.5.7, so no lockfile refresh or parent release reaches it. An override to 8.x leaves the declared range and the Windows/desktop packaging build cannot be run here. Used only at build time to unpack archives and packaging inputs.",
+      "expires": "2027-03-26"
+    },
+    {
+      "advisory": "GHSA-q375-c72j-q2hj",
+      "package": "tar",
+      "version": "7.5.22",
+      "reason": "Fix is tar 8.0.2 (major). electron-builder and app-builder-lib 26.18.0 (newest) declare tar ^7.5.7, so no lockfile refresh or parent release reaches it. An override to 8.x leaves the declared range and the Windows/desktop packaging build cannot be run here. Used only at build time to unpack archives and packaging inputs.",
+      "expires": "2027-03-26"
+    },
+    {
+      "advisory": "GHSA-qm2x-gh7j-rqqf",
+      "package": "tar",
+      "version": "7.5.22",
+      "reason": "Fix is tar 8.0.2 (major). electron-builder and app-builder-lib 26.18.0 (newest) declare tar ^7.5.7, so no lockfile refresh or parent release reaches it. An override to 8.x leaves the declared range and the Windows/desktop packaging build cannot be run here. Used only at build time to unpack archives and packaging inputs.",
+      "expires": "2027-03-26"
     }
   ]
 }
