@@ -15,6 +15,7 @@ import { ReviewerAgent } from "../../src/agents/reviewer";
 import { executeTool, redactToolOutput } from "../../src/tools/executor";
 import { installToolBoundary, ToolBoundary } from "../../src/web-chat/tool-boundary";
 import { defaultDenyReadRoots } from "../../src/work/sandbox";
+import { animaPaths } from "../../src/core/paths";
 
 // Everything "the operator has" lives in a fake home. No command here may reach the real login.
 let home: string;
@@ -292,8 +293,10 @@ describe("agent shells run with a HOME of their own (#1356)", () => {
     expect(env.HOME).toBe(join(home, ".anima", "agent-home", "finn"));
     expect(env.HOME).toBe(agentShellHome("finn"));
     expect(existsSync(env.HOME!)).toBe(true);
-    expect(env.ANIMA_ROOMS_DIR).toBe(join(home, ".anima", "rooms"));
-    expect(env.ANIMA_SUBSTRATE_DIR).toBe(join(home, "substrate"));
+    // The operator's resolved directories, whatever ANIMA_ROOMS_DIR or ANIMA_SUBSTRATE_DIR the server runs with.
+    expect(env.ANIMA_ROOMS_DIR).toBe(animaPaths().roomsDir);
+    expect(env.ANIMA_SUBSTRATE_DIR).toBe(animaPaths().defaultSubstrateDir);
+    expect(env.ANIMA_ROOMS_DIR!.startsWith(env.HOME!)).toBe(false);
   });
 
   test.skipIf(!Bun.which("gh"))("a command that drops GH_TOKEN and GH_CONFIG_DIR finds no operator gh login", async () => {
