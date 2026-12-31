@@ -200,3 +200,27 @@ describe("MeshEnrollmentClient Mesh calls for a session", () => {
     await expect(refused.send("eli", { target: "bruno-1@mac", content: "x", messageId: "m1" })).rejects.toThrow("mesh is unavailable");
   });
 });
+
+describe("senderClass on the mesh:enroll grant", () => {
+  const c = client(async () => new Response(null));
+  test("proof carries the class only when given, and enroll sends it in its own proof", async () => {
+    expect(decode(c.proof("eli")).claims).not.toHaveProperty("senderClass");
+    expect(decode(c.proof("eli", undefined, "colony-agent")).claims).toMatchObject({ scope: ["mesh:enroll"], senderClass: "colony-agent" });
+    let auth = "";
+    await client(async (_url, init) => { auth = (init.headers as Record<string, string>).authorization!; return new Response(null, { status: 503 }); })
+      .enroll("eli", hint, "colony-agent");
+    expect(decode(auth.replace(/^Bearer /, "")).claims.senderClass).toBe("colony-agent");
+    await client(async (_url, init) => { auth = (init.headers as Record<string, string>).authorization!; return new Response(null, { status: 503 }); })
+      .enroll("eli", hint);
+    expect(decode(auth.replace(/^Bearer /, "")).claims).not.toHaveProperty("senderClass");
+  });
+
+  test("list and send grants never carry it", async () => {
+    const seen: string[] = [];
+    const cl = client(async (_url, init) => { seen.push((init.headers as Record<string, string>).authorization!); return Response.json({}); });
+    await cl.list!("eli");
+    await cl.send!("eli", { target: "x@mac", content: "hi", messageId: "m1" });
+    expect(seen).toHaveLength(2);
+    for (const header of seen) expect(decode(header.replace(/^Bearer /, "")).claims).not.toHaveProperty("senderClass");
+  });
+});
