@@ -238,11 +238,11 @@ process environment, so editing the file and waiting one poll interval moves the
   and logged as `order lane slot change refused; keeping the current slots`; the slots in use stay.
 - An accepted change is logged as `order lane providers changed` with the resulting slot list.
 - Orders already running finish on the slot they started on. The next claim reads the new list.
+  A shrink carries the running sessions: no further claim starts on that slot until the count is
+  below the new limit, and nothing is killed to make the numbers fit.
 - A Kiro work slot takes a repository named in `ANIMA_WORK_ORDER_KIRO_REPOS` only when it is public. To let it
   take a repository that is not public, name it in `ANIMA_WORK_ORDER_KIRO_PRIVATE_REPOS` (comma-separated
   `owner/repo`). That sends the repository's code to Kiro.
-  A shrink carries the running sessions: no further claim starts on that slot until the count is
-  below the new limit, and nothing is killed to make the numbers fit.
 
 ### Lane file (work and review lanes)
 
