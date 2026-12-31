@@ -521,7 +521,7 @@ export function parseKiroJsonResult(stdout: string): KiroCommandOutput | null {
   return null;
 }
 
-function summarizeAsks(asks: unknown, secretValues: readonly string[]): string {
+function summarizeAsks(asks: unknown, secretValues: readonly string[]): string | null {
   if (typeof asks === "string" && asks.trim()) {
     return scrubKiroText(asks, secretValues);
   }
@@ -538,7 +538,20 @@ function summarizeAsks(asks: unknown, secretValues: readonly string[]): string {
       .join("; ");
     if (joined) return scrubKiroText(joined, secretValues);
   }
-  return "kiro requested human approval (exit code 3)";
+  return null;
+}
+
+/** What a run returned when it asked for approval without a question: status and the end of stderr, scrubbed. */
+function describeQuestionlessAsk(
+  status: string,
+  exitCode: number,
+  stderr: string,
+  secretValues: readonly string[],
+): string {
+  const parts = [`kiro requested approval without a question (exit code ${exitCode}`, status ? `, status ${status}` : "", ")"];
+  const head = scrubKiroText(parts.join(""), secretValues);
+  const tail = scrubKiroText(stderr.trim(), secretValues).slice(-500);
+  return tail ? `${head}; stderr: ${tail}` : head;
 }
 
 export async function ensureProcessTreeDead(
@@ -785,8 +798,15 @@ export function createKiroAdapter(deps: KiroAdapterDeps): WorkerAdapter {
           stopCause = "worker_error";
           blockedReason = "kiro child process tree remained alive after exit";
         } else if (reportedExit === 3 || raceOutcome.exitCode === 3 || status === "asked") {
-          stopCause = "question";
-          blockedReason = summarizeAsks(parsed?.asks ?? parsed?.reason, secretValues);
+          const question = summarizeAsks(parsed?.asks ?? parsed?.reason, secretValues);
+          if (question !== null) {
+            stopCause = "question";
+            blockedReason = question;
+          } else {
+            // No question to answer: retry like any worker failure and keep what the run returned.
+            stopCause = "worker_error";
+            blockedReason = describeQuestionlessAsk(status, raceOutcome.exitCode, stderr, secretValues);
+          }
         } else if (status === "timeout") {
           stopCause = "deadline";
         } else if (reportedExit === 5 || raceOutcome.exitCode === 5 || status === "budget_exceeded" || status === "max_reached") {
