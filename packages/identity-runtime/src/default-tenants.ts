@@ -11,6 +11,7 @@ import {
   type TenantMeshRegistrationPort,
   type TenantRuntimeTenant,
 } from "./tenant-runtime.ts";
+import { isMeshSenderClass } from "./mesh-enrollment.ts";
 import { StaticServiceContinuity } from "./service-continuity.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -59,6 +60,8 @@ export interface ServiceTenantDefinition {
   /** The one surface this service joins as; it decides the Mesh installation id. */
   surfaceId: string;
   installation: ServiceTenantAdmission["installation"];
+  /** Mesh trust class; absent keeps the service external. Only `"colony-agent"` is accepted. */
+  senderClass?: ServiceTenantAdmission["senderClass"];
   platform?: string;
 }
 
@@ -152,6 +155,7 @@ export function createDefaultTenantDefinitions(
       clientId: service.clientId,
       surfaceId: service.surfaceId,
       installation: service.installation,
+      senderClass: service.senderClass,
     });
     tenants.set(service.agentId, {
       kind: "service",
@@ -163,6 +167,7 @@ export function createDefaultTenantDefinitions(
         clientId: service.clientId,
         surfaceId: service.surfaceId,
         installation: service.installation,
+        ...(service.senderClass !== undefined ? { senderClass: service.senderClass } : {}),
       },
     });
   }
@@ -203,12 +208,16 @@ export function parseServiceTenants(value: string | undefined): ServiceTenantDef
       || typeof installation.machine !== "string") {
       throw new Error("IDENTITY_RUNTIME_SERVICE_TENANTS entries need agentId, principalId, clientId, surfaceId and installation");
     }
+    if (record.senderClass !== undefined && !isMeshSenderClass(record.senderClass)) {
+      throw new Error("IDENTITY_RUNTIME_SERVICE_TENANTS senderClass must be \"colony-agent\" when present");
+    }
     return {
       agentId: record.agentId,
       principalId: record.principalId,
       clientId: record.clientId,
       surfaceId: record.surfaceId,
       installation: { harness: installation.harness, cwd: installation.cwd, machine: installation.machine },
+      ...(record.senderClass !== undefined ? { senderClass: record.senderClass } : {}),
       ...(typeof record.platform === "string" ? { platform: record.platform } : {}),
     };
   });
