@@ -35,6 +35,8 @@ export class ProviderError extends Error {
     message: string,
     /** The HTTP status the provider answered with, when the failure is an HTTP answer (#1324). */
     public readonly status?: number,
+    /** How long the endpoint asked callers to wait before asking again (`Retry-After`), in milliseconds. */
+    public readonly retryAfterMs?: number,
   ) {
     super(message);
     this.name = "ProviderError";

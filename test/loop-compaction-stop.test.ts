@@ -52,9 +52,9 @@ function agent(): LoadedAgent {
     config: {
       provider: { type: "claude", model: "claude-test", modeMap: {} },
       policy: { allowedRoots: [], readOnlyRoots: [], allowedTools: [] },
-      session: { defaultMode: "auto", compactThreshold: 60000 },
+      session: { defaultMode: "auto", autoModeOptIn: false, compactThreshold: 60000 },
       memory: undefined,
-    },
+    } as any,
   };
 }
 

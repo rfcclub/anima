@@ -144,7 +144,7 @@ export class ModeRouter {
 
   /** Query using the agent's fallback chain (retry + breaker). */
   private async queryChain(req: ProviderRequest, chain: ChainEntry[]): Promise<ProviderResponse> {
-    const errors: { ref: string; code: string; message: string }[] = [];
+    const errors: FailureNote[] = [];
 
     for (const entry of chain) {
       req.signal?.throwIfAborted();
@@ -205,7 +205,7 @@ export class ModeRouter {
       // All retries exhausted (or auth error)
       if (lastError) {
         req.signal?.throwIfAborted();
-        errors.push({ ref: entry.ref, code: lastError.code, message: lastError.message });
+        errors.push({ ref: entry.ref, code: lastError.code, message: lastError.message, retryAfterMs: lastError.retryAfterMs });
 
         // Open breaker if retries exhausted on transient errors
         if (lastError.code !== "AUTH_ERROR") {
@@ -224,13 +224,13 @@ export class ModeRouter {
     const trail = errors.map((e) => `${e.ref}: ${e.code} — ${e.message}`).join("; ");
     // Every entry refused the credentials: say so, so callers do not treat a revoked key as an outage.
     const code = errors.length > 0 && errors.every((e) => e.code === "AUTH_ERROR") ? "AUTH_ERROR" : "SERVER_ERROR";
-    throw new ProviderError(code, "router", `all providers exhausted. tried: ${trail}`);
+    throw exhaustedError(code, errors, trail, longestWait(errors));
   }
 
   /** Existing modeMap-based query (backward compatible — agents without fallback), over the given refs. */
   private async queryModeMap(req: ProviderRequest, refs: ModelRef[]): Promise<ProviderResponse> {
     const skippedProviders = new Set<string>();
-    const providerErrors: { ref: string; code: string; message: string }[] = [];
+    const providerErrors: FailureNote[] = [];
 
     for (const ref of refs) {
       req.signal?.throwIfAborted();
@@ -267,7 +267,7 @@ export class ModeRouter {
           continue;
         }
         if (error instanceof ProviderError && FALLBACK_CODES.has(error.code)) {
-          providerErrors.push({ ref, code: error.code, message: error.message });
+          providerErrors.push({ ref, code: error.code, message: error.message, retryAfterMs: error.retryAfterMs });
           this.breaker.recordFailure(provider.id);
           continue;
         }
@@ -277,7 +277,7 @@ export class ModeRouter {
 
     req.signal?.throwIfAborted();
     const trail = providerErrors.map((e) => `${e.ref}: ${e.code} — ${e.message}`).join("; ");
-    throw new ProviderError("SERVER_ERROR", "router", `all providers exhausted. tried: ${trail}`);
+    throw exhaustedError("SERVER_ERROR", providerErrors, trail, longestWait(providerErrors));
   }
 
   private providerFor(provider: ProviderDef): Provider {
@@ -291,6 +291,22 @@ export class ModeRouter {
     this.providerCache.set(provider.id, instance);
     return instance;
   }
+}
+
+type FailureNote = { ref: string; code: string; message: string; retryAfterMs?: number };
+
+function longestWait(errors: FailureNote[]): number | undefined {
+  const waits = errors.flatMap((e) => (e.retryAfterMs === undefined ? [] : [e.retryAfterMs]));
+  return waits.length > 0 ? Math.max(...waits) : undefined;
+}
+
+/** The error for a chain that ran out. When every entry was rate limited it stays `RATE_LIMITED` (HTTP 429) and keeps the longest `Retry-After`. */
+function exhaustedError(code: ProviderError["code"], errors: FailureNote[], trail: string, retryAfterMs?: number): ProviderError {
+  const message = `all providers exhausted. tried: ${trail}`;
+  if (errors.length > 0 && errors.every((e) => e.code === "RATE_LIMITED")) {
+    return new ProviderError("RATE_LIMITED", "router", message, 429, retryAfterMs);
+  }
+  return new ProviderError(code, "router", message);
 }
 
 function defaultProviderFactory(providerId: string, provider: ProviderDef): Provider {

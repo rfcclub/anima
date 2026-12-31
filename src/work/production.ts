@@ -62,7 +62,7 @@ export {
 };
 import type { WorkOrderQueue } from "./order-queue";
 import { formatUnresolvedThreads } from "./order-threads";
-import type { OrderSessionOutcome } from "./order-runner";
+import { rateLimitWaitMs, type OrderSessionOutcome } from "./order-runner";
 import { createPublisher, type Publisher } from "./publish";
 import { createWorkTools } from "./tools";
 import { createHostPublish, sandboxedFetchSpawn } from "./publish-host";
@@ -1091,6 +1091,10 @@ export async function createProductionOrderWorker(input: {
         if (res.exitReason === "done") return { status: "done", ...(lastNote ? { agentNote: lastNote } : {}) };
         if (res.exitReason === "max_reached" || res.exitReason === "deadline" || res.exitReason === "interrupted") {
           return { status: "limit", reason: res.exitReason, ...(lastNote ? { agentNote: lastNote } : {}) };
+        }
+        // A session that ended only because the model endpoint rate limited it is requeued after a wait, not dropped.
+        if (res.exitReason === "error" && res.rateLimitedMs !== undefined) {
+          return { status: "retry", reason: "rate limited by the model endpoint", retryAfterMs: rateLimitWaitMs(res.rateLimitedMs) };
         }
         return { status: "error", reason: res.checkpoint?.remaining ?? res.exitReason };
       } finally {

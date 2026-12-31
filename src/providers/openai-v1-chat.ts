@@ -101,7 +101,7 @@ export class OpenAIv1ChatProvider implements Provider {
 
     if (!response.ok) {
       const text = await response.text();
-      throw new ProviderError(statusToCode(response.status, text), this.config.id, text, response.status);
+      throw new ProviderError(statusToCode(response.status, text), this.config.id, text, response.status, parseRetryAfterMs(response.headers?.get?.("retry-after")));
     }
 
     const parsed = !this.isAnthropic && body.stream === true
@@ -606,6 +606,15 @@ interface AnthropicResponse {
 }
 
 // ── Util ───────────────────────────────────────────────────────────────────
+
+/** `Retry-After` as milliseconds: delta-seconds or an HTTP date; undefined when absent or unreadable. */
+export function parseRetryAfterMs(value: string | null | undefined, now = Date.now()): number | undefined {
+  const text = value?.trim();
+  if (!text) return undefined;
+  if (/^\d+(\.\d+)?$/.test(text)) return Math.round(Number(text) * 1000);
+  const at = Date.parse(text);
+  return Number.isNaN(at) ? undefined : Math.max(0, at - now);
+}
 
 function statusToCode(status: number, body = ""): "RATE_LIMITED" | "AUTH_ERROR" | "CONTEXT_LENGTH" | "SERVER_ERROR" {
   if (isContextLengthError(status, body)) return "CONTEXT_LENGTH";
