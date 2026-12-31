@@ -464,3 +464,86 @@ describe("a checkpointed work whose pull request ended or moved", () => {
     expect(store.getWork(workId)!.state).not.toBe("accepted");
   });
 });
+
+// rfcclub/anima#815: a checkpointed work that resumes (a replacement revise row waiting for dispatch) revalidates
+// the pull request state and head before dispatching review or revision work. A still-open current head is the
+// positive control: the same resume dispatches the replacement revise job.
+describe("checkpoint resume revalidates the pull request before dispatching (rfcclub/anima#815)", () => {
+  test("a replacement revise row is not dispatched when the pull request merged since it was queued", async () => {
+    checkpointedWork();
+    const github = new FakeGitHub();
+    const mesh = new FakeMesh();
+    const { reconciler } = make(github, mesh);
+    seedPriorJob(mesh);
+    // Queue the replacement row as the lane does, then make the pull request terminal before it is dispatched.
+    store.enqueueOutbox({
+      key: `revise-replace:${workId}@${HEAD}:${PRIOR_JOB}`, workId, purpose: "revise",
+      payload: { repo: "rfcclub/anima", number: 12, head: HEAD, failedJobId: PRIOR_JOB, replacement: true },
+    });
+    github.current = pullRequest({ state: "closed", merged: true });
+
+    await reconciler.tick();
+
+    expect(mesh.jobsOfType("revise")).toHaveLength(0);
+    // A merged pull request without a qualifying approval is flagged for reconciliation (blocked), never dispatched.
+    expect(store.getWork(workId)!.state).toBe("blocked");
+  });
+
+  test("a replacement revise row is not dispatched when the pull request closed without merge since it was queued", async () => {
+    checkpointedWork();
+    const github = new FakeGitHub();
+    const mesh = new FakeMesh();
+    const { reconciler } = make(github, mesh);
+    seedPriorJob(mesh);
+    store.enqueueOutbox({
+      key: `revise-replace:${workId}@${HEAD}:${PRIOR_JOB}`, workId, purpose: "revise",
+      payload: { repo: "rfcclub/anima", number: 12, head: HEAD, failedJobId: PRIOR_JOB, replacement: true },
+    });
+    github.current = pullRequest({ state: "closed", merged: false });
+
+    await reconciler.tick();
+
+    expect(mesh.jobsOfType("revise")).toHaveLength(0);
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(store.getOutcomeTelemetry(workId)!.state).toBe("closed");
+  });
+
+  // Positive control: with the pull request still open on the recorded head, the same resume dispatches the
+  // replacement revise job exactly once.
+  test("a replacement revise row for a still-open current head is dispatched", async () => {
+    checkpointedWork();
+    const github = new FakeGitHub();
+    const mesh = new FakeMesh();
+    const { reconciler } = make(github, mesh);
+    seedPriorJob(mesh);
+    store.enqueueOutbox({
+      key: `revise-replace:${workId}@${HEAD}:${PRIOR_JOB}`, workId, purpose: "revise",
+      payload: { repo: "rfcclub/anima", number: 12, head: HEAD, failedJobId: PRIOR_JOB, replacement: true },
+    });
+
+    await reconciler.tick();
+
+    expect(mesh.jobsOfType("revise")).toHaveLength(1);
+    expect(store.getWork(workId)!.state).toBe("checkpointed");
+    expect(store.listEvents(workId).filter((event) => event.kind === "revise-dispatched")).toHaveLength(2);
+  });
+
+  // Negative control: a moved head is not the head the row names; the row is not dispatched for it.
+  test("negative control: a moved head is not dispatched by the queued replacement row", async () => {
+    checkpointedWork();
+    const github = new FakeGitHub();
+    const mesh = new FakeMesh();
+    const { reconciler } = make(github, mesh);
+    seedPriorJob(mesh);
+    store.enqueueOutbox({
+      key: `revise-replace:${workId}@${HEAD}:${PRIOR_JOB}`, workId, purpose: "revise",
+      payload: { repo: "rfcclub/anima", number: 12, head: HEAD, failedJobId: PRIOR_JOB, replacement: true },
+    });
+    github.current = pullRequest({ headSha: "c".repeat(40) });
+
+    await reconciler.tick();
+
+    expect(mesh.jobsOfType("revise")).toHaveLength(0);
+    expect(store.getWork(workId)!.prHead).toBe("c".repeat(40));
+  });
+});

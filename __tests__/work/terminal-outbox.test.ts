@@ -304,3 +304,71 @@ describe("the legacy review-slot backfill yields to the review-order lane", () =
     }
   });
 });
+
+// rfcclub/anima#815: a review or revise operation queued while the pull request was still open must not be replayed
+// once the pull request has become terminal. The still-open current head is the positive control: the same queued
+// row is executed and completed when the pull request is still open.
+describe("outbox replay after the pull request became terminal (rfcclub/anima#815)", () => {
+  function queueReviewRow(key = `review:${workId}:12@${HEAD}`) {
+    store.enqueueOutbox({
+      key, workId, purpose: "review",
+      payload: { repo: "rfcclub/anima", number: 12, head: HEAD },
+    });
+  }
+
+  test("a review row queued before the pull request merged is retired, never replayed to Mesh", async () => {
+    queueReviewRow();
+    const { github, mesh, reconciler } = make();
+    github.current = pr({ state: "closed", merged: true });
+    github.reviewList = [review()];
+
+    await reconciler.tick();
+
+    expect(store.getWork(workId)!.state).toBe("accepted");
+    expect(mesh.enqueueCalls).toBe(0);
+    expect(store.listOutbox(workId).find((entry) => entry.key === `review:${workId}:12@${HEAD}`)!.status).toBe("superseded");
+    expect(store.listEvents(workId).filter((event) => event.kind === "terminal-jobs-retired")).toHaveLength(1);
+  });
+
+  test("a review row queued before the pull request closed without merge is retired, never replayed to Mesh", async () => {
+    queueReviewRow();
+    const { github, mesh, reconciler } = make();
+    github.current = pr({ state: "closed", merged: false });
+
+    await reconciler.tick();
+
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(store.getOutcomeTelemetry(workId)!.state).toBe("closed");
+    expect(mesh.enqueueCalls).toBe(0);
+    expect(store.listOutbox(workId).find((entry) => entry.key === `review:${workId}:12@${HEAD}`)!.status).toBe("superseded");
+  });
+
+  // Positive control: the same queued row is executed and completed while the pull request is still open on the
+  // recorded head.
+  test("a review row queued for a still-open current head is executed, not retired", async () => {
+    queueReviewRow();
+    const { github, mesh, reconciler } = make();
+    github.current = pr();
+
+    await reconciler.tick();
+
+    expect(mesh.enqueueCalls).toBe(1);
+    expect(mesh.reviewJobs()).toHaveLength(1);
+    expect(store.listOutbox(workId).find((entry) => entry.key === `review:${workId}:12@${HEAD}`)!.status).toBe("done");
+    expect(store.listEvents(workId).filter((event) => event.kind === "terminal-jobs-retired")).toHaveLength(0);
+  });
+
+  // Negative control for the still-open case: the row is only executed while the head it names is the current one;
+  // when the pull request ends, the identical row is retired instead.
+  test("negative control: the still-open head that executes the row is the only case that does", async () => {
+    queueReviewRow();
+    const { github, mesh, reconciler } = make();
+    github.current = pr({ state: "closed", merged: true });
+    github.reviewList = [review()];
+
+    await reconciler.tick();
+
+    expect(mesh.enqueueCalls).toBe(0);
+    expect(store.listOutbox(workId).find((entry) => entry.key === `review:${workId}:12@${HEAD}`)!.status).toBe("superseded");
+  });
+});
