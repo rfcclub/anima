@@ -107,7 +107,7 @@ export function createLaneSlotReloader(options: LaneSlotReloaderOptions): LaneSl
 
 function sameKiroConfig(a: KiroSlotConfig | undefined, b: KiroSlotConfig | undefined): boolean {
   if (!a || !b) return !a && !b;
-  return a.binary === b.binary && a.budget === b.budget && a.trust === b.trust && a.repos.join(",") === b.repos.join(",");
+  return a.binary === b.binary && a.budget === b.budget && a.trust === b.trust && a.repos.join(",") === b.repos.join(",") && a.privateRepos.join(",") === b.privateRepos.join(",");
 }
 
 /** The slot list as the log line names it: `provider/model=slots` entries in the order they fill. */
