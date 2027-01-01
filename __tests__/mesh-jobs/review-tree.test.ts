@@ -301,13 +301,13 @@ describe("createReviewerImpact logging (#1517)", () => {
     const records: CodeMapRunRecord[] = [];
     const impact = createReviewerImpact(
       { enabled: true, binary: "/x/fovea" },
-      { defaultBase: "main", run: async () => "Error: code_map timed out in /Users/someone/secret/tree\nmore", logCodeMap: (r) => records.push(r) },
+      { defaultBase: "main", run: async () => "Error: code_map timed out in /srv/private/work/tree\nmore", logCodeMap: (r) => records.push(r) },
     );
     expect(await impact(input())).toBeNull();
     expect(records).toHaveLength(1);
     expect(records[0]).toMatchObject({ event: "code_map_run", caller: "review-impact", action: "impact", outcome: "error" });
     expect(records[0]!.reason).toContain("timed out");
-    expect(records[0]!.reason).not.toContain("/Users");
+    expect(records[0]!.reason).not.toContain("/srv");
   });
 
   test("a thrown run leaves one failure record and no impact", async () => {
