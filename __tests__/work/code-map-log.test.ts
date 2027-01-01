@@ -25,6 +25,14 @@ describe("sanitizeCodeMapReason edge cases", () => {
     expect(sanitizeCodeMapReason("Error: cannot open /srv: permission denied")).toBe("cannot open <path>: permission denied");
   });
 
+  test("masks a second path after a colon", () => {
+    expect(sanitizeCodeMapReason("Error: cannot open /srv: copy from /home/jo/x failed")).toBe("cannot open <path>: copy from <path>");
+  });
+
+  test("masks a whole path that holds a colon", () => {
+    expect(sanitizeCodeMapReason("Error: open /data/a:b/secret")).toBe("open <path>");
+  });
+
   test("leaves a standalone slash alone", () => {
     expect(sanitizeCodeMapReason("Error: unexpected token / in x")).toBe("unexpected token / in x");
   });
