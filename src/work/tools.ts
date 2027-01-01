@@ -12,7 +12,8 @@ import { bashCommandRecord, defaultLogCommand, defaultLogViolation, type PolicyV
 import { checkBroadScan, checkFullSuite, checkKillByName } from "../tools/policy-enforcer";
 import { sandboxCommand, sanitizedEnv, SANDBOX_BINARY } from "./sandbox";
 import { spawnSession, sweepRoot, type SessionHandle, type StopResult } from "./supervisor";
-import { CODE_MAP_DEFINITION, runFovea, type FoveaAction, type FoveaConfig } from "./fovea";
+import { CODE_MAP_DEFINITION, type FoveaAction, type FoveaConfig } from "./fovea";
+import { runFoveaLogged, type CodeMapRunRecord } from "./code-map-log";
 import { executePluginTool, prepareWorkPlugins, type WorkPluginsConfig } from "../plugins/runner";
 import { formatInvalidPathForm, WORK_KEY_ERRORS } from "./tool-errors";
 import {
@@ -47,6 +48,8 @@ export interface WorkToolsInput {
   logCommand?: (record: ToolCommandRecord) => void;
   /** Receives a refused bash call. Defaults to a JSON line on console.warn, as in executeTool. */
   logViolation?: (record: PolicyViolationRecord) => void;
+  /** Receives one record per code_map call. Defaults to a JSON line on console.info. */
+  logCodeMap?: (record: CodeMapRunRecord) => void;
   /** The host's remote full-suite step. When set, the full_suite tool is offered; the session never sees its settings. */
   fullSuite?: (commit: string, signal?: AbortSignal) => Promise<string>;
   /** Optional opt-in read-only code_map tool via configured fovea binary. Off by default. */
@@ -344,7 +347,7 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
         }
         case "code_map": {
           if (!input.codeMap?.enabled) return { text: `Error: unknown tool ${call.name}`, ok: false };
-          const text = await runFovea(
+          const text = await runFoveaLogged(
             {
               action: args.action as FoveaAction,
               query: args.query as string | undefined,
@@ -358,6 +361,7 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
               onHandle: (h) => active.add(h),
               onHandleDone: (h) => active.delete(h),
             },
+            { caller: input.agent ?? "work", ...(input.logCodeMap ? { log: input.logCodeMap } : {}) },
           );
           return { text, ok: !text.startsWith("Error:") };
         }

@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { classifyGitFailure, createReviewerImpact, gitPrivileges, reviewPoster, reviewTreePreparer } from "../../src/mesh-jobs/review-tree";
+import type { CodeMapRunRecord } from "../../src/work/code-map-log";
 import { DIFF_ONLY_NOTE, withDiffOnlyNote } from "../../src/tools/review-head";
 
 let dir: string;
@@ -290,5 +291,45 @@ describe("createReviewerImpact (#278)", () => {
 describe("classifyGitFailure unreadable tree", () => {
   test("a checkout that cannot read the head's tree is reported as a missing commit", () => {
     expect(classifyGitFailure("fatal: unable to read tree (abc123)")).toBe("commit not found");
+  });
+});
+
+describe("createReviewerImpact logging (#1517)", () => {
+  const input = () => ({ repo: "rfcclub/anima", pr: 1, headSha: head, baseRef: "main", tree: dir });
+
+  test("an Error: result leaves one sanitized failure record and no impact", async () => {
+    const records: CodeMapRunRecord[] = [];
+    const impact = createReviewerImpact(
+      { enabled: true, binary: "/x/fovea" },
+      { defaultBase: "main", run: async () => "Error: code_map timed out in /srv/private/work/tree\nmore", logCodeMap: (r) => records.push(r) },
+    );
+    expect(await impact(input())).toBeNull();
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ event: "code_map_run", caller: "review-impact", action: "impact", outcome: "error" });
+    expect(records[0]!.reason).toContain("timed out");
+    expect(records[0]!.reason).not.toContain("/srv");
+  });
+
+  test("a thrown run leaves one failure record and no impact", async () => {
+    const records: CodeMapRunRecord[] = [];
+    const impact = createReviewerImpact(
+      { enabled: true, binary: "/x/fovea" },
+      { defaultBase: "main", run: async () => { throw new Error("spawn failed"); }, logCodeMap: (r) => records.push(r) },
+    );
+    expect(await impact(input())).toBeNull();
+    expect(records.map((r) => r.outcome)).toEqual(["error"]);
+  });
+
+  test("a successful run leaves one record with duration and size", async () => {
+    const records: CodeMapRunRecord[] = [];
+    const impact = createReviewerImpact(
+      { enabled: true, binary: "/x/fovea" },
+      { defaultBase: "main", run: async () => "changed: a.ts", logCodeMap: (r) => records.push(r) },
+    );
+    expect(await impact(input())).toBe("changed: a.ts");
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ outcome: "ok", size: 13 });
+    expect(records[0]!.durationMs).toBeGreaterThanOrEqual(0);
+    expect(records[0]!.reason).toBeUndefined();
   });
 });
