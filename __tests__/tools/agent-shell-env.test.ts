@@ -328,3 +328,14 @@ describe("agent shells run with a HOME of their own (#1356)", () => {
     expect(isolatedShellEnvironment("finn").HOME).toBe(home);
   });
 });
+
+describe("agent names and unnamed shells (#1508)", () => {
+  test("names that differ only in case share one home and one gh directory", async () => {
+    expect(agentShellHome("Finn")).toBe(agentShellHome("finn"));
+    expect(isolatedShellEnvironment("Finn").GH_CONFIG_DIR).toBe(isolatedShellEnvironment("finn").GH_CONFIG_DIR);
+  });
+
+  test("an unnamed shell shares the unknown home", () => {
+    expect(agentShellHome(undefined).endsWith("unknown")).toBe(true);
+  });
+});

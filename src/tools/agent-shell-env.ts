@@ -7,8 +7,10 @@
  * configuration (#1356), so a command that sets its own `GIT_CONFIG_COUNT` finds no credential helper of the
  * operator's to fall back to, and commits carry the agent's identity, not the operator's. The file tools refuse the
  * operator's credential files. A shell the agent drives (`agentShellEnvironment`) also gets a `HOME` of its own
- * (#1356), so a command that unsets `GH_TOKEN` and `GH_CONFIG_DIR` finds no stored gh login, SSH key or git
- * credential file of the operator's under `~`. An absolute path to the operator's home is still readable by the
+ * (#1356), so a command that unsets `GH_TOKEN` and `GH_CONFIG_DIR` finds no stored gh login or git credential
+ * file of the operator's under `~`. Git over SSH is covered through `GIT_SSH_COMMAND`; a direct `ssh` call is not:
+ * OpenSSH finds the user's SSH directory through the account database, not `$HOME`, so it can still use the
+ * account's default keys. Only the operating-system sandbox stops that. An absolute path to the operator's home is still readable by the
  * account; only the operating-system sandbox stops that.
  */
 import { mkdirSync } from "node:fs";
@@ -55,7 +57,9 @@ export function resetShellTokenFailures(): void {
 
 /** The environment without any token: what a shell gets when nothing is minted for it. */
 function safeAgentName(agentName?: string): string {
-  return /^[a-z0-9][a-z0-9_-]*$/i.test(agentName ?? "") ? agentName! : "unknown";
+  // Lowercased so `Finn` and `finn` share one directory on case-sensitive and case-insensitive filesystems alike.
+  // Every missing or invalid name shares the `unknown` home on purpose; no token is minted for it.
+  return /^[a-z0-9][a-z0-9_-]*$/i.test(agentName ?? "") ? agentName!.toLowerCase() : "unknown";
 }
 
 /** The `HOME` a shell the agent drives runs with: `~/.anima/agent-home/<agent>` under the operator's home (#1356). */
@@ -117,9 +121,11 @@ export async function agentShellEnvironment(
   mint: ShellTokenMinter = mintGithubShellToken,
 ): Promise<NodeJS.ProcessEnv> {
   const env = isolatedShellEnvironment(agentName);
-  // The agent's own HOME (#1356): gh, git, ssh and every other tool that looks under `~` for a login finds the
-  // agent's empty home, not the operator's. Rooms and substrate keep resolving to the operator's directories, so an
-  // `anima` command run from the shell still finds them. Room extraActions are written by the operator and keep the
+  // The agent's own HOME (#1356): gh, git and other tools that look under `~` for a login find the agent's
+  // empty home, not the operator's. A direct `ssh` call is not covered (OpenSSH reads the account database, so it can
+  // still use the account's default keys); only the operating-system sandbox stops that. Only the rooms and substrate
+  // directories are forwarded (`ANIMA_ROOMS_DIR`, `ANIMA_SUBSTRATE_DIR`), so an `anima` command run from the shell
+  // finds them. Any other HOME-based state resolves under the agent home: an agent shell is not an operator shell. Room extraActions are written by the operator and keep the
   // operator's HOME (they use `isolatedShellEnvironment`).
   const paths = animaPaths();
   const home = agentShellHome(agentName);
