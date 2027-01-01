@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { handleGithubTool } from "../tools/github-app";
 import { ApfsCloneError, cloneDirectoryApfs, isLinkedWorktree, isMacOs, isNormalRepository } from "../work/apfs-clone";
 import { runFovea, type FoveaConfig } from "../work/fovea";
+import { runFoveaLogged, type CodeMapRunRecord } from "../work/code-map-log";
 import { redactSecrets } from "../work/publish-secrets";
 import type { ReviewEvent } from "./consumer";
 
@@ -314,6 +315,8 @@ export interface CreateReviewerImpactOptions {
   parentEnv?: Record<string, string | undefined>;
   sandboxBinary?: string;
   run?: typeof runFovea;
+  /** Receives one record per code-map run. Defaults to a JSON line on console.info. */
+  logCodeMap?: (record: CodeMapRunRecord) => void;
 }
 
 function verifyGitRef(cwd: string, ref: string): boolean {
@@ -362,7 +365,7 @@ export function createReviewerImpact(
       const home = join(workRoot, "home");
       mkdirSync(tmp, { recursive: true, mode: 0o700 });
       mkdirSync(home, { recursive: true, mode: 0o700 });
-      const out = await run(
+      const out = await runFoveaLogged(
         { action: "impact", base: targetBase, tokens },
         {
           config: codeMap,
@@ -374,6 +377,8 @@ export function createReviewerImpact(
           ...(signal ? { signal } : {}),
           ...(options.sandboxBinary ? { sandboxBinary: options.sandboxBinary } : {}),
         },
+        { caller: "review-impact", ...(options.logCodeMap ? { log: options.logCodeMap } : {}) },
+        run,
       );
       if (!out.trim() || out.startsWith("Error:")) return null;
       return out;

@@ -28,6 +28,7 @@ import type { WorkOrderQueue } from "./order-queue";
 import type { OrderSessionOutcome } from "./order-runner";
 import type { OpenPrCandidate, PrFeedbackSummary } from "./order-scanner";
 import { agentActivity } from "../mesh-a2a/agent-activity";
+import { sanitizeCodeMapReason } from "./code-map-log";
 import { redactSecrets } from "./publish-secrets";
 
 const DEFAULT_REVIEW_TURN_TIMEOUT_MS = 30 * 60_000;
@@ -285,7 +286,8 @@ export async function createReviewOrderWorkerTick(
               tree: tree.dir,
               signal,
             });
-          } catch {
+          } catch (err) {
+            log("error", "review impact failed; reviewing without it", { repo: order.repo, pr: prNumber, reason: sanitizeCodeMapReason(err instanceof Error ? err.message : String(err)) });
             impact = null;
           }
         }
