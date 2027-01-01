@@ -627,4 +627,17 @@ describe("body-only change request (#1509)", () => {
     await t.verify({ order: o, workspace: ws, outcome: done, phase: "post" } as never);
     expect(await pre()).toEqual({ ok: true, prNumber: 1, prHead: head });
   });
+
+  test("a restart (a second verifier) runs one extra session, then the same feedback is a no-op (#1514)", async () => {
+    const fb = { newestFeedbackAt: "2026-12-31T20:28:00.000Z" };
+    const first = mk(fb).verify;
+    const call = (v: typeof first, phase: string) => v({ order, workspace: ws, outcome: done, phase } as never);
+    await call(first, "pre");
+    await call(first, "post");
+    expect(await call(first, "pre")).toMatchObject({ ok: true, noop: true });
+    const second = mk(fb).verify;
+    expect(await call(second, "pre")).toEqual({ ok: true, prNumber: 1, prHead: head });
+    expect(await call(second, "post")).toMatchObject({ ok: true, noop: true });
+    expect(await call(second, "pre")).toMatchObject({ ok: true, noop: true });
+  });
 });

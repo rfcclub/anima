@@ -221,9 +221,12 @@ export function createOrderDoneVerifier(deps: {
   };
 
   // Feedback fingerprint of the last standing change request a session answered, per pull request (#1509).
+  // Not persisted, on purpose (#1514): after a host restart the map is empty, so each standing body-only change request
+  // gets one extra session before it is recorded again. That is duplicate work only; nothing is merged or lost.
   const answeredChangeRequests = new Map<string, string>();
   // Fingerprint the pre-check read for an order, recorded as answered once its session ends: feedback posted while the
   // session ran was never seen by it and must still run a session.
+  // Also lost on restart: a restart while a session runs makes the same change request run a session again.
   const pendingChangeRequests = new Map<string, string>();
 
   return async ({ order, workspace, outcome, phase }) => {
