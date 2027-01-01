@@ -24,7 +24,7 @@ const MAX_LOGGED_REASON_CHARS = 200;
 export function sanitizeCodeMapReason(text: string): string {
   const first = text.replace(/^Error:\s*/, "").split("\n")[0] ?? "";
   const masked = redactSecrets(first)
-    .replace(/(?:[A-Za-z]:)?(?:[\\/][^\s\\/'"`:;,()]+){2,}[\\/]?/g, "<path>")
+    .replace(/(?<![\w.])(?:[A-Za-z]:)?[\\/].*$/, "<path>")
     .replace(/[^\x20-\x7e]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
