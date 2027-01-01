@@ -35,6 +35,8 @@ export interface MeshSessionHandlerDeps {
   /** The agent's own conversations: each agent answers with its own registration credential. */
   conversation(agentId: string): MeshConversationPort;
   markReplied(agentId: string, sourceRef: string): void;
+  /** False when the agent's room cannot post on GitHub (no `anima_github`). Absent: the notice is never added. */
+  canPostOnGithub?(agentId: string): Promise<boolean> | boolean;
   log?(level: "info" | "warn", message: string, fields: Record<string, unknown>): void;
 }
 
@@ -71,6 +73,25 @@ export function isToolCallMarkup(text: string): boolean {
   return text.trim().length > 0 && rest.length === 0;
 }
 
+/** Put at the start of a review request's turn when the room has no `anima_github`: `gh` in the shell is read-only. */
+export const CANNOT_POST_NOTICE = [
+  "[mesh] You cannot post on GitHub in this session: your room has no anima_github tool, and gh in the shell is read-only.",
+  "Do not look for another way to post. Start your answer with \"cannot post on GitHub\", then give the full verdict so the requester can post it:",
+  "the review event (APPROVE, REQUEST_CHANGES or COMMENT), the review body, and every inline comment with its file path and line.",
+  "If you run out of tool calls, still return what you have and say it is incomplete.",
+].join("\n");
+
+/** True when a request asks for a pull request review. */
+export function isReviewRequest(source: Pick<MeshSource, "subject" | "content">): boolean {
+  return /\breview(s|ed|ing)?\b/i.test(`${source.subject ?? ""}\n${source.content}`);
+}
+
+/** The turn context for a mesh request: the request, and the notice when it is a review the room cannot post. */
+export function buildMeshTurnContext(source: MeshSource, canPost: boolean): string {
+  const request = formatMeshRequest(source);
+  return !canPost && isReviewRequest(source) ? `${CANNOT_POST_NOTICE}\n\n${request}` : request;
+}
+
 const NEVER = new AbortController().signal;
 
 /** Same text the non-gate path hands an agent. */
@@ -100,7 +121,8 @@ export function createMeshSessionHandlers(deps: MeshSessionHandlerDeps) {
         return `mesh-session:${sourceRef}:replayed`;
       }
       if (signal.aborted) return `mesh-session:${sourceRef}:late`;
-      const request = source ? formatMeshRequest(source) : candidate.summary;
+      const canPost = deps.canPostOnGithub ? await deps.canPostOnGithub(agentId) : true;
+      const request = source ? buildMeshTurnContext(source, canPost) : candidate.summary;
       const channelId = `mesh:${grant.leaseId}`;
       const first = asResult(await deps.runTurn(agentId, request, channelId, signal));
       let text = first.text;
