@@ -26,7 +26,7 @@ describe("sanitizeCodeMapReason edge cases", () => {
   });
 
   test("masks a second path after a colon", () => {
-    expect(sanitizeCodeMapReason("Error: cannot open /srv: copy from /home/jo/x failed")).toBe("cannot open <path>: copy from <path>");
+    expect(sanitizeCodeMapReason("Error: cannot open /srv: copy from /data/jo/x failed")).toBe("cannot open <path>: copy from <path>");
   });
 
   test("masks a whole path that holds a colon", () => {
