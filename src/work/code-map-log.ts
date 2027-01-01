@@ -22,9 +22,9 @@ const MAX_LOGGED_REASON_CHARS = 200;
 
 /** First line of a failure, with absolute paths and secrets masked, cut to a short length. */
 export function sanitizeCodeMapReason(text: string): string {
-  const first = text.replace(/^Error:\s*/, "").split("\n")[0] ?? "";
+  const first = text.replace(/^Error:\s*/, "").split(/\r\n|[\n\r\u2028\u2029]/)[0] ?? "";
   const masked = redactSecrets(first)
-    .replace(/(?<![\w.])(?:[A-Za-z]:)?[\\/].*$/, "<path>")
+    .replace(/(?<![\w.])(?:[A-Za-z]:)?[\\/](?=[^\s\\/])[^:]*/, "<path>")
     .replace(/[^\x20-\x7e]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
