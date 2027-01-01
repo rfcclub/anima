@@ -57,7 +57,7 @@ export function resetShellTokenFailures(): void {
 
 /** The environment without any token: what a shell gets when nothing is minted for it. */
 function safeAgentName(agentName?: string): string {
-  // Lowercased so `Finn` and `finn` share one directory on case-sensitive and case-insensitive filesystems alike.
+  // Lowercased so names that differ only in case share one directory on case-sensitive and case-insensitive filesystems alike.
   // Every missing or invalid name shares the `unknown` home on purpose; no token is minted for it.
   return /^[a-z0-9][a-z0-9_-]*$/i.test(agentName ?? "") ? agentName!.toLowerCase() : "unknown";
 }
