@@ -8,3 +8,4 @@ home-path commit*7e0c618* # The merge commit 7e0c6180 names the local clone dire
 non-english scripts/work-adapter-report.ts # An earlier commit on this change wrote the Turkish dotless i in a comment; the current head spells it out, and only a history rewrite would remove the old blob.
 non-english src/identity-runtime/substrate-load.test.ts # Deliberate non-ASCII file names: the test checks the declared-path boundary against Unicode letters.
 non-english commit*72a2e287* # The commit message quotes the non-ASCII fixture names (e-acute, Japanese, Vietnamese) from the test it adds. It is already pushed and a force push is refused, so only a history rewrite would remove it.
+home-path __tests__/mesh-jobs/review-tree.test.ts # An earlier commit on this change used a literal home fixture path; the current head uses a neutral path, which only a history rewrite would remove.
