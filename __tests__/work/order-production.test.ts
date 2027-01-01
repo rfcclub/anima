@@ -620,7 +620,7 @@ describe("body-only change request (#1509)", () => {
 
   test("feedback posted while the session ran is not recorded as answered", async () => {
     const t = mk({ newestFeedbackAt: "2026-12-31T20:28:00.000Z" });
-    const o = { ...order, orderId: "ord_1" } as never;
+    const o = { kind: "resolve-review", repo: "o/a", prNumber: 1, prHead: head, assignee: null, orderId: "ord_1" } as never;
     const pre = () => t.verify({ order: o, workspace: ws, outcome: done, phase: "pre" } as never);
     expect(await pre()).toEqual({ ok: true, prNumber: 1, prHead: head });
     t.cur.newestFeedbackAt = "2026-12-31T21:00:00.000Z";
