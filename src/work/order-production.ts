@@ -220,7 +220,10 @@ export function createOrderDoneVerifier(deps: {
     return key ? deps.authorActorByAgent[key]!.toLowerCase() : null;
   };
 
-  return async ({ order, workspace, outcome }) => {
+  // Feedback fingerprint of the last standing change request a session answered, per pull request (#1509).
+  const answeredChangeRequests = new Map<string, string>();
+
+  return async ({ order, workspace, outcome, phase }) => {
     const expectedActor = expectedActorFor(order.assignee);
     if (order.kind === "implement") {
       const prs = await deps.listOpenPrs(order.repo);
@@ -344,6 +347,21 @@ export function createOrderDoneVerifier(deps: {
         if (green) {
           const merged = await deps.mergePullRequest(order.repo, order.prNumber, fb.headSha);
           if (merged.merged) return { ok: true, prNumber: order.prNumber, prHead: fb.headSha, merged: true };
+        }
+      }
+      // A standing change request that no session has answered yet (for this head and this feedback) must reach the
+      // author: the pre-check does not settle it, so a session runs (#1509). The check after that session records it,
+      // and the same feedback is then a no-op again (#1138).
+      const onlyChangeRequest = fb.changeRequests > 0 && !unresolved;
+      if (onlyChangeRequest) {
+        const key = `${order.repo}#${order.prNumber}`;
+        const fingerprint = `${fb.headSha.toLowerCase()}|${fb.changeRequests}|${fb.newestFeedbackAt ?? ""}`;
+        if (phase === "pre") {
+          if (answeredChangeRequests.get(key) !== fingerprint) {
+            return { ok: true, prNumber: order.prNumber, prHead: fb.headSha };
+          }
+        } else {
+          answeredChangeRequests.set(key, fingerprint);
         }
       }
       // Nothing to resolve and nothing merged: a no-op check. The runner queues the next check with a backoff.

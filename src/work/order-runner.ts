@@ -116,6 +116,8 @@ export interface RunNextWorkOrderDeps {
     order: WorkOrder;
     workspace: OrderWorkspace;
     outcome: Extract<OrderSessionOutcome, { status: "done" }>;
+    /** "pre" is the check before a session runs: it records nothing. Absent or "post" is the check after a session. */
+    phase?: "pre" | "post";
   }) => Promise<{ ok: true; prNumber?: number; prHead?: string; merged?: boolean; terminal?: boolean; noop?: boolean } | { ok: false; reason: string }>;
   checkpointCommit?: (input: {
     order: WorkOrder;
@@ -390,7 +392,7 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
     let preVerified: Awaited<ReturnType<NonNullable<typeof deps.verifyDone>>> | null = null;
     if (order.kind === "resolve-review" && order.prNumber !== null && deps.verifyDone) {
       try {
-        const pre = await deps.verifyDone({ order, workspace, outcome: { status: "done" } });
+        const pre = await deps.verifyDone({ order, workspace, outcome: { status: "done" }, phase: "pre" });
         if (pre.ok && (pre.noop === true || pre.merged === true || pre.terminal === true)) preVerified = pre;
       } catch {
         preVerified = null;
