@@ -590,3 +590,41 @@ describe("createOrderDoneVerifier head wait", () => {
     expect(t.sleeps.length).toBe(3);
   });
 });
+
+describe("body-only change request (#1509)", () => {
+  const head = "a".repeat(40);
+  const mk = (fb: { newestFeedbackAt: string }) => {
+    const cur = { ...fb };
+    const verify = createOrderDoneVerifier({
+      listOpenPrs: async () => [],
+      readPrFeedback: async () => ({
+        headSha: head, state: "open", merged: false, authorLogin: "x", changeRequests: 1, unresolvedComments: 0,
+        reviewRound: 1, newestFeedbackAt: cur.newestFeedbackAt,
+      }),
+    });
+    return { verify, cur };
+  };
+  const order = { kind: "resolve-review", repo: "o/a", prNumber: 1, prHead: head, assignee: null } as never;
+  const ws = { tree: "/t", home: "/h", branch: "b" } as never;
+  const done = { status: "done" } as const;
+
+  test("runs a session once per feedback, and again for a newer change request", async () => {
+    const t = mk({ newestFeedbackAt: "2026-12-31T20:28:00.000Z" });
+    const pre = () => t.verify({ order, workspace: ws, outcome: done, phase: "pre" } as never);
+    expect(await pre()).toEqual({ ok: true, prNumber: 1, prHead: head });
+    expect(await t.verify({ order, workspace: ws, outcome: done, phase: "post" } as never)).toMatchObject({ ok: true, noop: true });
+    expect(await pre()).toMatchObject({ ok: true, noop: true });
+    t.cur.newestFeedbackAt = "2026-12-31T21:00:00.000Z";
+    expect(await pre()).toEqual({ ok: true, prNumber: 1, prHead: head });
+  });
+
+  test("feedback posted while the session ran is not recorded as answered", async () => {
+    const t = mk({ newestFeedbackAt: "2026-12-31T20:28:00.000Z" });
+    const o = { kind: "resolve-review", repo: "o/a", prNumber: 1, prHead: head, assignee: null, orderId: "ord_1" } as never;
+    const pre = () => t.verify({ order: o, workspace: ws, outcome: done, phase: "pre" } as never);
+    expect(await pre()).toEqual({ ok: true, prNumber: 1, prHead: head });
+    t.cur.newestFeedbackAt = "2026-12-31T21:00:00.000Z";
+    await t.verify({ order: o, workspace: ws, outcome: done, phase: "post" } as never);
+    expect(await pre()).toEqual({ ok: true, prNumber: 1, prHead: head });
+  });
+});

@@ -220,7 +220,13 @@ export function createOrderDoneVerifier(deps: {
     return key ? deps.authorActorByAgent[key]!.toLowerCase() : null;
   };
 
-  return async ({ order, workspace, outcome }) => {
+  // Feedback fingerprint of the last standing change request a session answered, per pull request (#1509).
+  const answeredChangeRequests = new Map<string, string>();
+  // Fingerprint the pre-check read for an order, recorded as answered once its session ends: feedback posted while the
+  // session ran was never seen by it and must still run a session.
+  const pendingChangeRequests = new Map<string, string>();
+
+  return async ({ order, workspace, outcome, phase }) => {
     const expectedActor = expectedActorFor(order.assignee);
     if (order.kind === "implement") {
       const prs = await deps.listOpenPrs(order.repo);
@@ -264,6 +270,7 @@ export function createOrderDoneVerifier(deps: {
       if (staged && staged !== fb.headSha.toLowerCase()) {
         return { ok: false, reason: `PR #${order.prNumber} head unchanged (${fb.headSha}); push a new commit` };
       }
+      if (fb.merged || fb.state !== "open") answeredChangeRequests.delete(`${order.repo}#${order.prNumber}`);
       if (fb.merged) {
         // Merged ends the check loop and is reported as merged: the agent takes new work.
         return { ok: true, prNumber: order.prNumber, prHead: fb.headSha, merged: true };
@@ -344,6 +351,23 @@ export function createOrderDoneVerifier(deps: {
         if (green) {
           const merged = await deps.mergePullRequest(order.repo, order.prNumber, fb.headSha);
           if (merged.merged) return { ok: true, prNumber: order.prNumber, prHead: fb.headSha, merged: true };
+        }
+      }
+      // A standing change request that no session has answered yet (for this head and this feedback) must reach the
+      // author: the pre-check does not settle it, so a session runs (#1509). The check after that session records it,
+      // and the same feedback is then a no-op again (#1138).
+      const onlyChangeRequest = fb.changeRequests > 0 && !unresolved;
+      if (onlyChangeRequest) {
+        const key = `${order.repo}#${order.prNumber}`;
+        const fingerprint = `${fb.headSha.toLowerCase()}|${fb.changeRequests}|${fb.newestFeedbackAt ?? ""}`;
+        if (phase === "pre") {
+          if (answeredChangeRequests.get(key) !== fingerprint) {
+            pendingChangeRequests.set(order.orderId, fingerprint);
+            return { ok: true, prNumber: order.prNumber, prHead: fb.headSha };
+          }
+        } else {
+          answeredChangeRequests.set(key, pendingChangeRequests.get(order.orderId) ?? fingerprint);
+          pendingChangeRequests.delete(order.orderId);
         }
       }
       // Nothing to resolve and nothing merged: a no-op check. The runner queues the next check with a backoff.
