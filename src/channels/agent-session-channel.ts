@@ -76,6 +76,16 @@ export class AgentSessionChannel implements ChannelHandler {
     this.log = options.log;
   }
 
+  /** True when the agent's room lists `tool` in its allowed tools; the tool's own gate refuses it otherwise. */
+  async roomAllowsTool(agentName: string, tool: string): Promise<boolean> {
+    let agent = this.agentCache.get(agentName) ?? null;
+    if (!agent) {
+      agent = await this.loader.load(agentName);
+      this.agentCache.set(agentName, agent);
+    }
+    return agent.config.policy.allowedTools?.includes(tool) ?? false;
+  }
+
   async handleMessage(msg: ChannelMessage): Promise<ChannelResponse> {
     return this.runAgentTurn(msg);
   }

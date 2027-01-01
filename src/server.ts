@@ -1439,6 +1439,7 @@ if (import.meta.main) {
                 }))(createMeshSessionHandlers({
                   runTurn: createMeshChannelTurn(meshChannels),
                   conversation: conversationFor,
+                  canPostOnGithub: async (agentId) => (await meshChannels.get(agentId)?.roomAllowsTool(agentId, "anima_github")) ?? false,
                   markReplied: (agentId, sourceRef) => activationStore.markMeshReplied(agentId, sourceRef, Date.now()),
                   log: (level, message, fields) => log(level, message, fields),
                 })),

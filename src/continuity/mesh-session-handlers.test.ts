@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import type { ActivationCandidate } from "./activation-candidate";
 import type { BudgetGrant } from "./activation-budget";
 import type { MeshSource } from "./activation-store";
-import { createMeshSessionHandlers, isToolCallMarkup, type MeshConversationPort } from "./mesh-session-handlers";
+import { CANNOT_POST_NOTICE, createMeshSessionHandlers, isToolCallMarkup, type MeshConversationPort } from "./mesh-session-handlers";
 
 const candidate = { agentId: "finn", sourceRef: "a2a:conv-9", summary: "review PR example/repo#1" } as ActivationCandidate;
 const grant = { leaseId: "lease-1" } as BudgetGrant;
@@ -265,4 +265,36 @@ test("an empty first turn that used tools is not retried and says so", async () 
 test("an unclosed tool call in the retry is markup, not an answer", () => {
   expect(isToolCallMarkup('<tool_call>{"name":"mesh_send"')).toBe(true);
   expect(isToolCallMarkup('Done. <tool_call>{"name":"x"')).toBe(false);
+});
+
+function postingHarness(canPostOnGithub: boolean) {
+  const turns: string[] = [];
+  const handlers = createMeshSessionHandlers({
+    runTurn: async (_agentId, message) => { turns.push(message); return "ok"; },
+    conversation: () => ({ answered: async () => false, finish: async () => "replied" }),
+    canPostOnGithub: () => canPostOnGithub,
+    markReplied: () => {},
+  });
+  return { handlers, turns };
+}
+
+test("a review asked over the mesh of a room without anima_github starts with the cannot-post notice", async () => {
+  const t = postingHarness(false);
+  await t.handlers.executeSession({ candidate, grant, source: source(), signal: live() });
+  expect(t.turns[0]).toStartWith(CANNOT_POST_NOTICE);
+  expect(t.turns[0]).toContain("cannot post on GitHub");
+  expect(t.turns[0]).toContain("inline comment");
+  expect(t.turns[0]).toContain("[mesh from agent-claude-00000001@host-1]");
+});
+
+test("a room with anima_github gets the request unchanged", async () => {
+  const t = postingHarness(true);
+  await t.handlers.executeSession({ candidate, grant, source: source(), signal: live() });
+  expect(t.turns[0]).toBe("[mesh from agent-claude-00000001@host-1] Review PR example/repo#1, then post with anima_github.");
+});
+
+test("a request that is not a review gets no notice even without anima_github", async () => {
+  const t = postingHarness(false);
+  await t.handlers.executeSession({ candidate, grant, source: source({ content: "What is the status of the build?" }), signal: live() });
+  expect(t.turns[0]).not.toContain("cannot post");
 });
