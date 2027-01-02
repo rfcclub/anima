@@ -339,3 +339,89 @@ describe("agent names and unnamed shells (#1508)", () => {
     expect(agentShellHome(undefined).endsWith("unknown")).toBe(true);
   });
 });
+
+describe("agent shells use their own SSH directory, not the operator's (#1508 follow-up)", () => {
+  const noKey = async () => { throw new Error("no key"); };
+  let fakeBin: string;
+  let realPath: string | undefined;
+
+  beforeAll(() => {
+    // Stand-ins for the real programs: each prints its own path and the arguments it was given.
+    fakeBin = mkdtempSync(join(tmpdir(), "anima-fake-ssh-"));
+    for (const program of ["ssh", "scp", "sftp"]) {
+      writeFileSync(join(fakeBin, program), `#!/bin/sh\necho "ran=$0"\nfor a in "$@"; do echo "arg=$a"; done\n`, { mode: 0o755 });
+    }
+  });
+
+  afterAll(() => rmSync(fakeBin, { recursive: true, force: true }));
+
+  function withFakePrograms<T>(body: () => Promise<T>): Promise<T> {
+    realPath = process.env.PATH;
+    process.env.PATH = `${fakeBin}:${realPath ?? ""}`;
+    return body().finally(() => {
+      process.env.PATH = realPath;
+    });
+  }
+
+  test("ssh, scp and sftp run the real program with no operator config, agent socket, shared connection or default key", async () => {
+    await withFakePrograms(async () => {
+      const env = await agentShellEnvironment("finn", noKey);
+      const agentHome = agentShellHome("finn");
+      expect(env.PATH!.split(":")[0]).toBe(join(agentHome, "bin"));
+      for (const program of ["ssh", "scp", "sftp"]) {
+        const res = sh(env, `${program} -o IdentityAgent=/tmp/operator-agent target.example.test`);
+        expect(res.code).toBe(0);
+        expect(res.out).toContain(`ran=${join(fakeBin, program)}`);
+        const args = res.out.split("\n").filter((line) => line.startsWith("arg=")).map((line) => line.slice(4));
+        expect(args.slice(0, 2)).toEqual(["-F", "/dev/null"]);
+        for (const option of ["IdentitiesOnly=yes", "IdentityAgent=none", "ControlPath=none", "IdentityFile=/dev/null",
+          `UserKnownHostsFile=${join(agentHome, ".ssh", "known_hosts")}`]) {
+          expect(args).toContain(option);
+        }
+        // The wrapper's options come first, so the command's own -o cannot bring back an agent socket.
+        expect(args.indexOf("IdentityAgent=none")).toBeLessThan(args.indexOf("IdentityAgent=/tmp/operator-agent"));
+        expect(args.at(-1)).toBe("target.example.test");
+      }
+    });
+  });
+
+  test("the agent's own config and key are used when it has them", async () => {
+    await withFakePrograms(async () => {
+      const sshDir = join(agentShellHome("rowan"), ".ssh");
+      mkdirSync(sshDir, { recursive: true });
+      writeFileSync(join(sshDir, "config"), "Host myvps\n  HostName 203.0.113.5\n");
+      writeFileSync(join(sshDir, "id_ed25519"), "agent key\n", { mode: 0o600 });
+      const env = await agentShellEnvironment("rowan", noKey);
+      const res = sh(env, "ssh myvps");
+      expect(res.out).toContain(`arg=${join(sshDir, "config")}`);
+      expect(res.out).toContain(`arg=IdentityFile=${join(sshDir, "id_ed25519")}`);
+    });
+  });
+
+  test("building the environment again keeps one wrapper folder on PATH", async () => {
+    await withFakePrograms(async () => {
+      await agentShellEnvironment("finn", noKey);
+      const env = await agentShellEnvironment("finn", noKey);
+      const bin = join(agentShellHome("finn"), "bin");
+      expect(env.PATH!.split(":").filter((entry) => entry === bin)).toHaveLength(1);
+    });
+  });
+
+  test.skipIf(!Bun.which("ssh"))("the real ssh resolves no default key, agent socket or known_hosts of the account", async () => {
+    const env = await agentShellEnvironment("finn", noKey);
+    const agentHome = agentShellHome("finn");
+    const res = sh(env, "ssh -o IdentityAgent=/tmp/operator-agent -G target.example.test");
+    expect(res.code).toBe(0);
+    const lines = res.out.split("\n");
+    expect(lines).toContain("identitiesonly yes");
+    expect(lines).toContain("identityagent none");
+    const identities = lines.filter((line) => line.startsWith("identityfile ")).map((line) => line.slice(13));
+    expect(identities.length).toBeGreaterThan(0);
+    for (const identity of identities) expect(identity === "/dev/null" || identity.startsWith(agentHome)).toBe(true);
+    expect(lines).toContain(`userknownhostsfile ${join(agentHome, ".ssh", "known_hosts")}`);
+  });
+
+  test("room extraActions keep the operator's PATH and ssh", () => {
+    expect(isolatedShellEnvironment("finn").PATH).toBe(process.env.PATH);
+  });
+});
