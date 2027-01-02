@@ -481,6 +481,11 @@ export interface StartWorkOrderWorkerTickOptions {
    * handle's `setLaneProviders`.
    */
   lanes?: readonly LaneProvider[];
+  /**
+   * Orders a text-only `kiro` slot can never run (#1528). A `kiro` slot is not offered them, and a lane made only of
+   * `kiro` slots runs them with no slot, so the session falls back to the reviewer's own provider chain.
+   */
+  kiroUnfit?: (order: WorkOrder) => boolean;
   /** How long a claim of another lane process may go unrenewed before it is taken back. Default 90 s (three heartbeats). */
   orphanClaimMs?: number;
   /** When true, `runSession` invokes `markRunning()` itself at its actual turn/execution boundary (#1255). */
@@ -560,8 +565,9 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
     if (!stopped) fill();
   };
 
+  const unfit = (o: WorkOrder): boolean => options.kiroUnfit?.(o) === true;
   const hasKiroCandidate = (agent: string, repos: readonly string[], anyRepo = false): boolean => {
-    if (anyRepo) return hasOpenCandidate(agent);
+    if (anyRepo) return hasOpenCandidate(agent, true);
     if (repos.length === 0) return false;
     const allowed = new Set(repos.map((r) => r.trim().toLowerCase()).filter(Boolean));
     if (allowed.size === 0) return false;
@@ -571,15 +577,24 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
       .some(
         (o) =>
           allowed.has(o.repo.toLowerCase()) &&
+          !unfit(o) &&
           (o.assignee === null || o.assignee.toLowerCase() === agentLower),
       );
   };
 
-  const hasOpenCandidate = (agent: string): boolean => {
+  const hasOpenCandidate = (agent: string, forKiro = false): boolean => {
     const agentLower = agent.toLowerCase();
     return options.queue
       .list({ state: "open", lane: orderLane })
-      .some((o) => o.assignee === null || o.assignee.toLowerCase() === agentLower);
+      .some((o) => (o.assignee === null || o.assignee.toLowerCase() === agentLower) && !(forKiro && unfit(o)));
+  };
+  // A lane of `kiro` slots only has no slot for an order they cannot run; that order runs with no slot (#1528).
+  const hasUnfitCandidate = (agent: string): boolean => {
+    if (!options.kiroUnfit || !lanes || !lanes.every((lane) => lane.kind === "kiro")) return false;
+    const agentLower = agent.toLowerCase();
+    return options.queue
+      .list({ state: "open", lane: orderLane })
+      .some((o) => (o.assignee === null || o.assignee.toLowerCase() === agentLower) && unfit(o));
   };
 
   const findEligibleSlot = (agent: string, exclude: ReadonlySet<number>, skipProvider: boolean): number => {
@@ -606,7 +621,7 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
   // of waiting a tick for each; the pass ends when every agent has been asked.
   const startAgent = (agent: string, tried: Set<string>): boolean => {
     const firstSlot = lanes ? findEligibleSlot(agent, new Set(), false) : -1;
-    if (lanes && firstSlot < 0) return true;
+    if (lanes && firstSlot < 0 && !hasUnfitCandidate(agent)) return true;
     const releaseBudget = sharedBudget ? sharedBudget.tryAcquire(wakeFromBudget) : null;
     if (sharedBudget && !releaseBudget) return false;
     // The slot is held by the lane entry that started this run, whatever later changes do to the list (#1334).
