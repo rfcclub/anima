@@ -11,6 +11,7 @@ import { parseReviewHead, REVIEW_DIFF_ONLY_ENV, REVIEW_HEAD_ENV, withDiffOnlyNot
 import { APPROVAL_BOX_MARKER, approvalMarker, APPROVAL_LABEL, intentRevision, legacyApprovalLogins, noteMarker, objectionMarker, revisionMarker, WORKFLOW_LOGIN } from "../mesh-jobs/intent-quorum";
 import { reviewEventForBody, type ReviewEvent } from "../mesh-jobs/review-text";
 import { decideReviewPost } from "./review-post-rules";
+import { pushRefusalFromGit } from "../work/push-refusal";
 import { shellPermissionLevel } from "./agent-shell-rules";
 
 export interface GithubDeps {
@@ -139,11 +140,11 @@ function signAppJwt(appId: number, pem: string, nowMs: number): string {
   return `${payload}.${b64url(signature)}`;
 }
 
-type AuditReason = RefusalReason | "duplicate" | "unverifiable" | "action-not-allowed";
+type AuditReason = RefusalReason | "push-refused" | "duplicate" | "unverifiable" | "action-not-allowed";
 
 /** A refusal or API error. `message` is safe to show to the agent; `reason` is written to the audit line. */
 class ToolError extends Error {
-  constructor(message: string, readonly reason?: AuditReason) {
+  constructor(message: string, readonly reason?: AuditReason, readonly detail?: string) {
     super(message);
   }
 }
@@ -288,10 +289,10 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
     return out.replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "[redacted]");
   };
 
-  const finish = (ok: boolean, text: string, reason?: AuditReason): string => {
+  const finish = (ok: boolean, text: string, reason?: AuditReason, detail?: string): string => {
     const result = redact(text);
     try {
-      deps.appendLog(JSON.stringify({ ts: new Date(deps.now()).toISOString(), agent: ctx.agentName, action, repo, target, ok, status, ...(reason ? { reason } : {}) }));
+      deps.appendLog(JSON.stringify({ ts: new Date(deps.now()).toISOString(), agent: ctx.agentName, action, repo, target, ok, status, ...(reason ? { reason } : {}), ...(detail ? { error: redact(detail).slice(0, 400) } : {}) }));
     } catch {
       // a failing log must not break the call, but the audit relies on it; the executor also logs the call
     }
@@ -592,7 +593,12 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
           env: { ...verifiedEnv, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.extraheader", GIT_CONFIG_VALUE_0: `Authorization: Basic ${basicAuth(token)}`, GIT_TERMINAL_PROMPT: "0" },
         });
         secrets.push(basicAuth(token));
-        if (run.code !== 0) throw new ToolError(`Error: push failed (${run.code}): ${run.out.slice(0, 400)}`);
+        if (run.code !== 0) {
+          const cleaned = redact(run.out);
+          const refusal = pushRefusalFromGit(cleaned);
+          if (refusal) throw new ToolError(`Error: ${refusal}`, "push-refused", cleaned);
+          throw new ToolError(`Error: push failed (${run.code}): ${run.out.slice(0, 400)}`, undefined, cleaned);
+        }
         return finish(true, JSON.stringify({ status: "ok", branch: branch.branch }));
       }
       case "review": {
@@ -795,7 +801,7 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
       if (err instanceof ToolError && err.reason === "duplicate") budgets.refund(agentName);
       else budgets.release(agentName);
     }
-    if (err instanceof ToolError) return finish(false, err.message, err.reason);
+    if (err instanceof ToolError) return finish(false, err.message, err.reason, err.detail);
     return finish(false, `Error: ${TOOL} failed (${(err as Error).name})`);
   }
 }

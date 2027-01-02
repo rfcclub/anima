@@ -30,6 +30,7 @@ import {
 } from "./order-workspace";
 import { NO_CHANGE_BACKOFF_MS, NO_CHANGE_HOLD_PREFIX, issueBodyDigest, noChangeCountFromNote } from "./no-change-hold";
 import { NO_CHANGE_HOLD_AT, countNoChange } from "./no-change-rule";
+import { PUSH_REFUSED_MARKER, hasPushRefusal, pushRefusalText } from "./push-refusal";
 import { redactSecrets } from "./publish-secrets";
 import { HANDOFF_MAX_CHARS } from "./work-order";
 
@@ -659,7 +660,9 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
       // A worker that claimed it was done but left no pull request, with a clean tree on the head it started on, changed
       // nothing. Running it again at once only repeats its answer: retry once after a backoff, then hold (#1444).
       const headNow = checkpoint.sha?.trim().toLowerCase() ?? (deps.treeHead ?? orderTreeHead)(workspace);
+      const pushRefused = hasPushRefusal(outcome.agentNote) || hasPushRefusal(outcome.reason);
       const noChangeCandidate = order.kind === "implement"
+        && !pushRefused
         && (outcome.reason ?? "").includes("no verified open PR")
         && !checkpoint.committed
         && !checkpointThrew;
@@ -684,6 +687,25 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
       };
       const note = buildOrderHandoffNote(noteInput);
       if (takenOver()) return superseded();
+      if (pushRefused) {
+        const refusal = pushRefusalText(outcome.agentNote) ?? pushRefusalText(outcome.reason) ?? PUSH_REFUSED_MARKER;
+        const blocked = deps.queue.drop(order.orderId, `blocked: ${refusal}`, {
+          ...(credits !== undefined ? { credits } : {}),
+          attempt,
+          source: deps.claimSource,
+          reasonCode: "released",
+        });
+        if (!blocked.ok && blocked.reason === "stale-attempt") return superseded();
+        const cleanup =
+          deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
+        deps.log?.("error", "work order blocked: the push was refused for a missing permission", { orderId: order.orderId, repo: order.repo, issue: order.issue });
+        return {
+          status: "dropped",
+          order: blocked.ok ? (blocked.order ?? order) : (blocked.order ?? order),
+          reason: `blocked: ${refusal}`,
+          ...(cleanup ? { cleanup } : {}),
+        };
+      }
       if (noChangeCount >= NO_CHANGE_HOLD_AT) {
         const held = deps.queue.drop(
           order.orderId,
