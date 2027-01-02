@@ -240,13 +240,25 @@ describe("four-eyes", () => {
     expect(out).toContain("ok");
   });
 
-  test("a lookalike approval box posted by another account is not the workflow's box: nothing is written (#780)", async () => {
+  test("a lookalike box from another account is not the workflow's box, yet the approval is still recorded with a note (#1542)", async () => {
     route("GET", /\/issues\/56$/, { user: { login: "example-author" } });
     route("GET", /\/issues\/56\/comments/, [{ id: 42, user: { login: "someone" }, body: "<!-- orca-approve -->\n- [ ] Approve\n\nlookalike" }]);
+    route("POST", /\/issues\/56\/comments$/, { id: 43, html_url: "u" }, 201);
     const out = await run("finn", { action: "approve_intent", repo: "rfcclub/anima", issue: 56 });
-    expect(out).toContain("no Approve box");
-    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/issues/56/comments"))).toBe(false);
+    expect(out).toContain("ok");
+    expect(out).toContain("missing");
+    const post = calls.find((c) => c.method === "POST" && c.url.endsWith("/issues/56/comments"))!;
+    expect((post.body as { body: string }).body).toContain("no Orca Issue workflow");
     expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+  });
+
+  test("a repository without any box records the approval once (#1542)", async () => {
+    route("GET", /\/issues\/56$/, { user: { login: "example-author" } });
+    route("GET", /\/issues\/56\/comments/, []);
+    route("POST", /\/issues\/56\/comments$/, { id: 43, html_url: "u" }, 201);
+    const out = await run("finn", { action: "approve_intent", repo: "rfcclub/anima", issue: 56 });
+    expect(out).toContain("ok");
+    expect(calls.filter((c) => c.method === "POST" && c.url.endsWith("/issues/56/comments")).length).toBe(1);
   });
 
   test("SC four-eyes: approving an intent the same App authored is refused", async () => {
