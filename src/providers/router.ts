@@ -7,6 +7,7 @@ import { OpenAIv1ResponseProvider } from "./openai-v1-response";
 import type { ProviderRegistry } from "./registry";
 import { orderByCost, type BudgetDecision } from "../cost/budget";
 import type { ModelPrice } from "../cost/pricing";
+import { inPeak, peakLast } from "./peak-windows";
 
 type ProviderFactory = (providerId: string, provider: ProviderDef) => Provider;
 
@@ -27,6 +28,8 @@ interface ModeRouterOptions {
   budget?: { check(agentId: string): BudgetDecision | Promise<BudgetDecision> };
   /** Price lookup used to rank models for a downgrade (injectable for testing). Default: the pricing table. */
   priceOf?: (provider: string, model: string) => ModelPrice;
+  /** Clock in epoch milliseconds, used to tell whether a model is in its peak window (injectable for testing). */
+  now?: () => number;
 }
 
 const FALLBACK_CODES = new Set(["RATE_LIMITED", "QUOTA_EXHAUSTED", "SERVER_ERROR", "TIMEOUT"]);
@@ -46,6 +49,7 @@ export class ModeRouter {
   private readonly meterOptions?: MeterOptions;
   private readonly budget?: ModeRouterOptions["budget"];
   private readonly priceOf?: ModeRouterOptions["priceOf"];
+  private readonly now: () => number;
 
   constructor(
     private readonly registry: ProviderRegistry,
@@ -59,6 +63,7 @@ export class ModeRouter {
     this.meterOptions = options.meter;
     this.budget = options.budget;
     this.priceOf = options.priceOf;
+    this.now = options.now ?? Date.now;
   }
 
   resolve(mode: TaskMode): ModelRef[] {
@@ -96,11 +101,25 @@ export class ModeRouter {
 
     // If agent has a fallback config, use that chain. Otherwise use modeMap resolution.
     if (chain.length > 0) {
-      return this.queryChain(req, allowed ? this.approvedCheapestFirst(req, chain, (entry) => entry.ref, allowed) : chain);
+      const route = allowed ? this.approvedCheapestFirst(req, chain, (entry) => entry.ref, allowed) : chain;
+      return this.queryChain(req, this.peakLast(route, (entry) => entry.ref));
     }
 
     const refs = this.resolve(mode);
-    return this.queryModeMap(req, allowed ? this.approvedCheapestFirst(req, refs, (ref) => ref, allowed) : refs);
+    const route = allowed ? this.approvedCheapestFirst(req, refs, (ref) => ref, allowed) : refs;
+    return this.queryModeMap(req, this.peakLast(route, (ref) => ref));
+  }
+
+  /** Entries whose model is in a peak window move behind the others; nothing is dropped. */
+  private peakLast<T>(route: T[], refOf: (entry: T) => ModelRef): T[] {
+    const nowMs = this.now();
+    return peakLast(route, (entry) => {
+      try {
+        return inPeak(this.registry.resolve(refOf(entry)).model.peakWindows, nowMs);
+      } catch {
+        return false; // An unresolvable ref keeps its place; the query loop reports it as before.
+      }
+    });
   }
 
   /**
