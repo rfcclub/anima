@@ -521,7 +521,7 @@ export const BACKGROUND_JOB_WAIT_TOOL_DEFINITION: ProviderToolDefinition = {
 };
 
 /** Build tool definitions for a given allowedTools list. Unknown names are skipped. */
-/** Mesh verbs retired with the mailbox (rfcclub/anima#103); the runtime has no handler for them. */
+/** Mesh verbs, plus send_message and read_inbox, retired with the mailbox (rfcclub/anima#103); the runtime has no handler for them. */
 export const RETIRED_MESH_TOOLS: ReadonlySet<string> = new Set([
   "mesh_pull",
   "mesh_peek",
@@ -532,6 +532,8 @@ export const RETIRED_MESH_TOOLS: ReadonlySet<string> = new Set([
   "mesh_unsubscribe",
   "mesh_register_recipient",
   "mesh_unregister_recipient",
+  "send_message",
+  "read_inbox",
 ]);
 
 const warnedRetired = new Set<string>();
