@@ -185,7 +185,21 @@ export async function createReviewOrderWorkerTick(
     }
   };
 
+  // Heads whose filtered diff is incomplete, per order target (#1528). A text-only slot never sees such a head again;
+  // a new head of the same pull request is judged again from its own diff.
+  const incompleteHeads = new Map<string, string>();
+  const targetKey = (repo: string, pr: number | null): string => `${repo.toLowerCase()}#${pr}`;
+  const markIncomplete = (repo: string, pr: number, head: string): void => {
+    const key = targetKey(repo, pr);
+    incompleteHeads.delete(key);
+    incompleteHeads.set(key, head.toLowerCase());
+    if (incompleteHeads.size > 1000) incompleteHeads.delete(incompleteHeads.keys().next().value as string);
+  };
+  const isIncomplete = (repo: string, pr: number | null, head: string | null): boolean =>
+    pr !== null && head !== null && incompleteHeads.get(targetKey(repo, pr)) === head.trim().toLowerCase();
+
   const stopTick = startWorkOrderWorkerTick({
+    kiroUnfit: (o) => isIncomplete(o.repo, o.prNumber, o.prHead),
     queue,
     agents: reviewAgents,
     activity: agentActivity,
@@ -221,7 +235,9 @@ export async function createReviewOrderWorkerTick(
       return { base: baseRef || baseForRepo(config.repoBases, config.base, order.repo) };
     },
     runSession: async (sessionInput): Promise<OrderSessionOutcome> => {
-      const outcome = await (async ({ order, signal, markRunning, lane, workspace }: typeof sessionInput): Promise<OrderSessionOutcome> => {
+      const outcome = await (async ({ order, signal, markRunning, lane: claimedLane, workspace }: typeof sessionInput): Promise<OrderSessionOutcome> => {
+      // A head known to have an incomplete diff never goes to a text-only slot: it runs on the reviewer's own chain.
+      const lane = claimedLane?.kind === "kiro" && isIncomplete(order.repo, order.prNumber, order.prHead) ? undefined : claimedLane;
       const agentName = order.assignee?.trim() ?? "";
       const targetHead = order.prHead?.trim() ?? "";
       if (!agentName || order.prNumber === null || !FULL_SHA.test(targetHead)) {
@@ -332,6 +348,7 @@ export async function createReviewOrderWorkerTick(
               kiroRetry = "kiro review is not accepted for unattended use";
             } else if (filterDiff(diff).note.startsWith("WARNING, INCOMPLETE")) {
               kiroRetry = "kiro review needs the complete diff";
+              markIncomplete(order.repo, prNumber, targetHead);
             } else {
               kiroMessage = message;
               const res = await runKiroReview({

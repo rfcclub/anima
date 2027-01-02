@@ -140,7 +140,7 @@ ${body}
         return { finalText: "Reviewer: carin\nAPPROVE\n\nfrom a provider" };
       },
     });
-    for (let i = 0; i < 300; i++) {
+    for (let i = 0; i < 700; i++) {
       const state = queue.get(rev.orderId)?.state;
       if (opts.wait ? opts.wait(rev.orderId) : state === "done" || state === "dropped") break;
       await Bun.sleep(20);
@@ -244,6 +244,20 @@ console.log(end);`;
     const out = await run({ binary: fakeCli(answerBody(APPROVE)), diff: big + big.replace(/a\.ts/g, "b.ts"), lanes: [KIRO, provider], wait: otherSlotTakes });
     expect(await Bun.file(join(dir, "calls.log")).exists()).toBe(false);
     expect(out.posted.every((p) => p.event !== "APPROVE" || out.turns === 1)).toBe(true);
+  }, 20_000);
+
+  test("an incomplete diff on a lane of one Kiro slot runs on the reviewer's own chain, never Kiro (#1528)", async () => {
+    const big = "diff --git a/a.ts b/a.ts\n+" + "x".repeat(400_000) + "\n";
+    const out = await run({ binary: fakeCli(answerBody(APPROVE)), diff: big + big.replace(/a\.ts/g, "b.ts"), lanes: [KIRO], wait: otherSlotTakes });
+    expect(await Bun.file(join(dir, "calls.log")).exists()).toBe(false);
+    expect(out.turns).toBe(1);
+    expect(out.posted).toEqual([{ event: "APPROVE", agent: "carin" }]);
+  }, 30_000);
+
+  test("a diff that fits on a lane of one Kiro slot still runs Kiro (#1528)", async () => {
+    const out = await run({ binary: fakeCli(answerBody(APPROVE)), lanes: [KIRO] });
+    expect(await countCalls()).toBe(1);
+    expect(out.turns).toBe(0);
   }, 20_000);
 
   const BAD = "Reviewer: carin\nAPPROVE\n\nSee state.json.";
