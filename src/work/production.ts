@@ -18,7 +18,7 @@ import { MeshJobsClient, MeshJobsOfflineError } from "../mesh-jobs/client";
 import type { ConsumerLog, TurnRunner } from "../mesh-jobs/consumer";
 import { ghReader, spawnGh } from "../mesh-jobs/github";
 import { reviewerMarker } from "../mesh-jobs/pr-review-team";
-import { createReviewerImpact, reviewPoster, reviewTreePreparer } from "../mesh-jobs/review-tree";
+import { createReviewerImpact, prCommenter, reviewPoster, reviewTreePreparer } from "../mesh-jobs/review-tree";
 import { mintGithubReadToken } from "../tools/github-app";
 import { reviewVerdictRetainer } from "../mesh-jobs/verdict-retain";
 import type { MeshJobsPresence } from "../mesh-jobs/start";
@@ -1214,6 +1214,7 @@ export async function createProductionReviewOrderWorker(
         }
       : {}),
     postReview: reviewPoster(),
+    postComment: prCommenter(),
     markReviewed: reviewerMarker(config.reviewers, gh),
     ...(input.roomsDir
       ? {

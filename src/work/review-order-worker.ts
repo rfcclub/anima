@@ -24,7 +24,7 @@ import {
   type SharedLaneBudget,
   type WorkOrderWorkerHandle,
 } from "./order-production";
-import type { WorkOrderQueue } from "./order-queue";
+import { EMPTY_DIFF_REASON, type WorkOrderQueue } from "./order-queue";
 import type { OrderSessionOutcome } from "./order-runner";
 import type { OpenPrCandidate, PrFeedbackSummary } from "./order-scanner";
 import { agentActivity } from "../mesh-a2a/agent-activity";
@@ -120,6 +120,8 @@ export interface ReviewOrderWorkerDeps {
     event: ReviewEvent;
     body: string;
   }) => Promise<void>;
+  /** Posts one plain comment on the pull request. Used once per head when the pull request has no changed files (#1535). */
+  postComment?: (input: { agent: string; repo: string; pr: number; body: string }) => Promise<void>;
   markReviewed?: (input: { repo: string; pr: number; agent: string }) => Promise<void>;
   retainReviewVerdict?: (entry: ReviewVerdict) => Promise<void>;
 }
@@ -188,6 +190,7 @@ export async function createReviewOrderWorkerTick(
   // Heads whose filtered diff is incomplete, per order target (#1528). A text-only slot never sees such a head again;
   // a new head of the same pull request is judged again from its own diff.
   const incompleteHeads = new Map<string, string>();
+  const emptyDiffNotified = new Set<string>();
   const targetKey = (repo: string, pr: number | null): string => `${repo.toLowerCase()}#${pr}`;
   const markIncomplete = (repo: string, pr: number, head: string): void => {
     const key = targetKey(repo, pr);
@@ -292,6 +295,26 @@ export async function createReviewOrderWorkerTick(
         }
         if (isSelfAuthor(atDiff.author)) {
           return { status: "limit", reason: `reviewer ${agentName} cannot review own pull request` };
+        }
+        // A pull request with no changed files has nothing to review: no model turn, and the scanner does not order
+        // this head again (#1535). The first order to see it tells the author once.
+        if (diff.trim() === "") {
+          const key = `${targetKey(order.repo, prNumber)}@${targetHead.toLowerCase()}`;
+          if (input.postComment && !emptyDiffNotified.has(key) && !queue.reviewEmptyDiffHeld({ repo: order.repo, prNumber, prHead: targetHead })) {
+            emptyDiffNotified.add(key);
+            try {
+              await input.postComment({
+                agent: agentName,
+                repo: order.repo,
+                pr: prNumber,
+                body: `This pull request has no changed files at ${targetHead.slice(0, 9)}, so there is nothing to review. Push a commit with changes to get a review.`,
+              });
+            } catch (error) {
+              emptyDiffNotified.delete(key);
+              log("error", "empty-diff comment failed", { orderId: order.orderId, repo: order.repo, pr: prNumber, error: redactSecrets(errorText(error)) });
+            }
+          }
+          return { status: "limit", reason: EMPTY_DIFF_REASON };
         }
         let impact: string | null = null;
         if (tree && reviewImpact) {

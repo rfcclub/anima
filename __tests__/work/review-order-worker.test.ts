@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import type { GitHubReader, PullRequestReview } from "../../src/mesh-jobs/consumer";
 import type { ReviewInfo } from "../../src/work/evidence";
-import { WorkOrderQueue } from "../../src/work/order-queue";
+import { EMPTY_DIFF_REASON, WorkOrderQueue } from "../../src/work/order-queue";
 import type { OpenPrCandidate, PrFeedbackSummary } from "../../src/work/order-scanner";
 import { createReviewOrderWorkerTick, isTransientReviewFailure } from "../../src/work/review-order-worker";
 
@@ -613,5 +613,66 @@ describe("review order provider chain and transient failures", () => {
       queue.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("empty diff (#1535)", () => {
+  let dir = "";
+  let repoDir = "";
+  let queue: WorkOrderQueue;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "anima-review-empty-"));
+    repoDir = makeRepo(dir);
+    queue = WorkOrderQueue.open(join(dir, "orders.db"));
+  });
+
+  afterEach(() => {
+    queue.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("an empty diff starts no reviewer turn, ends the order with the reason, and comments once (#1535)", async () => {
+    const a = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 42, prHead: HEAD1 }).order;
+    const b = queue.enqueue({ kind: "review", repo: "org/repo", prNumber: 42, prHead: HEAD1 }).order;
+    let turns = 0;
+    const comments: Array<{ repo: string; pr: number; body: string }> = [];
+    const stop = await createReviewOrderWorkerTick({
+      config: makeConfig(repoDir),
+      queue,
+      workRootBase: join(dir, "work-root"),
+      intervalMs: 60_000,
+      runOnStart: true,
+      log: () => {},
+      github: {
+        pullRequest: async () => ({ headSha: HEAD1, baseRef: "master", state: "open", merged: false, title: "Empty", body: "", author: "finn-bot" }),
+        diff: async () => "\n",
+        issue: async () => ({ title: "", body: "", labels: [] }),
+        reviews: async () => [],
+        repositoryVisibility: async () => "public",
+      },
+      listOpenPrs: async (): Promise<OpenPrCandidate[]> => [
+        { repo: "org/repo", number: 42, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false },
+      ],
+      readPrFeedback: async (): Promise<PrFeedbackSummary> => ({
+        headSha: HEAD1, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0,
+      }),
+      readPrReviews: async () => [],
+      postReview: async () => {},
+      postComment: async ({ repo, pr, body }) => { comments.push({ repo, pr, body }); },
+      runTurn: async () => { turns += 1; return { finalText: "APPROVE" }; },
+    });
+    for (let i = 0; i < 80 && (queue.get(a.orderId)?.state !== "dropped" || queue.get(b.orderId)?.state !== "dropped"); i++) {
+      await Bun.sleep(15);
+    }
+    await stop();
+    expect(turns).toBe(0);
+    for (const o of [a, b]) {
+      expect(queue.get(o.orderId)?.state).toBe("dropped");
+      expect(queue.get(o.orderId)?.handoffNote).toContain(EMPTY_DIFF_REASON);
+    }
+    expect(comments).toHaveLength(1);
+    expect(comments[0]!.body).toContain("no changed files");
+    expect(queue.reviewEmptyDiffHeld({ repo: "org/repo", prNumber: 42, prHead: HEAD1 })).toBe(true);
   });
 });

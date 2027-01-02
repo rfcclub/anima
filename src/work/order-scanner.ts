@@ -16,7 +16,7 @@
 import type { ReviewInfo } from "./evidence";
 import { resolveStallHeld } from "./resolve-stall-rule";
 import { carriedNoChangeNote, heldForNoChange } from "./no-change-hold";
-import { type WorkOrder, type WorkOrderQueue } from "./order-queue";
+import { EMPTY_DIFF_REASON, type WorkOrder, type WorkOrderQueue } from "./order-queue";
 import { agedIssuePriority, REVIEW_CR_PRIORITY } from "./priority";
 import { failedChains, infraDropsInARow, mayOrderAfterInfraDrops, mayOrderImplement } from "./reorder-cap";
 import { standingOnEarlierHeads } from "./rereview";
@@ -563,6 +563,12 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
             !pr.assignees.some((a) => a.toLowerCase() === deps.reviewAssignee!.toLowerCase()));
         if (beforeCutoff || wrongAssignee) {
           for (const o of prOrders) if (!droppedIds.has(o.orderId)) dropOrder(o, "dropped: pull request outside review scope");
+          continue;
+        }
+
+        // A head with no changed files was already ended once: no new review order for it (#1535).
+        if (deps.queue.reviewEmptyDiffHeld({ repo, prNumber: pr.number, prHead: pr.headSha })) {
+          for (const o of prOrders) if (!droppedIds.has(o.orderId) && o.state === "open") dropOrder(o, "dropped: review " + EMPTY_DIFF_REASON);
           continue;
         }
 
