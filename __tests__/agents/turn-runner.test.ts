@@ -198,6 +198,7 @@ describe("TurnRunner", () => {
       await collect(ctx);
       expect(requests.map(count).indexOf(1)).toBe(54);
       expect(Math.max(...requests.map(count))).toBe(1);
+      expect(String(requests[54]!.messages.find((m) => m.role === "system" && String(m.content).startsWith("[limit]"))?.content)).toStartWith("[limit] 10 tool rounds remain");
       expect(requests.slice(0, 54).every((r) => count(r) === 0)).toBe(true);
     });
     await fixture((_req, n) => response("again", [call(String(n))]), async (ctx, requests) => {

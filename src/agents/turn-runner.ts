@@ -199,9 +199,9 @@ export class TurnRunner {
           throw new Error("the turn was aborted before the provider was called");
         }
         if (iteration > 0) { const late = deliverLate(iteration); if (late) yield late; }
-        if (!limitWarned && iteration > 0 && context.limits.maxIterations - iteration <= limitWarnAt) {
+        if (!limitWarned && iteration > 0 && iteration < context.limits.maxIterations && context.limits.maxIterations - iteration <= limitWarnAt) {
           limitWarned = true;
-          messages.push({ role: "system", content: `[limit] -e tool rounds remain in this turn. Stop investigating now: send anything that must be sent and answer with what you have.` });
+          messages.push({ role: "system", content: `[limit] ${context.limits.maxIterations - iteration} tool rounds remain in this turn. Stop investigating now: send anything that must be sent and answer with what you have.` });
         }
         const queryContext = toolsDisabledAfterBackground
           ? {
