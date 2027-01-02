@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ghOrderScannerGitHub } from "../../src/work/gh-adapter";
 import type { ReviewInfo } from "../../src/work/evidence";
-import { WorkOrderQueue } from "../../src/work/order-queue";
+import { EMPTY_DIFF_REASON, WorkOrderQueue } from "../../src/work/order-queue";
 import { HIGH_PRIORITY, REVIEW_CR_PRIORITY } from "../../src/work/priority";
 import {
   computeStaleClaimTimeoutMs,
@@ -1284,4 +1284,41 @@ describe("scanner read retry laws (gdp-wired)", () => {
     expect(res.out).toContain("2 broken");
     expect(res.code).toBe(1);
   }, 60_000);
+});
+
+describe("empty-diff head (#1535)", () => {
+  test("a head whose review order ended with no changed files gets no new review order; a new head does", async () => {
+    gh.prs.set("org/anima", [
+      { repo: "org/anima", number: 701, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false, labels: [] },
+    ]);
+    gh.feedback.set("org/anima#701", { headSha: HEAD1, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+    const deps = {
+      queue,
+      github: gh,
+      repos: ["org/anima"],
+      knownAgents: new Set(["finn"]),
+      actorToAgent: { "finn-bot": "finn", "carin-bot": "carin", "samus-bot": "samus" },
+      reviewers: [
+        { agent: "carin", login: "carin-bot" },
+        { agent: "samus", login: "samus-bot" },
+      ],
+      requiredReviews: 2,
+    } as never;
+    await scanWorkOrders(deps);
+    const orders = queue.list({ kind: "review" }).filter((o) => o.prNumber === 701);
+    expect(orders).toHaveLength(2);
+    for (const o of orders) queue.drop(o.orderId, `dropped: review ${EMPTY_DIFF_REASON}`);
+    expect(queue.reviewEmptyDiffHeld({ repo: "org/anima", prNumber: 701, prHead: HEAD1 })).toBe(true);
+
+    const again = await scanWorkOrders(deps);
+    expect(again.created.filter((o) => o.kind === "review")).toHaveLength(0);
+    expect(queue.list({ kind: "review" }).filter((o) => o.prNumber === 701)).toHaveLength(2);
+
+    gh.prs.set("org/anima", [
+      { repo: "org/anima", number: 701, headSha: HEAD2, authorLogin: "finn-bot", state: "open", merged: false, labels: [] },
+    ]);
+    gh.feedback.set("org/anima#701", { headSha: HEAD2, state: "open", merged: false, authorLogin: "finn-bot", changeRequests: 0, unresolvedComments: 0, reviewRound: 0 });
+    const next = await scanWorkOrders(deps);
+    expect(next.created.filter((o) => o.kind === "review").length).toBeGreaterThan(0);
+  });
 });

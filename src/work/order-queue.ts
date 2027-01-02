@@ -57,6 +57,8 @@ function laneKindsSql(lane: WorkOrderLane): { sql: string; params: string[] } {
 export const DEFAULT_MAX_HANDOFF_DEPTH = 5;
 /** Highest review-order round reached by transient-failure retries on one head (rounds 0..4 = five attempts). */
 export const REVIEW_RETRY_MAX_ROUND = 4;
+/** Why a review order ends when the pull request has no changed files (#1535). */
+export const EMPTY_DIFF_REASON = "no changed files: nothing to review";
 /** Drops of a resolve-review order on one head, for one failed-verification reason, after which no further order is made (#1380). */
 export const RESOLVE_STALL_CAP = 2; // keep equal to the literal in resolve-stall-rule.ts
 /** Pause before the retry that follows the first unchanged-head drop, so a check that is still running can settle (#1450). */
@@ -1098,6 +1100,22 @@ export class WorkOrderQueue {
          AND review_round >= ?`,
     ).all(target.repo, target.prNumber, head, REVIEW_RETRY_MAX_ROUND) as Array<{ agent: string }>;
     return new Set(rows.map((r) => r.agent));
+  }
+
+  /**
+   * True when a review order on this head ended because the pull request has no changed files (#1535). The scanner
+   * creates no new review order for that head; a new head is judged again.
+   */
+  reviewEmptyDiffHeld(target: { repo: string; prNumber: number; prHead?: string | null }): boolean {
+    if (typeof target.repo !== "string" || !REPO_RE.test(target.repo)) return false;
+    const head = normalizeOptionalHead(target.prHead);
+    if (head === null || !Number.isSafeInteger(target.prNumber) || target.prNumber <= 0) return false;
+    const row = this.db.query(
+      `SELECT 1 AS hit FROM work_orders
+       WHERE kind = 'review' AND lower(repo) = lower(?) AND pr_number = ? AND lower(pr_head) = ?
+         AND state = 'dropped' AND handoff_note = ? LIMIT 1`,
+    ).get(target.repo, target.prNumber, head, `dropped: review ${EMPTY_DIFF_REASON}`);
+    return row !== null && row !== undefined;
   }
 
   /**

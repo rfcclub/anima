@@ -307,6 +307,23 @@ export function reviewPoster(handle: typeof handleGithubTool = handleGithubTool)
   };
 }
 
+/** Posts one plain comment on a pull request through the agent's own GitHub App (#1535). */
+export function prCommenter(handle: typeof handleGithubTool = handleGithubTool): (input: { agent: string; repo: string; pr: number; body: string }) => Promise<void> {
+  return async ({ agent, repo, pr, body }) => {
+    const out = await handle(
+      { action: "issue_comment", repo, issue: pr, body },
+      { agentName: agent, policy: { allowedTools: ["anima_github"], allowedRoots: [], readOnlyRoots: [] } },
+    );
+    let status: unknown;
+    try {
+      status = (JSON.parse(out) as { status?: unknown }).status;
+    } catch {
+      status = undefined;
+    }
+    if (status !== "ok") throw new Error(String(out).slice(0, 300));
+  };
+}
+
 export interface CreateReviewerImpactOptions {
   defaultBase?: string;
   repoBases?: Record<string, string>;
