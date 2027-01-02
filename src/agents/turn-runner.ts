@@ -189,6 +189,9 @@ export class TurnRunner {
         messages.push({ role: "tool", tool_call_id: slot.call.id, content: text });
       }
     }
+    let limitWarned = false;
+    // At most 10 rounds left, but never before a third of the rounds are used.
+    const limitWarnAt = Math.min(10, context.limits.maxIterations - Math.ceil(context.limits.maxIterations / 3));
     try {
       for (let iteration = 0; iteration < context.limits.maxIterations + (talk ? 1 : 0); iteration++) {
         if (context.signal?.aborted) {
@@ -196,6 +199,10 @@ export class TurnRunner {
           throw new Error("the turn was aborted before the provider was called");
         }
         if (iteration > 0) { const late = deliverLate(iteration); if (late) yield late; }
+        if (!limitWarned && iteration > 0 && context.limits.maxIterations - iteration <= limitWarnAt) {
+          limitWarned = true;
+          messages.push({ role: "system", content: `[limit] -e tool rounds remain in this turn. Stop investigating now: send anything that must be sent and answer with what you have.` });
+        }
         const queryContext = toolsDisabledAfterBackground
           ? {
             ...context,

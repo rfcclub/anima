@@ -192,6 +192,25 @@ describe("TurnRunner", () => {
     });
   });
 
+  test("a turn is warned once when 10 rounds remain, and a short turn is not warned early", async () => {
+    const count = (req: ProviderRequest) => req.messages.filter((m) => m.role === "system" && String(m.content).startsWith("[limit]")).length;
+    await fixture((_req, n) => response("again", [call(String(n))]), async (ctx, requests) => {
+      await collect(ctx);
+      expect(requests.map(count).indexOf(1)).toBe(54);
+      expect(Math.max(...requests.map(count))).toBe(1);
+      expect(requests.slice(0, 54).every((r) => count(r) === 0)).toBe(true);
+    });
+    await fixture((_req, n) => response("again", [call(String(n))]), async (ctx, requests) => {
+      ctx.limits = { maxIterations: 6 };
+      await collect(ctx);
+      expect(requests.map(count).indexOf(1)).toBe(2);
+    });
+    await fixture((_req, n) => (n < 3 ? response("again", [call(String(n))]) : response("done")), async (ctx, requests) => {
+      await collect(ctx);
+      expect(requests.every((r) => count(r) === 0)).toBe(true);
+    });
+  });
+
   test("a failing wrap-up round still ends with the incomplete marker, not an error", async () => {
     await fixture((_req, n) => {
       if (n === 4) throw new Error("context overflow");
