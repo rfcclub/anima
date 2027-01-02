@@ -781,7 +781,8 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
           id: number; body: string; user?: { login?: string };
         }>;
         const workflowBox = comments.find((c) => c.body.includes(APPROVAL_BOX_MARKER) && c.user?.login === WORKFLOW_LOGIN);
-        if (!workflowBox) throw new ToolError("Error: no Approve box found on this issue");
+        // A repository without the Orca Issue workflow has no box. The verdict is still recorded in this App's own
+        // comment, with a note saying no workflow will apply the label there, so the approval is never lost.
         // The vote is bound to the revision this call actually read, not to a name passed in from outside.
         const revision = budget?.revision ?? intentRevision(String(issue.title ?? ""), String(issue.body ?? ""));
         // Each reviewer records its own decision in its own comment, so GitHub itself attributes the vote to this App
@@ -790,9 +791,10 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         const record = revision
           ? `Approved: this revision is the intent of record and is ready for work.\n\n${approvalMarker(revision)}`
           : "Approved: this intent is the intent of record.";
-        must(await gh("POST", `/repos/${repo}/issues/${n}/comments`, token, { body: record }), "approve");
+        const note = workflowBox ? "" : "\n\nNote: this repository has no Orca Issue workflow (no Approve box), so no approval label will be applied automatically.";
+        must(await gh("POST", `/repos/${repo}/issues/${n}/comments`, token, { body: record + note }), "approve");
         if (holdsVerdict) { budgets.commit(agentName); holdsVerdict = false; }
-        return finish(true, JSON.stringify({ status: "ok", issue: n }));
+        return finish(true, JSON.stringify({ status: "ok", issue: n, ...(workflowBox ? {} : { workflow: "missing" }) }));
       }
       default:
         throw new ToolError("Error: unknown action (issue_create, issue_comment, pr_create, pr_edit, push, review, review_threads, review_reply, review_resolve, approve_intent)");
