@@ -46,7 +46,7 @@ const DEFAULT_DUPLICATE_WINDOW_MS = 3_600_000;
 const MAX_DUPLICATE_PAGES = 5;
 const APPS = registry as Record<string, { appId: number; slug: string }>;
 const tokenCache = new Map<string, { token: string; expiresAt: number }>();
-const postedReviews = new Set<string>();
+const postedReviews = new Map<string, string>();
 
 function reviewStateFor(event: ReviewEvent): "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" {
   return event === "APPROVE" ? "APPROVED" : event === "REQUEST_CHANGES" ? "CHANGES_REQUESTED" : "COMMENTED";
@@ -656,10 +656,10 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         // by this reviewer on the same PR head and effective verdict.
         const targetHead = (commitId ?? String(pr.head?.sha ?? "")).toLowerCase();
         const targetState = reviewStateFor(event);
-        const localKey = `${ownLogin.toLowerCase()}|${repo}#${reviewPr}@${targetHead}|${targetState}`;
+        const localKey = `${ownLogin.toLowerCase()}|${repo}#${reviewPr}@${targetHead}`;
         let sameHead = 0;
         let sameVerdict = 0;
-        if (targetHead && postedReviews.has(localKey)) {
+        if (targetHead && postedReviews.has(localKey) && (targetState === "COMMENTED" ? postedReviews.get(localKey) === "COMMENTED" : postedReviews.get(localKey) === targetState)) {
           sameHead = 1;
           sameVerdict = 1;
         } else if (targetHead) {
@@ -674,10 +674,11 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
               if (typeof r.body !== "string" || !r.body.trim()) continue;
               if (String(r.commit_id ?? "").toLowerCase() !== targetHead) continue;
               sameHead = 1;
-              if (String(r.state ?? "").toUpperCase() === targetState) sameVerdict = 1;
+              const st = String(r.state ?? "").toUpperCase();
+              if (targetState === "COMMENTED") { if (st === "COMMENTED") sameVerdict = 1; }
+              else if (st === "APPROVED" || st === "CHANGES_REQUESTED" || st === "DISMISSED") sameVerdict = st === targetState ? 1 : 0;
             }
-            if (sameHead === 1 && sameVerdict === 1) break;
-            if (earlier.length < 100) break;
+                        if (earlier.length < 100) break;
             if (page >= MAX_DUPLICATE_PAGES) {
               throw new ToolError("Error: could not verify earlier reviews (too many reviews); review not posted", "unverifiable");
             }
@@ -725,7 +726,7 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
           ...(commitId ? { commit_id: commitId } : {}),
           ...(inline ? { comments: inline } : {}),
         }), "review");
-        if (targetHead) postedReviews.add(localKey);
+        if (targetHead) postedReviews.set(localKey, targetState);
         return finish(true, JSON.stringify({ status: "ok", event, ...(event !== requestedEvent ? { requested_event: requestedEvent } : {}) }));
       }
       case "review_threads": {
