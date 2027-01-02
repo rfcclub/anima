@@ -20,3 +20,15 @@ export function countNoChange(prior: number, event: NoChangeEvent): number {
   if (event === "unknown") return prior;
   return prior < 2 ? prior + 1 : 2;
 }
+
+/** What the order just before a new one ended with. `infra`: a drop for an infrastructure cause. `other`: anything else, or a person's comment, or a finished order. */
+export type NoChangeCarryEvent = "infra" | "other";
+
+// gdp: law a carried count stays within the hold: prior >= 0 and prior <= 2 implies result <= 2
+// gdp: law an infrastructure drop keeps the count: prior >= 0 and prior <= 2 and event == "infra" implies result == prior
+// gdp: law only an infrastructure drop keeps a count: prior >= 1 and prior <= 2 and result == prior implies event == "infra"
+// gdp: law a carry never raises the count: prior >= 0 and prior <= 2 implies result <= prior
+export function carryNoChange(prior: number, event: NoChangeCarryEvent): number {
+  if (event === "infra") return prior < 0 ? 0 : prior > 2 ? 2 : prior;
+  return 0;
+}

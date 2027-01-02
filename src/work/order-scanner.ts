@@ -15,10 +15,10 @@
 
 import type { ReviewInfo } from "./evidence";
 import { resolveStallHeld } from "./resolve-stall-rule";
-import { heldForNoChange } from "./no-change-hold";
+import { carriedNoChangeNote, heldForNoChange } from "./no-change-hold";
 import { type WorkOrder, type WorkOrderQueue } from "./order-queue";
 import { agedIssuePriority, REVIEW_CR_PRIORITY } from "./priority";
-import { failedChains, mayOrderImplement } from "./reorder-cap";
+import { failedChains, infraDropsInARow, mayOrderAfterInfraDrops, mayOrderImplement } from "./reorder-cap";
 import { standingOnEarlierHeads } from "./rereview";
 import { retryScanRead } from "./scan-retry-rules";
 import { isTransientRemoteError } from "./transient-errors";
@@ -176,6 +176,8 @@ export interface ScanWorkOrdersResult {
   cappedIssues: Array<{ repo: string; issue: number }>;
   /** Issues held after two sessions that changed nothing: no new order until the issue body or a person's comment changes (#1444). */
   heldIssues: Array<{ repo: string; issue: number }>;
+  /** Issues the lane stopped ordering after too many infrastructure drops in a row (#1529). */
+  infraStoppedIssues: Array<{ repo: string; issue: number }>;
   errors: string[];
 }
 
@@ -261,6 +263,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
   const stalledIssues: ScanWorkOrdersResult["stalledIssues"] = [];
   const cappedIssues: ScanWorkOrdersResult["cappedIssues"] = [];
   const heldIssues: ScanWorkOrdersResult["heldIssues"] = [];
+  const infraStoppedIssues: ScanWorkOrdersResult["infraStoppedIssues"] = [];
   // Logins that are not a person answering: the lane's authors and reviewers, every agent app and the automation accounts.
   const actorLogin = (login: string): string => login.trim().toLowerCase().replace(/^app\//, "").replace(/\[bot\]$/, "");
   const automatedLogins = new Set(
@@ -377,6 +380,11 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           cappedIssues.push({ repo, issue: issue.number });
           continue;
         }
+        if (!mayOrderAfterInfraDrops(infraDropsInARow(settled, answeredAt))) {
+          infraStoppedIssues.push({ repo, issue: issue.number });
+          continue;
+        }
+        const carriedNote = carriedNoChangeNote(settled, answeredAt);
         const rawAssignee =
           issue.assignee ??
           issueAssigneeFromLabels(issue.labels) ??
@@ -390,6 +398,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           assignee,
           priority: priorityFromLabels(issue.labels, basePriority) + agedIssuePriority(issue.createdAt, nowMs),
           reviewRound: 0,
+          ...(carriedNote !== null ? { handoffNote: carriedNote } : {}),
         });
         if (enq.created) created.push(enq.order);
         else skippedDuplicates += 1;
@@ -767,6 +776,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     stalledIssues,
     cappedIssues,
     heldIssues,
+    infraStoppedIssues,
     errors,
   };
 }
@@ -816,6 +826,14 @@ export function startWorkOrderScanner(options: StartWorkOrderScannerOptions): ()
           if (reportedBlocked.has(key)) continue;
           reportedBlocked.add(key);
           options.log?.("info", "work order held: two sessions on this issue changed nothing, no new order until the issue body or a comment changes", {
+            repo: item.repo, issue: item.issue,
+          });
+        }
+        for (const item of res.infraStoppedIssues) {
+          const key = `${item.repo}#infra${item.issue}`;
+          if (reportedBlocked.has(key)) continue;
+          reportedBlocked.add(key);
+          options.log?.("error", "work order stopped: orders for this issue kept failing for infrastructure causes, a person must look and comment to start it again", {
             repo: item.repo, issue: item.issue,
           });
         }

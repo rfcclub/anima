@@ -235,9 +235,9 @@ describe("no-change rule laws (gdp-wired)", () => {
     return { code: run.exitCode, out: run.stdout.toString() + run.stderr.toString() };
   };
 
-  test("the real counting function proves all six laws", () => {
+  test("the real counting function proves all ten laws", () => {
     const res = check("src/work/no-change-rule.ts");
-    expect(res.out).toContain("6 of 6 stated laws proven");
+    expect(res.out).toContain("10 of 10 stated laws proven");
     expect(res.code).toBe(0);
   }, 60_000);
 
