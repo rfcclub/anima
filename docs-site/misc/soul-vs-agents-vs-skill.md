@@ -48,7 +48,7 @@ AGENTS.md is the agent's **instruction manual** — capabilities, behavior rules
 ## Tools
 - read, write, edit, bash
 - agent (spawn subagents)
-- mesh_send, mesh_pull
+- mesh_send, mesh_agents
 
 ## Rules
 - Never deploy without tests.

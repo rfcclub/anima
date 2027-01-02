@@ -141,7 +141,7 @@ tools:
   - write
   - exec
   - mesh_send
-  - mesh_subscribe
+  - mesh_agents
 mesh:
   instance_id: "bruno"
   platform: "anima"

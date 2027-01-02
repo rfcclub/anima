@@ -3,7 +3,7 @@
 ## Overview
 
 ::: info Where the mesh lives
-The mesh server and its storage are the external `colony-mesh` package (an optional peer in `package.json`). It isn't in this repo, so delivery details on this page (queues, claims, acks) describe that package's protocol and can't be checked against ANIMA's code. On the ANIMA side, agents get these tools (`src/tools/definitions.ts`): `mesh_send`, `mesh_peek`, `mesh_pull`, `mesh_ack`, `mesh_status`, `mesh_thread`, `mesh_subscribe`, `mesh_unsubscribe`, `mesh_register_recipient`, `mesh_unregister_recipient`. How the server routes incoming messages is in [Mesh channel](../channels/mesh.md).
+The mesh server and its storage are the external `colony-mesh` package (an optional peer in `package.json`). It isn't in this repo, so delivery details on this page (queues, claims, acks) describe that package's protocol and can't be checked against ANIMA's code. On the ANIMA side, agents get only two mesh tools (`src/tools/definitions.ts`): `mesh_send` and `mesh_agents`. Verbs such as `mesh_pull`, `mesh_ack` and `mesh_subscribe` named below are that package's protocol, not ANIMA tools; ANIMA calls to them fail with `unknown tool`. How the server routes incoming messages is in [Mesh channel](../channels/mesh.md).
 :::
 
 The colony mesh is ANIMA's **cross-runtime message bus** — enabling agents to communicate regardless of which runtime they're on.
@@ -49,7 +49,7 @@ The colony mesh is ANIMA's **cross-runtime message bus** — enabling agents to 
 ## Message Lifecycle
 
 ```
-1. mesh_send({ to_id: "eli", content: "review this" })
+1. mesh_send({ to: "eli-anima-1a2b3c4d@host-1", content: "review this" })
    → Sender dispatches message
    → System resolves recipient via instance_id + platform
 
@@ -57,14 +57,14 @@ The colony mesh is ANIMA's **cross-runtime message bus** — enabling agents to 
    → Queue holds pending messages per recipient
    → Messages are ordered by timestamp
 
-3. eli's mesh_pull({ instance_id: "eli" }) claims the message
+3. The mesh server (protocol verb `pull`) hands the message to eli and claims the message
    → Returns claim_token for acknowledgment
    → Only one agent can claim a specific delivery
 
 4. eli processes the message
    → May spawn subagent, read files, or respond directly
 
-5. mesh_ack({ delivery_id, claim_token }) finalizes delivery
+5. The server (protocol verb `ack`, with `delivery_id` and `claim_token`) finalizes delivery
    → Marks message as delivered
    → Sender receives confirmation (if bestEffort: false)
 ```
@@ -80,14 +80,14 @@ The colony mesh is ANIMA's **cross-runtime message bus** — enabling agents to 
      │                                      │
      │  (message queued)                    │
      │                                      │
-     │                              mesh_pull()
+     │                              pull (protocol)
      │                              returns:
      │                              delivery_id
      │                              claim_token
      │                                      │
      │  (receiver processes)                │
      │                                      │
-     │                              mesh_ack()
+     │                              ack (protocol)
      │                              {delivery_id,
      │                               claim_token}
      │                                      │
@@ -97,17 +97,17 @@ The colony mesh is ANIMA's **cross-runtime message bus** — enabling agents to 
 
 ## Pub/Sub Topics
 
-Agents can subscribe to topics for broadcast messaging:
+The `colony-mesh` protocol supports topic subscriptions. ANIMA agents have no subscribe tool; these calls are protocol examples:
 
 ```typescript
 // Subscribe to a topic
-mesh_subscribe({ topic: "code-reviews" })
+subscribe({ topic: "code-reviews" })
 
 // Publish to a topic — all subscribers receive it
 mesh_send({ topic: "code-reviews", content: "New PR to review" })
 
 // Unsubscribe when no longer interested
-mesh_unsubscribe({ topic: "code-reviews" })
+unsubscribe({ topic: "code-reviews" })
 ```
 
 ### Topic Use Cases
@@ -156,29 +156,29 @@ mesh_send({
 })
 
 // Read thread history
-mesh_thread({ thread_id: "arch-discussion-001" })
+thread({ thread_id: "arch-discussion-001" })
 ```
 
 ### Thread Lifecycle
 
 1. First message with `thread_id` creates the thread
 2. Subsequent messages with same `thread_id` are grouped
-3. `mesh_thread()` returns full message history
+3. The protocol's `thread` call returns full message history
 4. Threads are read-only — no editing or deletion via mesh
 
 ## Failure Handling
 
 ### Claim Failures
 
-If `mesh_pull()` returns no messages:
+If the protocol's `pull` returns no messages:
 - Recipient has no pending deliveries
 - Retry after heartbeat interval (don't loop)
 
 ### Ack Failures
 
-If `mesh_ack()` fails:
+If the protocol's `ack` fails:
 - Message remains in queue
-- Another `mesh_pull()` can re-claim it
+- Another `pull` can re-claim it
 - Duplicate processing is possible — handlers should be idempotent
 
 ### Retries
