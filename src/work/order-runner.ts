@@ -28,7 +28,7 @@ import {
   type CleanupWorktreesResult,
   type OrderWorkspace,
 } from "./order-workspace";
-import { NO_CHANGE_BACKOFF_MS, NO_CHANGE_HOLD_PREFIX, issueBodyDigest, noChangeCountFromNote } from "./no-change-hold";
+import { NO_CHANGE_BACKOFF_MS, NO_CHANGE_HOLD_PREFIX, issueBodyDigest, noChangeCountFromNote, withNoChangeCount } from "./no-change-hold";
 import { NO_CHANGE_HOLD_AT, countNoChange } from "./no-change-rule";
 import { PUSH_REFUSED_MARKER, hasPushRefusal, pushRefusalText } from "./push-refusal";
 import { redactSecrets } from "./publish-secrets";
@@ -560,7 +560,7 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
       const reason = outcome.reason?.trim() || "transient failure";
       const dropped = deps.queue.drop(
         order.orderId,
-        `dropped: retry after ${reason}`,
+        withNoChangeCount(`dropped: retry after ${reason}`, order.kind === "implement" ? noChangeCountFromNote(order.handoffNote) : 0),
         {
           ...(credits !== undefined ? { credits } : {}),
           attempt,
@@ -806,7 +806,7 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
 
     const dropped = deps.queue.drop(
       order.orderId,
-      `dropped: ${outcome.reason}`,
+      withNoChangeCount(`dropped: ${outcome.reason}`, order.kind === "implement" ? noChangeCountFromNote(order.handoffNote) : 0),
       {
         ...(credits !== undefined ? { credits } : {}),
         attempt,

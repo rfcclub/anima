@@ -4,7 +4,10 @@
  */
 
 import { createHash } from "node:crypto";
+import { carryNoChange } from "./no-change-rule";
 import type { WorkOrder } from "./order-queue";
+import { HANDOFF_MAX_CHARS } from "./work-order";
+import { isInfrastructureDrop } from "./reorder-cap";
 
 /** How long the one retry waits before the next session may start. */
 export const NO_CHANGE_BACKOFF_MS = 10 * 60_000;
@@ -21,6 +24,36 @@ export function issueBodyDigest(body: string | undefined | null): string {
 export function noChangeCountFromNote(note: string | null | undefined): number {
   const match = /\bno-change=(\d+)\b/.exec((note ?? "").split("\n", 1)[0] ?? "");
   return match ? Math.min(Number(match[1]), 2) : 0;
+}
+
+/**
+ * Puts the no-change count on the first line of a drop note, so a drop for another cause keeps it (#1529).
+ * A count of zero leaves the note as it is.
+ */
+export function withNoChangeCount(note: string, count: number): string {
+  if (count <= 0) return note;
+  const mark = ` [host] no-change=${Math.min(count, 2)}`;
+  const newline = note.indexOf("\n");
+  const head = newline === -1 ? note : note.slice(0, newline);
+  const tail = newline === -1 ? "" : note.slice(newline);
+  const room = HANDOFF_MAX_CHARS - mark.length;
+  return `${head.slice(0, Math.max(0, room))}${mark}${tail}`.slice(0, HANDOFF_MAX_CHARS);
+}
+
+/**
+ * The note a new order starts with when the order before it was dropped for an infrastructure cause after a session
+ * that changed nothing, and nobody commented since. Null when there is no count to carry.
+ */
+export function carriedNoChangeNote(settled: readonly WorkOrder[], personCommentTimes: readonly string[]): string | null {
+  if (settled.length === 0) return null;
+  const newest = settled.reduce((a, b) => (b.updatedAt >= a.updatedAt ? b : a));
+  const newestAt = Date.parse(newest.updatedAt);
+  const answered = personCommentTimes.some((at) => {
+    const time = Date.parse(at);
+    return !Number.isNaN(time) && (Number.isNaN(newestAt) || time > newestAt);
+  });
+  const count = carryNoChange(noChangeCountFromNote(newest.handoffNote), !answered && isInfrastructureDrop(newest) ? "infra" : "other");
+  return count > 0 ? `[host] stop=carried from an infrastructure drop no-change=${count}` : null;
 }
 
 function noteBodyDigest(note: string): string | null {
