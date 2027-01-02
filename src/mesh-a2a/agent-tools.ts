@@ -22,6 +22,24 @@ function animaHome(): string {
   return process.env.ANIMA_HOME ?? join(process.env.HOME ?? "~", ".anima");
 }
 
+const MAX_LINE_CWD = 80;
+
+/** One line per online agent: `id status cwd`. Offline entries and other fields need `all: true`. */
+export function shortAgentList(body: unknown): string {
+  if (!body || typeof body !== "object") return JSON.stringify(body);
+  const lines: string[] = [];
+  let offline = 0;
+  for (const [id, entry] of Object.entries(body as Record<string, unknown>)) {
+    const info = (entry && typeof entry === "object" ? entry : {}) as { status?: unknown; cwd?: unknown };
+    const status = String(info.status ?? "unknown");
+    if (status !== "online") { offline += 1; continue; }
+    const cwd = String(info.cwd ?? "");
+    lines.push(`${id} ${status} ${cwd.length > MAX_LINE_CWD ? `...${cwd.slice(-(MAX_LINE_CWD - 3))}` : cwd}`.trimEnd());
+  }
+  if (offline > 0) lines.push(`(${offline} not online; call mesh_agents with all=true for every entry and field)`);
+  return lines.join("\n") || "(no agents online)";
+}
+
 export async function runMeshTool(name: string, args: Record<string, unknown>, agentName: string, load = () => loadMesh<SocketClientModule>("colony-mesh/a2a/mesh-sidecar-socket")): Promise<string> {
   const mesh = await load().catch(() => undefined);
   if (!mesh) return "Error: mesh unavailable (optional Mesh integration is not installed)";
@@ -30,7 +48,8 @@ export async function runMeshTool(name: string, args: Record<string, unknown>, a
   const client = mesh.sidecarClient(socket);
   if (name === "mesh_agents") {
     const listed = await client.list();
-    return listed.status === 200 ? JSON.stringify(listed.body, null, 2) : `Error: mesh list failed (${listed.status})`;
+    if (listed.status !== 200) return `Error: mesh list failed (${listed.status})`;
+    return args.all === true ? JSON.stringify(listed.body, null, 2) : shortAgentList(listed.body);
   }
   const target = String(args.to ?? args.to_id ?? "");
   const content = String(args.content ?? args.body ?? "");

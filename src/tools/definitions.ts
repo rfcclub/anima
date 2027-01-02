@@ -158,8 +158,8 @@ const TOOL_DEFS: Record<string, ProviderToolDefinition> = {
   },
   mesh_agents: {
     name: "mesh_agents",
-    description: "List the agents on Colony Mesh: mesh ID -> { cwd, harness, status }.",
-    parameters: { type: "object", properties: {}, required: [] },
+    description: "List the online agents on Colony Mesh, one line each: mesh ID, status, working directory. Pass all=true for offline entries and every field.",
+    parameters: { type: "object", properties: { all: { type: "boolean", description: "Return the full directory as JSON, offline entries included" } }, required: [] },
   },
 
   // ── Phase 3b: Memory tools ──────────────────────────────────────────

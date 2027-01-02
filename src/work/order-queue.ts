@@ -169,6 +169,8 @@ export interface WorkOrder {
   notBefore: string | null;
   claimReclaims: number;
   credits: WorkOrderCredits | null;
+  /** Characters of the prompt a review order sent; null when none was recorded. */
+  promptChars: number | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -484,6 +486,7 @@ function toWorkOrder(r: Row): WorkOrder {
     notBefore: (r.not_before as string | null) ?? null,
     claimReclaims: (r.claim_reclaims as number | undefined) ?? 0,
     credits: parseStoredCredits(r.credits),
+    promptChars: (r.prompt_chars as number | null | undefined) ?? null,
     createdAt: r.created_at as string,
     updatedAt: r.updated_at as string,
   };
@@ -659,6 +662,7 @@ export function ensureWorkOrdersSchema(db: Database): void {
   // Which lane process holds a claim; NULL for a claim taken by hand (no heartbeat).
   if (!cols.has("claim_source")) db.run("ALTER TABLE work_orders ADD COLUMN claim_source TEXT");
   if (!cols.has("credits")) db.run("ALTER TABLE work_orders ADD COLUMN credits TEXT");
+  if (!cols.has("prompt_chars")) db.run("ALTER TABLE work_orders ADD COLUMN prompt_chars INTEGER");
   if (!cols.has("excluded_agents")) db.run("ALTER TABLE work_orders ADD COLUMN excluded_agents TEXT");
   if (!cols.has("drop_reason")) {
     db.run("ALTER TABLE work_orders ADD COLUMN drop_reason TEXT");
@@ -1750,6 +1754,12 @@ export class WorkOrderQueue {
   }
 
   /** Idempotently records credits on an order without changing its state. */
+  recordPromptChars(orderId: string, chars: number): WorkOrder | null {
+    if (!Number.isInteger(chars) || chars < 0) throw new RangeError("promptChars must be a non-negative integer");
+    this.db.run("UPDATE work_orders SET prompt_chars = ? WHERE order_id = ?", [chars, orderId]);
+    return this.get(orderId);
+  }
+
   recordCredits(orderId: string, credits: WorkOrderCredits): WorkOrder | null {
     const normalized = normalizeOrderCredits(credits);
     if (normalized === null) {

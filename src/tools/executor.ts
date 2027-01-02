@@ -1,4 +1,6 @@
 import { join } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { animaPaths } from "../core/paths";
 import { promises as dns } from "node:dns";
 import type { ProviderToolCall } from "../providers/interface";
@@ -28,7 +30,10 @@ import { redactSecrets } from "../work/publish-secrets";
 import { codeModeCall } from "./code-mode";
 import { prepareBashSandbox } from "./bash-sandbox";
 
-const MAX_OUTPUT_CHARS = 110_000;
+/** Default cap on one tool result; `ANIMA_TOOL_RESULT_MAX_CHARS` overrides it. */
+export const DEFAULT_MAX_OUTPUT_CHARS = 16_000;
+/** Room kept for the cut note inside the cap. */
+const CUT_NOTE_RESERVE = 400;
 /** Default limit for a bash or grep tool call; `ANIMA_TOOL_COMMAND_TIMEOUT_MS` overrides it. */
 const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
 /** Time between SIGTERM and SIGKILL when a command is stopped at its limit. */
@@ -827,9 +832,39 @@ function parseFlags(flags: string): string[] {
   return flags.trim().split(/\s+/).filter(Boolean);
 }
 
+export function toolResultLimit(): number {
+  const value = Number(process.env.ANIMA_TOOL_RESULT_MAX_CHARS);
+  return Number.isInteger(value) && value >= 1_000 ? value : DEFAULT_MAX_OUTPUT_CHARS;
+}
+
+let spillCounter = 0;
+
+/** Keeps the whole text in a file in the session scratch directory and returns its path, or undefined. */
+function spillToScratch(text: string): string | undefined {
+  try {
+    const dir = join(process.env.ANIMA_TOOL_SCRATCH_DIR ?? process.env.KIROCREW_SCRATCH ?? tmpdir(), "anima-tool-results");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = join(dir, `result-${process.pid}-${Date.now()}-${spillCounter++}.txt`);
+    writeFileSync(file, text, { mode: 0o600 });
+    return file;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Cuts a result over the limit to its head and tail; the full text goes to a scratch file named in the note. */
 function truncate(text: string): string {
-  if (text.length <= MAX_OUTPUT_CHARS) return text;
-  return text.slice(0, MAX_OUTPUT_CHARS) + `\n[truncated — ${text.length - MAX_OUTPUT_CHARS} chars omitted]`;
+  const limit = toolResultLimit();
+  if (text.length <= limit) return text;
+  const file = spillToScratch(text);
+  const budget = Math.max(0, limit - CUT_NOTE_RESERVE);
+  const headLen = Math.ceil(budget / 2);
+  const tailLen = budget - headLen;
+  const omitted = text.length - headLen - tailLen;
+  const where = file
+    ? `the full text is in ${file}; read it with the read tool using offset and limit (line numbers)`
+    : "the full text could not be saved; rerun with a narrower command";
+  return `${text.slice(0, headLen)}\n[cut: ${omitted} of ${text.length} chars omitted from the middle; ${where}]\n${text.slice(text.length - tailLen)}`;
 }
 
 // ── Phase 3b: Memory Tool Handlers ───────────────────────────────────────────

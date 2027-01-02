@@ -8,6 +8,7 @@ const { serveSidecarSocket } = (await loadMesh<SocketModule>("colony-mesh/a2a/me
 import { buildToolDefinitions } from "../tools/definitions";
 import { executeTool } from "../tools/executor";
 import { presenceSocketPath } from "./agent-presence";
+import { shortAgentList } from "./agent-tools";
 
 /** rfcclub/anima#103 slice 3: agents send by mesh ID through their own socket, served by the ANIMA server. */
 const cleanups: Array<() => void> = [];
@@ -66,9 +67,20 @@ describe("mesh tools by mesh ID (AJ-13, AJ-14)", () => {
     expect(await call("mesh_send", { to: "jade-anima-1a2b3c4d@m", content: "x" })).toBe("Error: agent has no mesh ID: the ANIMA server is not running");
   });
 
-  test("mesh_agents lists the directory through the agent's socket", async () => {
+  test("mesh_agents lists one short line per online agent through the agent's socket", async () => {
     serveAgent(home(), "finn");
-    expect(JSON.parse(await call("mesh_agents", {}))).toEqual({ "jade-anima-1a2b3c4d@m": { cwd: "/h", harness: "anima", status: "online" } });
+    expect(await call("mesh_agents", {})).toBe("jade-anima-1a2b3c4d@m online /h");
+    expect(JSON.parse(await call("mesh_agents", { all: true }))).toEqual({ "jade-anima-1a2b3c4d@m": { cwd: "/h", harness: "anima", status: "online" } });
+  });
+
+  test("mesh_agents output for 20 registrations is under 3000 characters by default", () => {
+    const body: Record<string, unknown> = {};
+    for (let i = 0; i < 20; i++) body[`agent${i}-anima-1a2b3c4d@machine-${i}`] = { cwd: `/home/user/work/orders/ord_${i}/tree`, harness: "anima", status: "online", extra: "x".repeat(500) };
+    body["gone-anima-1a2b3c4d@m"] = { cwd: "/x", harness: "anima", status: "offline" };
+    const text = shortAgentList(body);
+    expect(text.length).toBeLessThan(3000);
+    expect(text.split("\n")).toHaveLength(21);
+    expect(text).not.toContain("gone-anima");
   });
 
   test("the mailbox tools are gone and mesh_agents is defined", async () => {

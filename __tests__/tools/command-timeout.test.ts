@@ -97,7 +97,7 @@ describe("bash and grep tool time limit", () => {
     expect(await running(marker)).toBe("");
   }, 15_000);
 
-  test("SC-8 the timeout note survives the 110,000-character cut", async () => {
+  test("SC-8 the timeout note survives the length cut", async () => {
     const result = await executeTool(call("bash", { command: "head -c 120000 /dev/zero | tr '\\0' a; sleep 30" }), { policy: null, commandTimeoutMs: 500 });
     expect(result.startsWith("a".repeat(1000))).toBe(true);
     expect(result.trimEnd().endsWith("[stopped: timed out after 0.5 s]")).toBe(true);

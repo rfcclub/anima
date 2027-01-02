@@ -66,10 +66,10 @@ export function rateLimitRetriesFromNote(note: string | null | undefined): numbe
 }
 
 export type OrderSessionOutcome =
-  | { status: "done"; prNumber?: number; prHead?: string; agentNote?: string; credits?: WorkOrderCredits; cancelled?: boolean }
-  | { status: "limit"; agentNote?: string; reason?: string; credits?: WorkOrderCredits; cancelled?: boolean }
-  | { status: "retry"; reason: string; retryAfterMs: number; /** How long the slot that failed rests before it takes another order; default `retryAfterMs`. */ slotRestMs?: number; credits?: WorkOrderCredits; cancelled?: boolean }
-  | { status: "error"; reason: string; credits?: WorkOrderCredits; cancelled?: boolean };
+  | { status: "done"; prNumber?: number; prHead?: string; agentNote?: string; credits?: WorkOrderCredits; promptChars?: number; cancelled?: boolean }
+  | { status: "limit"; agentNote?: string; reason?: string; credits?: WorkOrderCredits; promptChars?: number; cancelled?: boolean }
+  | { status: "retry"; reason: string; retryAfterMs: number; /** How long the slot that failed rests before it takes another order; default `retryAfterMs`. */ slotRestMs?: number; credits?: WorkOrderCredits; promptChars?: number; cancelled?: boolean }
+  | { status: "error"; reason: string; credits?: WorkOrderCredits; promptChars?: number; cancelled?: boolean };
 
 export interface OrderCheckpointResult {
   committed: boolean;
@@ -414,6 +414,7 @@ async function runClaimedWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextW
     }
 
     const credits = outcome.credits;
+    if (outcome.promptChars !== undefined) deps.queue.recordPromptChars(order.orderId, outcome.promptChars);
 
     if (outcome.cancelled || (cancelController.signal.aborted && outcome.status !== "done")) {
       if (takenOver()) return superseded();
