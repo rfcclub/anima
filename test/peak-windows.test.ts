@@ -109,7 +109,7 @@ const PEAK_NOW = at("2027-01-04T01:00:00Z");
 const OFF_NOW = at("2027-01-04T04:00:00Z");
 
 test("mode-map route: peak model goes last inside a window, order kept outside", async () => {
-  for (const [now, expected] of [[PEAK_NOW, ["plain"]], [OFF_NOW, ["peak"]]] as const) {
+  for (const [now, expected] of [[PEAK_NOW, ["plain"]], [OFF_NOW, ["peak"]]] as [number, string[]][]) {
     const calls: string[] = [];
     const router = new ModeRouter(await registryWithPeak(), modeMap, { createProvider: recorder(calls), breaker: breaker(), now: () => now });
     await router.query(req(), "chatting");
