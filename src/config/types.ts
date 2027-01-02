@@ -16,6 +16,16 @@ export interface ProviderModelDef {
   extraParams?: Record<string, unknown>;
   /** reasoning_effort values this model accepts per request (OpenAI-compatible chat). Absent: a request value is never sent. */
   reasoningEfforts?: string[];
+  /** Windows where the provider charges the peak rate for this model; the router tries it last inside one. */
+  peakWindows?: PeakWindow[];
+}
+
+/** Days are sun..sat; start inclusive, end exclusive, HH:MM in the fixed utcOffset (+08:00). */
+export interface PeakWindow {
+  days: string[];
+  start: string;
+  end: string;
+  utcOffset: string;
 }
 
 export interface ProviderDef {

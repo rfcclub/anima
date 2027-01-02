@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import yaml from "js-yaml";
+import { parsePeakWindows } from "./peak-windows";
 import type { ModelRef, ProviderApi, ProviderDef, ProviderModelDef } from "../config/types";
 
 type WarnFn = (message: string) => void;
@@ -326,11 +327,13 @@ function requireModels(parent: Record<string, unknown>, source: string): Provide
       (!Array.isArray(model.reasoningEfforts) || !model.reasoningEfforts.every((value) => typeof value === "string" && value.length > 0))) {
       throw new Error(`invalid reasoningEfforts at ${source}#models[${index}]: expected a list of non-empty strings`);
     }
+    const peakWindows = model.peakWindows === undefined ? undefined : parsePeakWindows(model.peakWindows, `${source}#models[${index}].peakWindows`);
     return {
       ...model,
       id: model.id,
       ...(typeof model.label === "string" ? { label: model.label } : {}),
       ...(isRecord(model.extraParams) ? { extraParams: model.extraParams } : {}),
+      ...(peakWindows ? { peakWindows } : {}),
     } as ProviderModelDef;
   });
 }
