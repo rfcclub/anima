@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { issueBodyDigest, NO_CHANGE_BACKOFF_MS } from "../../src/work/no-change-hold";
+import { PUSH_REFUSED_MARKER } from "../../src/work/push-refusal";
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import { runNextWorkOrder, type RunNextWorkOrderDeps } from "../../src/work/order-runner";
 import { scanWorkOrders, type ApprovedIssueCandidate, type OrderScannerGitHub } from "../../src/work/order-scanner";
@@ -124,6 +125,21 @@ describe("a session that changes nothing (#1444)", () => {
     if (res.status !== "handed-off") throw new Error("expected handed-off");
     expect(res.next.handoffNote).not.toContain("no-change");
     expect(res.next.notBefore).toBeNull();
+  }, 60_000);
+});
+
+describe("a push refused for a missing permission (#1521)", () => {
+  const refusal = `Error: ${PUSH_REFUSED_MARKER}: the GitHub App lacks the \`workflows\` permission.`;
+
+  hostTest("blocks the order with the reason and is not counted as no change", async () => {
+    queue.enqueue({ kind: "implement", repo: REPO, issue: 5, assignee: "finn" });
+    const res = await runNextWorkOrder(deps(async () => ({ status: "done", agentNote: `push failed. ${refusal}` })));
+    expect(res.status).toBe("dropped");
+    if (res.status !== "dropped") throw new Error("expected dropped");
+    expect(res.reason).toStartWith("blocked: ");
+    expect(res.reason).toContain("`workflows` permission");
+    expect(res.order.handoffNote).not.toContain("no-change");
+    expect(queue.list({ state: ["open", "claimed"], kind: "implement", repo: REPO })).toHaveLength(0);
   }, 60_000);
 });
 

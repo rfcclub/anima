@@ -845,6 +845,31 @@ describe("call log", () => {
   });
 });
 
+describe("a refused push (#1521)", () => {
+  const push = () => run("finn", { action: "push", repo: "rfcclub/anima", branch: "feature/issue-56-x" });
+
+  test("a missing workflows permission is named, and the log keeps the git error without secrets", async () => {
+    gitResult = { code: 1, out: `remote: refusing to allow a GitHub App to create or update workflow \`.github/workflows/security.yml\` without \`workflows\` permission ${TOKEN}` };
+    const out = await push();
+    expect(out).toContain("push refused (missing permission)");
+    expect(out).toContain("`workflows` permission");
+    const rec = JSON.parse(logLines[logLines.length - 1]!);
+    expect(rec).toMatchObject({ action: "push", ok: false, reason: "push-refused" });
+    expect(rec.error).toContain("without `workflows` permission");
+    expect(logLines.join("")).not.toContain(TOKEN);
+  });
+
+  test("any other failure keeps the old message and is logged with its text", async () => {
+    gitResult = { code: 1, out: "! [rejected] non-fast-forward" };
+    const out = await push();
+    expect(out).toContain("push failed (1)");
+    expect(out).not.toContain("push refused");
+    const rec = JSON.parse(logLines[logLines.length - 1]!);
+    expect(rec.reason).toBeUndefined();
+    expect(rec.error).toContain("non-fast-forward");
+  });
+});
+
 describe("review budget and duplicate guard", () => {
   const NOW = 1_800_000_000_000;
   const BOT = "cleo-gotako[bot]";
