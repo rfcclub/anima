@@ -757,10 +757,17 @@ describe("review body and duplicate guard (#1335)", () => {
     expect(await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "REQUEST_CHANGES", body: "Reviewer: finn\nREQUEST_CHANGES\nFound a bug." })).toContain("ok");
     expect(posts()).toHaveLength(2);
 
+    // APPROVE again after the later REQUEST_CHANGES restores the approval (#1526).
+    expect(await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "APPROVE", body: "Reviewer: finn\nAPPROVE\nBug fixed." })).toContain("ok");
+    expect(posts()).toHaveLength(3);
+    const dup2 = await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "APPROVE", body: "Reviewer: finn\nAPPROVE\nAgain." });
+    expect(dup2).toContain("already posted");
+    expect(posts()).toHaveLength(3);
+
     // Same verdict on a new head is allowed.
     route("GET", /\/repos\/rfcclub\/anima\/pulls\/5$/, { user: { login: "bruno-gotako[bot]" }, head: { sha: HEAD_B } });
     expect(await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "APPROVE", body: "Reviewer: finn\nAPPROVE\nFixed." })).toContain("ok");
-    expect(posts()).toHaveLength(3);
+    expect(posts()).toHaveLength(4);
   });
 
   test("pre-existing empty reviews from the same reviewer do not block a valid non-empty review", async () => {
