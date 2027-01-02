@@ -58,9 +58,9 @@ These are the names `buildToolDefinitions` knows (`TOOL_DEFS` in `src/tools/defi
 | Group | Tools |
 |-------|-------|
 | Files and shell | `bash`, `read`, `grep`, `glob`, `write`, `edit` |
-| Mesh | `mesh_send`, `mesh_pull`, `mesh_peek`, `mesh_ack`, `mesh_status`, `mesh_thread`, `mesh_subscribe`, `mesh_unsubscribe`, `mesh_register_recipient`, `mesh_unregister_recipient` |
-| Memory | `anima_remember`, `anima_recall`, `anima_forget`, `anima_bootstrap`, `anima_update`, `anima_list_all`, `anima_memory_list`, `anima_stats`, `anima_diagnose`, `anima_export`, `anima_import`, `anima_invalidate`, `anima_triple_add`, `anima_triple_query`, `anima_scratchpad_write`, `anima_scratchpad_read`, `anima_scratchpad_clear`, `anima_agent_status`, `anima_sleep`, `anima_tool_list` |
-| Conversation context | `anima_context_search`, `anima_context_describe`, `anima_context_expand`, `lcm_grep`, `lcm_describe`, `lcm_expand` |
+| Mesh | `mesh_send`, `mesh_agents` |
+| Memory | `anima_remember`, `anima_recall`, `anima_forget`, `anima_bootstrap`, `anima_update`, `anima_list_all`, `anima_memory_list`, `anima_stats`, `anima_diagnose`, `anima_export`, `anima_import`, `anima_invalidate`, `anima_triple_add`, `anima_triple_query`, `anima_scratchpad_write`, `anima_scratchpad_read`, `anima_scratchpad_clear`, `anima_agent_status`, `anima_tool_list` |
+| Conversation context | `anima_context_search`, `anima_context_describe`, `lcm_grep`, `lcm_describe`, `lcm_expand` |
 | Work | `task`, `agent` (sends a mesh message to another agent) |
 | Web | `web_search` (Brave Search API), `web_fetch` |
 

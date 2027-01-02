@@ -48,11 +48,11 @@ The mesh server is the external `colony-mesh` package, not part of this repo. Se
 
 ## Pub/Sub Topics
 
-Agents can subscribe to topics for broadcast messaging:
+The `colony-mesh` protocol supports topics. ANIMA agents only have `mesh_send` and `mesh_agents`, so these are protocol examples:
 
 ```typescript
 // Subscribe
-mesh_subscribe({ topic: "code-reviews" })
+subscribe({ topic: "code-reviews" })
 
 // Publish
 mesh_send({ topic: "code-reviews", content: "New PR to review" })
@@ -63,11 +63,11 @@ mesh_send({ topic: "code-reviews", content: "New PR to review" })
 ## Message Lifecycle
 
 ```
-1. mesh_send({ to_id: "eli", content: "review this" })
+1. mesh_send({ to: "eli-anima-1a2b3c4d@host-1", content: "review this" })
 2. Message enters delivery queue
-3. eli's mesh_pull() claims the message
+3. the server (protocol `pull`) lets eli claim the message
 4. eli processes and responds
-5. mesh_ack() finalizes delivery
+5. Protocol `ack` finalizes delivery
 ```
 
 ## Instance IDs

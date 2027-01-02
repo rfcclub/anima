@@ -38,10 +38,10 @@ mesh_send({
 
 ### Recipient Registry
 
-Each agent registers with the mesh:
+Each agent registers with the mesh. Registration, pull and ack below are `colony-mesh` protocol calls, not ANIMA tools (ANIMA agents only have `mesh_send` and `mesh_agents`):
 
 ```typescript
-mesh_register_recipient({
+register_recipient({
   instance_id: "bruno@anima",   // unique instance ID
   platform: "anima",
   active: true
@@ -56,8 +56,8 @@ Registry tracks:
 ### Receiver Side
 
 ```typescript
-// Pull messages for this agent
-const messages = mesh_pull({ instance_id: "bruno@anima" })
+// Pull messages (protocol) for this agent
+const messages = pull({ instance_id: "bruno@anima" })
 
 // Process each message
 for (const msg of messages) {
@@ -69,7 +69,7 @@ for (const msg of messages) {
   // Process...
   
   // Acknowledge
-  mesh_ack({ delivery_id: msg.delivery_id, claim_token: msg.claim_token })
+  ack({ delivery_id: msg.delivery_id, claim_token: msg.claim_token })
 }
 ```
 
@@ -91,8 +91,8 @@ When a message crosses runtime boundaries, the mesh translates:
 | ANIMA (native) | Codex | Claude Code | OpenClaw |
 |----------------|-------|-------------|----------|
 | `mesh_send()` | `mesh_send()` | `mesh_send()` | `mesh_send()` |
-| `mesh_pull()` | `mesh_pull()` | `mesh_pull()` | `mesh_pull()` |
-| `mesh_ack()` | `mesh_ack()` | `mesh_ack()` | `mesh_ack()` |
+| `pull` | `pull` | `pull` | `pull` |
+| `ack` | `ack` | `ack` | `ack` |
 
 All runtimes share the same mesh protocol. No translation needed at the message level — only routing differs.
 
@@ -104,18 +104,18 @@ Agents register as active and periodically check in:
 ┌──────────┐                    ┌──────────┐
 │ Agent A  │                    │   Mesh   │
 └────┬─────┘                    └────┬─────┘
-     │  mesh_register_recipient()    │
+     │  register_recipient()         │
      │  { instance_id, active: true }│
      │──────────────────────────────►│
      │                               │
      │  (agent processes work)       │
      │                               │
-     │  mesh_status()                │
+     │  status()                     │
      │◄──────────────────────────────│
      │  { active: true, pending: 3 } │
      │                               │
      │  (agent goes idle)            │
-     │  mesh_register_recipient()    │
+     │  register_recipient()         │
      │  { instance_id, active: false }│
      │──────────────────────────────►│
 ```
@@ -133,7 +133,7 @@ A user asks 2B (OpenClaw) about Bruno's (ANIMA) progress:
 1. 2B receives the request through its own channel
 2. 2B sends: mesh_send({ to_id: "bruno", to_platform: "anima", content: "Status update?" })
 3. Message routes: OpenClaw → Colony Mesh → ANIMA runtime
-4. Bruno pulls: mesh_pull({ instance_id: "bruno@anima" })
+4. Bruno pulls: `pull({ instance_id: "bruno@anima" })` (protocol)
 5. Bruno processes, responds: mesh_send({ to_id: "abel", to_platform: "oc", content: "Review finished, one task in progress" })
 6. Message routes: ANIMA → Colony Mesh → OpenClaw
 7. 2B receives the response and relays it to the user

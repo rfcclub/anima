@@ -19,15 +19,11 @@ Agents use the built-in mesh tools (allow them in `policy.allowedTools`):
 
 | Tool | Does |
 |------|------|
-| `mesh_send` | Send a message (`to_id`, `content`, `subject`, ...) |
-| `mesh_peek` | Look at pending messages without claiming them |
-| `mesh_pull` | Claim pending messages |
-| `mesh_ack` | Acknowledge a claimed message |
-| `mesh_status` | Bus status |
-| `mesh_thread` | Read a thread |
-| `mesh_subscribe`, `mesh_unsubscribe` | Topic subscriptions |
-| `mesh_register_recipient`, `mesh_unregister_recipient` | Recipient registry |
+| `mesh_send` | Send a message (`to`, `content`). `to` is a mesh ID from `mesh_agents` |
+| `mesh_agents` | List agents on the mesh: mesh ID, `cwd`, `harness`, `status` |
 | `agent` | Shorthand: sends `{ to, subject, body }` as a `mesh_send` |
+
+Replies arrive in the agent's inbox. Other mesh verbs (pull, ack, subscribe and so on) are not ANIMA tools; a call to one returns `Error: unknown tool`.
 
 From the shell, use `anima send-mail` and `anima check-mail` (see the [CLI Reference](../cli/reference.md#send-mail)). Another process can also post to `POST /api/mesh/notify`, which adds the message to the agent's `mesh` session.
 
