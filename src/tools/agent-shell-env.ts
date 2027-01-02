@@ -8,13 +8,15 @@
  * operator's to fall back to, and commits carry the agent's identity, not the operator's. The file tools refuse the
  * operator's credential files. A shell the agent drives (`agentShellEnvironment`) also gets a `HOME` of its own
  * (#1356), so a command that unsets `GH_TOKEN` and `GH_CONFIG_DIR` finds no stored gh login or git credential
- * file of the operator's under `~`. Git over SSH is covered through `GIT_SSH_COMMAND`; a direct `ssh` call is not:
- * OpenSSH finds the user's SSH directory through the account database, not `$HOME`, so it can still use the
- * account's default keys. Only the operating-system sandbox stops that. An absolute path to the operator's home is still readable by the
- * account; only the operating-system sandbox stops that.
+ * file of the operator's under `~`. Git over SSH is covered through `GIT_SSH_COMMAND`. OpenSSH finds the user's SSH
+ * directory through the account database, not `$HOME`, so a plain `ssh`, `scp` or `sftp` would still use the
+ * account's default keys, `~/.ssh/config` and agent sockets; the agent shell puts its own `ssh`, `scp` and `sftp`
+ * first on `PATH` (#1508 follow-up), which run the real programs with the agent's own SSH directory only. A command
+ * that names the real binary by its absolute path, or names a key file itself, is deliberate misuse that only the
+ * operating-system sandbox stops, as is an absolute path to the operator's home, which the account can still read.
  */
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import { animaPaths } from "../core/paths";
 import { workAuthorIdentity } from "../work/author-identity";
 import { currentToolBoundary, sandboxToolEnvironment } from "../web-chat/tool-boundary";
@@ -46,6 +48,75 @@ const GIT_CONFIG: ReadonlyArray<readonly [string, string]> = [
 
 /** git over SSH finds no key: not the operator's default identities, agent or `~/.ssh/config` aliases. */
 const GIT_SSH_COMMAND = "ssh -F /dev/null -o IdentitiesOnly=yes -o IdentityFile=/dev/null -o IdentityAgent=none";
+
+/** The SSH programs an agent shell runs through its own wrapper. `scp` and `sftp` start `/usr/bin/ssh` directly. */
+const SSH_PROGRAMS = ["ssh", "scp", "sftp"] as const;
+
+/** Keys of the agent's own, tried in this order when they exist under `<agent home>/.ssh`. */
+const AGENT_KEY_NAMES = ["id_ed25519", "id_ecdsa", "id_rsa"] as const;
+
+const shellQuote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+
+/**
+ * The wrapper for one SSH program: the real binary with the agent's own SSH directory and nothing of the operator's.
+ * Options given first win in OpenSSH, so a later `-o` cannot bring back an agent socket or a shared connection.
+ * `-F` is the agent's own config when it has one, else `/dev/null`: never the account's `~/.ssh/config`.
+ * `IdentityFile=/dev/null` keeps the account's default keys out; the agent's own keys and a key the command names
+ * with `-i` are still used.
+ */
+export function sshWrapperScript(realBinary: string, agentHome: string): string {
+  const sshDir = join(agentHome, ".ssh");
+  const config = join(sshDir, "config");
+  const keys = AGENT_KEY_NAMES.map((name) => join(sshDir, name)).filter((key) => existsSync(key));
+  const options = [
+    "-o", "IdentitiesOnly=yes",
+    "-o", "IdentityAgent=none",
+    "-o", "ControlMaster=no",
+    "-o", "ControlPath=none",
+    "-o", `UserKnownHostsFile=${join(sshDir, "known_hosts")}`,
+    "-o", "IdentityFile=/dev/null",
+    ...keys.flatMap((key) => ["-o", `IdentityFile=${key}`]),
+  ];
+  return [
+    "#!/bin/sh",
+    "# Written by ANIMA for an agent shell (#1508 follow-up): the agent's own SSH directory, never the operator's.",
+    `if [ -f ${shellQuote(config)} ]; then config=${shellQuote(config)}; else config=/dev/null; fi`,
+    `exec ${shellQuote(realBinary)} -F "$config" ${options.map(shellQuote).join(" ")} "$@"`,
+    "",
+  ].join("\n");
+}
+
+/** Writes a file only when its content changed, through a rename, so a shell starting at the same time never runs half a script. */
+function writeIfChanged(path: string, content: string): void {
+  try {
+    if (readFileSync(path, "utf8") === content) return;
+  } catch {
+    // missing: written below
+  }
+  const temporary = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}`;
+  writeFileSync(temporary, content, { mode: 0o700 });
+  renameSync(temporary, path);
+}
+
+/**
+ * Puts the agent's SSH wrappers in `<agent home>/bin` and that folder first on `PATH`. A program that is not on
+ * `PATH` gets no wrapper: there is nothing to run. If the folder cannot be written, `PATH` is left as it was.
+ */
+function useAgentSsh(env: NodeJS.ProcessEnv, agentHome: string): void {
+  const bin = join(agentHome, "bin");
+  const searchPath = (env.PATH ?? "").split(delimiter).filter((entry) => entry && entry !== bin).join(delimiter);
+  try {
+    mkdirSync(join(agentHome, ".ssh"), { recursive: true, mode: 0o700 });
+    mkdirSync(bin, { recursive: true, mode: 0o700 });
+    for (const program of SSH_PROGRAMS) {
+      const real = Bun.which(program, { PATH: searchPath });
+      if (real) writeIfChanged(join(bin, program), sshWrapperScript(real, agentHome));
+    }
+  } catch {
+    return;
+  }
+  env.PATH = searchPath ? `${bin}${delimiter}${searchPath}` : bin;
+}
 
 const MINT_TIMEOUT_MS = 10_000;
 const FAILURE_TTL_MS = 60_000;
@@ -122,10 +193,11 @@ export async function agentShellEnvironment(
 ): Promise<NodeJS.ProcessEnv> {
   const env = isolatedShellEnvironment(agentName);
   // The agent's own HOME (#1356): gh, git and other tools that look under `~` for a login find the agent's
-  // empty home, not the operator's. A direct `ssh` call is not covered (OpenSSH reads the account database, so it can
-  // still use the account's default keys); only the operating-system sandbox stops that. Only the rooms and substrate
-  // directories are forwarded (`ANIMA_ROOMS_DIR`, `ANIMA_SUBSTRATE_DIR`), so an `anima` command run from the shell
-  // finds them. Any other HOME-based state resolves under the agent home: an agent shell is not an operator shell. Room extraActions are written by the operator and keep the
+  // empty home, not the operator's. `ssh`, `scp` and `sftp` run through the agent's own wrappers (`useAgentSsh`),
+  // because OpenSSH reads the account database, not `$HOME`, and would otherwise use the account's default keys.
+  // Only the rooms and substrate directories are forwarded (`ANIMA_ROOMS_DIR`, `ANIMA_SUBSTRATE_DIR`), so an
+  // `anima` command run from the shell finds them. Any other HOME-based state resolves under the agent home: an
+  // agent shell is not an operator shell. Room extraActions are written by the operator and keep the
   // operator's HOME (they use `isolatedShellEnvironment`).
   const paths = animaPaths();
   const home = agentShellHome(agentName);
@@ -135,6 +207,7 @@ export async function agentShellEnvironment(
     // An unwritable home still isolates: the shell then sees no files under `~` at all.
   }
   env.HOME = home;
+  useAgentSsh(env, home);
   env.ANIMA_ROOMS_DIR = paths.roomsDir;
   env.ANIMA_SUBSTRATE_DIR = paths.defaultSubstrateDir;
   const isolated = currentToolBoundary() ? 1 : 0;
