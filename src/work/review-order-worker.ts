@@ -235,6 +235,8 @@ export async function createReviewOrderWorkerTick(
       return { base: baseRef || baseForRepo(config.repoBases, config.base, order.repo) };
     },
     runSession: async (sessionInput): Promise<OrderSessionOutcome> => {
+      // What the session spent, read by the wrapper below whatever the outcome (#1533).
+      const spent: { promptChars?: number; credits?: number | "unreported" } = {};
       const outcome = await (async ({ order, signal, markRunning, lane: claimedLane, workspace }: typeof sessionInput): Promise<OrderSessionOutcome> => {
       // A head known to have an incomplete diff never goes to a text-only slot: it runs on the reviewer's own chain.
       const lane = claimedLane?.kind === "kiro" && isIncomplete(order.repo, order.prNumber, order.prHead) ? undefined : claimedLane;
@@ -324,6 +326,7 @@ export async function createReviewOrderWorkerTick(
           readable: Boolean(tree),
           ...(impact ? { impact } : {}),
         });
+        spent.promptChars = message.length;
         // No forced provider/model: without an explicit per-worker override the turn runs through the reviewer's
         // own configured provider chain (the work config's default provider timed out on real review prompts).
         // A review lane slot (#1358) names the provider and model of the turn; it wins over the reviewer's own entry.
@@ -362,6 +365,7 @@ export async function createReviewOrderWorkerTick(
               });
               if (res.kind === "answer") {
                 finalText = res.text;
+                spent.credits = res.credits;
               } else if (res.kind === "deadline") {
                 timedOut = true;
               } else if (res.kind === "interrupted") {
@@ -502,7 +506,9 @@ export async function createReviewOrderWorkerTick(
           signal,
           ...(input.kiro.spawnProcess ? { spawnProcess: input.kiro.spawnProcess } : {}),
         });
+        spent.promptChars = (spent.promptChars ?? 0) + ((kiroMessage.length) + 1);
         if (again.kind !== "answer") throw error;
+        spent.credits = typeof spent.credits === "number" && typeof again.credits === "number" ? spent.credits + again.credits : "unreported";
         const second = parseReviewText(again.text, agentName);
         if (!second) throw error;
         const fresh = await github.pullRequest(order.repo, prNumber);
@@ -517,7 +523,11 @@ export async function createReviewOrderWorkerTick(
       }
       return completeLanded(posted);
       })(sessionInput);
-      return outcome;
+      return {
+        ...outcome,
+        ...(spent.promptChars !== undefined ? { promptChars: spent.promptChars } : {}),
+        ...(outcome.credits === undefined && spent.credits !== undefined ? { credits: spent.credits } : {}),
+      };
     },
   });
 

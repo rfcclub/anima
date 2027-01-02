@@ -10,6 +10,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { WorkOrderCredits } from "./order-queue";
 import {
   defaultIsProcessGroupAlive,
   defaultSpawnProcess,
@@ -78,8 +79,22 @@ export function verifyTextOnlyAgent(
   return { ok: true };
 }
 
+function creditNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/** Credits the end-of-turn event reports (`credits`, `usage.credits` or `cost.credits`), or "unreported". */
+function reportedCredits(data: Record<string, unknown>): WorkOrderCredits {
+  for (const source of [data, data.usage, data.cost]) {
+    if (!isRecord(source)) continue;
+    const credits = creditNumber(source.credits);
+    if (credits !== null) return credits;
+  }
+  return "unreported";
+}
+
 export type ReviewStream =
-  | { ok: true; answer: string }
+  | { ok: true; answer: string; credits: WorkOrderCredits }
   | { ok: false; kind: "tool" | "ask" | "agent" | "malformed" | "missing"; reason: string };
 
 /** The agent kiro says is selected, when the event is a config update that names it. */
@@ -102,6 +117,7 @@ export function parseKiroReviewStream(stdout: string, agent: string, maxChars = 
   let answer = "";
   let ended = false;
   let mode: string | undefined;
+  let credits: WorkOrderCredits = "unreported";
   for (const line of stdout.split(/\r?\n/)) {
     if (line.trim() === "") continue;
     let event: unknown;
@@ -135,6 +151,7 @@ export function parseKiroReviewStream(stdout: string, agent: string, maxChars = 
       }
     }
     if (event.type === "runFinished") {
+      credits = reportedCredits(data);
       if (data.status !== "success" || data.stopReason !== "end_turn") {
         return { ok: false, kind: "missing", reason: `kiro stopped with ${String(data.stopReason ?? data.status).slice(0, 40)}` };
       }
@@ -144,11 +161,11 @@ export function parseKiroReviewStream(stdout: string, agent: string, maxChars = 
   }
   if (!ended) return { ok: false, kind: "missing", reason: "kiro stream has no end of turn" };
   if (answer.trim() === "") return { ok: false, kind: "missing", reason: "kiro gave no final answer" };
-  return { ok: true, answer };
+  return { ok: true, answer, credits };
 }
 
 export type KiroReviewRun =
-  | { kind: "answer"; text: string }
+  | { kind: "answer"; text: string; credits: WorkOrderCredits }
   | { kind: "deadline" }
   | { kind: "interrupted" }
   | { kind: "no-verdict"; reason: string; unsafe: boolean }
@@ -253,7 +270,7 @@ export async function runKiroReview(input: {
       };
     }
     if (first.code !== 0) return { kind: "no-verdict", reason: `kiro exited with code ${first.code}`, unsafe: false };
-    return { kind: "answer", text: parsed.answer };
+    return { kind: "answer", text: parsed.answer, credits: parsed.credits };
   } finally {
     if (timer) clearTimeout(timer);
     if (onAbort) input.signal.removeEventListener("abort", onAbort);

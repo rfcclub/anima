@@ -169,6 +169,21 @@ ${body}
     expect(calls[0].gh).toBeNull();
   });
 
+  test("a finished review on a kiro slot carries the prompt size and its credits (#1533)", async () => {
+    const paid = `console.log(line(${JSON.stringify(APPROVE)})); console.log(JSON.stringify({ type: "runFinished", data: { status: "success", stopReason: "end_turn", usage: { credits: 0.5 } } }));`;
+    const out = await run({ binary: fakeCli(paid) });
+    const order = queue.get(out.order);
+    expect(order?.state).toBe("done");
+    expect(order?.credits).toBe(0.5);
+    expect(order?.promptChars).toBeGreaterThan(100);
+  });
+
+  test("a kiro review whose stream reports no credits records them as unreported (#1533)", async () => {
+    const out = await run({ binary: fakeCli(answerBody(APPROVE)) });
+    expect(queue.get(out.order)?.credits).toBe("unreported");
+    expect(queue.get(out.order)?.promptChars).toBeGreaterThan(100);
+  });
+
   test("a tool call in the stream is never an approval", async () => {
     const body = `console.log(line("Reviewer: carin\\nAPPROVE\\n\\nok"));
 console.log(event({ sessionUpdate: "tool_call", title: "shell" }));
@@ -325,7 +340,9 @@ describe("kiro review agent and stream checks (#1466)", () => {
   test("the stream parser keeps line breaks and refuses tools, asks, junk and a missing end", () => {
     const parse = (lines: string[], max?: number) => parseKiroReviewStream(lines.join("\n"), "a", max);
     const ok = parse([mode("vibe"), mode("a"), chunk("Reviewer: a\n"), chunk("APPROVE\n\nok"), END]);
-    expect(ok).toEqual({ ok: true, answer: "Reviewer: a\nAPPROVE\n\nok" });
+    expect(ok).toEqual({ ok: true, answer: "Reviewer: a\nAPPROVE\n\nok", credits: "unreported" });
+    const paid = JSON.stringify({ type: "runFinished", data: { status: "success", stopReason: "end_turn", usage: { credits: 0.25 } } });
+    expect(parse([mode("a"), chunk("x"), paid])).toEqual({ ok: true, answer: "x", credits: 0.25 });
     expect(parse([mode("a"), chunk("x"), "not json", END]).ok).toBe(false);
     expect(parse([mode("a"), chunk("x")]).ok).toBe(false);
     expect(parse([mode("a"), END]).ok).toBe(false);
