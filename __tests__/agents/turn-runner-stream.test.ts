@@ -234,8 +234,8 @@ describe("talk TurnRunner compatibility", () => {
     expect(result.toolOutputs).toHaveLength(3);
     expect(result.toolOutputs[0]).toBe(`[read] ${"x".repeat(2000)}\n...(truncated)`);
     expect(initial).toHaveLength(1);
-    expect(sent[0]).toHaveLength(4);
-    expect(sent[1]).toHaveLength(6);
+    expect(sent[0]).toHaveLength(5);
+    expect(sent[1]).toHaveLength(7);
     expect(sent[0]).not.toBe(sent[1]);
   });
 
